@@ -242,6 +242,10 @@ Palmline builds on:
   attribution term of its `NOTICE.md`). Some of its game function ids come
   from the NativeDB of
   [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0).
+- **Palmline Launcher**: the launcher every package ships, for Windows and as
+  a Linux AppImage. It lives in its own repository,
+  [VIctory-Launcher](https://github.com/DismalWraps/VIctory-Launcher)
+  (GPL-3.0-or-later); the Linux AppImage is built from its folder `linux/`.
 
 Where each part comes from is set out in [`NOTICE.md`](NOTICE.md). Licensed
 under the GNU General Public License, version 3 or later: see
