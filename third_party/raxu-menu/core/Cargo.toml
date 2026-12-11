@@ -1,0 +1,16 @@
+[package]
+# Changed for palmline integration: named raxu-menu-core (raxu_menu_core.dll), see UPSTREAM.md.
+name = "raxu-menu-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys.workspace = true
+
+[build-dependencies]
+toml = "0.9"

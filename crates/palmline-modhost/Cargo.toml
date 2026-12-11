@@ -1,0 +1,30 @@
+[package]
+name = "palmline-modhost"
+description = "Palmline's mod host: manifests, the licence and source rule, load order, quarantine, legacy confirmations, `mods list --json`, and the ABI's host table that runs SDK mods."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-or-later"
+publish.workspace = true
+
+[dependencies]
+palmline-mod-abi = { path = "../palmline-mod-abi" }
+# The menu's words, in the player's language (`i18n`).
+palmline-core.workspace = true
+object.workspace = true
+# mod.toml, order.toml, legacy-confirmed.toml (MIT OR Apache-2.0, taken under MIT).
+toml = { version = "1.2.2", default-features = false, features = ["std", "parse", "serde"] }
+# SHA-256 of mod files, as the launcher computes them (MIT OR Apache-2.0, taken under MIT).
+sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+# LoadLibraryExW and GetProcAddress for SDK mods' DLLs.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+# The example mod, whose DLL a test loads through the host (its cdylib is
+# built beside the test program).
+palmline-example-hello = { path = "../../sdk/examples/hello" }
+
+[lints]
+workspace = true

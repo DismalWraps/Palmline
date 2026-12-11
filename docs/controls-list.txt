@@ -1,0 +1,182 @@
+palmline-controls	1
+group	movement	1	Movement	Bewegung
+group	combat	2	Combat	Kampf
+group	vehicle	3	Vehicle	Fahrzeug
+group	flight	4	Flying	Fliegen
+group	menu_map	5	Menu & map	Menü & Karte
+group	dpad	6	D-pad	D-Pad
+action	move_up	movement	1	Move forward / Accelerate	Vorwärts / Gas geben	W	-	-	moveup
+action	move_down	movement	2	Move back / Brake	Rückwärts / Bremsen	S	-	-	movedown
+action	move_left	movement	3	Move left / Steer left	Links / Links lenken	A	-	-	moveleft
+action	move_right	movement	4	Move right / Steer right	Rechts / Rechts lenken	D	-	-	moveright
+action	sprint	movement	5	Sprint / Handbrake	Sprinten / Handbremse	Shift	-	a	a
+action	jump	movement	6	Jump / Melee	Springen / Nahkampf	Space	-	x	x melee
+action	crouch	movement	7	Crouch / Horn	Ducken / Hupe	Ctrl	-	ls	ls
+action	interact	movement	8	Interact	Interagieren	E	-	dpad_right	-
+action	view	movement	9	Change camera	Kamera wechseln	V	-	view	back select
+action	look_behind	movement	10	Look behind	Nach hinten schauen	C	Mouse3	rs	rs
+action	right_stick_mouse	movement	11	Mouse as right stick (hold)	Maus als rechter Stick (halten)	Alt	-	-	rightstickmouse
+action	walk	movement	12	Walk (hold)	Gehen (halten)	-	-	-	-
+action	left_stick_drag	movement	13	Puzzle: mouse as left stick (hold)	Rätsel: Maus als linker Stick (halten)	-	Mouse4	-	-
+action	right_stick_drag	movement	14	Puzzle: mouse as right stick (hold)	Rätsel: Maus als rechter Stick (halten)	T	Mouse5	-	-
+action	aim_key	combat	1	Aim	Zielen	Z	Mouse2	lt	lt
+action	shoot_key	combat	2	Shoot	Schießen	X	Mouse1	rt	rt
+action	reload	combat	3	Reload	Nachladen	R	-	b	b
+action	weapon_wheel	combat	4	Weapon wheel	Waffenrad	Tab	-	lb	lb
+action	cover	combat	5	Take cover	In Deckung gehen	Q	-	rb	rb
+action	focus	combat	6	Focus / Special ability	Fokus / Spezialfähigkeit	CapsLock	-	ls+rs	-
+action	enter_vehicle	vehicle	1	Enter / Exit vehicle	Einsteigen / Aussteigen	F	-	y	y
+action	handbrake	vehicle	2	Handbrake (keyboard driving)	Handbremse (Tastaturfahren)	Space	-	a	-
+action	horn	vehicle	3	Horn (keyboard driving)	Hupe (Tastaturfahren)	-	-	ls	-
+action	radio_wheel	vehicle	4	Radio / vehicle menu (keyboard driving)	Radio / Fahrzeugmenü (Tastaturfahren)	-	-	dpad_left	-
+action	headlights	vehicle	5	Headlights (keyboard driving)	Scheinwerfer (Tastaturfahren)	-	-	x	-
+action	flight_throttle_up	flight	1	Throttle up / Climb	Mehr Schub / Steigen	-	-	rt	flightthrottleup
+action	flight_throttle_down	flight	2	Throttle down / Descend	Weniger Schub / Sinken	-	-	lt	flightthrottledown
+action	flight_yaw_left	flight	3	Yaw left (rudder)	Nach links drehen (Seitenruder)	-	-	x	flightyawleft
+action	flight_yaw_right	flight	4	Yaw right (rudder)	Nach rechts drehen (Seitenruder)	-	-	b	flightyawright
+action	flight_pitch_down	flight	5	Nose down	Nase runter	-	-	-	flightpitchdown
+action	flight_pitch_up	flight	6	Nose up	Nase hoch	-	-	-	flightpitchup
+action	flight_roll_left	flight	7	Roll left	Nach links neigen	-	-	-	flightrollleft
+action	flight_roll_right	flight	8	Roll right	Nach rechts neigen	-	-	-	flightrollright
+action	flight_fire	flight	9	Fire weapons	Waffen abfeuern	-	-	rb	flightfire
+action	flight_gear	flight	10	Landing gear	Fahrwerk	-	-	ls	flightgear
+action	menu	menu_map	1	Pause menu	Pausenmenü	Esc	-	menu	start
+action	pause	menu_map	2	Pause	Pause	P	-	menu	-
+action	map	menu_map	3	Map	Karte	M	-	menu	-
+action	confirm	menu_map	4	Confirm	Bestätigen	Enter	-	a	-
+action	cancel	menu_map	5	Back	Zurück	Backspace	-	b	-
+action	dpad_up	dpad	1	D-pad up (phone)	D-Pad hoch (Handy)	Up	-	dpad_up	dpadup
+action	dpad_down	dpad	2	D-pad down	D-Pad runter	Down	-	dpad_down	dpaddown
+action	dpad_left	dpad	3	D-pad left	D-Pad links	Left	-	dpad_left	dpadleft
+action	dpad_right	dpad	4	D-pad right	D-Pad rechts	Right	-	dpad_right	dpadright
+mouse	Mouse1	0x01	LMB LEFTMOUSE
+mouse	Mouse2	0x02	RMB RIGHTMOUSE
+mouse	Mouse3	0x04	MMB
+mouse	Mouse4	0x05	XBUTTON1
+mouse	Mouse5	0x06	XBUTTON2
+key	Backspace	0x08	BACK
+key	Tab	0x09	-
+key	Enter	0x0D	RETURN
+key	Shift	0x10	-
+key	Ctrl	0x11	CONTROL
+key	Alt	0x12	MENU
+key	CapsLock	0x14	CAPS
+key	Esc	0x1B	ESCAPE
+key	Space	0x20	SPACEBAR
+key	PageUp	0x21	PGUP
+key	PageDown	0x22	PGDN
+key	End	0x23	-
+key	Home	0x24	-
+key	Left	0x25	ARROW_LEFT
+key	Up	0x26	ARROW_UP
+key	Right	0x27	ARROW_RIGHT
+key	Down	0x28	ARROW_DOWN
+key	Insert	0x2D	INS
+key	Delete	0x2E	DEL
+key	0	0x30	-
+key	1	0x31	-
+key	2	0x32	-
+key	3	0x33	-
+key	4	0x34	-
+key	5	0x35	-
+key	6	0x36	-
+key	7	0x37	-
+key	8	0x38	-
+key	9	0x39	-
+key	A	0x41	-
+key	B	0x42	-
+key	C	0x43	-
+key	D	0x44	-
+key	E	0x45	-
+key	F	0x46	-
+key	G	0x47	-
+key	H	0x48	-
+key	I	0x49	-
+key	J	0x4A	-
+key	K	0x4B	-
+key	L	0x4C	-
+key	M	0x4D	-
+key	N	0x4E	-
+key	O	0x4F	-
+key	P	0x50	-
+key	Q	0x51	-
+key	R	0x52	-
+key	S	0x53	-
+key	T	0x54	-
+key	U	0x55	-
+key	V	0x56	-
+key	W	0x57	-
+key	X	0x58	-
+key	Y	0x59	-
+key	Z	0x5A	-
+key	Num0	0x60	NUMPAD0
+key	Num1	0x61	NUMPAD1
+key	Num2	0x62	NUMPAD2
+key	Num3	0x63	NUMPAD3
+key	Num4	0x64	NUMPAD4
+key	Num5	0x65	NUMPAD5
+key	Num6	0x66	NUMPAD6
+key	Num7	0x67	NUMPAD7
+key	Num8	0x68	NUMPAD8
+key	Num9	0x69	NUMPAD9
+key	NumMultiply	0x6A	NUMPADMULTIPLY NUM*
+key	NumAdd	0x6B	NUMPADADD NUMPLUS NUM+
+key	NumSubtract	0x6D	NUMPADSUBTRACT NUMMINUS NUM-
+key	NumDecimal	0x6E	NUMPADDECIMAL NUM.
+key	NumDivide	0x6F	NUMPADDIVIDE NUM/
+key	F1	0x70	-
+key	F2	0x71	-
+key	F3	0x72	-
+key	F4	0x73	-
+key	F5	0x74	-
+key	F6	0x75	-
+key	F7	0x76	-
+key	F8	0x77	-
+key	F9	0x78	-
+key	F10	0x79	-
+key	F11	0x7A	-
+key	F12	0x7B	-
+key	LShift	0xA0	LEFT_SHIFT LEFTSHIFT
+key	RShift	0xA1	RIGHT_SHIFT RIGHTSHIFT
+key	LCtrl	0xA2	LCONTROL LEFT_CTRL LEFTCTRL
+key	RCtrl	0xA3	RCONTROL RIGHT_CTRL RIGHTCTRL
+key	LAlt	0xA4	LMENU LEFT_ALT LEFTALT
+key	RAlt	0xA5	RMENU RIGHT_ALT RIGHTALT
+key	Semicolon	0xBA	-
+key	Equals	0xBB	PLUS =
+key	Comma	0xBC	,
+key	Minus	0xBD	-
+key	Period	0xBE	DOT .
+key	Slash	0xBF	/
+key	Grave	0xC0	TILDE `
+key	LBracket	0xDB	[
+key	Backslash	0xDC	\
+key	RBracket	0xDD	]
+key	Quote	0xDE	'
+pad	a	1	A	Cross	A / Cross	A / Kreuz	button:0x0004	button:0x1000	button:0	cross
+pad	b	2	B	Circle	B / Circle	B / Kreis	button:0x0008	button:0x2000	button:1	circle
+pad	x	3	X	Square	X / Square	X / Quadrat	button:0x0010	button:0x4000	button:2	square
+pad	y	4	Y	Triangle	Y / Triangle	Y / Dreieck	button:0x0020	button:0x8000	button:3	triangle
+pad	lb	5	LB	L1	LB / L1	LB / L1	button:0x0400	button:0x0100	button:9	l1 left_shoulder left_bumper
+pad	rb	6	RB	R1	RB / R1	RB / R1	button:0x0800	button:0x0200	button:10	r1 right_shoulder right_bumper
+pad	lt	7	LT	L2	LT / L2	LT / L2	trigger:left	trigger:bLeftTrigger	axis:4	l2 left_trigger
+pad	rt	8	RT	R2	RT / R2	RT / R2	trigger:right	trigger:bRightTrigger	axis:5	r2 right_trigger
+pad	ls	9	LS	L3	Left stick click (LS / L3)	Linker Stick drücken (LS / L3)	button:0x1000	button:0x0040	button:7	l3 left_stick left_thumb
+pad	rs	10	RS	R3	Right stick click (RS / R3)	Rechter Stick drücken (RS / R3)	button:0x2000	button:0x0080	button:8	r3 right_stick right_thumb
+pad	view	11	View	Create	View / Create	Ansicht / Create	button:0x0002	button:0x0020	button:4	share create back select
+pad	menu	12	Menu	Options	Menu / Options	Menü / Options	button:0x0001	button:0x0010	button:6	options start
+pad	dpad_up	13	Up	Up	D-pad up	D-Pad hoch	button:0x0040	button:0x0001	button:11	up
+pad	dpad_down	14	Down	Down	D-pad down	D-Pad runter	button:0x0080	button:0x0002	button:12	down
+pad	dpad_left	15	Left	Left	D-pad left	D-Pad links	button:0x0100	button:0x0004	button:13	left
+pad	dpad_right	16	Right	Right	D-pad right	D-Pad rechts	button:0x0200	button:0x0008	button:14	right
+option	enabled	main	bool	1	Mouse & keyboard on	Maus & Tastatur an
+option	sensitivity	main	number:0.05:10	1.0	Mouse sensitivity	Mausempfindlichkeit
+option	invert_y	main	bool	0	Invert mouse Y axis	Maus vertikal umkehren
+option	wheel_invert	main	bool	0	Invert mouse wheel	Mausrad umkehren
+option	vehicle_auto_center	main	choice:1,0,auto	auto	Vehicle camera centres itself	Fahrzeugkamera zentriert sich
+option	keyboard_driving	main	bool	0	Keyboard driving	Tastaturfahren
+option	swap_sticks	pad	bool	0	Swap sticks	Sticks tauschen
+option	invert_left_y	pad	bool	0	Invert left stick Y axis	Linken Stick vertikal umkehren
+option	invert_right_y	pad	bool	0	Invert right stick Y axis	Rechten Stick vertikal umkehren
+unbind	none	unbound
+end

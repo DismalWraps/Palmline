@@ -1,0 +1,403 @@
+# Notice
+
+Palmline is a modified version of **larp** (CNF and the community,
+https://github.com/gamingwithhomie/larp, since December 2026 named LarpCity,
+https://github.com/larpcity/larp), which is a modified version of
+**VIctory** (Marvisak, https://github.com/Marvisak/VIctory). Most of its code
+is theirs; Palmline's own changes are recorded in this repository's history
+from 2026-12-06 on, starting from larp's `main` at commit 459db13.
+
+Carried over from VIctory-RT (our earlier fork of VIctory): the performance
+card (`crates/palmline-gpu/src/overlay/vpanel.rs`), recorded routes
+(`crates/palmline-hle/src/modules/gameinput/route.rs`) and the title memory
+statistics (`crates/palmline-hle/src/modules/xmem.rs`). The range allocator
+fix and the task queue ownership Palmline carried until 2026-12-08 are now
+larp's own versions of the same fixes (`apps/palmline/src/hooks.rs`,
+VIctory #466; `crates/palmline-hle/src/modules/xasync.rs`).
+
+On 2026-12-06 the names were changed from larp's to Palmline's: crates
+`larp-*` to `palmline-*`, switches `LARP_*` to `PALMLINE_*`, the program
+`larp.exe` to `palmline.exe`. Four identifiers keep larp's name because files
+and caches written before depend on them: the DXIL ident of translated
+shaders, the DirectStorage store's tag, the pad's device id, and the
+replacement shaders' sources.
+
+The mod ABI, the SDK and the mod loader (`crates/palmline-mod-abi`,
+`crates/palmline-sdk`, `crates/palmline-modhost`, `sdk/`) are Palmline's own
+code. Some of their ideas (one stable C table of host functions, script
+commands only from a table the host verified for the game build, entity
+handles that carry a generation, per-mod settings and storage) follow the
+work of an anonymous modder, with their consent.
+
+The hashes of the title's script commands in
+`crates/palmline-game/src/commands.rs` (build 1.0.2.1) are facts taken from
+two GPL-3.0 projects, or read by us from the game executable; the handlers'
+places and bytes were found by us in the executable for each hash. From El1xr
+(kylepelham, https://github.com/kylepelham/El1xr, GPL-3.0-or-later, commit
+cdf6cdf5, `third_party/victory/crates/victory-gpu/src/modmenu/`):
+PLAYER_PED_ID, GET_ENTITY_COORDS, GET_CLOCK_HOURS, GET_CLOCK_MINUTES and
+SET_CLOCK_TIME (`model.rs`), PAUSE_CLOCK and IS_CLOCK_PAUSED (`clock.rs`),
+GET_ENTITY_HEALTH and GET_ENTITY_MAX_HEALTH (`stats.rs`); SET_ENTITY_COORDS
+is in its teleport candidates (`candidates.rs`). triumph-rebuild (jleybourne,
+https://github.com/jleybourne/triumph-rebuild, GPL-3.0-only, commit a947376,
+`crates/devmenu/src/native.rs`) names GET_ENTITY_COORDS at the same handler.
+SET_ENTITY_COORDS's and SET_TIME_SCALE's readings are our own.
+
+Palmline's trainer (`apps/palmline/src/trainer.rs`,
+`crates/palmline-game/src/trainer.rs`, `crates/palmline-game/src/models.rs`)
+is our own code, except the part the next paragraph names. The commands it adds to that table, REQUEST_MODEL,
+SET_MODEL_AS_NO_LONGER_NEEDED, IS_MODEL_A_VEHICLE, IS_MODEL_A_PED,
+SET_ENTITY_HEADING, GET_ENTITY_HEADING, SET_WANTED_LEVEL and
+GET_WANTED_LEVEL, are our own reading of the executable; El1xr lists
+SET_ENTITY_HEADING among its float setters (`candidates.rs`), and
+ProjectLeonida-mandy (HEAD aa918e5d9f, GPL-3.0,
+`d3d12/crates/leonida-loader/src/game_actions.rs`) calls the inner function
+SET_WANTED_LEVEL calls. The probe's candidates are our own reading, except
+the fifteen invincibility candidates, which are El1xr's
+(`third_party/victory/crates/victory-gpu/src/modmenu/god.rs` and
+`candidates.rs`). The game's vehicle-cheat spawn function and the cheat
+table it is found through, the model hash (MurmurHash3 x64_128 of the
+lowercase name, low 64 bits; `docs/world_names.md`, `tools/psin_names.py`)
+and the story characters' model names (`docs/character_models.md`,
+`docs/character_skeleton.md`) were documented by ProjectLeonida-mandy and
+read again by us; the MurmurHash3 implementation is ours, of the
+public-domain algorithm. Only facts were taken (hashes, addresses, byte
+patterns, names); no code.
+
+The trainer's calls of the game's internal functions are ported from
+ReVictory-RDNA3 (VGLALALA, https://github.com/VGLALALA/ReVictory-RDNA3,
+GPL-3.0, commit 9052c60, `crates/larp-hle/src/rv/cheats.rs`), which builds on
+ReTerryDavis/ReVIctory: the heal (the game's heal cheat's guard and refill)
+and god mode's refill, the vehicle factory spawn (the model lookup, the
+streaming request, the spawn description and its cleanup, the ground height,
+the vehicles' pool check) with the player warped into the driver's seat, the
+check that the last spawned vehicle is still that vehicle, the clothing id,
+streaming, equip and removal calls, the hand-off to the game's task queue
+(phase 4, its closure shape and copy helpers), and the byte checks of all of
+them with the comparison that accepts the loader's rewrite of a thread-storage
+load (`crates/palmline-game/src/title_code.rs`, `apps/palmline/src/trainer/live.rs`,
+`apps/palmline/src/trainer/phase.rs`). The structure, the names, the tests and
+the rest are ours, and so are four entries of that table (the clothing
+component lookup, the removal's inner step and the two searches of the worn
+set) with the reading of what the player wears and the "no nudity" guard
+(`apps/palmline/src/trainer/clothes.rs`, `jobs.rs`).
+
+The trainer's vehicle list is ported from ReVictory-RDNA3 (VGLALALA,
+GPL-3.0, commit 17a95ed, `crates/victory-hle/src/title_cheats.rs`:
+`refresh_vehicle_catalog`, `vehicle_class_by_id`, `localized_string`,
+`clean_gxt_text`, `joaat` and the byte checks of the vehicle metadata store
+and the localized text): the store walked, each model looked up, its name and
+class read from its model info and the game's texts, the class names' English
+table (`apps/palmline/src/trainer/catalog.rs`, `live.rs`, the four
+vehicle-list entries of `crates/palmline-game/src/title_code.rs`). The
+structure, the names, the fallback to the cheat vehicles the game knows, the
+class names' translations and the tests are ours.
+
+The map waypoint's reading is ported from Nesyth's ReVictory-RT (Nesyth,
+https://github.com/Nesyth/ReVictory-RT, GPL-3.0, commit 75cc47a,
+`crates/victory-hle/src/title_cheats.rs`: the byte checks `gps waypoint get`,
+`gps waypoint active` and `gps waypoint set`, and the waypoint's x and y at
+`+0x14` and `+0x18` as `teleport_to_waypoint` reads them):
+`crates/palmline-game/src/waypoint.rs` and the waypoint entries of
+`crates/palmline-game/src/title_code.rs`. There the getter and the "is set"
+check are read as their bytes say instead of called; the setter's check is
+longer; where the game's start puts the waypoint, the trainer's use and the
+GPS probe (`apps/palmline/src/trainer/probe/gps.rs`) are ours.
+
+The direct ped creation's steps follow TideOPL's GotTwoApples (TideOPL,
+https://github.com/TideOPL/GotTwoApples, GPL-3.0-or-later, commit dcc643a,
+`src/hook.rs` `spawn_coop_peer_ped` and `config/rvas.json`: the order params
+init, creation, random variation, `add_ped_to_world`, outfit, and the names
+and addresses of those four functions): `apps/palmline/src/mp/direct.rs` and
+the `PED_DIRECT` entries of `crates/palmline-game/src/title_code.rs`. No code
+was taken; the byte checks, the game's own sequence they are proved by, the
+fields, the model check by reads, the outfit by the trainer's path and the
+reading of the hand-over (nothing without a running script) are ours.
+
+The live depth of field switch is ported from Nesyth's ReVictory-RT (Nesyth,
+https://github.com/Nesyth/ReVictory-RT, GPL-3.0, commit 75cc47a,
+`crates/victory-loader/src/postfx.rs`, its depth of field part: the five
+functions it hooks, their checked first bytes, the fields of the effect's
+object and each function's off path): `crates/palmline-hle/src/dof.rs`,
+`apps/palmline/src/hooks/dof.rs` and the `DepthOfField` entry of
+`crates/palmline-game/src/hooks.rs`. There the hooks are placed by Palmline's
+detours, and the update gives the configured mode back once when switched on
+again instead of on every call; the vignette part was not taken.
+
+The weather fix (`crates/palmline-hle/src/weather.rs`, the `weather_fix`
+option, `PALMLINE_WEATHER_FIX`) is ported from LarpCity's weather fix
+(gamingwithhomie and contributors, GPL-3.0, commit 58a568f,
+`crates/larp-hle/src/weather.rs`), as carried by MiB119's LarpedChimera
+(https://github.com/MiB119/LarpedChimera, commit 8bad26e). That module joins:
+the analysis of the three faults and the logic for the expired hold, the locks
+left behind and when a season is asked for, from lowbit's PS5 weather research
+(GPL-3.0-only), ported to this
+build by boludoz (larp PR 4458); the single hook on the weather update, the
+address checks and the season asked through the game's own function, by
+FIocker (larp PR 3744); the forward-only season and the release through the
+game's own function, after sov87/larp-weather-fix
+(https://github.com/sov87/larp-weather-fix, GPL-3.0-or-later), ported by
+maxdoorman (larp PR 3715). Because lowbit's work is GPL-3.0-only, that file is
+distributed under version 3 of the GPL. The story flags and the season each
+stands for (five flag hashes, each one's season set and cycle hash, and which
+of the four set hashes is which season) are facts from VI-Patch's "Weather
+fix" (ZiZc3, TaPiOn- and idarius, https://github.com/ZiZc3/VI-Patch), whose
+licence is not known to us; only those numbers were taken, no text or code.
+Palmline's names, the `F1` row, the translated texts, the split-out hold rules
+with their tests and the comparison of every address with build 1.0.2.1's
+executable are ours. See `docs/weather.md`.
+
+From ByBogdy's victory-bogdy (ByBogdy, https://github.com/ByBogdy/victory-bogdy,
+GPL-3.0-or-later, commit 154884c) come: the processor check at start
+(`apps/palmline/src/cpu_check.rs`, from its `apps/bogdy/src/cpu_check.rs`;
+here it asks only for the features the build was compiled to use); the log
+line for a run ended from outside through its console
+(`crates/palmline-hle/src/outside_close.rs`, from its
+`apps/bogdy/src/console_ctrl.rs`; the session's end through the title's
+window is ours); the three opt-in card-memory target switches of
+`crates/palmline-gpu/src/cardmem.rs` (`PALMLINE_SMALL_CARD_TARGET`,
+`PALMLINE_VRAM_TARGET_PCT`, `PALMLINE_VRAM_BUDGET_MEAN`, from its
+`crates/bogdy-gpu/src/cardmem.rs`; the budget mean's idea is
+JustNowaa/JustCity's, e4016e7d); the people and cars part of its FPS
+mode (`crates/palmline-hle/src/population.rs`,
+`apps/palmline/src/hooks/population.rs` and the `Population` entry of
+`crates/palmline-game/src/hooks.rs`: the five density functions it hooks
+and their checked first bytes; here a switch on the Mod settings page that
+passes straight through while off; its shadow, reflection and mirror
+quality presets were not taken); and the opaque-ray builds of the
+ray-tracing replacements (`apps/palmline/build_support/opaque_rays.rs`, its
+build in `apps/palmline/build.rs` and its use in
+`crates/palmline-gpu/src/shader_replace.rs`, `PALMLINE_OPAQUE_RAYS`), whose
+idea and program list are larp #3813's; here opt-in on any card instead of
+on by default on NVIDIA.
+
+Multiplayer's game side (`apps/palmline/src/mp`) is our own code. The
+commands it adds to the table as candidates, GET_CLOCK_SECONDS,
+GET_CURR_WEATHER_STATE, DELETE_ENTITY, the mission-entity pair and the four
+ped-creation candidates, are our own reading of the executable, as are the
+title code it checks (the entity id resolution, the entity's handle and the
+weather lookup in `crates/palmline-game/src/title_code.rs`);
+SET_CURR_WEATHER_STATE and the next/previous weather getters are also named
+by El1xr (`third_party/victory/crates/victory-gpu/src/modmenu/weather.rs`).
+The player's model read from its ped (`+0x20`, `+0x60`) is ReVictory's, as
+credited above. Only facts were taken.
+
+The game look of the F1 settings menu and the F2 mod menu
+(`crates/palmline-hle/src/settings/look/game.rs`) was first ported from
+LarpCity's settings menu (larpcity/larp, `crates/larp-hle/src/settings/look.rs`
+at commit 038c34e, GPL-3.0-or-later), which follows the F1 menu of Darner
+(tyr0nsur/Darner, GPL-3.0-or-later). It has since been redrawn by us after the
+game's own settings menu (layout, colours, the palms drawn from shapes, the
+keys at the foot, the faces); what remains of the port is the sliding tab
+strip with its fade, the leaning tab frames and the reading of the hint lines.
+
+The UAV barrier before the auto exposure's accumulation on Intel cards
+(`crates/palmline-gpu/src/exposure_barrier.rs`): idea and analysis from
+larpcity/larp issue #1156 (emil-011); our own implementation.
+
+GPU and shader stability fixes ported from other forks of larp (each commit
+names its source commit; structure and names adapted to Palmline):
+- larp-xmem (DekompileDisDih, https://github.com/DekompileDisDih/larp-xmem,
+  GPL-3.0): the dynamic descriptor slot search that also finds a free run
+  lying across its start (commit 030399b, from larp PR #3640;
+  `crates/palmline-gpu/src/descriptor/host/slots.rs`); four more wave64
+  compute programs whose idle lanes read LDS (commit a22ff31, from larp PR
+  #2410; `crates/palmline-shader/src/emit/by_hash/idle_lds_reads.rs`); the
+  sampler heap's null fill that stops at the title's slots (commit 989c4f8,
+  from larp PR #4133; `crates/palmline-gpu/src/descriptor/host/new_heap.rs`).
+- Kestrel-Next (niansi12580, https://github.com/niansi12580/kestrel-next,
+  GPL-3.0-or-later): one copy-queue submission per run instead of a global
+  barrier on AMD cards (commit 95f9b0b; `crates/palmline-gpu/src/host/send.rs`);
+  the clamp of the ray-traced lighting's indirect dispatches (commit 813cd16;
+  `crates/palmline-gpu/src/indirect.rs`); the checks of render target and
+  depth views before the host makes them, the default view of a typeless
+  target and the sampler heap cut to 2,048 slots (commit ef166ce;
+  `crates/palmline-gpu/src/host/target_views.rs`,
+  `crates/palmline-gpu/src/resource/formats.rs`,
+  `crates/palmline-gpu/src/descriptor.rs`).
+- VictoryX (VictoryX-dev with Szabolcs05, https://github.com/VictoryX-dev/VictoryX,
+  GPL-3.0): the optimiser's folded heap index that keeps its non-uniform mark
+  apart (commit f1ac5db, #76; `crates/palmline-shader/src/emit/bitcode/opt.rs`).
+- VIctory-xmem-RDNA3 (Tim van Oudheusden, Tommie Hansen,
+  https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3, GPL-3.0): Winsock
+  exports Wine lacks fail as unsupported (commits b8d4653, 554b0da;
+  `crates/palmline-hle/src/modules/net.rs`).
+- LaLarp (LalondeCx, https://github.com/LalondeCx/LaLarp, GPL-3.0): a queue's
+  signal never moves a fence value back, from s3lverd's larp PR #4998
+  (commit 6a2ceeb; `crates/palmline-gpu/src/fence.rs`).
+- NonbigR (LowBacon, https://github.com/LowBacon/NonbigR, GPL-3.0): the D3D12
+  Memory Allocator's free-list search with no room, from popgirl993's larp
+  PR #3700 (commit 231b3c4; `crates/palmline-gpu/d3d12ma/D3D12MemAlloc.cpp`).
+- Darner (trustno1-coder, TrustNo1's version, GPL-3.0):
+  the D3D12 Memory Allocator built without the constexpr mutex constructor
+  (commit 3ff96415; `crates/palmline-gpu/build.rs`).
+- VODKA (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0): the idea of
+  waiting for the card in 1 s slices with a removed-device check and a bound
+  on the whole wait (commit b766927; our own code, grown from our debugging
+  aids' wait; `crates/palmline-gpu/src/host/mapped.rs`, `host/submit.rs`).
+- larp (larpcity, https://github.com/larpcity/larp, GPL-3.0): the title's
+  last two static samplers (commit 46f4dd7, #3431, Pavan Rikhi;
+  `crates/palmline-gpu/src/pipeline/samplers.rs`).
+- LNX-victory (Linox IDK, https://github.com/Linox-IDK/LNX-victory, GPL-3.0):
+  a carded shadow copy in CARDED before it is published, from larpcity/larp
+  #5561 (commit 7c10742d; `crates/palmline-gpu/src/shadow/lookup.rs`).
+- clancy-larp (ka1qux, https://github.com/ka1qux/clancy-larp, GPL-3.0): the
+  game end's cleanup deadline, the process ended at the latest 15 s after the
+  end began, and a WM_CLOSE sent straight as a close (commits 1fcac45,
+  3536414; `crates/palmline-hle/src/modules/lifecycle.rs`).
+- larp (larpcity, https://github.com/larpcity/larp, GPL-3.0): the picture's
+  window erased black, never with the title class's brush (commit 0a93702,
+  #2783, scratchyone; `crates/palmline-gpu/src/host/host_window.rs`,
+  `crates/palmline-hle/src/modules/lifecycle.rs`).
+- Darner (trustno1-coder, TrustNo1's version, GPL-3.0):
+  `nv-profile --mb` also sets the shader heap in the profile the NVIDIA
+  driver uses for the executable's full path (commit 870b08c6;
+  `apps/palmline/src/nvprofile.rs`).
+- Darner (trustno1-coder, TrustNo1's version, GPL-3.0):
+  a preload process leaves as soon as the blob writer has none queued
+  (commit c795c486; `crates/palmline-gpu/src/pipeline/make/hold.rs`).
+- larp (larpcity, https://github.com/larpcity/larp, GPL-3.0): the launchers'
+  input knobs left out of the warm manifest's identity (commit ec83def,
+  #5890, Yahia Kemari; `crates/palmline-gpu/src/pipeline/manifest.rs`; the
+  list of Palmline's own input and play knobs is ours).
+- VODKA (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0): the alias
+  pool's heaps at the render targets' residency priority, from larpcity/larp
+  #3789/#4650 (commit 79a6612, PR #186;
+  `crates/palmline-gpu/src/poolheap.rs`).
+- larp (larpcity, https://github.com/larpcity/larp, GPL-3.0): on cards under
+  10 GiB the automatic stream budget held at 2400 MB, a thirty-second of the
+  budget as the card's margin and the streaming pressure stepped every frame
+  (commit f5fb9e2, #5690, Szekely Daniel; `crates/palmline-gpu/src/pager.rs`,
+  `cardmem.rs`, `frame.rs`, `apps/palmline/src/hooks/world.rs`; the bound at
+  half the card and the switches are ours).
+- LinkoArts (linkoovosh, https://github.com/linkoovosh/LinkoArts-build,
+  GPL-3.0): an automatic stream budget that grows while the pool is full and
+  the card has room, and steps back when it is short, opt-in, with the card's
+  room published in one word (commit 57c944b2;
+  `crates/palmline-gpu/src/pager.rs`, `cardmem.rs`). Ravana (iamsandakelum,
+  https://github.com/iamsandakelum/ravana, GPL-3.0-or-later, commit 82dcc73)
+  reported the same starvation at a third of the card; no code of it is used.
+- larp (larpcity, https://github.com/larpcity/larp, GPL-3.0), by way of VODKA
+  (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0, commit bcda79b):
+  a streaming thread refused again and again with nothing freed waits for a
+  free, 1 ms at most, instead of spinning (#3746;
+  `crates/palmline-gpu/src/pager.rs`; written anew with one signal for all
+  refusals, VODKA's per-kind signals not taken).
+- larp (larpcity, https://github.com/larpcity/larp, GPL-3.0): streamed
+  textures' heaps of 32 MiB on cards under 10 GiB (commit f5fb9e2, #5690,
+  Szekely Daniel; `crates/palmline-gpu/src/texheap.rs`); VODKA (468eb24) and
+  mangrove (Skyfrye, c576f2f) made the same change.
+- VODKA (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0): the idea
+  of letting the card's idle spare heap of placed buffers go on a small card
+  at its target (commit 4880fc4; `crates/palmline-gpu/src/heaps.rs`, written
+  anew).
+- VIctory-xmem-RDNA3 (Tim van Oudheusden,
+  https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3, GPL-3.0): the idea
+  of a heap slot's structure mark that is never set over a slot holding
+  another view (commit a700d12, there a bit of its table of strides; here the
+  existing mark of the table of shifts, cleared before the descriptor is
+  written; `crates/palmline-gpu/src/descriptor/host/buffer_slots.rs`,
+  `descriptor/host/mirror.rs`).
+- larp (larpcity, https://github.com/larpcity/larp, GPL-3.0): title memory
+  pages past the directory's 32-bit offsets left unmapped instead of
+  wrapped, with its tests (commit bc1f1db, #4974, Saurabh Bhoir;
+  `crates/palmline-gpu/src/memory.rs`).
+- larp (larpcity, https://github.com/larpcity/larp, GPL-3.0): the view
+  heap's buffer pass claimed for its frame before its lock, so the frame's
+  other recording threads go on, and its end stamped after its refreshes,
+  with its tests (commits f22954e, #5504, and 7605b88, #5664, yaro;
+  `crates/palmline-gpu/src/draw/heap_views.rs`); VictoryX (VictoryX-dev with
+  Szabolcs05, GPL-3.0): the wait for the pass's end, here opt-in
+  `PALMLINE_HEAP_PASS_WAIT` (commit 502778c, #87).
+- VictoryX (VictoryX-dev with Szabolcs05, GPL-3.0): a push onto the title's
+  full render-phase ring waits for room instead of dropping its job, and
+  the table of the ring's lock, count and three full tests for build
+  1.0.2.1 (commit f3a7a5e, #92, ported there from Edynu/larp-amd-rdna
+  03205382, 790d789b, a16e4b3b; its lighting-first order not taken; the
+  wait bounded and the title's own test kept here;
+  `apps/palmline/src/hooks/phases.rs`, `crates/palmline-game/src/hooks.rs`).
+- VODKA (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0): the
+  process and the pipeline workers opted out of Windows 11's
+  execution-speed throttling (EcoQoS) (commit aa9281b;
+  `crates/palmline-hle/src/runtime.rs`,
+  `crates/palmline-gpu/src/pipeline/make/priority.rs`).
+
+CPU frame-time changes ported from ByBogdy's victory-bogdy (ByBogdy,
+https://github.com/ByBogdy/victory-bogdy, GPL-3.0-or-later; names adapted to
+Palmline):
+- the sub-render hooks' records and shadow views kept in 64 shards with a
+  small cache on each thread, in place of one global lock (commit 7be67f3;
+  `apps/palmline/src/subrender.rs`).
+- work spread over the kept threads woken by its estimated size, small work
+  run on the calling thread (commit e8e25f0;
+  `crates/palmline-gpu/src/shadow/wide_small.rs`, `shadow/wide.rs`).
+- the BCPack lanes on AVX2 (commit 58b24c9;
+  `crates/palmline-formats/src/bcpack/avx2.rs`), which ByBogdy took from
+  DropItLikeItsHot (commit e4d8ad75c, GPL-3.0), who took it from
+  readmet3xt-lab/foxhound (Texbirds, commit 2262afb, GPL-3.0).
+
+The built-in mod menu (`third_party/raxu-menu`, shipped in every package's
+`builtin\raxu-menu\`): Mod menu: Palmline by Raxu,
+https://github.com/Raxu14/palmline (v0.2.0, commit 4f69e27), based on worldsmith by
+worldsmithh, https://github.com/worldsmithh/WorldSmithTrainerVI;
+GPL-3.0-or-later with the additional attribution term of GPL-3.0 section 7(b)
+in its own `third_party/raxu-menu/NOTICE.md`, which binds every copy of it.
+Raxu agreed that it is built in, with credit and a link. Some of the game
+function ids it uses come from the NativeDB of ScriptHook VI
+(https://github.com/modpapi/scripthook-vi), licensed under CC BY 4.0
+(https://creativecommons.org/licenses/by/4.0/). What palmline changed in it
+is listed in `third_party/raxu-menu/UPSTREAM.md`. The hashes of five story
+characters' models in `crates/palmline-game/src/models.rs` (Vicki, Stefanie,
+Cal, Brian, Dre'Quan) are facts taken from that menu's quick picks; their
+names are ours, checked against those hashes.
+
+The multiplayer transport (`crates/palmline-net`) uses renet and
+renet_netcode (Lucas Poffo and contributors, MIT OR Apache-2.0, used under
+MIT).
+
+The file overrides (`crates/palmline-modhost/src/overrides.rs`,
+`apps/palmline/src/file_overrides.rs`, docs/modding.md section 8) follow VISE
+(keiranross/VISE at commit e4d8087, a fork of letilav0/VISE): its folder
+layout (`mods\<mount>\...`, `mods\stream\`) and the title functions and
+addresses it hooks for build 1.0.2.1 (`docs/vfs-modding-guide.md`,
+`docs/re-deep/rage9-fidevice-vfs-1.0.2.1.md`, `plugins/vise-vfs`), each
+checked again against the executable; the code is written anew. VISE's
+licence:
+
+    MIT License
+
+    Copyright (c) 2026 letilav0
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+The Raxu menu's data files (`apps/palmline/src/raxu_data.rs`,
+`crates/palmline-game/src/raxu_data.rs`) are written in the formats that the
+menus' own parsers read: Raxu's palmline (Raxu14, a fork of worldsmith) and
+"worldsmith by worldsmithh" (worldsmith by worldsmithh and the worldsmith
+contributors, GPL-3.0-or-later; its attribution term asks anyone who reuses,
+ports or re-implements anything of it to credit "worldsmith by worldsmithh").
+Only the formats were taken (columns, separators, what each column holds);
+the code is our own. That the archives' data areas are zlib streams whose
+resources carry their names follows ProjectLeonida-mandy's notes
+(`docs/rpf.md`, `docs/resource_names.md`, GPL-3.0); the model store's count
+and which files hold the names are our own reading. The files themselves are
+made on the player's PC and never shipped.
+
+All of it is licensed under the GNU General Public License, version 3 or
+later (`LICENSE`). This repository contains no game files, code or assets.

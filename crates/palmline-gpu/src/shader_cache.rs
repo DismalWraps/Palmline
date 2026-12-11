@@ -1,0 +1,632 @@
+//! Translated shaders kept on disk (decision 0003): under the configured
+//! cache folder, keyed by the container's content, by the translator
+//! that translated it (the BLAKE3 of its sources and settings, [`build`]),
+//! and by the rules by hash that apply to the container's program
+//! (`palmline_shader::emit::rules_for`), so a changed translator never serves
+//! an old translation, one that did not change keeps its translations
+//! through a rebuild, and a rule by hash edited, added or removed translates
+//! again only the programs it applies to. Entries go through
+//! `palmline-pipeline`'s content-addressed cache, which writes them
+//! atomically; an entry that does not read back is translated again.
+//!
+//! The entry is our own encoding of [`HostShader`]: a field added to it
+//! must be added to `encode` and `decode` too (entries of older builds
+//! are ignored anyway).
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use palmline_pipeline::{Cache, CacheKey, Converter};
+use palmline_shader::emit::{HostShader, StaticSampler, UserData};
+use palmline_shader::resource::RootIndexedView;
+use palmline_shader::{HwStage, RootType};
+
+static CACHE: OnceLock<Cache> = OnceLock::new();
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps translated shaders in `dir` from now on.
+pub fn use_shader_cache(dir: PathBuf) {
+    match Cache::open(dir) {
+        Ok(cache) => {
+            let _ = CACHE.set(cache);
+        }
+        Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    }
+}
+
+/// Shaders found in the cache and translated since the start.
+pub(crate) fn counts() -> (u64, u64) {
+    (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// What identifies this translator: the BLAKE3 of its sources
+/// (`palmline_shader::sources`: the rules by hash are not among them, each
+/// program's key takes its own, [`cached`]), of this file (the entries' encoding),
+/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// end of the title's slots there, the clean-up passes, and every
+/// `PALMLINE_` switch a translation reads, `palmline_shader::SWITCHES`).
+fn build() -> &'static [u8; 32] {
+    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+    BUILD.get_or_init(|| {
+        let limit = palmline_shader::emit::loop_limit();
+        if limit != palmline_shader::emit::DEFAULT_LOOP_LIMIT {
+            tracing::info!(
+                limit,
+                "PALMLINE_SHADER_LOOP_LIMIT: translated loops stop sooner"
+            );
+        }
+        let mut hash = blake3::Hasher::new();
+        for source in palmline_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        hash.update(&limit.to_le_bytes());
+        // So are the view heap's null slot (it differs by host GPU) and the
+        // null slot that ends the title's slots there (it follows from the
+        // host's own regions, `descriptor/host.rs`): a translation cached
+        // with another clamp must not be served.
+        crate::descriptor::host::probe_view_limit();
+        hash.update(&palmline_shader::emit::view_heap_limit().to_le_bytes());
+        hash.update(&palmline_shader::emit::view_title_limit().to_le_bytes());
+        // And whether the host runs waves of 32 (wave64 programs are made
+        // for them then), whether AMD BVH atomic fences are active, and the
+        // switches whose default differs under Wine (`PALMLINE_LOOP_EXIT`,
+        // `PALMLINE_JOIN_EDGES`): their names in `SWITCHES` below see only what
+        // the environment says. Known once the host is made, as it is now.
+        hash.update(&[
+            u8::from(palmline_shader::emit::host_uses_wave32()),
+            u8::from(palmline_shader::emit::bvh_fences_enabled()),
+            u8::from(palmline_shader::emit::heap_first_lane_enabled()),
+            u8::from(palmline_shader::emit::coherent_views_enabled()),
+            u8::from(palmline_shader::emit::loop_exit()),
+            u8::from(palmline_shader::emit::join_edges()),
+        ]);
+        // And whether functions return from one block (under Wine).
+        hash.update(&[u8::from(palmline_shader::emit::single_return())]);
+        // And whether the host is NVIDIA's, whose graphics stages read user data at rows
+        // the driver cannot know (`palmline_shader::emit::USER_ZERO`): only on one, so the
+        // keys of other hosts stay as they were.
+        if palmline_shader::emit::host_nvidia() {
+            hash.update(b"USER_ZERO\0");
+        }
+        // And the programs whose heap indices are marked non-uniform: their default list
+        // depends on the host (RDNA 2), not only on PALMLINE_HEAP_NONUNIFORM. Nothing
+        // where the list is empty, so other hosts keep their key.
+        for program in palmline_shader::emit::heap_nonuniform_programs() {
+            hash.update(&program.to_le_bytes());
+        }
+        // And the colour scrub and clamp and the mesh programs' exact
+        // counts, as they are with the host's card maker known (they default
+        // by it): each only while on, so the translations cached without
+        // them keep their key.
+        hash.update(&translation_switches_on());
+        // And `PALMLINE_HOST_FLOAT`'s float forms (NVIDIA only): only while on, so the
+        // keys without them stay as they were.
+        let float_bits = palmline_shader::emit::host_float_bits();
+        if float_bits != 0 {
+            hash.update(b"HOST_FLOAT\0");
+            hash.update(&float_bits.to_le_bytes());
+        }
+        // So are the switches a translation reads: without them here a
+        // run with a translator switch set is served the translations an
+        // earlier run of the same executable cached with the switch unset.
+        for name in palmline_shader::SWITCHES {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
+        // And `PALMLINE_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+        // included (the host device is made by now, as for the fences above): nothing when
+        // it takes no program, so the keys of other hosts stay as they were.
+        if let Some(value) = palmline_shader::emit::no_live_quads_key() {
+            hash.update(b"PALMLINE_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
+            hash.update(&[0]);
+        }
+        // And which clean-up passes ran over the translated code.
+        hash.update(&palmline_shader::emit::shader_opt().to_le_bytes());
+        *hash.finalize().as_bytes()
+    })
+}
+
+/// The key's bytes of the translator switches that default by the host's
+/// card maker (`PALMLINE_NAN_SCRUB`, `PALMLINE_HDR_CLAMP`,
+/// `PALMLINE_MESH_COUNTS`, `PALMLINE_INTEL_LEGACY_MUL`,
+/// `PALMLINE_INTEL_PAIRS`, `PALMLINE_HBO_PAIRED`, `PALMLINE_CLUSTER_LIGHTS`,
+/// `PALMLINE_SIZE_UNIFORM`, `PALMLINE_INTEL_BARRIER_GROUP`,
+/// `PALMLINE_LDS_WAVE_FENCE`, `PALMLINE_PERM_UBFE`,
+/// `PALMLINE_RT_HIT_GUARD`,
+/// `PALMLINE_INTEL_WAVE32`,
+/// `PALMLINE_LDS_WAVE_FENCE=coalesced`,
+/// `PALMLINE_TYPED_TABLE_ATOMICS`), each only while it is on: not in
+/// `palmline_shader::SWITCHES`, whose variables are keyed set or not, as
+/// these are on by default for an Intel adapter.
+fn translation_switches_on() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (on, name) in [
+        (palmline_shader::emit::nan_scrub(), "PALMLINE_NAN_SCRUB=1"),
+        (palmline_shader::emit::hdr_clamp(), "PALMLINE_HDR_CLAMP=1"),
+        (palmline_shader::emit::mesh_counts(), "PALMLINE_MESH_COUNTS=exact"),
+        (palmline_shader::emit::intel_legacy_mul(), "PALMLINE_INTEL_LEGACY_MUL=1"),
+        (palmline_shader::emit::intel_pairs(), "PALMLINE_INTEL_PAIRS=1"),
+        // (Darner rel14b's Intel switches, the same way: each only while on.)
+        (palmline_shader::emit::intel_pairs_more(), "PALMLINE_INTEL_PAIRS=more"),
+        (palmline_shader::emit::hbo_paired(), "PALMLINE_HBO_PAIRED=1"),
+        (palmline_shader::emit::cluster_lights_paired(), "PALMLINE_CLUSTER_LIGHTS=paired"),
+        (palmline_shader::emit::size_uniform(), "PALMLINE_SIZE_UNIFORM=1"),
+        (palmline_shader::emit::intel_barrier_group(), "PALMLINE_INTEL_BARRIER_GROUP=1"),
+        (palmline_shader::emit::lds_wave_fence_key() == Some("listed"), "PALMLINE_LDS_WAVE_FENCE=listed"),
+        (palmline_shader::emit::lds_wave_fence_key() == Some("all"), "PALMLINE_LDS_WAVE_FENCE=1"),
+        // (YXC0915/larp-arc's Intel switches, the same way.)
+        (palmline_shader::emit::perm_ubfe(), "PALMLINE_PERM_UBFE=1"),
+        (palmline_shader::emit::rt_hit_guard(), "PALMLINE_RT_HIT_GUARD=1"),
+        (palmline_shader::emit::intel_wave32(), "PALMLINE_INTEL_WAVE32=1"),
+        (palmline_shader::emit::lds_wave_fence_coalesced(), "PALMLINE_LDS_WAVE_FENCE=coalesced"),
+        (palmline_shader::emit::typed_table_atomics(), "PALMLINE_TYPED_TABLE_ATOMICS=1"),
+    ] {
+        if on {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+        }
+    }
+    bytes
+}
+
+/// The translation of a console shader container, from the cache when
+/// there is one.
+pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| palmline_shader::emit::translate(c).map_err(|e| e.to_string());
+    translation(container, PLAIN, translate)
+}
+
+/// The quad mask variant of a pixel program's translation
+/// (`palmline_shader::emit::translate_quad_masked`), from the cache when there
+/// is one: an entry of its own, beside the program's translation.
+pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| palmline_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    translation(container, QUAD, translate)
+}
+
+/// The entries' converter names: a translation, and a pixel program's quad
+/// mask variant.
+const PLAIN: &str = "shader.dxil";
+const QUAD: &str = "shader-quad-mask.dxil";
+
+/// The folder of the cache, if one is kept (`crate::shader_index` keeps its
+/// index there).
+pub(crate) fn folder() -> Option<&'static std::path::Path> {
+    CACHE.get().map(Cache::root)
+}
+
+/// The key of the entry [`host_shader`] (with `quad`, [`host_shader_quad_masked`])
+/// looks `container` up by: the one a run of this build on this host reads.
+pub(crate) fn entry_key(container: &[u8], quad: bool) -> CacheKey {
+    let converter = Translate {
+        id: if quad { QUAD } else { PLAIN },
+        translate: |_: &[u8]| -> Result<HostShader, String> { Err(String::new()) },
+        ran: AtomicBool::new(false),
+    };
+    let input = keyed_input(
+        build(),
+        palmline_shader::emit::host_uses_wave32(),
+        palmline_shader::emit::differs_by_diagnostics(container),
+        &palmline_shader::emit::rules_for(container),
+        container,
+    );
+    CacheKey::new(&converter, &input)
+}
+
+/// Whether the entry with `key` is in the cache.
+pub(crate) fn has_entry(key: &CacheKey) -> bool {
+    CACHE.get().is_some_and(|cache| cache.path_for(key).is_file())
+}
+
+/// The translation the entry with `key` holds; `None` if it is not there
+/// or does not read.
+pub(crate) fn read_entry(key: &CacheKey) -> Option<HostShader> {
+    decode(&std::fs::read(CACHE.get()?.path_for(key)).ok()?)
+}
+
+/// What every entry's key holds besides its container: this translator's
+/// build and the host's wave mode. An index of entries kept under another
+/// is not this build's (`crate::shader_index`).
+pub(crate) fn translator() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(build());
+    hash.update(&[u8::from(palmline_shader::emit::host_uses_wave32())]);
+    *hash.finalize().as_bytes()
+}
+
+fn translation(
+    container: &[u8],
+    id: &'static str,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    match CACHE.get() {
+        Some(cache) => cached(
+            cache,
+            id,
+            build(),
+            palmline_shader::emit::host_uses_wave32(),
+            palmline_shader::emit::differs_by_diagnostics(container),
+            &palmline_shader::emit::rules_for(container),
+            container,
+            translate,
+        ),
+        None => translate(container),
+    }
+}
+
+/// The cache entry's converter: the build, host wave mode, diagnostics mark,
+/// rules and container in ([`KEYED`] bytes before the container), the encoded
+/// translation out. `ran` tells a miss from a hit.
+struct Translate<F> {
+    /// The converter's name: the translation or its quad mask variant.
+    id: &'static str,
+    translate: F,
+    ran: AtomicBool,
+}
+
+impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+    fn id(&self) -> &'static str {
+        self.id
+    }
+    fn version(&self) -> u32 {
+        // Version 1 did not distinguish translations made for 32-lane hosts.
+        2
+    }
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran.store(true, Ordering::Relaxed);
+        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
+        let _zone = palmline_tracy::zone!("shader cache: encode");
+        Ok(encode(&shader))
+    }
+}
+
+/// The key's bytes before the container: the build, the host wave mode, the
+/// diagnostics mark and the rules.
+const KEYED: usize = 32 + 1 + 1 + 32;
+
+/// The input an entry is keyed by: [`KEYED`] bytes, then the container.
+fn keyed_input(build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> Vec<u8> {
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    debug_assert_eq!(input.len(), KEYED + container.len());
+    input
+}
+
+/// `diagnostics`: whether this build's translation of the container is one a
+/// build without the diagnostics feature does not make
+/// (`palmline_shader::emit::differs_by_diagnostics`). Only those entries are
+/// kept apart: every other translation is the same in both builds, which
+/// share them. `rules`: the digest of the rules by hash that apply to the
+/// container's program (`palmline_shader::emit::rules_for`).
+fn cached(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    let input = keyed_input(build, wave32, diagnostics, rules, container);
+    let converter = Translate {
+        id,
+        translate,
+        ran: AtomicBool::new(false),
+    };
+    for _ in 0..2 {
+        let path = cache
+            .get_or_convert(&converter, &input)
+            .map_err(|e| format!("{e:#}"))?;
+        let read = {
+            let _zone = palmline_tracy::zone!("shader cache: read");
+            std::fs::read(&path).ok().and_then(|b| decode(&b))
+        };
+        if let Some(shader) = read {
+            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+                (&MISSES, "translated and cached")
+            } else {
+                (&HITS, "from the cache")
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: {what}");
+            return Ok(shader);
+        }
+        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
+        let _ = std::fs::remove_file(&path);
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    (converter.translate)(container)
+}
+
+const MAGIC: &[u8; 4] = b"VSH1";
+const STAGES: [HwStage; 8] = [
+    HwStage::Ls,
+    HwStage::Hs,
+    HwStage::Es,
+    HwStage::Gs,
+    HwStage::Vs,
+    HwStage::Ps,
+    HwStage::Ms,
+    HwStage::Cs,
+];
+
+fn root_code(r: RootType) -> u32 {
+    match r {
+        RootType::Constants => 0,
+        RootType::Descriptor => 1,
+        RootType::Table => 2,
+        RootType::ImmediateSampler => 3,
+        RootType::ResourceHeap => 4,
+        RootType::SamplerHeap => 5,
+        RootType::Other(x) => 6 + x,
+    }
+}
+
+fn root_type(code: u32) -> RootType {
+    match code {
+        0 => RootType::Constants,
+        1 => RootType::Descriptor,
+        2 => RootType::Table,
+        3 => RootType::ImmediateSampler,
+        4 => RootType::ResourceHeap,
+        5 => RootType::SamplerHeap,
+        x => RootType::Other(x - 6),
+    }
+}
+
+/// Little-endian words and length-prefixed lists.
+fn encode(s: &HostShader) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
+    let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u32;
+    word(&mut out, stage);
+    word(&mut out, s.dxil.len() as u32);
+    out.extend(&s.dxil);
+    word(&mut out, s.user_data.len() as u32);
+    for u in &s.user_data {
+        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
+            word(&mut out, v);
+        }
+    }
+    word(&mut out, s.samplers.len() as u32);
+    for sampler in &s.samplers {
+        for &v in sampler {
+            word(&mut out, v);
+        }
+    }
+    word(&mut out, s.static_samplers.len() as u32);
+    for t in &s.static_samplers {
+        let [u, v, w] = t.address;
+        let words = [
+            t.filter,
+            u,
+            v,
+            w,
+            t.mip_lod_bias.to_bits(),
+            t.max_anisotropy,
+            t.comparison,
+            t.border,
+            t.min_lod.to_bits(),
+            t.max_lod.to_bits(),
+        ];
+        for v in words {
+            word(&mut out, v);
+        }
+    }
+    for slots in [&s.root_cbvs, &s.root_srvs, &s.root_uavs] {
+        word(&mut out, slots.len() as u32);
+        out.extend(slots);
+    }
+    word(&mut out, s.root_indexed_views.len() as u32);
+    for view in &s.root_indexed_views {
+        for value in [
+            u32::from(view.table_slot),
+            u32::from(view.constant_slot),
+            view.constant_dword,
+            view.byte_offset,
+            u32::from(view.shift),
+        ] {
+            word(&mut out, value);
+        }
+    }
+    word(&mut out, s.half_views.len() as u32);
+    for &(slot, dword) in &s.half_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
+    word(&mut out, s.half_accesses);
+    for n in s.lds_meetings {
+        word(&mut out, n);
+    }
+    word(&mut out, s.constant_reads.len() as u32);
+    for &(slot, dword, end, computed) in &s.constant_reads {
+        for value in [u32::from(slot), dword, end, computed] {
+            word(&mut out, value);
+        }
+    }
+    word(&mut out, s.slot_views.len() as u32);
+    for &(slot, entry) in &s.slot_views {
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
+    out
+}
+
+fn decode(bytes: &[u8]) -> Option<HostShader> {
+    struct Reader<'a>(&'a [u8]);
+    impl<'a> Reader<'a> {
+        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+            let (head, rest) = self.0.split_at_checked(n)?;
+            self.0 = rest;
+            Some(head)
+        }
+        fn word(&mut self) -> Option<u32> {
+            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+        }
+        fn list(&mut self) -> Option<Vec<u8>> {
+            let n = self.word()? as usize;
+            Some(self.take(n)?.to_vec())
+        }
+    }
+    let mut r = Reader(bytes);
+    if r.take(4)? != MAGIC {
+        return None;
+    }
+    let stage = *STAGES.get(r.word()? as usize)?;
+    let dxil = r.list()?;
+    let n = r.word()? as usize;
+    let mut user_data = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        user_data.push(UserData {
+            index: r.word()?,
+            slot: u8::try_from(r.word()?).ok()?,
+            root: root_type(r.word()?),
+            dword: r.word()?,
+        });
+    }
+    let n = r.word()? as usize;
+    let mut samplers = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
+    }
+    let n = r.word()? as usize;
+    let mut static_samplers = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        static_samplers.push(StaticSampler {
+            filter: r.word()?,
+            address: [r.word()?, r.word()?, r.word()?],
+            mip_lod_bias: f32::from_bits(r.word()?),
+            max_anisotropy: r.word()?,
+            comparison: r.word()?,
+            border: r.word()?,
+            min_lod: f32::from_bits(r.word()?),
+            max_lod: f32::from_bits(r.word()?),
+        });
+    }
+    let root_cbvs = r.list()?;
+    let root_srvs = r.list()?;
+    let root_uavs = r.list()?;
+    let n = r.word()? as usize;
+    let mut root_indexed_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        root_indexed_views.push(RootIndexedView {
+            table_slot: u8::try_from(r.word()?).ok()?,
+            constant_slot: u8::try_from(r.word()?).ok()?,
+            constant_dword: r.word()?,
+            byte_offset: r.word()?,
+            shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
+        });
+    }
+    let n = r.word()? as usize;
+    let mut half_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    let half_accesses = r.word()?;
+    let lds_meetings = [r.word()?, r.word()?];
+    let n = r.word()? as usize;
+    let mut constant_reads = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        constant_reads.push((u8::try_from(r.word()?).ok()?, r.word()?, r.word()?, r.word()?));
+    }
+    let n = r.word()? as usize;
+    let mut slot_views = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
+    r.0.is_empty().then_some(HostShader {
+        stage,
+        dxil,
+        user_data,
+        samplers,
+        static_samplers,
+        root_cbvs,
+        root_srvs,
+        root_uavs,
+        root_indexed_views,
+        half_views,
+        half_accesses,
+        lds_meetings,
+        constant_reads,
+        slot_views,
+    })
+}
+
+/// The colour scrub and clamp add nothing to the key while they are off (no
+/// variable set, no host device made: its card maker is not known), so the
+/// translations cached without them keep their key.
+#[cfg(test)]
+#[test]
+fn translator_switches_key_only_while_on() {
+    if [
+        "PALMLINE_NAN_SCRUB",
+        "PALMLINE_HDR_CLAMP",
+        "PALMLINE_MESH_COUNTS",
+        "PALMLINE_INTEL_LEGACY_MUL",
+        "PALMLINE_INTEL_PAIRS",
+        "PALMLINE_HBO_PAIRED",
+        "PALMLINE_CLUSTER_LIGHTS",
+        "PALMLINE_SIZE_UNIFORM",
+        "PALMLINE_INTEL_BARRIER_GROUP",
+        "PALMLINE_LDS_WAVE_FENCE",
+    ]
+    .iter()
+        .all(|n| std::env::var_os(n).is_none())
+    {
+        assert!(translation_switches_on().is_empty());
+    }
+}
+
+#[cfg(test)]
+#[path = "../../palmline-shader/tests/page_boundaries/dispatch.rs"]
+mod page_boundary;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 with shader model 6.6"]
+fn page_boundary_shader_cache_replays_dispatch() {
+    use palmline_shader::emit::{self, host::Host};
+
+    let host = Host::new().expect("D3D12 host");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("palmline-shader-boundary-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("create empty shader cache");
+    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+        let build = build();
+        cached(
+            cache,
+            "shader.dxil",
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics(container),
+            &emit::rules_for(container),
+            container,
+            translate,
+        )
+        .expect("load shader translation")
+    };
+
+    let before = counts();
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+    });
+    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+
+    let cache = Cache::open(&dir).expect("reopen populated shader cache");
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+    });
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}

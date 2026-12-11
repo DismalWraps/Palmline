@@ -1,0 +1,15 @@
+# local README art tools and drafts
+/fonts/
+/styles/
+/*.py
+/*.html
+/PR-DRAFT.md
+/listing/
+
+# build
+/target
+*.exe
+*.rpf
+# game data lists (names, vehicles, ...): never in this repo and never in a release
+*.tsv
+/research/

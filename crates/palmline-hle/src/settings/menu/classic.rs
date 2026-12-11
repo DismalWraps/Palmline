@@ -1,0 +1,739 @@
+//! The classic panel: the menu as rows of text on the overlay's grid
+//! (`palmline_gpu::overlay::Panel`), in the launcher's colours. Shown when the
+//! menu's file asks for it (`style = classic`) or when Palmline's painted look
+//! cannot be painted. Its pages: the title's tested options, the launcher's
+//! start switches, the controls, and the untested options.
+
+use palmline_game::settings::{Page, When};
+use palmline_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+
+use super::controls::{
+    ControlRow, apply_control_edit, control_choice_count, control_current_edit_idx, control_edit_choice_text,
+    control_row_info, control_rows,
+};
+use super::*;
+use crate::settings::{extra, file, switches};
+
+const COLUMNS: u16 = 76;
+/// Options shown at once; the list scrolls past them.
+const VISIBLE: usize = 14;
+const LABEL_AT: u16 = 2;
+const VALUE_AT: u16 = 34;
+const WHEN_AT: u16 = 60;
+/// Rows of the selected option's description.
+const ABOUT_ROWS: usize = 2;
+/// Rows of when its change takes effect.
+const EFFECT_ROWS: usize = 2;
+
+/// The panel's pages: the title's tested options, the start switches
+/// (`palmline-start.ini`), the controls, the untested options.
+pub(in crate::settings) const PAGE_COUNT: usize = 4;
+const TAB_PICTURE: usize = 0;
+const TAB_START: usize = 1;
+const TAB_CONTROLS: usize = 2;
+const TAB_UNTESTED: usize = 3;
+
+/// The start page's rows after its switches: the restart and the quit.
+const RESTART_ROW: usize = usize::MAX;
+const QUIT_ROW: usize = usize::MAX - 1;
+
+/// The start page's rows: each switch by its index in `switches::SWITCHES`,
+/// by their groups, then the restart (only when it is safe,
+/// `extra::restart_refused`) and the quit.
+fn start_rows(s: &State) -> Vec<usize> {
+    let mut rows: Vec<usize> = (0..switches::SWITCHES.len()).collect();
+    rows.sort_by_key(|&i| switches::SWITCHES[i].group);
+    if extra::restart_refused(s).is_none() {
+        rows.push(RESTART_ROW);
+    }
+    rows.push(QUIT_ROW);
+    rows
+}
+
+/// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
+fn on_page(s: &State, page: usize) -> Vec<usize> {
+    let target = match page {
+        TAB_PICTURE => Page::Picture,
+        TAB_UNTESTED => Page::Untested,
+        _ => return Vec::new(),
+    };
+    let mut list: Vec<usize> = (0..s.opts.len())
+        .filter(|&i| s.opts[i].def.page == target)
+        .collect();
+    // The first page ends with the menu's style (the way to the new look) and
+    // the export and import of the settings.
+    if page == TAB_PICTURE {
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+    }
+    list
+}
+
+/// The menu's style as a row of the classic panel (not one of the options).
+const STYLE_ROW: usize = usize::MAX;
+/// The settings export and import, rows of the classic panel after the style.
+const EXPORT_ROW: usize = usize::MAX - 1;
+const IMPORT_ROW: usize = usize::MAX - 2;
+
+/// Whether a row of a page is one of these and no option.
+fn special(o: usize) -> bool {
+    o >= IMPORT_ROW
+}
+
+fn keep_cursor_in_view(s: &mut State) {
+    let page = s.menu.page;
+    let at = s.menu.cursor[page];
+    let top = &mut s.menu.top[page];
+    if at < *top {
+        *top = at;
+    } else if at >= *top + VISIBLE {
+        *top = at + 1 - VISIBLE;
+    }
+}
+
+/// The actions pressed at this poll, on the panel's page.
+pub(super) fn act_on(s: &mut State, act: u32) {
+    let page = s.menu.page;
+    if page == TAB_CONTROLS {
+        act_on_controls(s, act);
+        return;
+    }
+    if page == TAB_START {
+        act_on_start(s, act);
+        return;
+    }
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let Some(&o) = list.get(at) else { return };
+    s.menu.note = None;
+    if o == STYLE_ROW && act & CONFIRM != 0 {
+        switch_style(s);
+        return;
+    }
+    if o == EXPORT_ROW && act & CONFIRM != 0 {
+        s.menu.note = Some(share::export(s));
+        return;
+    }
+    if o == IMPORT_ROW && act & CONFIRM != 0 {
+        s.menu.note = Some(share::start_import(s));
+        return;
+    }
+    if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
+        let n = s.opts[o].def.choices.len() + 1;
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            change(s, o, pick(e));
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    if act & UP != 0 {
+        s.menu.cursor[page] = (at + list.len() - 1) % list.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[page] = (at + 1) % list.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 && !special(o) {
+        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+            Some(var) => {
+                s.menu.note = Some(palmline_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+            }
+            None => s.menu.edit = Some(index(s.opts[o].wanted)),
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_cursor_in_view(s);
+}
+
+/// The start page: a switch's value chosen (written to `palmline-start.ini`
+/// at once), the restart, the quit.
+fn act_on_start(s: &mut State, act: u32) {
+    let rows = start_rows(s);
+    let at = s.menu.cursor[TAB_START].min(rows.len() - 1);
+    let r = rows[at];
+    s.menu.note = None;
+    if let Some(e) = s.menu.edit.filter(|_| r < switches::SWITCHES.len()) {
+        let (values, _) = switches::values(s, r);
+        let n = values.len();
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            let to = values.get(e).and_then(|v| v.text.clone());
+            s.menu.note = Some(switches::set(s, r, to.as_deref()));
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+    if act & UP != 0 {
+        s.menu.cursor[TAB_START] = (at + rows.len() - 1) % rows.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[TAB_START] = (at + 1) % rows.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (TAB_START + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (TAB_START + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        match r {
+            RESTART_ROW => extra::restart(s),
+            QUIT_ROW => extra::save_and_quit(),
+            _ => match switches::unavailable(s, r) {
+                Some(why) => s.menu.note = Some(why),
+                None => s.menu.edit = Some(switches::values(s, r).1),
+            },
+        }
+    } else if act & RESET != 0 && r < switches::SWITCHES.len() {
+        s.menu.note = Some(switches::set(s, r, None));
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_cursor_in_view(s);
+}
+
+fn act_on_controls(s: &mut State, act: u32) {
+    let rows = control_rows();
+    let at = s.menu.cursor[TAB_CONTROLS].min(rows.len().saturating_sub(1));
+    let Some(&cur) = rows.get(at) else { return };
+    s.menu.note = None;
+
+    if let Some(e) = s.menu.edit {
+        let n = control_choice_count(cur);
+        if act & (UP | LEFT) != 0 {
+            s.menu.edit = Some((e + n - 1) % n);
+        } else if act & (DOWN | RIGHT) != 0 {
+            s.menu.edit = Some((e + 1) % n);
+        } else if act & CONFIRM != 0 {
+            s.menu.edit = None;
+            apply_control_edit(s, cur, e);
+        } else if act & BACK != 0 {
+            s.menu.edit = None;
+        }
+        return;
+    }
+
+    if act & UP != 0 {
+        s.menu.cursor[TAB_CONTROLS] = (at + rows.len() - 1) % rows.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[TAB_CONTROLS] = (at + 1) % rows.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (TAB_CONTROLS + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        match cur {
+            ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
+                s.menu.note = Some(
+                    "Fixed by PALMLINE_CONTROLS=pad in the environment: not changed here.".to_owned(),
+                );
+            }
+            ControlRow::Bind(control_idx) => start_rebind(s, control_idx),
+            _ => {
+                s.menu.edit = Some(control_current_edit_idx(cur));
+            }
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_cursor_in_view(s);
+}
+
+/// Words / characters of `text` in lines of at most `width` display columns.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut col = 0usize;
+    let mut is_first_word = true;
+    for word in text.split_whitespace() {
+        let word_w = palmline_core::i18n::display_width(word);
+        let need_space = usize::from(!is_first_word && col > 0);
+        if col > 0 && col + need_space + word_w <= width {
+            let line = lines.last_mut().expect("one line at least");
+            if need_space > 0 {
+                line.push(' ');
+                col += 1;
+            }
+            line.push_str(word);
+            col += word_w;
+        } else if word_w <= width {
+            if col > 0 {
+                lines.push(String::new());
+            }
+            let line = lines.last_mut().expect("one line at least");
+            line.push_str(word);
+            col = word_w;
+        } else {
+            // Long CJK run or unspaced token: break on char boundaries by display width.
+            if col > 0 && need_space > 0 {
+                let first_cw = word.chars().next().map_or(1, palmline_core::i18n::char_width);
+                if col + 1 + first_cw <= width {
+                    lines.last_mut().expect("one line at least").push(' ');
+                    col += 1;
+                } else {
+                    lines.push(String::new());
+                    col = 0;
+                }
+            }
+            for ch in word.chars() {
+                let cw = palmline_core::i18n::char_width(ch);
+                if col > 0 && col + cw > width {
+                    lines.push(String::new());
+                    col = 0;
+                }
+                lines.last_mut().expect("one line at least").push(ch);
+                col += cw;
+            }
+        }
+        is_first_word = false;
+    }
+    lines
+}
+
+fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
+    Span {
+        column,
+        text: text.into(),
+        tone,
+    }
+}
+
+fn row(band: Band, spans: Vec<Span>) -> Row {
+    Row { band, spans }
+}
+
+fn rule() -> Row {
+    row(Band::Rule, Vec::new())
+}
+
+fn when_text(when: When) -> (&'static str, Tone) {
+    match when {
+        When::Now => (palmline_core::i18n::text("menu.when.now"), Tone::Now),
+        When::Reset => (palmline_core::i18n::text("menu.when.reset"), Tone::Now),
+        When::Start(_) => (palmline_core::i18n::text("menu.when.start"), Tone::Later),
+    }
+}
+
+fn title_row(page: usize) -> Row {
+    let mut title = vec![span(1, palmline_core::i18n::text("menu.title"), Tone::Heading)];
+    let page_names = [
+        palmline_core::i18n::text("menu.page.picture"),
+        palmline_core::i18n::text("menu.page.start"),
+        palmline_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
+        palmline_core::i18n::text("menu.page.untested"),
+    ];
+    let tabs_width: u16 = page_names
+        .iter()
+        .map(|name| palmline_core::i18n::display_width(name) as u16 + 4)
+        .sum();
+    let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
+    for (i, name) in page_names.iter().enumerate() {
+        let tone = if i == page { Tone::Value } else { Tone::Dim };
+        let text = if i == page {
+            format!("[{name}]")
+        } else {
+            format!(" {name} ")
+        };
+        let width = palmline_core::i18n::display_width(&text) as u16 + 2;
+        title.push(span(column, text, tone));
+        column += width;
+    }
+    row(Band::Title, title)
+}
+
+fn show_controls(s: &State) {
+    let list = control_rows();
+    let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
+    let top = s.menu.top[TAB_CONTROLS];
+    let mut rows = Vec::new();
+    rows.push(title_row(TAB_CONTROLS));
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(
+                1,
+                "Live Mouse & Keyboard settings (saved to controls.ini).",
+                Tone::Dim,
+            ),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+
+    for slot in 0..VISIBLE {
+        let Some(&item) = list.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        let (label, value, tag, _) = control_row_info(item);
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans = vec![span(LABEL_AT, label, label_tone)];
+        let tag_tone = match tag {
+            "env" => Tone::Fixed,
+            "restart" => Tone::Later,
+            _ => Tone::Now,
+        };
+        if selected && s.menu.rebind.is_some() {
+            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
+            spans.push(span(WHEN_AT, "listening", Tone::Later));
+        } else if selected && let Some(e) = s.menu.edit {
+            spans.push(span(
+                VALUE_AT,
+                format!("< {} >", control_edit_choice_text(item, e)),
+                Tone::Value,
+            ));
+            spans.push(span(WHEN_AT, tag, tag_tone));
+        } else {
+            spans.push(span(VALUE_AT, value, Tone::Value));
+            spans.push(span(WHEN_AT, tag, tag_tone));
+        }
+        rows.push(row(
+            if selected {
+                Band::Selected
+            } else {
+                Band::Plain
+            },
+            spans,
+        ));
+    }
+
+    rows.push(rule());
+    let selected_about = list
+        .get(at)
+        .map(|&item| control_row_info(item).3)
+        .unwrap_or("");
+    let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+
+    let effect_text = if s.menu.rebind.is_some() {
+        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+    } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
+        format!(
+            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
+            mouse::CONTROLS[i].default_text
+        )
+    } else {
+        "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
+            .to_owned()
+    };
+    let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(
+            Band::Plain,
+            vec![span(
+                1,
+                line,
+                if s.menu.rebind.is_some() {
+                    Tone::Later
+                } else {
+                    Tone::Now
+                },
+            )],
+        ));
+    }
+
+    let max_status = (COLUMNS - 2) as usize;
+    let mut status = s
+        .menu
+        .note
+        .clone()
+        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
+    if status.len() > max_status {
+        let keep = max_status.saturating_sub(3);
+        let tail: String = status
+            .chars()
+            .rev()
+            .take(keep)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        status = format!("...{tail}");
+    }
+    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.rebind.is_some() {
+        "Press new key/Mouse3-5   Esc cancel   Delete clear"
+    } else if s.menu.edit.is_some() {
+        "Left/Right choose   A/Enter set   B/Esc cancel"
+    } else {
+        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F1 hide"
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
+}
+
+/// The start page: each switch with its value, the restart and the quit.
+fn show_start(s: &State) {
+    let list = start_rows(s);
+    let at = s.menu.cursor[TAB_START].min(list.len() - 1);
+    let top = s.menu.top[TAB_START];
+    let text = palmline_core::i18n::text;
+    let mut rows = vec![
+        title_row(TAB_START),
+        row(
+            Band::Plain,
+            vec![
+                span(1, text("menu.page_about.start"), Tone::Dim),
+                span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+            ],
+        ),
+        rule(),
+    ];
+    for slot in 0..VISIBLE {
+        let Some(&r) = list.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        let band = if selected { Band::Selected } else { Band::Plain };
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        if r >= QUIT_ROW {
+            let (label, value) = if r == RESTART_ROW {
+                ("look.button.restart", "look.button.restart.value")
+            } else {
+                ("look.button.quit", "look.button.quit.value")
+            };
+            rows.push(row(band, vec![span(LABEL_AT, text(label), label_tone), span(VALUE_AT, text(value), Tone::Value)]));
+            continue;
+        }
+        let (label, _) = switches::texts(r);
+        let greyed = switches::unavailable(s, r).is_some();
+        let (values, now) = switches::values(s, r);
+        let mut value = match s.menu.edit.filter(|_| selected) {
+            Some(e) => format!("< {} >", values.get(e).map_or("", |v| v.shown.as_str())),
+            None => values.get(now).map_or(String::new(), |v| v.shown.clone()),
+        };
+        if switches::pending(s, r) {
+            value.push_str(" *");
+        }
+        let (when, when_tone) = if switches::takes_now(s, r) {
+            (text("menu.when.now"), Tone::Now)
+        } else {
+            (text("menu.when.start"), Tone::Later)
+        };
+        let tone = |t: Tone| if greyed { Tone::Dim } else { t };
+        let mut spans = vec![
+            span(LABEL_AT, label, tone(label_tone)),
+            span(VALUE_AT, value, tone(Tone::Value)),
+            span(WHEN_AT, when, tone(when_tone)),
+        ];
+        if spans[1].text.chars().count() as u16 >= WHEN_AT - VALUE_AT {
+            spans.pop();
+        }
+        rows.push(row(band, spans));
+    }
+    rows.push(rule());
+    let r = list[at];
+    let (about, effect, effect_tone) = match r {
+        RESTART_ROW => (text("look.button.restart.about").to_owned(), String::new(), Tone::Now),
+        QUIT_ROW => (text("look.button.quit.about").to_owned(), String::new(), Tone::Now),
+        _ => {
+            let (_, about) = switches::texts(r);
+            let mut effect = match switches::unavailable(s, r) {
+                Some(why) => why,
+                None => switches::notes(s, r).join(" "),
+            };
+            let now = palmline_core::i18n::format("look.detail.now", &[&switches::running(s, r)]);
+            effect = if effect.is_empty() { now } else { format!("{now}  {effect}") };
+            let tone = if switches::takes_now(s, r) { Tone::Now } else { Tone::Later };
+            (about, effect, tone)
+        }
+    };
+    let mut about = wrap(&about, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+    }
+    let status = s.menu.note.clone().unwrap_or_else(|| {
+        s.start.path().map_or_else(String::new, |p| palmline_core::i18n::format("look.detail.file", &[&p.display().to_string()]))
+    });
+    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() { text("menu.hints.edit") } else { text("menu.hints.browse") };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+/// The classic panel for the menu as it stands.
+pub(super) fn show(s: &State) {
+    let page = s.menu.page;
+    if page == TAB_CONTROLS {
+        show_controls(s);
+        return;
+    }
+    if page == TAB_START {
+        show_start(s);
+        return;
+    }
+    let list = on_page(s, page);
+    let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
+    let top = s.menu.top[page];
+    let mut rows = Vec::new();
+    rows.push(title_row(page));
+    let about_page = match page {
+        TAB_PICTURE => palmline_core::i18n::text("menu.page_about.picture"),
+        _ => palmline_core::i18n::text("menu.page_about.untested"),
+    };
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, about_page, Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for slot in 0..VISIBLE {
+        let Some(&o) = list.get(top + slot) else {
+            rows.push(row(Band::Plain, Vec::new()));
+            continue;
+        };
+        let selected = top + slot == at;
+        if special(o) {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let (label, value, when) = match o {
+                STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
+                EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, palmline_core::i18n::text(label), tone),
+                    span(VALUE_AT, palmline_core::i18n::text(value), Tone::Value),
+                    span(WHEN_AT, palmline_core::i18n::text(when), Tone::Now),
+                ],
+            ));
+            continue;
+        }
+        let opt = &s.opts[o];
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
+        match (&opt.env, s.menu.edit.filter(|_| selected)) {
+            (Some((text, _)), _) => {
+                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                spans.push(span(
+                    WHEN_AT,
+                    palmline_core::i18n::text("menu.when.env"),
+                    Tone::Fixed,
+                ));
+            }
+            (None, Some(e)) => {
+                spans.push(span(
+                    VALUE_AT,
+                    format!("< {} >", opt.display_text(pick(e))),
+                    Tone::Value,
+                ));
+                let (w, t) = when_text(opt.when(s.live));
+                spans.push(span(WHEN_AT, w, t));
+            }
+            (None, None) => {
+                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
+                let (w, t) = when_text(opt.when(s.live));
+                spans.push(span(WHEN_AT, w, t));
+            }
+        }
+        // A value longer than its column: the when-column gives way to it.
+        if spans.iter().any(|sp| sp.column == VALUE_AT && palmline_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
+            spans.retain(|sp| sp.column != WHEN_AT);
+        }
+        rows.push(row(
+            if selected {
+                Band::Selected
+            } else {
+                Band::Plain
+            },
+            spans,
+        ));
+    }
+    rows.push(rule());
+    let special_row = list.get(at).copied().filter(|&o| special(o));
+    let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
+    let mut about = match (selected, special_row) {
+        (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        (None, Some(STYLE_ROW)) => wrap(palmline_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        (None, Some(EXPORT_ROW)) => wrap(&palmline_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(_)) => wrap(palmline_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, None) => Vec::new(),
+    };
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let (effect, effect_tone, state_line) = match selected {
+        Some(o) => match (&o.env, o.def.env) {
+            (Some((text, _)), Some(var)) => (
+                palmline_core::i18n::format("menu.effect.env", &[&var, text]),
+                Tone::Fixed,
+                String::new(),
+            ),
+            _ => {
+                let when = o.when(s.live);
+                let tone = if matches!(when, When::Now | When::Reset) {
+                    Tone::Now
+                } else {
+                    Tone::Later
+                };
+                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+                    palmline_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)])
+                } else {
+                    crate::settings::ours_status(o.def.target)
+                };
+                (file::when_localized(when), tone, running)
+            }
+        },
+        None => (String::new(), Tone::Dim, String::new()),
+    };
+    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+    }
+    let line = s.menu.note.clone().unwrap_or(state_line);
+    rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
+    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
+        let last = rows.len() - 1;
+        rows[last] = row(
+            Band::Plain,
+            vec![span(
+                1,
+                palmline_core::i18n::text("menu.status.no_hooks"),
+                Tone::Fixed,
+            )],
+        );
+    }
+    rows.push(rule());
+    let hints = if s.menu.edit.is_some() {
+        palmline_core::i18n::text("menu.hints.edit")
+    } else {
+        palmline_core::i18n::text("menu.hints.browse")
+    };
+    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
+}

@@ -1,0 +1,23 @@
+# The manifest of the example mod. Installed, the folder is mods\hello\ and
+# holds this file, hello.dll and the mod's source (src\), since it names no
+# source URL yet.
+
+[mod]
+id = "hello"
+name = "Hello"
+version = "0.1.0"
+authors = ["The Palmline contributors"]
+license = "GPL-3.0-or-later"
+kind = "native"
+entry = "hello.dll"
+abi = "1.0"
+game = ["1.0.2.1"]
+
+[actions]
+greet = "Say hello"
+lift = "Lift the player by 5 m"
+
+[settings.greeting]
+type = "string"
+default = "Hello"
+label = "What the mod says"

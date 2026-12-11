@@ -1,0 +1,19 @@
+[package]
+name = "palmline-sdk"
+description = "Write Palmline mods in safe Rust: a safe layer over palmline-mod-abi, with a mock host for tests."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+include = ["src/**", "LICENSE", "Cargo.toml"]
+
+[dependencies]
+palmline-mod-abi = { path = "../palmline-mod-abi", version = "1.0.0" }
+
+[features]
+# `palmline_sdk::mock::MockHost`: a host in plain Rust for a mod's unit tests.
+mock = []
+
+[lints]
+workspace = true

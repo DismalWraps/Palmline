@@ -1,0 +1,559 @@
+//! A title texture's host copy ([`HostTexture`]): its description, the
+//! layouts of its subresources, and its making.
+
+use std::ffi::c_void;
+
+use super::{BUFFER, ResourceDesc};
+use super::formats::{DEPTH_FORMATS, SRGB, family, pc_format, target_format};
+use super::twins::DEPTH_UNORDERED;
+
+/// A title texture's host copy and the state it is in. The title's barriers
+/// name console states (looser than the host's), so we transition from this
+/// one. Lists that use the texture hold it until they are reset: the title
+/// may release a resource whose commands it recorded but not yet submitted
+/// (console memory outlives the object; a host texture must outlive the
+/// lists that name it).
+pub(crate) struct HostTexture {
+    pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// For a title texture's host copy: the layout the title's barriers in
+    /// the lists submitted so far left each subresource in, as the host
+    /// has it (`crate::barriers`; applied as each list is submitted,
+    /// `HostList::layouts_submitted`, under the submission lock). What the
+    /// layer records of its own on the texture at a submission brackets
+    /// from it (`crate::barriers::bracket`).
+    layouts: std::sync::Mutex<Layouts>,
+    /// Its mips, array slices (one for a volume) and planes.
+    shape: [u32; 3],
+    /// The bytes the host gives it.
+    pub(super) bytes: u64,
+    /// The host texture's resource flags, as made (a description never
+    /// changes): what the list's moves and [`HostTexture::title_written`]
+    /// read in place of asking the texture (`GetDesc`) at every use.
+    pub(super) flags: u32,
+    /// Whether its contents come from title memory ([`fills`]), for the
+    /// memory line ([`census`]).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pub(super) filled: bool,
+    /// Its contents went up at one of the title's events (`crate::texevents`,
+    /// the video write-back) since it was made.
+    pub(super) fed: std::sync::atomic::AtomicBool,
+    /// Diagnostics: a list recorded it in a write state since its last
+    /// upload at a lock of a texture the host writes (`crate::texevents`
+    /// `lock_written`; set in `HostList::uses`).
+    #[cfg(feature = "diagnostics")]
+    list_wrote: std::sync::atomic::AtomicBool,
+    /// The formats outside its family it was made castable to
+    /// (`crate::formatviews`): views in them are made of it
+    /// (`crate::descriptor::host` `fits`). Empty for most.
+    pub(super) casts: Box<[u32]>,
+    /// A view in one of [`HostTexture::casts`] was made of it
+    /// ([`cast_at`]): counted while it lives.
+    cast_viewed: std::sync::atomic::AtomicBool,
+    /// For a texture of the layer's own, which no barrier of the title's
+    /// is passed to: the legacy state it is in whenever no command of a
+    /// list is using it otherwise. A list that needs another state for a
+    /// use moves it there and back before it closes
+    /// (`HostList::own_use`), so every list finds it there with no word
+    /// from another. A depth texture's twins (unordered access), and the
+    /// texture of a loaded handle (`crate::mips`) whose object this is
+    /// ([`HostTexture::at_handle`]: the state its uploads' drains leave it
+    /// in, which holds the views' reads and the copies out of it). None
+    /// for a title texture's host copy.
+    rest: Option<u32>,
+}
+
+/// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
+/// one for all, or one each (by subresource index: mip, then slice, then
+/// plane) once the title named some apart.
+struct Layouts {
+    all: u32,
+    each: Vec<u32>,
+}
+
+/// Host textures alive (the title's and the twins) and the bytes the host
+/// gives them, for the memory line.
+pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The bytes the host allocates for a texture described by `desc`.
+fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
+    let Some(host) = crate::host::host() else {
+        return 0;
+    };
+    // SAFETY: a plain query on a live device.
+    unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+}
+
+impl HostTexture {
+    /// The host copy of a title texture, made in host layout `layout`.
+    pub(super) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a plain query on a live resource.
+        let desc = unsafe { texture.GetDesc() };
+        let bytes = host_bytes(desc);
+        HOST_TEXTURES[0].fetch_add(1, Relaxed);
+        HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        HostTexture {
+            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            shape: shape_of(&texture, &desc),
+            texture,
+            bytes,
+            flags: desc.Flags.0 as u32,
+            filled: false,
+            fed: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: std::sync::atomic::AtomicBool::new(false),
+            casts: Box::default(),
+            cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            rest: None,
+        }
+    }
+
+    /// A texture of the layer's own that rests in legacy state `rest`
+    /// ([`HostTexture::rest`]).
+    pub(super) fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+        let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
+        own.rest = Some(rest);
+        own
+    }
+
+    /// The host copy of a resource object at a loaded handle
+    /// (`crate::mips`): the handle's own texture, which rests in `rest`
+    /// ([`HostTexture::rest`]). Its bytes on the card are counted with the
+    /// handle's texture (`crate::texevents`), not here.
+    pub(super) fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut own = HostTexture::own(texture, rest);
+        HOST_TEXTURES[1].fetch_sub(own.bytes, Relaxed);
+        own.bytes = 0;
+        own
+    }
+
+    /// The state it rests in, if it is a texture of the layer's own
+    /// ([`HostTexture::rest`]).
+    pub(crate) fn rest(&self) -> Option<u32> {
+        self.rest
+    }
+
+    /// The layout each of its subresources has after the lists submitted
+    /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
+    /// texture, or each subresource by its index.
+    pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            vec![(crate::barriers::WHOLE, layouts.all)]
+        } else {
+            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+        }
+    }
+
+    /// A barrier of the title's in a list now submitted leaves the
+    /// subresources `sub` (a barrier's range) in host layout `layout`.
+    pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
+        let [mips, slices, planes] = self.shape;
+        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            layouts.all = layout;
+            layouts.each.clear();
+            return;
+        }
+        if layouts.each.is_empty() {
+            if layouts.all == layout {
+                return;
+            }
+            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
+        }
+        if sub[1] == 0 {
+            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+                *l = layout;
+            }
+        } else {
+            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+                    }
+                }
+            }
+        }
+        if layouts.each.iter().all(|&l| l == layout) {
+            layouts.all = layout;
+            layouts.each.clear();
+        }
+    }
+
+    /// Its mips, array slices and planes.
+    pub(crate) fn shape(&self) -> [u32; 3] {
+        self.shape
+    }
+
+    /// The formats outside its family it was made castable to
+    /// ([`HostTexture::casts`]).
+    pub(crate) fn casts(&self) -> &[u32] {
+        &self.casts
+    }
+
+    /// A view in one of its castable formats was made of it: counted once.
+    pub(crate) fn note_cast_view(&self) {
+        if !self.cast_viewed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::formatviews::add(crate::formatviews::N::AliveViewed, 1);
+        }
+    }
+
+    /// The host texture's resource flags ([`HostTexture::flags`]).
+    pub(crate) fn flags(&self) -> u32 {
+        self.flags
+    }
+
+    /// Whether its contents come from title memory: the host GPU neither
+    /// renders to it nor writes it (no target, depth or unordered access
+    /// flag), as `crate::texture::title_written` asks the texture.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn title_written(&self) -> bool {
+        const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+        self.flags & TARGET_DEPTH_UNORDERED == 0
+    }
+
+    /// Whether its contents go up at the title's events ([`HostTexture::fed`]).
+    pub(crate) fn fed(&self) -> bool {
+        self.fed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Its contents go up at the title's events from now on; whether they
+    /// did before.
+    pub(crate) fn feed(&self) -> bool {
+        self.fed.swap(true, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Diagnostics: a list records it in a write state ([`HostTexture::list_wrote`]).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_list_write(&self) {
+        self.list_wrote.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Diagnostics: whether a list recorded it in a write state since the
+    /// last ask.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn take_list_write(&self) -> bool {
+        self.list_wrote.swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for HostTexture {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        HOST_TEXTURES[0].fetch_sub(1, Relaxed);
+        HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if !self.casts.is_empty() {
+            use crate::formatviews::{N, sub};
+            sub(N::Alive, 1);
+            sub(N::AliveBytes, self.bytes);
+            if self.cast_viewed.load(Relaxed) {
+                sub(N::AliveViewed, 1);
+            }
+        }
+    }
+}
+
+/// The mips, array slices (one for a volume) and planes of host texture
+/// `texture`, of description `desc`.
+fn shape_of(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+) -> [u32; 3] {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_DATA_FORMAT_INFO, D3D12_FEATURE_FORMAT_INFO, D3D12_RESOURCE_DIMENSION_TEXTURE3D, ID3D12Device,
+    };
+    let mut info = D3D12_FEATURE_DATA_FORMAT_INFO { Format: desc.Format, PlaneCount: 1 };
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: plain queries: the texture's device, and a format's planes
+    // into a structure of the given size.
+    unsafe {
+        if texture.GetDevice(&mut device).is_ok()
+            && let Some(device) = &device
+        {
+            let asked =
+                device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, (&raw mut info).cast(), size_of_val(&info) as u32);
+            if asked.is_err() {
+                info.PlaneCount = 1;
+            }
+        }
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    [u32::from(desc.MipLevels).max(1), slices.max(1), u32::from(info.PlaneCount).max(1)]
+}
+
+/// The host's description of the texture the title describes with `desc`:
+/// what [`host_texture`] makes it with.
+pub(super) fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
+    const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
+    let mut d = *desc;
+    d.layout = 0;
+    d.alignment = 0;
+    d.flags &= PC_FLAGS;
+    // PC refuses depth targets that are also unordered-access (the console
+    // allows both; the title's shadow maps ask for it).
+    // The host copy loses the unordered access: shaders write a colour
+    // twin instead ([`Twin`]).
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if d.flags & DEPTH != 0 {
+        d.flags &= !UNORDERED;
+    }
+    d.format = pc_format(d.format);
+    const TARGET: u32 = 1;
+    if d.flags & (TARGET | UNORDERED) != 0 {
+        d.format = target_format(d.format);
+    }
+    const DENY_SHADER_RESOURCE: u32 = 8;
+    if d.flags & DENY_SHADER_RESOURCE == 0
+        && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
+    {
+        d.format = typeless;
+    }
+    // The host has no sRGB unordered access: such textures are typeless,
+    // their unordered access views plain UNORM.
+    if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
+        d.format = family(d.format);
+    }
+    d
+}
+
+/// A host texture like the title's: same description, in GPU memory,
+/// without the console's layout and flags. With the formats outside its
+/// family it is castable to (`crate::formatviews::casts_for`; `title`: the
+/// title's own castable list, none for a texture that is never castable: one
+/// made for views placed in memory). A title texture's is made through
+/// `ID3D12Device10` in host layout `state` (the title's barriers name it,
+/// `crate::barriers`), with that list where the host casts, and without it
+/// (and none) where it does not or refuses it; one made for views placed in
+/// memory is the layer's own, placed in a heap in legacy state `state`.
+/// `at`: the address of a title's object at an address (0: none): one in
+/// the alias pool is placed in the pool's heap where its host copies share
+/// memory (`crate::poolheap`), else and otherwise committed.
+pub(super) fn host_texture(
+    desc: &ResourceDesc,
+    state: u32,
+    clear: *const c_void,
+    title: Option<&[u32]>,
+    at: usize,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+    // (The description it is made with: [`host_desc`].)
+    use windows::Win32::Graphics::Direct3D12::*;
+    if desc.dimension == BUFFER {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let d = host_desc(desc);
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
+        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // The clear value names the format too: format, then color or depth
+    // and stencil (5 words).
+    let clear_value = (!clear.is_null()).then(|| {
+        // SAFETY: the title passes a whole clear value.
+        let mut value = unsafe { clear.cast::<[u32; 5]>().read_unaligned() };
+        value[0] = pc_format(value[0]);
+        if d.flags & (TARGET | UNORDERED) != 0 {
+            value[0] = target_format(value[0]);
+        }
+        value
+    });
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    // For `crate::host::note_texture`: a title's texture object, or one made
+    // for a texture the title placed in memory itself.
+    let what = if title.is_some() { "texture" } else { "placed texture" };
+    let name = |t: &ID3D12Resource, castable: bool| {
+        crate::host::name(t, || {
+            format!(
+                "texture {}x{} f{} flags {:#x}{}",
+                d.width,
+                d.height,
+                d.format,
+                d.flags,
+                if castable { " castable" } else { "" }
+            )
+        });
+    };
+    // A texture the title placed ([`placed_host_texture`]): a piece of a
+    // heap that stays (`crate::texheap`), not a committed texture of its
+    // own, which the title's streaming would make by the thousand a second.
+    let Some(title) = title else {
+        let _zone = palmline_tracy::zone!("host texture: placed in a heap");
+        let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
+        name(&texture, false);
+        crate::host::note_texture(what, &texture);
+        return Some((texture, Box::default()));
+    };
+    let device = host.device10()?;
+    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+    if !casts.is_empty() && crate::formatviews::casting().is_none() {
+        crate::formatviews::add(crate::formatviews::N::NoCap, 1);
+        casts.clear();
+    }
+    // SAFETY: the description has the host layout (checked size, same
+    // fields).
+    let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: plain.Dimension,
+        Alignment: plain.Alignment,
+        Width: plain.Width,
+        Height: plain.Height,
+        DepthOrArraySize: plain.DepthOrArraySize,
+        MipLevels: plain.MipLevels,
+        Format: plain.Format,
+        SampleDesc: plain.SampleDesc,
+        Layout: plain.Layout,
+        Flags: plain.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let pooled = std::cell::Cell::new(false);
+    // Placed in a piece of a heap of `crate::texheap`'s (`title_piece`).
+    let in_heap = std::cell::Cell::new(false);
+    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let make = |casts: &[u32]| {
+        let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
+            casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
+        let mut texture: Option<ID3D12Resource> = None;
+        if let Some((pool_heap, offset)) = &in_pool {
+            let _zone = palmline_tracy::zone!("host texture: CreatePlacedResource2");
+            // SAFETY: as the committed creation below, in a live heap at
+            // an offset of its layout's.
+            let made = unsafe {
+                device.CreatePlacedResource2(
+                    pool_heap,
+                    *offset,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut texture,
+                )
+            };
+            match (made, texture.take()) {
+                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
+                    pooled.set(true);
+                    return Ok(Some(t));
+                }
+                (made, _) => {
+                    crate::poolheap::refused();
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            error = ?made.err(),
+                            desc = ?d,
+                            offset,
+                            "a texture of the alias pool could not be placed in the pool's heap: committed instead (said \
+                             once; counted)"
+                        );
+                    });
+                }
+            }
+        }
+        // In a piece of a heap that stays, where it fits one: a late read of
+        // the title's after its end finds memory (`crate::texheap::title_piece`).
+        let mut placed_desc = desc1;
+        if let Some(piece) = crate::texheap::title_piece(host, &mut placed_desc, casts) {
+            let _zone = palmline_tracy::zone!("host texture: CreatePlacedResource2 in a heap");
+            // SAFETY: as the committed creation below, in a piece of a live
+            // heap of the size and alignment the device gave for this
+            // description and these formats.
+            let made = unsafe {
+                device.CreatePlacedResource2(
+                    piece.heap(),
+                    piece.offset(),
+                    &placed_desc,
+                    D3D12_BARRIER_LAYOUT(state as i32),
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &mut texture,
+                )
+            };
+            match (made, texture.take()) {
+                (Ok(()), Some(t)) => {
+                    if piece.attach(&t) {
+                        in_heap.set(true);
+                        return Ok(Some(t));
+                    }
+                    drop(t);
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            "title textures: a texture placed in a heap could not hold its piece: committed \
+                             instead (said once)"
+                        );
+                    });
+                }
+                (made, _) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        tracing::warn!(
+                            error = ?made.err(),
+                            desc = ?d,
+                            "title textures: the host refused a texture placed in a heap: committed instead (said once)"
+                        );
+                    });
+                }
+            }
+        }
+        let _zone = palmline_tracy::zone!("host texture: CreateCommittedResource3");
+        // SAFETY: a description of the host's layout, a clear value of the
+        // same (format, then color or depth and stencil), the formats as
+        // many as given; the out pointer is ours.
+        let made = unsafe {
+            device.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc1,
+                D3D12_BARRIER_LAYOUT(state as i32),
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                None::<&ID3D12ProtectedResourceSession>,
+                (!formats.is_empty()).then_some(formats.as_slice()),
+                &mut texture,
+            )
+        };
+        made.map(|()| texture)
+    };
+    let mut made = make(&casts);
+    if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
+        crate::formatviews::add(crate::formatviews::N::Failed, 1);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = ?made.as_ref().err(),
+                desc = ?d,
+                ?casts,
+                "format views: the host refused a castable texture; made without the list, its views in another \
+                 format copied into (said once; counted)"
+            );
+        });
+        casts.clear();
+        made = make(&casts);
+    }
+    match made {
+        Ok(Some(t)) => {
+            // (One placed in the alias pool's heap is counted with the heap,
+            // one in a piece of `crate::texheap`'s with its heaps.)
+            if !pooled.get() && !in_heap.get() {
+                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                    crate::residency::set_resource(&host.device, &t, priority);
+                }
+            }
+            name(&t, !casts.is_empty());
+            crate::host::note_texture(what, &t);
+            Some((t, casts.into_boxed_slice()))
+        }
+        made => {
+            tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
+            None
+        }
+    }
+}

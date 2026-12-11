@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Palmline</title>
+<meta name="description" content="Palmline runs Xbox Series titles natively on Windows and Linux: D3D12 with ray tracing, settings inside the game, a built-in mod menu, a mod SDK and multiplayer groundwork.">
+<style>
+  :root {
+    --plum-tl: #613d68; --plum-tr: #925288; --plum-bl: #42284e; --plum-br: #633e69;
+    --deep: #2a1630; --row: #5a3c64; --row-hi: #6e4c78; --edge: #7a5a84;
+    --pink: #fd8ab4; --ink: #221c26; --dim: #b4a0bc; --lilac: #e2cce8; --white: #ffffff;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; color: var(--white);
+    font-family: Bahnschrift, "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+    font-size: 17px; line-height: 1.55;
+    background: linear-gradient(135deg, var(--plum-tl) 0%, var(--plum-tr) 35%, var(--plum-br) 65%, var(--plum-bl) 100%) fixed;
+    min-height: 100vh;
+  }
+  a { color: var(--pink); }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  header.top {
+    position: sticky; top: 0; z-index: 5;
+    background: rgba(42, 22, 48, 0.82); backdrop-filter: blur(8px);
+    border-bottom: 1px solid rgba(253, 138, 180, 0.35);
+  }
+  header.top .wrap { display: flex; align-items: center; gap: 28px; height: 58px; }
+  .brand { font-weight: 700; font-size: 22px; letter-spacing: 0.06em; text-transform: uppercase; }
+  nav { display: flex; gap: 6px; flex-wrap: wrap; }
+  nav a {
+    color: var(--dim); text-decoration: none; text-transform: uppercase; letter-spacing: 0.08em;
+    font-size: 14px; padding: 6px 12px; border: 1px solid transparent; transform: skewX(-12deg);
+  }
+  nav a span { display: inline-block; transform: skewX(12deg); }
+  nav a:hover { color: var(--ink); background: var(--white); }
+  .hero { padding: 96px 24px 72px; }
+  .hero h1 { font-size: clamp(44px, 8vw, 86px); line-height: 1; margin: 0 0 18px; letter-spacing: 0.04em; text-transform: uppercase; }
+  .hero p.lead { font-size: 21px; max-width: 760px; color: var(--lilac); margin: 0 0 30px; }
+  .buttons { display: flex; gap: 14px; flex-wrap: wrap; }
+  .btn {
+    display: inline-block; text-decoration: none; text-transform: uppercase; letter-spacing: 0.08em;
+    font-weight: 700; font-size: 15px; padding: 12px 24px; border: 2px solid var(--white); color: var(--white);
+  }
+  .btn.primary { background: var(--white); color: var(--ink); }
+  .btn:hover { border-color: var(--pink); }
+  .note { margin-top: 26px; font-size: 14px; color: var(--dim); max-width: 760px; }
+  section { padding: 56px 0; }
+  section h2 {
+    font-size: 30px; text-transform: uppercase; letter-spacing: 0.06em; margin: 0 0 8px;
+  }
+  section h2 + .line { width: 120px; height: 2px; background: var(--pink); margin-bottom: 28px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .card { background: rgba(42, 22, 48, 0.45); border-left: 3px solid var(--pink); padding: 18px 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 19px; }
+  .card p { margin: 0; color: var(--lilac); }
+  .rows { display: flex; flex-direction: column; gap: 8px; }
+  .row { display: flex; gap: 14px; align-items: baseline; background: var(--row); padding: 12px 18px; }
+  .row:hover { background: var(--white); color: var(--ink); }
+  .row:hover .tag { color: var(--ink); border-color: var(--ink); }
+  .row .tag {
+    flex: none; min-width: 108px; text-align: center; font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase;
+    color: var(--pink); border: 1px solid var(--pink); padding: 2px 8px;
+  }
+  table { border-collapse: collapse; width: 100%; margin: 18px 0 6px; background: rgba(42, 22, 48, 0.45); }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid rgba(226, 204, 232, 0.2); }
+  th { text-transform: uppercase; letter-spacing: 0.08em; font-size: 13px; color: var(--dim); }
+  .steps { counter-reset: step; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+  .step { background: rgba(42, 22, 48, 0.45); padding: 20px; position: relative; }
+  .step::before {
+    counter-increment: step; content: counter(step);
+    display: inline-flex; width: 34px; height: 34px; align-items: center; justify-content: center;
+    background: var(--white); color: var(--ink); font-weight: 700; margin-bottom: 10px;
+  }
+  .step h3 { margin: 0 0 6px; }
+  .step p { margin: 0; color: var(--lilac); }
+  code, pre { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 14px; }
+  pre { background: var(--deep); padding: 14px 16px; overflow-x: auto; border-left: 3px solid var(--pink); margin: 14px 0 0; }
+  footer { padding: 40px 0 60px; color: var(--dim); font-size: 14px; border-top: 1px solid rgba(226, 204, 232, 0.2); }
+  footer p { margin: 6px 0; }
+  .palms { position: fixed; right: -60px; bottom: -40px; width: 520px; opacity: 0.35; pointer-events: none; z-index: -1; }
+  @media (max-width: 640px) { nav { display: none; } .row { flex-direction: column; gap: 6px; } }
+</style>
+</head>
+<body>
+<svg class="palms" viewBox="0 0 400 400" aria-hidden="true">
+  <g fill="#40284b">
+    <path d="M250 400 C252 320 258 250 272 190 L280 192 C268 252 264 322 266 400 Z"/>
+    <path d="M276 190 C230 160 190 170 150 200 C196 180 236 184 270 200 Z"/>
+    <path d="M276 190 C300 140 350 130 392 150 C350 150 312 166 282 200 Z"/>
+    <path d="M276 190 C250 130 214 110 176 112 C220 124 252 152 270 196 Z"/>
+    <path d="M276 190 C320 170 360 186 392 222 C352 200 316 196 282 202 Z"/>
+    <path d="M276 190 C282 140 270 100 246 76 C276 110 288 148 282 196 Z"/>
+    <path d="M120 400 C118 340 112 290 100 250 L107 248 C120 290 128 340 130 400 Z"/>
+    <path d="M104 250 C70 226 40 230 10 254 C44 238 74 238 100 256 Z"/>
+    <path d="M104 250 C126 214 160 208 196 224 C160 222 132 232 108 258 Z"/>
+    <path d="M104 250 C88 208 62 194 32 196 C66 206 90 226 100 256 Z"/>
+  </g>
+</svg>
+
+<header class="top">
+  <div class="wrap">
+    <div class="brand">Palmline</div>
+    <nav>
+      <a href="#different"><span>Different</span></a>
+      <a href="#strong"><span>Strengths</span></a>
+      <a href="#working"><span>Working on</span></a>
+      <a href="#start"><span>Get started</span></a>
+      <a href="#credits"><span>Credits</span></a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero wrap">
+    <h1>Palmline</h1>
+    <p class="lead">Runs an Xbox Series title natively on a Windows or Linux PC: its own x86-64 code in our process, its D3D12.X command streams and shaders translated onto the PC's D3D12, with hardware ray tracing.</p>
+    <div class="buttons">
+      <a class="btn primary" data-repo href="#">Source code</a>
+      <a class="btn" data-repo="#building-on-windows-step-by-step" href="#start">Build guide</a>
+    </div>
+    <p class="note">No game files, code or assets are part of Palmline: you need your own copy of the game. Palmline is not affiliated with or endorsed by the game's developer or publisher.</p>
+  </div>
+
+  <section id="different">
+    <div class="wrap">
+      <h2>What we do differently</h2><div class="line"></div>
+      <div class="grid">
+        <div class="card"><h3>Built before you play</h3><p>Every shader is translated and every pipeline built before the game starts, not in the game window. The results are kept per card, driver and D3D12 runtime, so switching builds never throws them away.</p></div>
+        <div class="card"><h3>Settings in the game (F1)</h3><p>Every option, drawn in the style of the game's own menus, changed live where it can be. The game pauses while the menu is open.</p></div>
+        <div class="card"><h3>Mod menu built in (F2)</h3><p>The mod menu by Raxu in the game's colours and six languages, with a page of our own: swap either lead with any story character, or borrow another character's look.</p></div>
+        <div class="card"><h3>Mods</h3><p>A mod SDK and a mod host; mods are managed in the F1 menu.</p></div>
+        <div class="card"><h3>Multiplayer groundwork</h3><p>Sessions hosted by a player, peer to peer. A player's address is never passed on to another player.</p></div>
+        <div class="card"><h3>Video memory on autopilot</h3><p>Texture detail follows your card's memory: 6 GB or less two levels coarser, 8 or 10 GB one, 12 GB or more full. Smaller cards keep more room free.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="strong">
+    <div class="wrap">
+      <h2>Where it is strong</h2><div class="line"></div>
+      <div class="rows">
+        <div class="row"><span class="tag">Frames</span><span>The goal is the Series X picture, ray tracing included, at a steady 30 frames a second with even frame times.</span></div>
+        <div class="row"><span class="tag">Every card</span><span>NVIDIA, AMD and Intel Arc, with fixes for each. Software ray tracing stays for cards without hardware ray tracing.</span></div>
+        <div class="row"><span class="tag">Stability</span><span>Fixes for the title's memory, task queues and render job ring, many carried over from other forks and credited.</span></div>
+        <div class="row"><span class="tag">Honest picture</span><span>DLSS, FSR and XeSS with frame generation are built in, and never on until you turn them on.</span></div>
+        <div class="row"><span class="tag">Windows + Linux</span><span>A Linux build runs through Proton next to the Windows one.</span></div>
+        <div class="row"><span class="tag">Transparent</span><span>A performance card from the start: frame rate and time, 1 % low, what holds the frame, CPU, GPU, VRAM and RAM.</span></div>
+      </div>
+      <table>
+        <tr><th>Measured on an RTX 5090, 3840×2160</th><th>Frames a second</th><th>Notes</th></tr>
+        <tr><td>House, 200 s</td><td>29.6 mean, 30 throughout after loading</td><td>longest frame 46 ms</td></tr>
+        <tr><td>Recorded drive through the city, 600 s</td><td>28.9 mean</td><td>9 of 106 five-second windows under 26</td></tr>
+      </table>
+      <p class="note">The title's own upscaler, no frame generation.</p>
+    </div>
+  </section>
+
+  <section id="working">
+    <div class="wrap">
+      <h2>What we are working on</h2><div class="line"></div>
+      <div class="rows">
+        <div class="row"><span class="tag">First</span><span>Crashes testers still report: reading their logs and fixing what they show.</span></div>
+        <div class="row"><span class="tag">Memory</span><span>How the automatic texture detail does on 6 and 8 GB cards.</span></div>
+        <div class="row"><span class="tag">Multiplayer</span><span>From the groundwork to other players seen and synced in the world.</span></div>
+        <div class="row"><span class="tag">Mods</span><span>A wider SDK and more of the game reachable from mods.</span></div>
+        <div class="row"><span class="tag">Cards</span><span>More fixes for Intel Arc and AMD, with the authors of the forks they come from.</span></div>
+        <div class="row"><span class="tag">Picture</span><span>Mirror reflections, and frame caps of 30, 60 and 120.</span></div>
+        <div class="row"><span class="tag">Linux</span><span>The launcher as an AppImage and an easier setup.</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="start">
+    <div class="wrap">
+      <h2>Get started</h2><div class="line"></div>
+      <div class="steps">
+        <div class="step"><h3>Install three tools</h3><p>Git, the Visual Studio 2022 Build Tools with "Desktop development with C++", and Rust from rustup.rs. Then open a new PowerShell window.</p></div>
+        <div class="step"><h3>Download and build</h3><p>Clone the repository and run one script. It builds everything, fetches Microsoft's D3D12 runtime and puts a ready folder together.</p></div>
+        <div class="step"><h3>Prepare once, then play</h3><p>Translate the shaders and build the pipelines once, then start the game from your own copy.</p></div>
+      </div>
+<pre>git clone <span data-repo-text>&lt;repository URL&gt;</span> palmline
+cd palmline
+powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1</pre>
+      <p class="note">Every step, the Linux build and the switches: the build guide in the README.</p>
+    </div>
+  </section>
+
+  <section id="credits">
+    <div class="wrap">
+      <h2>Credits</h2><div class="line"></div>
+      <div class="grid">
+        <div class="card"><h3>VIctory</h3><p>by <a href="https://github.com/Marvisak/VIctory">Marvisak</a> and contributors: the runtime Palmline descends from.</p></div>
+        <div class="card"><h3>larp</h3><p>by <a href="https://github.com/gamingwithhomie/larp">CNF and the community</a>: the fork of VIctory Palmline continues; most of Palmline's code is larp's.</p></div>
+        <div class="card"><h3>Mod menu</h3><p><a href="https://github.com/Raxu14/palmline">Palmline by Raxu</a>, based on <a href="https://github.com/worldsmithh/WorldSmithTrainerVI">worldsmith by worldsmithh</a>, built in with Raxu's agreement.</p></div>
+        <div class="card"><h3>And more</h3><p>Darner and the other forks whose fixes Palmline carries are named one by one in NOTICE.md.</p></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>Palmline is free software under the GNU General Public License, version 3 or later.</p>
+    <p>This page uses no picture, logo or file of the game.</p>
+  </div>
+</footer>
+
+<script>
+  // The repository's address from the page's own (owner.github.io/repository), so nothing names
+  // an account here; elsewhere the links stay on this page.
+  (function () {
+    var host = location.hostname, part = location.pathname.split('/').filter(Boolean)[0];
+    if (!/\.github\.io$/.test(host) || !part) return;
+    var repo = 'https://github.com/' + host.replace(/\.github\.io$/, '') + '/' + part;
+    document.querySelectorAll('[data-repo]').forEach(function (a) {
+      var anchor = a.getAttribute('data-repo');
+      a.href = repo + (anchor ? anchor : '');
+    });
+    document.querySelectorAll('[data-repo-text]').forEach(function (s) { s.textContent = repo + '.git'; });
+  })();
+</script>
+</body>
+</html>

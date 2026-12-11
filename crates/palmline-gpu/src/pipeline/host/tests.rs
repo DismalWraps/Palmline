@@ -1,0 +1,303 @@
+use std::cell::{Cell, RefCell};
+
+use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
+
+use super::{Fallback, GraphicsState, with_rect_fallback};
+
+/// A state with one input element per record: `[semantic_index, format,
+/// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
+fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
+    let names: Vec<_> = fields
+        .iter()
+        .map(|f| std::ffi::CString::new(format!("SEM{}", f[0])).unwrap())
+        .collect();
+    let mut graphics = GraphicsState::default();
+    graphics.set_input_layout(names, fields.iter().copied());
+    graphics
+}
+
+const PER_VERTEX: u32 = 0;
+
+#[test]
+fn elements_keeps_the_offsets_of_valid_records() {
+    // A 4-byte format at offset 16, then an appended 4-byte element: the
+    // offsets the pre-fix code produced must be the ones it still produces.
+    let graphics = state_with(&[
+        [0, 41, 0, 16, PER_VERTEX, 0],
+        [1, 41, 0, u32::MAX, PER_VERTEX, 0],
+    ]);
+    let elements = graphics.elements();
+    assert_eq!(elements.len(), 2);
+    assert_eq!(elements[0].offset, 16);
+    assert_eq!(elements[1].offset, 20);
+    assert_eq!(elements[0].slot, 0);
+    assert_eq!(elements[1].slot, 0);
+}
+
+#[test]
+fn elements_saturates_the_running_offset_near_u32_max() {
+    // A record with AlignedByteOffset = u32::MAX - 1 and a 4-byte format,
+    // then an appended element: pre-fix the running offset panicked in
+    // debug and wrapped to 2 in release, so the appended element read
+    // offset 2; it must now saturate at u32::MAX.
+    let graphics = state_with(&[
+        [0, 41, 0, u32::MAX - 1, PER_VERTEX, 0],
+        [1, 41, 0, u32::MAX, PER_VERTEX, 0],
+    ]);
+    let elements = graphics.elements();
+    assert_eq!(elements.len(), 2);
+    assert_eq!(elements[0].offset, u32::MAX - 1);
+    assert_eq!(elements[1].offset, u32::MAX);
+}
+
+/// What a creation does: made, refused by the host, or passed over
+/// because its blob is on disk (`super::super::blobs::unless_on_disk`).
+#[derive(Clone, Copy)]
+enum Outcome {
+    Made,
+    Refused,
+    PassedOver,
+}
+
+/// Runs [`with_rect_fallback`] with creations that end as `outcomes`, in
+/// order; returns how it ended, the stages asked for, and the retries.
+fn run(gs: bool, outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
+    // Like `super::super::blobs::passed_over`: about the last creation.
+    let passed = Cell::new(false);
+    let asked = RefCell::new(Vec::new());
+    let retries = Cell::new(0);
+    let made = with_rect_fallback(
+        gs,
+        |with_gs| {
+            let mut asked = asked.borrow_mut();
+            let outcome = outcomes[asked.len()];
+            asked.push(with_gs);
+            passed.set(matches!(outcome, Outcome::PassedOver));
+            match outcome {
+                Outcome::Made => Ok(7),
+                Outcome::Refused => Err(E_INVALIDARG.into()),
+                Outcome::PassedOver => Err(E_ABORT.into()),
+            }
+        },
+        || passed.get(),
+        || retries.set(retries.get() + 1),
+    );
+    (made, asked.into_inner(), retries.get())
+}
+
+#[test]
+fn the_fallback_without_the_geometry_stage_passed_over_is_not_refused() {
+    // The geometry stage refused, the pipeline without it on disk: a warm
+    // start, nothing for the host to refuse.
+    let (made, asked, retries) = run(true, &[Outcome::Refused, Outcome::PassedOver]);
+    assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+    assert_eq!(asked, [true, false]);
+    assert_eq!(retries, 1);
+}
+
+#[test]
+fn a_pipeline_passed_over_with_the_geometry_stage_is_not_tried_without_it() {
+    let (made, asked, retries) = run(true, &[Outcome::PassedOver]);
+    assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+    assert_eq!(asked, [true]);
+    assert_eq!(retries, 0);
+}
+
+#[test]
+fn a_geometry_stage_the_host_refuses_falls_back_without_it() {
+    let (made, asked, retries) = run(true, &[Outcome::Refused, Outcome::Made]);
+    assert!(matches!(made, Fallback::Made(7, false)), "{made:?}");
+    assert_eq!(asked, [true, false]);
+    assert_eq!(retries, 1);
+}
+
+#[test]
+fn refused_with_and_without_the_geometry_stage_is_refused() {
+    let (made, asked, _) = run(true, &[Outcome::Refused, Outcome::Refused]);
+    assert!(
+        matches!(made, Fallback::Refused(ref e) if e.code() == E_INVALIDARG),
+        "{made:?}"
+    );
+    assert_eq!(asked, [true, false]);
+}
+
+#[test]
+fn a_pipeline_made_with_the_geometry_stage_keeps_it() {
+    let (made, asked, retries) = run(true, &[Outcome::Made]);
+    assert!(matches!(made, Fallback::Made(7, true)), "{made:?}");
+    assert_eq!(asked, [true]);
+    assert_eq!(retries, 0);
+}
+
+#[test]
+fn without_a_geometry_stage_a_refusal_is_not_retried() {
+    let (made, asked, retries) = run(false, &[Outcome::Refused]);
+    assert!(matches!(made, Fallback::Refused(_)), "{made:?}");
+    assert_eq!(asked, [false]);
+    assert_eq!(retries, 0);
+    let (made, ..) = run(false, &[Outcome::PassedOver]);
+    assert!(matches!(made, Fallback::PassedOver), "{made:?}");
+}
+
+/// `host_blend_for` (larpcity/larp 3498f26, gamingwithhomie; #3990 by Zum0DePapaya).
+mod host_blend_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    use super::super::host_blend_for;
+
+    const ALL: u8 = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+
+    /// A target's blend as plain values, to compare two descriptions.
+    fn target(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> (bool, bool, [i32; 7], u8) {
+        (
+            t.BlendEnable.as_bool(),
+            t.LogicOpEnable.as_bool(),
+            [
+                t.SrcBlend.0,
+                t.DestBlend.0,
+                t.BlendOp.0,
+                t.SrcBlendAlpha.0,
+                t.DestBlendAlpha.0,
+                t.BlendOpAlpha.0,
+                t.LogicOp.0,
+            ],
+            t.RenderTargetWriteMask,
+        )
+    }
+
+    fn same(a: &D3D12_BLEND_DESC, b: &D3D12_BLEND_DESC) -> bool {
+        a.AlphaToCoverageEnable.as_bool() == b.AlphaToCoverageEnable.as_bool()
+            && a.IndependentBlendEnable.as_bool() == b.IndependentBlendEnable.as_bool()
+            && (0..8).all(|i| target(&a.RenderTarget[i]) == target(&b.RenderTarget[i]))
+    }
+
+    /// A blend description with one description per target, the others as D3D12's defaults.
+    fn per_target() -> D3D12_BLEND_DESC {
+        D3D12_BLEND_DESC { IndependentBlendEnable: true.into(), ..Default::default() }
+    }
+
+    fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
+        let mut t = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: formats.len() as u32, ..Default::default() };
+        t.RTFormats[..formats.len()].copy_from_slice(formats);
+        t
+    }
+
+    /// The blend `host_blend_for` gives a masked target on Intel: on, `0 * source + 1 *
+    /// destination` for colour and alpha, every channel written.
+    fn is_noop(t: &D3D12_RENDER_TARGET_BLEND_DESC) -> bool {
+        t.BlendEnable.as_bool()
+            && !t.LogicOpEnable.as_bool()
+            && t.SrcBlend == D3D12_BLEND_ZERO
+            && t.DestBlend == D3D12_BLEND_ONE
+            && t.BlendOp == D3D12_BLEND_OP_ADD
+            && t.SrcBlendAlpha == D3D12_BLEND_ZERO
+            && t.DestBlendAlpha == D3D12_BLEND_ONE
+            && t.BlendOpAlpha == D3D12_BLEND_OP_ADD
+            && t.RenderTargetWriteMask == ALL
+    }
+
+    /// #3990's case: one description per target, the first masked.
+    #[test]
+    fn intel_zero_write_mask_uses_noop_blend() {
+        let mut blend = per_target();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        blend.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(is_noop(&intel.RenderTarget[0]));
+        // The target that is written keeps its own blend.
+        assert_eq!(target(&intel.RenderTarget[1]), target(&blend.RenderTarget[1]));
+        assert!(intel.IndependentBlendEnable.as_bool());
+
+        let other = host_blend_for(&blend, &t, false);
+        assert!(same(&other, &blend));
+    }
+
+    /// One description for every target, masked: each target gets its own copy, and only
+    /// those that are no integer targets (and are targets of the pipeline) get the blend.
+    #[test]
+    fn intel_shared_description_is_split_per_target() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R11G11B10_FLOAT]);
+
+        let intel = host_blend_for(&blend, &t, true);
+        assert!(intel.IndependentBlendEnable.as_bool());
+        assert!(is_noop(&intel.RenderTarget[0]));
+        assert!(is_noop(&intel.RenderTarget[2]));
+        // The integer target stays masked, with no blend (D3D12 allows none there).
+        assert_eq!(intel.RenderTarget[1].RenderTargetWriteMask, 0);
+        assert!(!intel.RenderTarget[1].BlendEnable.as_bool());
+        // Past the pipeline's targets: the title's description, as copied.
+        for i in 3..8 {
+            assert_eq!(target(&intel.RenderTarget[i]), target(&blend.RenderTarget[0]), "target {i}");
+        }
+
+        assert!(same(&host_blend_for(&blend, &t, false), &blend));
+    }
+
+    /// Without a masked target that is no integer one, an Intel host's description is the
+    /// one every host gets.
+    #[test]
+    fn intel_without_a_masked_target_is_as_any_host() {
+        // Every target written.
+        let mut written = D3D12_BLEND_DESC::default();
+        written.RenderTarget[0].RenderTargetWriteMask = ALL;
+        written.RenderTarget[0].BlendEnable = true.into();
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT]);
+        assert!(same(&host_blend_for(&written, &t, true), &written));
+        assert!(same(&host_blend_for(&written, &t, false), &written));
+
+        // A masked integer target only.
+        let mut masked = per_target();
+        masked.RenderTarget[0].RenderTargetWriteMask = ALL;
+        masked.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+        assert!(same(&host_blend_for(&masked, &t, true), &masked));
+
+        // A masked description beyond the pipeline's targets.
+        let mut beyond = per_target();
+        beyond.RenderTarget[0].RenderTargetWriteMask = ALL;
+        beyond.RenderTarget[1].RenderTargetWriteMask = 0;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM]);
+        assert!(same(&host_blend_for(&beyond, &t, true), &beyond));
+
+        // No targets at all (a depth-only pipeline).
+        let none = D3D12_BLEND_DESC::default();
+        assert!(same(&host_blend_for(&none, &targets(&[]), true), &none));
+    }
+
+    /// What every host got before the Intel flag: blending off on integer targets, and
+    /// nothing else changed, whatever the write masks; with the flag both rules apply.
+    #[test]
+    fn integer_targets_lose_blending_on_every_host() {
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].BlendEnable = true.into();
+        blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        blend.RenderTarget[0].RenderTargetWriteMask = ALL;
+        let t = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+
+        for intel in [false, true] {
+            let host = host_blend_for(&blend, &t, intel);
+            assert!(host.IndependentBlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(target(&host.RenderTarget[0]), target(&blend.RenderTarget[0]), "intel={intel}");
+            assert!(!host.RenderTarget[1].BlendEnable.as_bool(), "intel={intel}");
+            assert_eq!(host.RenderTarget[1].RenderTargetWriteMask, ALL, "intel={intel}");
+        }
+
+        // Both at once on Intel: a masked colour target beside a blended integer one.
+        let mut both = per_target();
+        both.RenderTarget[0].RenderTargetWriteMask = 0;
+        both.RenderTarget[1].BlendEnable = true.into();
+        both.RenderTarget[1].RenderTargetWriteMask = ALL;
+        let host = host_blend_for(&both, &t, true);
+        assert!(is_noop(&host.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+        let host = host_blend_for(&both, &t, false);
+        assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
+        assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+    }
+}

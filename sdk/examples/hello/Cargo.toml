@@ -1,0 +1,23 @@
+[package]
+name = "palmline-example-hello"
+description = "The smallest Palmline mod: a log line, a setting, storage and two actions."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+# The DLL's name: hello.dll, as `entry` in mod.toml says.
+name = "hello"
+# cdylib: the mod DLL. rlib: so the tests below can call its entry.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+palmline-sdk = { path = "../../../crates/palmline-sdk" }
+
+[dev-dependencies]
+palmline-sdk = { path = "../../../crates/palmline-sdk", features = ["mock"] }
+
+[lints]
+workspace = true

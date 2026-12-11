@@ -1,0 +1,13 @@
+[package]
+# Changed for palmline integration: named raxu-menu (raxu_menu.dll), see UPSTREAM.md.
+name = "raxu-menu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys.workspace = true

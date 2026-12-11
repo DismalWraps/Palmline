@@ -1,0 +1,52 @@
+[package]
+name = "palmline"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+palmline-core.workspace = true
+palmline-pe.workspace = true
+palmline-loader.workspace = true
+palmline-hle.workspace = true
+palmline-shader = { workspace = true, features = ["host"] }
+palmline-game.workspace = true
+palmline-modhost.workspace = true
+# Multiplayer's transport (`mp`).
+palmline-net.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+palmline-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+iced-x86.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+palmline-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "palmline-core/diagnostics",
+    "palmline-gpu/diagnostics",
+    "palmline-hle/diagnostics",
+    "palmline-loader/diagnostics",
+    "palmline-shader/diagnostics",
+]
+# A Tracy profiler client (`palmline-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["palmline-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`palmline-gpu` `aftermath.rs`, `PALMLINE_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["palmline-hle/aftermath"]
+
+[lints]
+workspace = true
