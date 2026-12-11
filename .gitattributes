@@ -7,3 +7,6 @@ linux/*.sh text eol=lf
 linux/tests/*.sh text eol=lf
 linux/*.env text eol=lf
 docs/linux.md text eol=lf
+# Replacement shaders are data the runtime loads, not the project source.
+# Leave them out of the language statistics so the page shows Rust.
+shaders/replace/** linguist-vendored
