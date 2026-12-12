@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Palmline Launcher</title>
+<meta name="description" content="The Palmline Launcher: finds the game, checks the PC, prepares the shaders once, backs up saves, manages mods and starts Palmline with your settings. Windows and Linux.">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<svg class="palms" viewBox="0 0 400 400" aria-hidden="true">
+  <g fill="#40284b">
+    <path d="M250 400 C252 320 258 250 272 190 L280 192 C268 252 264 322 266 400 Z"/>
+    <path d="M276 190 C230 160 190 170 150 200 C196 180 236 184 270 200 Z"/>
+    <path d="M276 190 C300 140 350 130 392 150 C350 150 312 166 282 200 Z"/>
+    <path d="M276 190 C250 130 214 110 176 112 C220 124 252 152 270 196 Z"/>
+    <path d="M276 190 C320 170 360 186 392 222 C352 200 316 196 282 202 Z"/>
+    <path d="M276 190 C282 140 270 100 246 76 C276 110 288 148 282 196 Z"/>
+    <path d="M120 400 C118 340 112 290 100 250 L107 248 C120 290 128 340 130 400 Z"/>
+    <path d="M104 250 C70 226 40 230 10 254 C44 238 74 238 100 256 Z"/>
+    <path d="M104 250 C126 214 160 208 196 224 C160 222 132 232 108 258 Z"/>
+    <path d="M104 250 C88 208 62 194 32 196 C66 206 90 226 100 256 Z"/>
+  </g>
+</svg>
+
+<header class="top">
+  <div class="wrap">
+    <div class="brand"><a href="index.html">Palmline</a></div>
+    <nav>
+      <a href="index.html"><span>Overview</span></a>
+      <a class="here" href="launcher.html"><span>Launcher</span></a>
+      <a href="#play"><span>Play</span></a>
+      <a href="#prepare"><span>Prepare</span></a>
+      <a href="#mods"><span>Mods</span></a>
+      <a href="#saves"><span>Saves</span></a>
+      <a href="#pc"><span>PC check</span></a>
+      <a href="#get"><span>Get it</span></a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero wrap">
+    <h1>Palmline Launcher</h1>
+    <p class="lead">One window from your copy of the game to the running game: it finds the game, checks the PC, prepares the shaders once, backs up your saves, manages mods and starts Palmline with the settings you chose.</p>
+    <div class="buttons">
+      <a class="btn primary" data-repo="/releases/latest" href="#get">Download Palmline</a>
+      <a class="btn" href="#get">Windows and Linux</a>
+    </div>
+    <p class="note">The launcher comes inside every Palmline package. It installs nothing, and what it keeps lies in its own folder; outside of it, it changes something only when you ask (the NVIDIA shader heap, cleaning up the game folder), never a file of the game.</p>
+  </div>
+
+  <section id="first">
+    <div class="wrap">
+      <h2>From nothing to playing</h2><div class="line"></div>
+      <div class="feature">
+        <div class="text">
+          <h3>First steps</h3>
+          <p>Someone new sees four steps, each with whether it is done and a button that leads to it.</p>
+          <ul>
+            <li>Choose your game: browse to it, or let the launcher look on the fixed drives and offer each copy it finds.</li>
+            <li>Check the PC: a profile and ray tracing recommended for your card, applied with one click.</li>
+            <li>Prepare: the shaders translated and the pipelines warmed up once, so the first session does not stutter.</li>
+            <li>Play.</li>
+          </ul>
+        </div>
+        <figure class="shot"><a href="img/launcher/first-steps.png"><img src="img/launcher/first-steps.png" alt="First steps tab with four numbered steps" loading="lazy"></a></figure>
+      </div>
+      <div class="feature">
+        <div class="text">
+          <h3>Search everything (Ctrl+K)</h3>
+          <p>Type a word and every setting, switch and button that matches is listed. Enter goes to its tab and lights it up.</p>
+        </div>
+        <figure class="shot"><a href="img/launcher/search.png"><img src="img/launcher/search.png" alt="The search box with the word shader and the hit Translate shaders" loading="lazy"></a></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="play">
+    <div class="wrap">
+      <h2>Play</h2><div class="line"></div>
+      <div class="feature">
+        <div class="text">
+          <h3>Your save, your progress</h3>
+          <ul>
+            <li>Choose the save profile to play with, and see its chapter, completion and date.</li>
+            <li>Play time and average frame rate of your sessions in that save.</li>
+            <li>"Ready to play" says what is still missing before the start, and fixes it on the way when you allow it.</li>
+            <li>The line at the bottom shows exactly what the start will pass to Palmline.</li>
+          </ul>
+        </div>
+        <figure class="shot"><a href="img/launcher/play.png"><img src="img/launcher/play.png" alt="Play tab: save, progress, play time, average fps, ready to play" loading="lazy"></a></figure>
+      </div>
+      <div class="feature">
+        <div class="text">
+          <h3>Picture</h3>
+          <p>Profiles that match the consoles (Series X at 4K, a smaller Series X, Series S) or your own: drawing size, the game's upscaler, output and window size.</p>
+        </div>
+        <figure class="shot"><a href="img/launcher/play-picture.png"><img src="img/launcher/play-picture.png" alt="Picture sub-tab with profiles and sizes" loading="lazy"></a></figure>
+      </div>
+      <div class="feature">
+        <div class="text">
+          <h3>Settings</h3>
+          <ul>
+            <li>Frame rate: 30 like the game, up to 60, up to 120, or uncapped. The game clock follows the real frame time, so more frames never make the game run faster.</li>
+            <li>DLSS, FSR, XeSS and frame generation, all off until you choose them; the launcher finds DLSS and XeSS files in games you already have, without copying them.</li>
+            <li>Ray tracing, or a substitute light for cards without it.</li>
+            <li>Performance overlay, a log of the session, safe mode and a memory guard.</li>
+          </ul>
+        </div>
+        <figure class="shot"><a href="img/launcher/play-settings.png"><img src="img/launcher/play-settings.png" alt="Settings sub-tab: frame rate, upscaler, frame generation, ray tracing, overlay" loading="lazy"></a></figure>
+      </div>
+      <div class="feature">
+        <div class="text">
+          <h3>Controls</h3>
+          <p>Keyboard, mouse and pad, set per action, with PlayStation or Xbox buttons shown. Changes made in the game's F1 menu come back into the launcher after the game.</p>
+        </div>
+        <figure class="shot"><a href="img/launcher/play-controls.png"><img src="img/launcher/play-controls.png" alt="Controls sub-tab with keys per action" loading="lazy"></a></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="prepare">
+    <div class="wrap">
+      <h2>Prepare</h2><div class="line"></div>
+      <div class="feature">
+        <div class="text">
+          <h3>Once, before you play</h3>
+          <ul>
+            <li>Translate the shaders and warm up the pipelines, fully, gently or in the background.</li>
+            <li>Verify the game files against a list of checksums.</li>
+            <li>Clean up the game folder: what does not belong to the game is listed first, then moved to a folder of your choice or deleted.</li>
+            <li>Updates of Palmline from its releases, checked only when you ask or switch it on, and taken only with the right checksum. The previous version stays to go back to.</li>
+          </ul>
+        </div>
+        <figure class="shot"><a href="img/launcher/play-prepare.png"><img src="img/launcher/play-prepare.png" alt="Preparation sub-tab: game, runtime, updates, preparation steps" loading="lazy"></a></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="mods">
+    <div class="wrap">
+      <h2>Mods</h2><div class="line"></div>
+      <div class="feature">
+        <div class="text">
+          <h3>On, off, installed with a look first</h3>
+          <ul>
+            <li>Every mod with its state and the reason: ready, needs confirmation, refused, conflict.</li>
+            <li>Three come with the package: flying cars, police lights and siren in stages, and all story places open.</li>
+            <li>Install a zip or a folder; you see what will be written where before anything is.</li>
+            <li>"Next start without mods" holds for one start, to see quickly whether a problem comes from a mod.</li>
+            <li>Hotkey slots for the mod menu in the game.</li>
+          </ul>
+        </div>
+        <figure class="shot"><a href="img/launcher/mods.png"><img src="img/launcher/mods.png" alt="Mods tab with three built-in mods" loading="lazy"></a></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="saves">
+    <div class="wrap">
+      <h2>Saves</h2><div class="line"></div>
+      <div class="feature">
+        <div class="text">
+          <h3>Backed up before each start</h3>
+          <ul>
+            <li>Before a session the saves are copied with their checksums; unchanged saves are not copied again.</li>
+            <li>Bring a backup back with one click, after a question.</li>
+            <li>Several save profiles side by side, imported from a zip or taken over from a folder that is already there.</li>
+          </ul>
+        </div>
+        <figure class="shot"><a href="img/launcher/saves.png"><img src="img/launcher/saves.png" alt="Saves tab with backups before each start" loading="lazy"></a></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="pc">
+    <div class="wrap">
+      <h2>PC check and history</h2><div class="line"></div>
+      <div class="feature">
+        <div class="text">
+          <h3>What your PC can do</h3>
+          <ul>
+            <li>Windows, processor, memory, graphics card and driver, Resizable BAR and free space, each with a verdict.</li>
+            <li>A recommended profile with what to expect, applied with one click.</li>
+            <li>The NVIDIA shader heap, and the sizes of the drivers' shader caches with a button to clear each; a very full cache went with crashes here.</li>
+          </ul>
+        </div>
+        <figure class="shot"><a href="img/launcher/pc-check.png"><img src="img/launcher/pc-check.png" alt="PC check with verdicts and a recommendation" loading="lazy"></a></figure>
+      </div>
+      <div class="feature">
+        <div class="text">
+          <h3>History</h3>
+          <p>Every session with its length, average frame rate and the settings it ran with, every check and every step. "Pack the logs" puts what a report needs into one zip.</p>
+        </div>
+        <figure class="shot"><a href="img/launcher/history.png"><img src="img/launcher/history.png" alt="History tab with two sessions and a game file check" loading="lazy"></a></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="get">
+    <div class="wrap">
+      <h2>Get it</h2><div class="line"></div>
+      <div class="steps">
+        <div class="step"><h3>Download a package</h3><p>The newest Palmline release holds the whole package: the runtime and the launcher together.</p></div>
+        <div class="step"><h3>Windows</h3><p>Unpack it anywhere and start Palmline-Launcher.cmd.</p></div>
+        <div class="step"><h3>Linux</h3><p>The package carries the launcher as an AppImage. It starts Palmline's Windows program under Proton.</p></div>
+      </div>
+      <p class="note">The same launcher for every fork of the runtime, with a list of forks to build or download, is the <a data-launcher href="#">VIctory Launcher</a>.</p>
+      <div class="buttons" style="margin-top:22px">
+        <a class="btn primary" data-repo="/releases/latest" href="#">Newest release</a>
+        <a class="btn" href="index.html">Back to the overview</a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p>Palmline and its launcher are free software under the GNU General Public License, version 3 or later.</p>
+    <p>This page uses no picture, logo or file of the game. The launcher pictures show a stand-in setup.</p>
+  </div>
+</footer>
+
+<script>
+  // The repository's address from the page's own (owner.github.io/repository), so nothing names
+  // an account here; elsewhere the links stay on this page.
+  (function () {
+    var host = location.hostname, part = location.pathname.split('/').filter(Boolean)[0];
+    if (!/\.github\.io$/.test(host) || !part) return;
+    var owner = host.replace(/\.github\.io$/, ''), repo = 'https://github.com/' + owner + '/' + part;
+    document.querySelectorAll('[data-repo]').forEach(function (a) {
+      var anchor = a.getAttribute('data-repo');
+      a.href = repo + (anchor ? anchor : '');
+    });
+    document.querySelectorAll('[data-launcher]').forEach(function (a) { a.href = 'https://github.com/' + owner + '/VIctory-Launcher'; });
+  })();
+</script>
+</body>
+</html>

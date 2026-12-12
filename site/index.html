@@ -5,84 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Palmline</title>
 <meta name="description" content="Palmline runs Xbox Series titles natively on Windows and Linux: D3D12 with ray tracing, settings inside the game, a built-in mod menu, a mod SDK and multiplayer groundwork.">
-<style>
-  :root {
-    --plum-tl: #613d68; --plum-tr: #925288; --plum-bl: #42284e; --plum-br: #633e69;
-    --deep: #2a1630; --row: #5a3c64; --row-hi: #6e4c78; --edge: #7a5a84;
-    --pink: #fd8ab4; --ink: #221c26; --dim: #b4a0bc; --lilac: #e2cce8; --white: #ffffff;
-  }
-  * { box-sizing: border-box; }
-  html { scroll-behavior: smooth; }
-  body {
-    margin: 0; color: var(--white);
-    font-family: Bahnschrift, "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
-    font-size: 17px; line-height: 1.55;
-    background: linear-gradient(135deg, var(--plum-tl) 0%, var(--plum-tr) 35%, var(--plum-br) 65%, var(--plum-bl) 100%) fixed;
-    min-height: 100vh;
-  }
-  a { color: var(--pink); }
-  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
-  header.top {
-    position: sticky; top: 0; z-index: 5;
-    background: rgba(42, 22, 48, 0.82); backdrop-filter: blur(8px);
-    border-bottom: 1px solid rgba(253, 138, 180, 0.35);
-  }
-  header.top .wrap { display: flex; align-items: center; gap: 28px; height: 58px; }
-  .brand { font-weight: 700; font-size: 22px; letter-spacing: 0.06em; text-transform: uppercase; }
-  nav { display: flex; gap: 6px; flex-wrap: wrap; }
-  nav a {
-    color: var(--dim); text-decoration: none; text-transform: uppercase; letter-spacing: 0.08em;
-    font-size: 14px; padding: 6px 12px; border: 1px solid transparent; transform: skewX(-12deg);
-  }
-  nav a span { display: inline-block; transform: skewX(12deg); }
-  nav a:hover { color: var(--ink); background: var(--white); }
-  .hero { padding: 96px 24px 72px; }
-  .hero h1 { font-size: clamp(44px, 8vw, 86px); line-height: 1; margin: 0 0 18px; letter-spacing: 0.04em; text-transform: uppercase; }
-  .hero p.lead { font-size: 21px; max-width: 760px; color: var(--lilac); margin: 0 0 30px; }
-  .buttons { display: flex; gap: 14px; flex-wrap: wrap; }
-  .btn {
-    display: inline-block; text-decoration: none; text-transform: uppercase; letter-spacing: 0.08em;
-    font-weight: 700; font-size: 15px; padding: 12px 24px; border: 2px solid var(--white); color: var(--white);
-  }
-  .btn.primary { background: var(--white); color: var(--ink); }
-  .btn:hover { border-color: var(--pink); }
-  .note { margin-top: 26px; font-size: 14px; color: var(--dim); max-width: 760px; }
-  section { padding: 56px 0; }
-  section h2 {
-    font-size: 30px; text-transform: uppercase; letter-spacing: 0.06em; margin: 0 0 8px;
-  }
-  section h2 + .line { width: 120px; height: 2px; background: var(--pink); margin-bottom: 28px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
-  .card { background: rgba(42, 22, 48, 0.45); border-left: 3px solid var(--pink); padding: 18px 20px; }
-  .card h3 { margin: 0 0 6px; font-size: 19px; }
-  .card p { margin: 0; color: var(--lilac); }
-  .rows { display: flex; flex-direction: column; gap: 8px; }
-  .row { display: flex; gap: 14px; align-items: baseline; background: var(--row); padding: 12px 18px; }
-  .row:hover { background: var(--white); color: var(--ink); }
-  .row:hover .tag { color: var(--ink); border-color: var(--ink); }
-  .row .tag {
-    flex: none; min-width: 108px; text-align: center; font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase;
-    color: var(--pink); border: 1px solid var(--pink); padding: 2px 8px;
-  }
-  table { border-collapse: collapse; width: 100%; margin: 18px 0 6px; background: rgba(42, 22, 48, 0.45); }
-  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid rgba(226, 204, 232, 0.2); }
-  th { text-transform: uppercase; letter-spacing: 0.08em; font-size: 13px; color: var(--dim); }
-  .steps { counter-reset: step; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
-  .step { background: rgba(42, 22, 48, 0.45); padding: 20px; position: relative; }
-  .step::before {
-    counter-increment: step; content: counter(step);
-    display: inline-flex; width: 34px; height: 34px; align-items: center; justify-content: center;
-    background: var(--white); color: var(--ink); font-weight: 700; margin-bottom: 10px;
-  }
-  .step h3 { margin: 0 0 6px; }
-  .step p { margin: 0; color: var(--lilac); }
-  code, pre { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 14px; }
-  pre { background: var(--deep); padding: 14px 16px; overflow-x: auto; border-left: 3px solid var(--pink); margin: 14px 0 0; }
-  footer { padding: 40px 0 60px; color: var(--dim); font-size: 14px; border-top: 1px solid rgba(226, 204, 232, 0.2); }
-  footer p { margin: 6px 0; }
-  .palms { position: fixed; right: -60px; bottom: -40px; width: 520px; opacity: 0.35; pointer-events: none; z-index: -1; }
-  @media (max-width: 640px) { nav { display: none; } .row { flex-direction: column; gap: 6px; } }
-</style>
+<link rel="stylesheet" href="site.css">
 </head>
 <body>
 <svg class="palms" viewBox="0 0 400 400" aria-hidden="true">
@@ -105,7 +28,9 @@
     <div class="brand">Palmline</div>
     <nav>
       <a href="#different"><span>Different</span></a>
+      <a href="#menu"><span>F1 menu</span></a>
       <a href="#strong"><span>Strengths</span></a>
+      <a href="launcher.html"><span>Launcher</span></a>
       <a href="#working"><span>Working on</span></a>
       <a href="#start"><span>Get started</span></a>
       <a href="#credits"><span>Credits</span></a>
@@ -134,6 +59,32 @@
         <div class="card"><h3>Mods</h3><p>A mod SDK and a mod host; mods are managed in the F1 menu.</p></div>
         <div class="card"><h3>Multiplayer groundwork</h3><p>Sessions hosted by a player, peer to peer. A player's address is never passed on to another player.</p></div>
         <div class="card"><h3>Video memory on autopilot</h3><p>Texture detail follows your card's memory: 6 GB or less two levels coarser, 8 or 10 GB one, 12 GB or more full. Smaller cards keep more room free.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="menu">
+    <div class="wrap">
+      <h2>Settings in the game</h2><div class="line"></div>
+      <p class="note" style="margin-top:0">F1 opens Palmline's own menu over the game, which pauses meanwhile. Each row says what it does, when it takes effect and what it is set to now. Shown here in German; the menu speaks six languages.</p>
+      <div class="shots" style="margin-top:22px">
+        <figure class="shot"><a href="img/menu/f1-picture.jpg"><img src="img/menu/f1-picture.jpg" alt="F1 menu, Picture: resolution, frame rate limit, sync interval, window mode, render scale" loading="lazy"></a><figcaption>Picture: output size, frame rate limit, window, render scale.</figcaption></figure>
+        <figure class="shot"><a href="img/menu/f1-upscaling.jpg"><img src="img/menu/f1-upscaling.jpg" alt="F1 menu, Upscaling and frame generation, all off" loading="lazy"></a><figcaption>Upscaling and frame generation: DLSS, FSR, XeSS, all off until you choose.</figcaption></figure>
+        <figure class="shot"><a href="img/menu/f1-start.jpg"><img src="img/menu/f1-start.jpg" alt="F1 menu, Start: console, graphics card, skip intro, skip prologue, safe mode, ray tracing" loading="lazy"></a><figcaption>Start: console, card, skip intro and prologue, safe mode, ray tracing.</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="launcher">
+    <div class="wrap">
+      <h2>The launcher</h2><div class="line"></div>
+      <div class="feature" style="margin-bottom:0">
+        <div class="text">
+          <p>Every package comes with the Palmline Launcher: it finds your copy of the game, checks the PC, prepares the shaders once and starts the game with the settings you chose. Saves are backed up before each start, mods switched on and off, and every session written down with its frame rate.</p>
+          <p>For Windows, and as an AppImage for Linux.</p>
+          <div class="buttons" style="margin-top:18px"><a class="btn primary" href="launcher.html">All of the launcher</a></div>
+        </div>
+        <figure class="shot"><a href="launcher.html"><img src="img/launcher/play.png" alt="The Palmline Launcher, Play tab" loading="lazy"></a></figure>
       </div>
     </div>
   </section>
