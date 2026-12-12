@@ -247,6 +247,31 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
+        self.catch_make(|| self.make_inner());
+    }
+
+    /// Runs `make` (this pipeline's making), and if it panics publishes the pipeline as not
+    /// made and wakes those waiting for it. Unwound past here, the panic ended the worker
+    /// thread (one fewer for the rest of the run) and left the pipeline unpublished: its
+    /// waiters slept until their budget ran out at every draw, and the queued count the hold
+    /// and the watchdog read ([`waits::WAITING`]) never came down. The caller accounts for the
+    /// pipeline after this returns, as after a normal making.
+    fn catch_make(&self, make: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+            return;
+        }
+        let (lock, done) = &waits::DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // (made before the panic: what it holds stays)
+        let unavailable = match self.made.get() {
+            Some(made) => made.is_none(),
+            None => self.made.set(None).is_ok(),
+        };
+        done.notify_all();
+        tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
+    }
+
+    fn make_inner(&self) {
         if self.made.get().is_some() {
             return;
         }

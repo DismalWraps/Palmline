@@ -197,8 +197,9 @@ fn last(kind: u32) -> &'static AtomicU64 {
 
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+/// let the next one end on the same tick), how long until it from the clock's
+/// sample (the instant last), and the interval.
+fn next_tick(kind: u32) -> (u64, Duration, Duration, Instant) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
@@ -206,7 +207,8 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         title: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let sampled = Instant::now();
+    let elapsed = sampled.duration_since(c.start).as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
     let tick =
@@ -216,7 +218,45 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
         interval,
+        sampled,
     )
+}
+
+/// The last stretch of a wait to a tick that is spun rather than slept: a
+/// sleep overshoots by up to a millisecond or two even at the 1 ms timer
+/// resolution (`timeBeginPeriod`, `palmline-hle` `runtime`), and a frame let
+/// go late by a varying amount stutters at a cap. 1.5 ms holds the overshoot
+/// (0.25 ms was tried elsewhere and stuttered again).
+///
+/// Its cost: the waiting title thread keeps one CPU thread busy for up to
+/// this long per wait that sleeps, about one per frame: at most 4.5 % of one
+/// CPU thread at 30 frames a second and 9 % at 60. On a machine short of
+/// cores that is time the title's other threads do not get.
+const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+
+/// The part of `wait` slept and the part spun.
+fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+    if wait > SPIN_MARGIN { (wait - SPIN_MARGIN, SPIN_MARGIN) } else { (Duration::ZERO, wait) }
+}
+
+/// Waits until `wait` after `from`: sleeps all but [`SPIN_MARGIN`] of what is
+/// left of it, then spins to the deadline. What was spent since `from` (the
+/// clock's sample: the frame-wait bookkeeping, a lock, a preemption) is not
+/// waited again.
+fn sleep_then_spin(from: Instant, wait: Duration) {
+    if wait.is_zero() {
+        return;
+    }
+    let Some(deadline) = from.checked_add(wait) else {
+        return;
+    };
+    let (sleep, _) = sleep_spin_split(deadline.saturating_duration_since(Instant::now()));
+    if !sleep.is_zero() {
+        std::thread::sleep(sleep);
+    }
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
 }
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
@@ -233,7 +273,7 @@ pub(crate) extern "system" fn wait(
     palmline_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
+    let (mut tick, mut wait, interval, mut from) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {
@@ -255,6 +295,7 @@ pub(crate) extern "system" fn wait(
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
+        from = now;
     } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -266,7 +307,7 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep_then_spin(from, wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
@@ -343,5 +384,23 @@ mod tests {
         assert_eq!(cap_interval(120), Some(Duration::from_nanos(8_333_333)));
         assert_eq!(cap_interval(1000), Some(Duration::from_millis(1)));
         assert_eq!(cap_interval(0), Some(Duration::ZERO));
+    }
+
+    /// A wait sleeps all but the spin margin and spins the rest, to a deadline
+    /// counted from the clock's sample: time spent since is not waited again.
+    #[test]
+    fn a_wait_sleeps_all_but_the_margin_and_spins_to_its_deadline() {
+        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(sleep_spin_split(Duration::from_micros(800)), (Duration::ZERO, Duration::from_micros(800)));
+        assert_eq!(sleep_spin_split(Duration::from_micros(16_667)), (Duration::from_micros(15_167), SPIN_MARGIN));
+        let start = Instant::now();
+        sleep_then_spin(start, Duration::from_millis(5));
+        assert!(start.elapsed() >= Duration::from_millis(5));
+        // A deadline already passed: no wait at all.
+        let sampled = Instant::now();
+        std::thread::sleep(Duration::from_millis(30));
+        let late = Instant::now();
+        sleep_then_spin(sampled, Duration::from_millis(20));
+        assert!(late.elapsed() < Duration::from_millis(20));
     }
 }

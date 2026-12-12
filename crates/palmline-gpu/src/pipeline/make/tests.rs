@@ -1037,6 +1037,43 @@ fn a_popped_pipeline_names_its_worker_until_it_is_done() {
     assert_eq!(v.maker.load(Ordering::Acquire), 0);
 }
 
+/// A making that panics publishes its pipeline as not made, wakes the thread waiting for it,
+/// and leaves the worker to take its next pipeline.
+#[test]
+fn a_panicked_making_wakes_its_waiter_and_the_worker_goes_on() {
+    let p = pending("compute", "panicked");
+    let next = pending("compute", "next");
+    let next_made = Arc::new(AtomicBool::new(false));
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    let waiter = {
+        let p = p.clone();
+        std::thread::spawn(move || {
+            let (lock, done) = &waits::DONE;
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            waiting_tx.send(()).unwrap();
+            let held = done
+                .wait_while(held, |_| p.made.get().is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            drop(held);
+            p.made.get().is_some()
+        })
+    };
+    waiting_rx.recv().unwrap();
+    let worker = {
+        let p = p.clone();
+        let next = next.clone();
+        let next_made = next_made.clone();
+        std::thread::spawn(move || {
+            p.catch_make(|| std::panic::resume_unwind(Box::new("simulated pipeline panic")));
+            next.catch_make(|| next_made.store(true, Ordering::Relaxed));
+        })
+    };
+    assert!(waiter.join().unwrap(), "the panic's result did not reach the waiter");
+    worker.join().unwrap();
+    assert!(matches!(p.made.get(), Some(None)));
+    assert!(next_made.load(Ordering::Relaxed), "the worker did not take its next pipeline");
+}
+
 /// A worker that released its pipeline unasked ([`Pending::release_if_unasked`])
 /// can see it asked for, queued and taken by another worker before its
 /// own guard drops: the guard leaves the new worker's id, so a thread

@@ -649,6 +649,7 @@
         "setting.ssro_sample_count.label": "Échantillons SSRO",
         "setting.start_reason.no_update_hook": "aucun hook sur la condition de mise à jour des paramètres",
         "setting.start_reason.no_upscaler_or_reset": "ni DLSS ni FSR actif, ou aucun hook de réinitialisation d'image",
+        "setting.start_reason.reflection_crash": "un plantage a été signalé après un changement des reflets en cours de partie",
         "setting.start_reason.resolution": "le titre crée sa fenêtre et ses tampons arrière à cette taille une fois au démarrage",
         "setting.start_reason.weather_hook": "le hook de la météo n'est placé qu'une fois, avant le démarrage du jeu",
         "setting.subsurface_scatter_quality.about": "Qualité de la diffusion sous-surfacique (peau, etc.).",

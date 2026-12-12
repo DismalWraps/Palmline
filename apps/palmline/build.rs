@@ -271,6 +271,11 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
+/// The first line of a replacement source that is a structured build needing no `-Od` guard
+/// (`shaders/replace/191ecaed66eea3b1.compute.hlsl`); the same text as `palmline-gpu`'s
+/// `shader_replace::STRUCTURED_MARKER`, which reads the marker file this writes.
+const STRUCTURED_MARKER: &str = "// palmline: structured tiled shadow, unguarded at -O3 on Blackwell 616-620 drivers";
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -360,6 +365,24 @@ fn replacements() {
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
+        // A source whose first line is the marker is a structured build that needs no `-Od`
+        // guard: the marker file beside its `-O3` build says so to the runtime
+        // (`palmline-gpu` `shader_replace`), which cannot see the source. Taken away again
+        // when the source loses it, so a flat build is never let through unguarded.
+        let marker = out.join(format!("{name}.structured"));
+        if source.lines().next().is_some_and(|line| line.trim_end() == STRUCTURED_MARKER) {
+            if std::fs::read_to_string(&marker).ok().as_deref().map(str::trim_end) != Some(STRUCTURED_MARKER)
+                && let Err(e) = std::fs::write(&marker, format!("{STRUCTURED_MARKER}\n"))
+            {
+                failed.push(format!("{}: {e}", marker.display()));
+            }
+        } else if marker.is_file()
+            && let Err(e) = std::fs::remove_file(&marker)
+        {
+            failed.push(format!("{}: {e}", marker.display()));
+        }
+        // (built for any source of this program, structured or not, for now: the runtime
+        // takes it only for a flat build, or when `PALMLINE_NVIDIA_SHADOW_REPLACE=od` asks)
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3"),

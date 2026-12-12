@@ -647,6 +647,7 @@
         "setting.ssro_sample_count.label": "Muestras en pantalla",
         "setting.start_reason.no_update_hook": "sin enganche de la condición de actualización del gestor de ajustes",
         "setting.start_reason.no_upscaler_or_reset": "no hay DLSS ni FSR, o no hay enganche del reinicio de fotograma del juego",
+        "setting.start_reason.reflection_crash": "se informó de un cierre inesperado tras cambiar los reflejos durante la partida",
         "setting.start_reason.resolution": "el juego crea su ventana y búferes a este tamaño una vez, al iniciar",
         "setting.start_reason.weather_hook": "el enganche del clima se coloca una sola vez, antes de que arranque el juego",
         "setting.subsurface_scatter_quality.about": "Calidad de la dispersión subsuperficial (piel y similares).",

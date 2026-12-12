@@ -3,7 +3,7 @@
 
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::{
     ASKED, ASKED_GENERATOR, FSR_RUNS, FSR_VERSIONS, GAVE_UP, Generator, MOST_GENERATED,
@@ -134,6 +134,8 @@ pub fn status() -> String {
     if !crate::dlss::on() {
         return palmline_core::i18n::text("status.fg_needs_upscaler").to_owned();
     }
+    // (held to what the display shows, as [`wanted`] does)
+    let most = most.min(display_most());
     let count = asked.min(most);
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         palmline_core::i18n::format("status.fg_next_present", &[&generator.name()])
@@ -172,12 +174,83 @@ pub(super) fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 
-/// The generator asked for, and the count asked for within what it offers.
+/// The generator asked for, and the count asked for within what it offers
+/// and what the display shows ([`display_most`]).
 pub(super) fn wanted() -> (Generator, u32) {
     let generator = chosen();
     match offered_by(generator) {
-        Ok(most) if can(generator) => (generator, asked().min(most)),
+        Ok(most) if can(generator) => (generator, asked().min(most).min(display_most())),
         _ => (generator, 0),
+    }
+}
+
+/// The switch that lifts [`display_most`]'s hold.
+const ANY_RATE: &str = "PALMLINE_FG_ANY_RATE";
+
+/// The most frames generated to each of the title's that the display can
+/// show while the title keeps 30 frames a second. A picture past the
+/// display's refresh is not shown, but it still takes one of the title's
+/// frames: on a 60 Hz display 3x left the title 15 frames a second (an RTX
+/// 5070 Ti: 45 shown, 15 played, against 43 played without generation). At
+/// least 1 (2x, when asked). For every generator that picks a count: NGX's,
+/// AMD's, the layer's own and DittoSR's here, Streamline's in
+/// `crate::slfg`; XeSS's makes 2x only, which the hold never takes away.
+/// `PALMLINE_FG_ANY_RATE=1`, or a refresh Windows does not say, leaves the
+/// count as asked.
+pub(crate) fn display_most() -> u32 {
+    static MOST: OnceLock<u32> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        if any_rate() {
+            return u32::MAX;
+        }
+        display_refresh().map_or(u32::MAX, generated_for_refresh)
+    })
+}
+
+/// `PALMLINE_FG_ANY_RATE=1`: the count is not held to the display.
+fn any_rate() -> bool {
+    std::env::var(ANY_RATE).is_ok_and(|v| v.trim() == "1")
+}
+
+/// The generated count a display of `hz` leaves the title 30 frames a
+/// second at, at least 1.
+fn generated_for_refresh(hz: u32) -> u32 {
+    (hz / 30).saturating_sub(1).max(1)
+}
+
+/// The main display's refresh rate, when Windows says it (read once).
+fn display_refresh() -> Option<u32> {
+    static HZ: OnceLock<Option<u32>> = OnceLock::new();
+    *HZ.get_or_init(|| {
+        use windows_sys::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+        // SAFETY: plain data, all zero bits valid.
+        let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
+        mode.dmSize = size_of::<DEVMODEW>() as u16;
+        // SAFETY: a DEVMODEW with its size set, as the call asks; a null
+        // device name is the display the calling thread runs on.
+        let ok = unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+        // (0 and 1 stand for the hardware's default rate)
+        (ok != 0 && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+    })
+}
+
+/// The start's line on the display's hold, said whatever it is.
+pub(super) fn display_line(asked: u32) -> String {
+    let most = display_most();
+    match display_refresh() {
+        Some(hz) if most < asked => format!(
+            "frame generation held to {}x at most (asked {}x): the display refreshes {hz} times a second, and \
+             pictures past that are not shown but take the title's frames ({ANY_RATE}=1 lifts it)",
+            most + 1,
+            asked + 1
+        ),
+        Some(hz) => format!(
+            "frame generation: the display refreshes {hz} times a second, up to {}x keeps the title at 30 frames \
+             a second{}",
+            generated_for_refresh(hz) + 1,
+            if most == u32::MAX { format!(" ({ANY_RATE}=1: not held)") } else { String::new() }
+        ),
+        None => "frame generation: the display's refresh is not known, the count is as asked".to_owned(),
     }
 }
 
@@ -208,6 +281,21 @@ pub(super) fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// itself what the card gives.
 pub(crate) fn asked_count() -> u32 {
     asked()
+}
+
+#[cfg(test)]
+mod display_tests {
+    /// The count a display leaves the title 30 frames a second at.
+    #[test]
+    fn a_display_keeps_the_title_at_30_frames_a_second() {
+        assert_eq!(super::generated_for_refresh(60), 1); // 2x
+        assert_eq!(super::generated_for_refresh(50), 1); // 2x, the least
+        assert_eq!(super::generated_for_refresh(30), 1);
+        assert_eq!(super::generated_for_refresh(120), 3); // 4x
+        assert_eq!(super::generated_for_refresh(144), 3);
+        assert_eq!(super::generated_for_refresh(165), 4);
+        assert_eq!(super::generated_for_refresh(240), 7);
+    }
 }
 
 #[cfg(test)]

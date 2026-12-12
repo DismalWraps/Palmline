@@ -660,5 +660,46 @@ fitted to Palmline's code; switches off by default unless said):
 - ArgenLARP (bashhie/argenlarp): card-memory reservations kept with the
   figures they were made against, under one lock (d58d51c).
 
+Evening ports of 2026-12-12, part h (all GPL-3.0 or GPL-3.0-or-later; each
+fitted to Palmline's code; switches as said):
+- larp (larpcity/larp, GPL-3.0; cf0996a2, #1586, mihalij with ExzoTikStyle
+  and vanya890): a panic in a shader's translation is caught and kept as a
+  shader that does not translate, a panic in a pipeline's making publishes
+  it as not made and wakes its waiters, and the translator's thread-local
+  switches are set back on the unwind (`crates/palmline-shader/src/scope.rs`).
+- larp (larpcity/larp, GPL-3.0; 134918fa, #6276, Yahia Kemari with vanya890):
+  the host copies' heap let go for a new one is dropped after the lock that
+  guards the heaps, not under it, and a mip read's buffer is zeroed before
+  the mips' lock; Palmline also makes the new heap after that lock.
+- vodka (skuza-oss/vodka 0.7.0, ad61e45, GPL-3.0-or-later; #931): the
+  reflections' quality takes effect at the next start instead of by a live
+  frame reset, with a test of a change in play in both directions.
+- VI-M (moritz-eckhard-nickel/VI-M, GPL-3.0; 53398768, after vodka bc10254 by
+  skuzadev): the title descriptor records' write stripes 64 -> 4096, with the
+  slot's higher bits folded in.
+- Darner (trustno1-coder/Darner, GPL-3.0; 698373f4 and adcd2c6a,
+  trustno1-coder): a fence value already reached sets the event or ends the
+  wait without the fence's lock; the frame-event wait sleeps all but its
+  last 1.5 ms and spins to a deadline counted from the clock's sample.
+- LinkoArts build (linkoovosh/LinkoArts-build, GPL-3.0; abf10db7, 0.48.3,
+  linkoovosh): a pad's reading counts as use only within 2 s of its last
+  change, so a pad held still off its rest (a wheel's pedals, a flight
+  stick, a drifting stick) no longer keeps the keyboard and mouse off.
+- LinkoArts build (linkoovosh/LinkoArts-build, GPL-3.0; e06f309c, 0.48.3,
+  linkoovosh): frame generation's count held to what the main display's
+  refresh can show while the title keeps 30 frames a second, for every
+  generator that picks a count (`PALMLINE_FG_ANY_RATE=1` lifts it).
+- vodka (skuza-oss/vodka 0.7.0, ad61e45, GPL-3.0-or-later; its trimmer first
+  in vodka 0.3.0, which names GIMZZY v3.0.0, GPL-3.0-or-later): NVIDIA's
+  shader cache views taken out of the process's working set by
+  `VirtualUnlock`, found by one region query per allocation
+  (`crates/palmline-gpu/src/drivercache.rs`, `PALMLINE_DRIVER_CACHE_TRIM`,
+  on by default).
+- vodka (skuza-oss/vodka 0.7.0, ad61e45, GPL-3.0-or-later; the structured
+  program by jstBRA, larpcity/larp #5603, 9e7b1c3c48, and ly05010419,
+  vodka #939): the structured tiled shadow program
+  (`shaders/replace/191ecaed66eea3b1.compute.hlsl`), taken at `-O3` on
+  Blackwell with the 616 to 620 drivers too, by a first-line marker.
+
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

@@ -176,6 +176,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Its `.structured` file says it is built from a structured source, which the `-Od`
+    /// guard is not for ([`STRUCTURED_MARKER`]).
+    structured: bool,
     /// The build that traces every ray opaque, read only where
     /// `PALMLINE_OPAQUE_RAYS` asks for it ([`opaque_rays_asked`]).
     opaque: Option<Box<File>>,
@@ -560,6 +563,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (structured, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "structured"));
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -620,6 +625,25 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         if let Err(why) = declared {
             refused += 1;
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+        }
+    }
+    for path in structured {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let marked = key(name, ".structured")
+            .ok_or_else(|| "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.structured".to_owned())
+            .and_then(|(hash, stage, _)| {
+                let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                if !marks_structured(&text) {
+                    return Err("it does not hold the marker".to_owned());
+                }
+                let file = files
+                    .get_mut(&(hash, stage))
+                    .ok_or_else(|| "a marker with no usable .dxil beside it".to_owned())?;
+                file.structured = true;
+                Ok(())
+            });
+        if let Err(why) = marked {
+            tracing::warn!(file = %path.display(), "shader replacement marker ignored: {why}");
         }
     }
     attach_variants(dir, &mut files, &mut refused);
@@ -960,6 +984,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         od: None,
         opaque: None,
         intel: None,
+        structured: false,
     };
     Ok(((hash, stage), file))
 }
@@ -1110,6 +1135,20 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// The first line of a replacement source built structured, so that no `-Od` guard is needed
+/// for it; `apps/palmline/build.rs` writes it into a `<hash>.<stage>.structured` file beside
+/// the source's `-O3` build. The tiled shadow program's source carries it: its structured
+/// form compiles to about 40 KB of DXIL where the flat one made 173 KB at `-O3` (513 KB at
+/// `-Od`), and NVIDIA's compiler takes it on Blackwell with the 616 to 620 drivers whose
+/// memory ran away on the flat one. A flat build of the program, in an older or a custom
+/// folder, has no such file and keeps the guard.
+const STRUCTURED_MARKER: &str = "// palmline: structured tiled shadow, unguarded at -O3 on Blackwell 616-620 drivers";
+
+/// Whether a `.structured` file's text is the marker.
+fn marks_structured(text: &str) -> bool {
+    text.lines().next().is_some_and(|line| line.trim_end() == STRUCTURED_MARKER)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NvidiaShadowPolicy {
     UseO3,
@@ -1123,6 +1162,8 @@ enum NvidiaShadowPolicy {
 ///   (#249/#230/#520/#750); it automatically selects the `-Od` sidecar (falling back to
 ///   `SkipMissingOd` if `nvidia-od/` is absent).
 /// - Ada/Ampere/Turing (`#1201`) keep the `-O3` replacement so blocky shadows do not regress.
+/// - A `structured` build ([`STRUCTURED_MARKER`]) keeps its `-O3` replacement on Blackwell
+///   too: the guard is for the flat build.
 /// - `PALMLINE_NVIDIA_SHADOW_REPLACE` overrides: `1`/`o3`/`on`, `od`, or `0`/`off`/`skip`.
 fn nvidia_shadow_policy(
     hash: &str,
@@ -1131,6 +1172,7 @@ fn nvidia_shadow_policy(
     driver_version: Option<u32>,
     is_blackwell: bool,
     has_od: bool,
+    structured: bool,
 ) -> NvidiaShadowPolicy {
     if stage != "compute" || hash != "191ecaed66eea3b1" {
         return NvidiaShadowPolicy::UseO3;
@@ -1146,6 +1188,9 @@ fn nvidia_shadow_policy(
         }
         Some("0" | "off" | "skip") => return NvidiaShadowPolicy::SkipByOverride,
         _ => {}
+    }
+    if structured {
+        return NvidiaShadowPolicy::UseO3;
     }
     if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
         return if has_od {
@@ -1183,7 +1228,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
             (h.nvidia_driver_version(), h.is_nvidia_blackwell())
         });
-        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some(), base.structured) {
             NvidiaShadowPolicy::SkipByOverride => {
                 tracing::warn!(hash, "shader replacement skipped by PALMLINE_NVIDIA_SHADOW_REPLACE override");
                 return None;
@@ -1569,28 +1614,52 @@ mod tests {
     #[test]
     fn nvidia_shadow_policy_scopes_oom_workaround_to_blackwell_and_selects_od() {
         const H: &str = "191ecaed66eea3b1";
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61742), false, true, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(61692), false, false, false), NvidiaShadowPolicy::UseO3);
 
         for drv in [61656, 61664, 61692, 61714] {
-            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true), NvidiaShadowPolicy::UseOd);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, false), NvidiaShadowPolicy::UseOd);
             assert_eq!(
-                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false),
+                nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, false),
                 NvidiaShadowPolicy::SkipMissingOd
             );
         }
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(62147), true, true, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", None, None, true, true, false), NvidiaShadowPolicy::UseO3);
 
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true), NvidiaShadowPolicy::UseOd);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false), NvidiaShadowPolicy::UseO3);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
-        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("1"), Some(61664), true, true, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("o3"), Some(61664), true, true, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, true, false), NvidiaShadowPolicy::UseOd);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61742), false, false, false), NvidiaShadowPolicy::UseO3);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61742), false, true, false), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true, false), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true, false), NvidiaShadowPolicy::SkipByOverride);
+        assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true, false), NvidiaShadowPolicy::UseO3);
+
+        // A structured build keeps its -O3 replacement on an affected Blackwell driver, with or
+        // without a sidecar; the overrides still hold.
+        for drv in [61600, 61692, 62099] {
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, true, true), NvidiaShadowPolicy::UseO3);
+            assert_eq!(nvidia_shadow_policy(H, "compute", None, Some(drv), true, false, true), NvidiaShadowPolicy::UseO3);
+        }
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("od"), Some(61692), true, true, true), NvidiaShadowPolicy::UseOd);
+        assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(61692), true, true, true), NvidiaShadowPolicy::SkipByOverride);
+    }
+
+    /// The tiled shadow program's source is the structured one, marked as such; the marker
+    /// file's text is taken only when it is the marker.
+    #[test]
+    fn the_tiled_shadow_source_is_marked_structured() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../shaders/replace/191ecaed66eea3b1.compute.hlsl");
+        let text = std::fs::read_to_string(&source).expect("the tiled shadow source");
+        assert!(super::marks_structured(&text), "{} lost its first-line marker", source.display());
+        assert!(text.contains("static const uint MAT_FLAGS[32]"), "not the structured program");
+        assert!(super::marks_structured(&format!("{}\r\n", super::STRUCTURED_MARKER)));
+        assert!(!super::marks_structured(""));
+        assert!(!super::marks_structured("// 191ecaed66eea3b1, compute: CS_ShadowRenderTiledCascades"));
+        assert!(!super::marks_structured(&format!("\n{}", super::STRUCTURED_MARKER)));
     }
 
     #[test]
@@ -1608,11 +1677,11 @@ mod tests {
         assert!(uninitialized.get().is_none());
         assert_eq!((ver, blackwell), (None, false));
         assert_eq!(
-            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true, false),
             NvidiaShadowPolicy::UseO3
         );
         assert_eq!(
-            nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true),
+            nvidia_shadow_policy(H, "compute", Some("od"), ver, blackwell, true, false),
             NvidiaShadowPolicy::UseOd
         );
 
@@ -1621,7 +1690,7 @@ mod tests {
         let (ver, blackwell) = super::initialized_nvidia_shadow_info(&initialized, |&(v, b)| (v, b));
         assert_eq!((ver, blackwell), (Some(61714), true));
         assert_eq!(
-            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true),
+            nvidia_shadow_policy(H, "compute", None, ver, blackwell, true, false),
             NvidiaShadowPolicy::UseOd
         );
     }

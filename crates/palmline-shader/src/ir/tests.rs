@@ -457,3 +457,36 @@ fn reads_are_listed_once_in_the_order_first_read() {
     let operands = effects(&machine, &fields, "v_add_f32", 1, 8, false).unwrap().unwrap().0;
     assert_eq!(operands, vec![(Reg::V(0), NONE), (Reg::S(EXEC), NONE)]);
 }
+
+/// A pipeline worker goes on after a caught translation panic: the translation's switches
+/// must be back as they were, and a normal call still says whether the program stayed wide.
+#[test]
+fn translation_switches_are_back_after_an_unwind() {
+    let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        with_gone(true, || panic!("gone mode"));
+    }));
+    assert!(gone.is_err());
+    assert!(!gone_on());
+
+    STILL_WIDE.set(true);
+    let stall = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        without_stall_guard(|| {
+            assert!(stall_guard_off());
+            note_still_wide();
+            panic!("stall guard mode");
+        });
+    }));
+    assert!(stall.is_err());
+    assert!(!stall_guard_off());
+    assert!(STILL_WIDE.get());
+    STILL_WIDE.set(false);
+
+    let (value, wide) = without_stall_guard(|| {
+        note_still_wide();
+        7
+    });
+    assert_eq!(value, 7);
+    assert!(wide);
+    assert!(!stall_guard_off());
+    assert!(!STILL_WIDE.get());
+}

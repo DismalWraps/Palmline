@@ -645,6 +645,7 @@
         "setting.ssro_sample_count.label": "Próbki odbić i okluzji",
         "setting.start_reason.no_update_hook": "brak hooka warunku aktualizacji menedżera ustawień",
         "setting.start_reason.no_upscaler_or_reset": "brak DLSS i FSR lub brak hooka resetu klatki gry",
+        "setting.start_reason.reflection_crash": "zgłoszono awarię po zmianie odbić w trakcie gry",
         "setting.start_reason.resolution": "gra tworzy okno i bufory tylne w tym rozmiarze tylko raz, przy uruchomieniu",
         "setting.start_reason.weather_hook": "hook pogody jest zakładany tylko raz, przed startem gry",
         "setting.subsurface_scatter_quality.about": "Jakość rozpraszania podpowierzchniowego (skóra i podobne).",

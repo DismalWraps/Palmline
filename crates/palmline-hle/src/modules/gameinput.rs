@@ -316,18 +316,76 @@ impl PadState {
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct PadActivity([AtomicU64; PADS]);
+/// How long a pad held off its rest without any change still counts as used, in µs. A hand
+/// holding a stick or a trigger moves it a little all the time; a wheel's pedals and centre,
+/// a flight stick or a drifting stick sit off rest and never move, and with one plugged in
+/// the auto controls never mapped the keyboard and never took the mouse.
+const HELD_STILL_US: u64 = 2_000_000;
+
+/// Whether a pad's reading moved from `before`: a button changed, or an axis by more than
+/// noise.
+fn pad_moved(before: &PadState, now: &PadState) -> bool {
+    before.buttons != now.buttons
+        || [
+            (before.left_trigger, now.left_trigger),
+            (before.right_trigger, now.right_trigger),
+            (before.left_x, now.left_x),
+            (before.left_y, now.left_y),
+            (before.right_x, now.right_x),
+            (before.right_y, now.right_y),
+        ]
+        .iter()
+        .any(|(a, b)| (a - b).abs() > 0.04)
+}
+
+const PAD_AT_REST: PadState = PadState {
+    buttons: 0,
+    left_trigger: 0.0,
+    right_trigger: 0.0,
+    left_x: 0.0,
+    left_y: 0.0,
+    right_x: 0.0,
+    right_y: 0.0,
+};
+
+/// Per slot: until when its pad keeps the keyboard's mapping off, and its last reading
+/// with the time it last moved ([`PadActivity::live`]).
+struct PadActivity([AtomicU64; PADS], std::sync::Mutex<[(PadState, u64); PADS]>);
 
 impl PadActivity {
-    const fn new() -> Self { Self([const { AtomicU64::new(0) }; PADS]) }
-
-    fn observe(&self, slot: usize, pad: &PadState, now: u64) {
-        if pad.pressed() {
-            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
-        }
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; PADS], std::sync::Mutex::new([(PAD_AT_REST, 0); PADS]))
     }
 
-    fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
+    /// Whether `pad` is being used now: something on it is off its rest and it moved within
+    /// the last [`HELD_STILL_US`].
+    fn live(&self, slot: usize, pad: &PadState, now: u64) -> bool {
+        let mut last = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((seen, moved_at)) = last.get_mut(slot) else { return false };
+        if pad_moved(seen, pad) {
+            *seen = *pad;
+            *moved_at = now;
+        }
+        pad.pressed() && now.saturating_sub(*moved_at) < HELD_STILL_US
+    }
+
+    /// A reading of the pad in `slot`; whether it is being used now ([`Self::live`]), which
+    /// keeps the keyboard's mapping off for a while.
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) -> bool {
+        let live = self.live(slot, pad, now);
+        if live {
+            self.0[slot].store(now.saturating_add(300_000), Ordering::Relaxed);
+        }
+        live
+    }
+
+    /// The pad in `slot` is gone: the next one there is judged on its own readings.
+    fn gone(&self, slot: usize) {
+        self.0[slot].store(0, Ordering::Relaxed);
+        if let Some(last) = self.1.lock().unwrap_or_else(|e| e.into_inner()).get_mut(slot) {
+            *last = (PAD_AT_REST, 0);
+        }
+    }
 
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
@@ -360,6 +418,31 @@ fn a_used_pad_that_is_gone_leaves_pad_mode_without_a_pad() {
 
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+#[cfg(test)]
+#[test]
+fn a_pad_held_still_off_its_rest_gives_the_keyboard_back() {
+    use mouse::ControlsMode::Auto;
+    let activity = PadActivity::new();
+    // A wheel's pedal resting at full, never moving.
+    let pedal = PadState { left_trigger: 1.0, ..Default::default() };
+    assert!(activity.observe(0, &pedal, 100));
+    assert!(!activity.maps_keys(Auto, true, 200));
+    // Still the same after the held-still time: no longer counts as used.
+    assert!(!activity.live(0, &pedal, 100 + HELD_STILL_US));
+    assert!(!activity.observe(0, &pedal, 100 + HELD_STILL_US));
+    assert!(activity.maps_keys(Auto, true, 100 + HELD_STILL_US + 300_000));
+    // A hand on the stick moves it a little: it keeps its turn.
+    let a = PadState { left_y: 0.80, ..Default::default() };
+    let b = PadState { left_y: 0.86, ..Default::default() };
+    let t = 10_000_000;
+    assert!(activity.live(1, &a, t));
+    assert!(activity.live(1, &b, t + 1_900_000));
+    assert!(activity.live(1, &a, t + 3_500_000));
+    // A pad plugged in where the pedal was is judged on its own readings.
+    activity.gone(0);
+    assert!(activity.observe(0, &pedal, 100 + 3 * HELD_STILL_US));
 }
 
 #[cfg(test)]
@@ -470,11 +553,12 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
-        if pad.pressed() {
+        // (held still off its rest, a wheel's pedal or a drifting stick, it counts as not used)
+        let live = ACTIVITY.observe(slot, pad, now());
+        if live {
             renew_idle_timers(&mut self.idle_renewed);
         }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
+        if !HOST_PAD_USED.load(Ordering::Relaxed) && live {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
         }

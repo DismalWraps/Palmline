@@ -178,6 +178,7 @@ fn localize_start_reason(why: &str) -> &str {
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "the weather hook is placed once, before the game starts" => "setting.start_reason.weather_hook",
+        palmline_game::settings::REFLECTIONS_AT_START => "setting.start_reason.reflection_crash",
         _ => return why,
     };
     palmline_core::i18n::text(key)

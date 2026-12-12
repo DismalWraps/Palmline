@@ -98,3 +98,19 @@ fn contended_reader_retries_until_the_record_is_published() {
         assert_eq!(reader.join().unwrap(), last);
     });
 }
+
+/// Neighbouring slots, every 64th slot (which shared one of 64 stripes) and
+/// the same offsets in tables and heaps apart lie in different stripes; a
+/// slot's record is in one stripe, and slots in a row take every stripe once.
+#[test]
+fn slots_apart_have_stripes_apart() {
+    let base = 0x1234_0000;
+    for step in [32, 2048, 4096, 131_072, 1 << 20, 1 << 24] {
+        assert!(!std::ptr::eq(super::stripe(base), super::stripe(base + step)), "{step}");
+    }
+    assert!(std::ptr::eq(super::stripe(base), super::stripe(base + 16)), "one slot, one stripe");
+    let run: std::collections::HashSet<_> = (0..super::STRIPES as u64)
+        .map(|i| std::ptr::from_ref(super::stripe(base + 32 * i)) as usize)
+        .collect();
+    assert_eq!(run.len(), super::STRIPES, "slots in a row take every stripe once");
+}

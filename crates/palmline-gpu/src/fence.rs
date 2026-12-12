@@ -273,6 +273,10 @@ impl Fence {
             return S_OK;
         }
         settle();
+        // Settling may have signalled it: then no lock is taken.
+        if self.value.load(Ordering::Acquire) >= value {
+            return S_OK;
+        }
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.blocked.fetch_add(1, Ordering::Relaxed);
@@ -298,6 +302,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                 crate::host::settle_for_fence();
             }
         });
+    }
+    // A value already reached needs no place on the list: the event is set
+    // at once, without the lock every signal of this fence takes. Read again
+    // under the lock on a miss ([`set`]).
+    if fence.value.load(Ordering::Acquire) >= value {
+        set_event(event as usize);
+        return S_OK;
     }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {

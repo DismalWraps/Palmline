@@ -224,6 +224,9 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 
+/// Why the reflections' quality takes effect at the next start (`reflection_quality`).
+pub const REFLECTIONS_AT_START: &str = "a crash was reported after changing reflections during play";
+
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
 }
@@ -683,7 +686,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
+    // At the next start, not by the title's frame reset: a crash was reported after a change
+    // of it during play, in either direction (vodka #931), while a start with the new value
+    // runs. Ultra stays offered.
+    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start(REFLECTIONS_AT_START)),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
@@ -801,5 +807,21 @@ mod renamed_tests {
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
         }
+    }
+}
+
+#[cfg(test)]
+mod reflection_tests {
+    use super::{REFLECTIONS_AT_START, SETTINGS, When};
+
+    /// The reflections' quality waits for the next start; the qualities beside it keep theirs.
+    #[test]
+    fn the_reflections_quality_waits_for_the_next_start() {
+        let when = |key: &str| SETTINGS.iter().find(|s| s.key == key).map(|s| s.when);
+        assert_eq!(when("reflection_quality"), Some(When::Start(REFLECTIONS_AT_START)));
+        assert_eq!(when("mirror_quality"), Some(When::Reset));
+        assert_eq!(when("particle_quality"), Some(When::Now));
+        let s = SETTINGS.iter().find(|s| s.key == "reflection_quality").unwrap();
+        assert!(s.choices.iter().any(|c| c.text == "ultra"), "ultra is still offered");
     }
 }

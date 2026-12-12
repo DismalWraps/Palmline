@@ -949,7 +949,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             state.most = refreshed;
         }
     }
-    let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
+    // (held to what the display shows: `crate::dlssfg::display_most`)
+    let generated = if on { wanted.min(state.most.max(1)).min(crate::dlssfg::display_most()) } else { 0 };
     if on == state.on && generated == state.generated {
         return;
     }

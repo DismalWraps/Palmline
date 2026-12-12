@@ -4,7 +4,7 @@
 use crate::dlss::{Map, init_result_text, result_text, succeeded};
 
 use super::{FSR_MOST, FSR_VERSIONS, Generator, MOST_GENERATED, NO_CAMERA_HOOK, OFFERED};
-use super::asking::{asked, offered_by, wanted};
+use super::asking::{asked, display_line, offered_by, wanted};
 use super::inputs::CAMERA_SOURCE;
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -36,6 +36,7 @@ pub fn prepare() -> Vec<String> {
     }
     let ((generator, start), asked) = (wanted(), asked());
     let name = generator.name();
+    lines.push(display_line(asked));
     lines.push(format!(
         "frame generation {}; changed in the layer's menu, made at the first present it is on for",
         match start {

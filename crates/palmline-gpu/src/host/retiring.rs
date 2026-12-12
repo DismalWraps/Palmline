@@ -261,6 +261,8 @@ pub(super) fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    // (the first time only: the trimmer of NVIDIA's shader cache views runs on its own)
+    crate::drivercache::start();
     crate::shadow::let_go_idle();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();

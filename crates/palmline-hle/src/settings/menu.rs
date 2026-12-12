@@ -827,3 +827,47 @@ mod dialog_cap_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reflection_tests {
+    use super::*;
+    use palmline_game::settings::SETTINGS;
+
+    /// A change of the reflections' quality while the title runs, up to ultra and back down,
+    /// is written to the file and left for the next start: nothing is queued for the title's
+    /// frame reset, and this run keeps what it started with.
+    #[test]
+    fn a_reflections_change_in_play_waits_for_the_next_start_in_both_directions() {
+        let dir = std::env::temp_dir().join(format!("palmline-reflections-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("settings.ini");
+        let mut s = State {
+            path: path.clone(),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: true,
+            applied: true,
+            start: Default::default(),
+        };
+        let o = SETTINGS.iter().position(|d| d.key == "reflection_quality").unwrap();
+        let pick = |text: &str| SETTINGS[o].choices.iter().position(|c| c.text == text);
+        assert!(matches!(s.opts[o].when(s.live), When::Start(_)));
+        for (to, saved) in [(pick("ultra"), "ultra"), (pick("low"), "low"), (None, "default")] {
+            change(&mut s, o, to);
+            assert_eq!(s.opts[o].wanted, to);
+            assert_eq!(s.opts[o].running, None, "this run keeps its start's value");
+            assert_eq!(s.opts[o].queued, None, "nothing waits for the frame reset");
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            assert!(text.contains(&format!("reflection_quality = {saved}")), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        // The mirrors' quality beside it still goes by the frame reset.
+        let mirror = s.opts.iter().position(|o| o.def.key == "mirror_quality").unwrap();
+        assert_eq!(s.opts[mirror].when(s.live), When::Reset);
+    }
+}

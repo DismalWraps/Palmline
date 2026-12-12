@@ -118,7 +118,7 @@ mod streamline;
 
 // What the rest of the crate takes from here (`crate::dlssfg::...`).
 pub use asking::{ask, ask_generator, generated_each, running, status, unavailable};
-pub(crate) use asking::asked_count;
+pub(crate) use asking::{asked_count, display_most};
 pub use availability::prepare;
 pub(crate) use frames::{before_resize, present};
 pub(crate) use midframe::graphics_submitted;
