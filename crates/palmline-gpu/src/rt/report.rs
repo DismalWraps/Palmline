@@ -13,7 +13,7 @@ use crate::sparse::Class;
 use super::{
     C, COUNTS_DWORDS, C_ASIDE, C_BLOCKS_MADE, C_BLOCKS_RELEASED, C_BLOCKS_TITLE, C_BUILDS,
     C_CALL_BUILDS, C_CALL_COPIES, C_CALL_REHYDRATES, C_COMPACTED, C_COMPACTED_FROM, C_COMPACTED_TO,
-    C_COMPACT_UNFLAGGED, C_COMPACT_UNREAD, C_COPIES, C_COPY_OTHER_MODE, C_COPY_WITHOUT, C_DECODED,
+    C_COMPACT_UNFLAGGED, C_COMPACT_UNREAD, C_COMPACT_WHOLE, C_COPIES, C_COPY_OTHER_MODE, C_COPY_WITHOUT, C_DECODED,
     C_ENDED_UNLEASED, C_ENDED_WITH_MEMORY, C_FREED, C_FREED_NEITHER, C_FREED_OTHER, C_IN_PLACE,
     C_LARGER, C_NAMED_ENDED, C_NO_LIST, C_NO_MEMORY, C_POSITIONS, C_POSITION_VERTICES,
     C_POST_ASKED, C_POST_GIVEN, C_POST_NO_BUFFER, C_POST_NO_COPY, C_POST_OTHER_TYPE,
@@ -259,8 +259,9 @@ pub(crate) fn report(frames: f64) {
             "  host ray tracing, the title's calls per frame: builds {:.2}, rehydrates {:.2}, copies {:.2}; \
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
-             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
-             before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
+             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}, source kept whole (NVIDIA, Wine) \
+             {:.2}; updates of a structure whose update before left another compacted size than its build's {:.2} \
+             (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
              {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; dispatches of programs \
@@ -273,6 +274,7 @@ pub(crate) fn report(frames: f64) {
             mb(C_COMPACTED_TO),
             per(C_COMPACT_UNFLAGGED),
             per(C_COMPACT_UNREAD),
+            per(C_COMPACT_WHOLE),
             per(C_UPDATE_RESIZED),
             per(C_COPY_OTHER_MODE),
             per(C_POST_ASKED),

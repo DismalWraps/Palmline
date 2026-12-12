@@ -414,6 +414,7 @@ mod sampler {
     /// One of the title's frames reached the host's present (on either
     /// path).
     pub(crate) fn frame() {
+        super::super::bench::frame();
         if toggles() % 2 == 0 {
             return;
         }

@@ -163,15 +163,15 @@ fn drawn_retry_keeps_complete_lines_and_replaces_only_the_fragment() {
     // One whole line and a prefix made it to disk before the batch failed.
     let mut writer = FailAfter {
         file: OpenOptions::new().append(true).open(&path).unwrap(),
-        remaining: 33 + 13,
+        remaining: 35 + 13,
     };
-    assert!(writer.write_all(format!("{b}\n{c}\n").as_bytes()).is_err());
+    assert!(writer.write_all(format!("{b} 1\n{c} 1\n").as_bytes()).is_err());
     drop(writer);
-    assert_eq!(fs::metadata(&path).unwrap().len(), 33 + 33 + 13);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 35 + 35 + 13);
 
     // A new draw can arrive before the failed batch is retried.
     save_draws(dir, &mut disk, &[&d, &b, &c]);
-    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{a}\n{b}\n{d}\n{c}\n"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), format!("{a} 1\n{b} 1\n{d} 1\n{c} 1\n"));
 }
 
 #[test]
@@ -182,13 +182,15 @@ fn drawn_restart_keeps_a_full_key_without_a_newline_but_drops_a_short_tail() {
     let a = "a".repeat(32);
     let b = "b".repeat(32);
     let c = "c".repeat(32);
+    // A run's first write lists the file anew, each line with its session
+    // (the lines of earlier builds count as this run's).
     for len in [0, 1, 13, 31, 32] {
         fs::write(&path, format!("{a}\r\n{}", &b[..len])).unwrap();
-        save_draws(dir, &mut None, &[&c, &b]);
+        save_draws(dir, &mut None, &[&c]);
         let expected = if len == 32 {
-            format!("{a}\r\n{b}\n{c}\n")
+            format!("{a} 1\n{b} 1\n{c} 1\n")
         } else {
-            format!("{a}\r\n{c}\n{b}\n")
+            format!("{a} 1\n{c} 1\n")
         };
         assert_eq!(fs::read_to_string(&path).unwrap(), expected, "tail of {len} bytes");
     }
@@ -203,7 +205,7 @@ fn drawn_recovery_preserves_unfamiliar_unterminated_records() {
     for tail in ["legacy-key", &"b".repeat(33), &format!(" {key} ")] {
         fs::write(&path, tail).unwrap();
         save_draws(&scratch.0, &mut None, &[&next]);
-        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{tail}\n{next}\n"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{} 1\n{next} 1\n", tail.trim()));
     }
 }
 

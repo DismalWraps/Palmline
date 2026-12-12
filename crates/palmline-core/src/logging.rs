@@ -61,11 +61,7 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init() {
-    let filter = std::env::var("PALMLINE_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let filter = filter(std::env::var("PALMLINE_LOG").ok(), std::env::var("RUST_LOG").ok());
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -75,4 +71,51 @@ pub fn init() {
                 .with_writer(std::io::stderr),
         )
         .try_init();
+}
+
+/// The filter `PALMLINE_LOG`'s value asks for, else `RUST_LOG`'s, else
+/// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
+/// PALMLINE_LOG=info && ...` stores `"info "`, which the filter would read
+/// as a target named `info `), and an empty value is as unset (the filter
+/// reads it as no level at all, not even errors).
+fn filter(ours: Option<String>, rust: Option<String>) -> EnvFilter {
+    [ours, rust]
+        .into_iter()
+        .flatten()
+        .map(|v| v.trim().to_owned())
+        .find(|v| !v.is_empty())
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::{DEFAULT, filter};
+    use tracing_subscriber::filter::LevelFilter;
+
+    fn read(ours: Option<&str>, rust: Option<&str>) -> String {
+        filter(ours.map(str::to_owned), rust.map(str::to_owned)).to_string()
+    }
+
+    #[test]
+    fn an_empty_value_is_as_unset() {
+        assert_eq!(read(Some(""), None), read(None, None));
+        assert_eq!(read(Some("  "), None), read(None, None));
+        assert_eq!(read(Some(""), Some("warn")), "warn");
+        assert_ne!(filter(Some(String::new()), None).max_level_hint(), Some(LevelFilter::OFF));
+        assert!(DEFAULT.starts_with("info"));
+    }
+
+    #[test]
+    fn the_spaces_cmd_keeps_are_not_part_of_the_filter() {
+        assert_eq!(read(Some("info "), None), "info");
+        assert_eq!(read(Some("palmline_loader=trace,info "), None), "palmline_loader=trace,info");
+        assert_eq!(read(None, Some(" debug\r")), "debug");
+    }
+
+    #[test]
+    fn palmline_log_wins_over_rust_log() {
+        assert_eq!(read(Some("warn"), Some("trace")), "warn");
+        assert_eq!(read(None, Some("trace")), "trace");
+    }
 }

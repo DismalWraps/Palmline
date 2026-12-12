@@ -348,6 +348,7 @@ palmline_find_proton() {
     "$HOME/.steam/root"
     "$HOME/.steam/steam"
     "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
+    "$HOME/snap/steam/common/.local/share/Steam"
   )
   local system="${PALMLINE_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
   # Also discover secondary Steam library folders from libraryfolders.vdf (#720).
@@ -893,6 +894,127 @@ palmline_inhibit_idle_stop() {
   if [[ -n "$PALMLINE_IDLE_XSET_SAVED" ]]; then
     rm -f "$PALMLINE_IDLE_XSET_SAVED"
     PALMLINE_IDLE_XSET_SAVED=""
+  fi
+  return 0
+}
+
+# --- Card driver memory guard (Steam Deck and other AMD APUs) -----------------
+# On an APU the card's memory is the PC's RAM, under the kernel's limit for the
+# card's driver (amdgpu GTT size and ttm pages_limit: 8 GiB on a 16 GB Steam
+# Deck as SteamOS ships it). A run that reaches that limit gets no error: the
+# kernel's swap-out of GPU memory can deadlock and the whole desktop stops,
+# compositor included, until the machine is restarted. PALMLINE_GPU_GUARD=1 (or
+# PALMLINE_STEAMDECK=1) stops the game short of the limit instead. Off by
+# default: on a host whose limit is low it stops runs that would have fitted.
+
+PALMLINE_GPU_GUARD_PID=""
+PALMLINE_GPU_GUARD_WHY=""
+
+# The first amdgpu device that reports its driver memory, or nothing (status 1).
+# $1: the DRM class folder (tests pass a stand-in).
+palmline_gpu_guard_device() {
+  local root="${1:-/sys/class/drm}" dev vendor
+  for dev in "$root"/card*/device; do
+    vendor="$(cat "$dev/vendor" 2>/dev/null)" || continue
+    if [[ "$vendor" == 0x1002 && -r "$dev/mem_info_gtt_used" && -r "$dev/mem_info_gtt_total" ]]; then
+      printf '%s\n' "$dev"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# The percent of the driver's limit at which the game is stopped; 0 is off.
+palmline_gpu_guard_percent() {
+  if [[ "${PALMLINE_GPU_GUARD:-0}" != 1 && "${PALMLINE_STEAMDECK:-0}" != 1 ]]; then
+    printf '0\n'
+    return 0
+  fi
+  local percent="${PALMLINE_GPU_GUARD_PERCENT:-85}"
+  if [[ ! "$percent" =~ ^[0-9]+$ ]] || (( 10#$percent < 50 || 10#$percent > 95 )); then
+    printf 'warning: PALMLINE_GPU_GUARD_PERCENT=%s is not 50 to 95; using 85.\n' "$percent" >&2
+    percent=85
+  fi
+  printf '%s\n' "$(( 10#$percent ))"
+}
+
+# Sets PALMLINE_GPU_GUARD_WHY to why the game must stop now, or to nothing.
+# Shell builtins only: it runs every 50 ms. $1 the device, $2 the line in MiB,
+# $3 the memory-stall line in percent (0: off), $4 the memory pressure file.
+palmline_gpu_guard_reason() {
+  local dev="$1" stop_at="$2" stall="$3" psi="$4" used total kind avg _
+  PALMLINE_GPU_GUARD_WHY=""
+  read -r used < "$dev/mem_info_gtt_used" 2>/dev/null || return 0
+  read -r total < "$dev/mem_info_gtt_total" 2>/dev/null || return 0
+  [[ "$used" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ ]] || return 0
+  used=$(( used >> 20 ))
+  total=$(( total >> 20 ))
+  if (( used >= stop_at )); then
+    PALMLINE_GPU_GUARD_WHY="the card driver's memory reached $used of $total MiB (stop at $stop_at); past the limit the whole desktop can freeze."
+    return 0
+  fi
+  # With a higher driver limit the rest of the RAM runs out instead: everything
+  # standing still for memory ("full" in /proc/pressure/memory) stops it too.
+  if (( stall == 0 )) || [[ ! -r "$psi" ]]; then
+    return 0
+  fi
+  while read -r kind avg _; do
+    if [[ "$kind" == full && "$avg" =~ ^avg10=([0-9]+) ]] && (( BASH_REMATCH[1] >= stall )); then
+      PALMLINE_GPU_GUARD_WHY="everything stood still for memory ${BASH_REMATCH[1]}% of the last 10 s (stop at $stall%): RAM and swap are used up."
+    fi
+  done < "$psi"
+  return 0
+}
+
+# With the guard on: watches the card driver's memory while this script runs
+# and kills the game (this user's palmline.exe) when it must stop. Returns 1
+# when the line is crossed before the start. $1: the DRM class folder.
+palmline_gpu_guard_start() {
+  PALMLINE_GPU_GUARD_PID=""
+  local percent dev total stop_at stall parent
+  percent="$(palmline_gpu_guard_percent)"
+  (( percent > 0 )) || return 0
+  if ! dev="$(palmline_gpu_guard_device "${1:-}")"; then
+    printf 'info: PALMLINE_GPU_GUARD is set, but no AMD card reports its driver memory (mem_info_gtt_used); the guard is off.\n' >&2
+    return 0
+  fi
+  read -r total < "$dev/mem_info_gtt_total"
+  total=$(( total >> 20 ))
+  stop_at=$(( total * percent / 100 ))
+  stall="${PALMLINE_RAM_GUARD_STALL:-40}"
+  [[ "$stall" =~ ^[0-9]+$ ]] || stall=40
+  stall=$(( 10#$stall ))
+  palmline_gpu_guard_reason "$dev" "$stop_at" 0 /dev/null
+  if [[ -n "$PALMLINE_GPU_GUARD_WHY" ]]; then
+    printf 'error: not started: %s Close what holds it.\n' "$PALMLINE_GPU_GUARD_WHY" >&2
+    return 1
+  fi
+  if ! command -v pkill >/dev/null 2>&1; then
+    printf 'warning: PALMLINE_GPU_GUARD needs pkill (procps); the guard is off.\n' >&2
+    return 0
+  fi
+  printf "info: the game is stopped when the card driver's memory reaches %s of %s MiB (PALMLINE_GPU_GUARD).\n" "$stop_at" "$total" >&2
+  parent=$$
+  (
+    while kill -0 "$parent" 2>/dev/null; do
+      palmline_gpu_guard_reason "$dev" "$stop_at" "$stall" "${PALMLINE_GPU_GUARD_PSI:-/proc/pressure/memory}"
+      if [[ -n "$PALMLINE_GPU_GUARD_WHY" ]]; then
+        printf '\nstopped: %s\n' "$PALMLINE_GPU_GUARD_WHY" >&2
+        pkill -KILL -u "$(id -u)" -f 'palmline\.exe' 2>/dev/null
+        break
+      fi
+      sleep 0.05
+    done
+  ) &
+  PALMLINE_GPU_GUARD_PID=$!
+  return 0
+}
+
+palmline_gpu_guard_stop() {
+  if [[ -n "$PALMLINE_GPU_GUARD_PID" ]]; then
+    kill "$PALMLINE_GPU_GUARD_PID" 2>/dev/null || true
+    wait "$PALMLINE_GPU_GUARD_PID" 2>/dev/null || true
+    PALMLINE_GPU_GUARD_PID=""
   fi
   return 0
 }

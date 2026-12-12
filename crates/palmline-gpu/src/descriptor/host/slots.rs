@@ -38,8 +38,11 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dynamic_refusal_due(failures) {
+                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -474,4 +477,22 @@ mod tests {
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
     }
+}
+
+/// Whether the `failures`-th refusal of dynamic slots is worth a warning:
+/// the first and every 1024th after, so that an exhaustion that lasts
+/// stays visible in the log without a line per refusal.
+fn dynamic_refusal_due(failures: u64) -> bool {
+    failures == 1 || failures.is_multiple_of(1024)
+}
+
+#[cfg(test)]
+#[test]
+fn dynamic_slot_refusals_warn_first_and_every_1024th() {
+    assert!(dynamic_refusal_due(1));
+    assert!(!dynamic_refusal_due(2));
+    assert!(!dynamic_refusal_due(1023));
+    assert!(dynamic_refusal_due(1024));
+    assert!(!dynamic_refusal_due(1025));
+    assert!(dynamic_refusal_due(2048));
 }

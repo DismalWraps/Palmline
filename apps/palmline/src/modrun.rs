@@ -84,6 +84,21 @@ pub fn start(blake3_hex: &str, base: usize, size: usize) {
         ),
         Err(e) => (Vec::new(), Roles::default(), format!("no game API: {e}")),
     };
+    // The native catalog's commands the image proves, beside the hand-proven
+    // ones (which keep their place where both name a command).
+    let mut commands: Vec<(u64, usize)> = commands;
+    let (catalog, left_out) = crate::hooks::catalog_proven(blake3_hex, base, size);
+    let before = commands.len();
+    for &(hash, address) in catalog {
+        if !commands.iter().any(|&(h, _)| h == hash) {
+            commands.push((hash, address));
+        }
+    }
+    let api = if catalog.is_empty() {
+        api
+    } else {
+        format!("{api}; native catalog: {} more commands proven by the image, {left_out} left out", commands.len() - before)
+    };
     let config = Config {
         palmline_version: env!("CARGO_PKG_VERSION").to_owned(),
         game_blake3: blake3_bytes(blake3_hex),

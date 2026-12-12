@@ -313,3 +313,19 @@ fn entities_split_into_slot_and_generation() {
     assert_eq!((e.slot(), e.generation()), (0x42, 7));
     assert!(Entity::NONE.is_none());
 }
+
+#[test]
+fn natives_are_found_by_name_and_by_hash() {
+    use crate::natives::{self, ALL};
+    assert!(ALL.len() > 1800);
+    assert!(ALL.iter().all(|n| n.command.0 != 0 && n.signature.contains(n.name)));
+    let coords = natives::by_name("get_entity_coords").unwrap();
+    assert_eq!(coords, natives::GET_ENTITY_COORDS);
+    assert_eq!(coords, natives::entity::GET_ENTITY_COORDS);
+    assert_eq!(natives::by_name("ENTITY::GET_ENTITY_COORDS"), Some(coords));
+    assert_eq!(natives::by_name("PLAYER::GET_ENTITY_COORDS"), None);
+    assert_eq!(natives::by_name("NO_SUCH_COMMAND"), None);
+    let named = natives::named(coords).unwrap();
+    assert_eq!((named.space, named.name), ("ENTITY", "GET_ENTITY_COORDS"));
+    assert!(named.signature.starts_with("Vector3 GET_ENTITY_COORDS("));
+}

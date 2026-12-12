@@ -179,6 +179,11 @@ pub fn status() -> String {
 /// The mode asked for; at least on while Streamline generates frames,
 /// which needs Reflex.
 fn wanted_now() -> u8 {
+    // Intel's XeLL paces the frames while its swap chain presents
+    // (`crate::xefg`): one latency provider at a time.
+    if crate::xefg::active() {
+        return Mode::Off as u8;
+    }
     let wanted = WANTED.load(Relaxed);
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
 }

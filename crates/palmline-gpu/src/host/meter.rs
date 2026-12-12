@@ -780,40 +780,17 @@ mod meter_tests {
         meter.frame_at(hwnd, now);
     }
 
-    /// Set, to the test's name, in the process [`alone`] starts.
-    const ALONE: &str = "PALMLINE_METER_TEST_ALONE";
-
-    /// Runs `body` as the only test of a process of its own: the test
-    /// binary started again for the test `name` of this module, so that no
-    /// other test, on a device machine ones that make host objects, send
-    /// lists and take the card's clock, bumps the process-wide counters a
-    /// Meter reads while it runs. Where the process is that one, runs `body`;
-    /// a process with the variable set for another test (or by the caller)
-    /// fails, so that isolation is never skipped.
+    /// Runs `body` as the only test of a process of its own (see
+    /// [`crate::host::alone_in_process`]), so that no other test, on a device
+    /// machine ones that make host objects, send lists and take the card's
+    /// clock, bumps the process-wide counters a Meter reads while it runs.
     fn alone(name: &str, body: impl FnOnce()) {
-        match std::env::var(ALONE) {
-            Ok(of) if of == name => return body(),
-            Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
-            Err(_) => start_alone(name),
-        }
+        crate::host::alone_in_process::alone(module_path!(), name, &[], body);
     }
 
     /// Starts the test binary for the test `name` alone and checks it passed.
     fn start_alone(name: &str) {
-        let path = module_path!();
-        let path = path.split_once("::").map_or(path, |(_, rest)| rest);
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
-            .env(ALONE, name)
-            .output()
-            .expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+        crate::host::alone_in_process::start(module_path!(), name, &[]);
     }
 
     /// A thread that bumps counters a Meter reads, as device tests of other

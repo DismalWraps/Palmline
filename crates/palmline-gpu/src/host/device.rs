@@ -55,6 +55,14 @@ use super::notes::{d3d12_debug_on, d3d12_gbv_on};
 use super::mapped::on_wine;
 use super::present::build_name;
 
+/// Whether [`palmline_shader::emit::ps_keep_waterfall_enabled`] defaults on: only on Windows
+/// AMD cards without native `SV_Barycentrics` (RDNA 1 / RX 5000), where `amdxc64.dll` hangs
+/// (`0x887A0006`) on pixel-shader `createHandleFromHeap(..., nonUniform=true)` feeding
+/// implicit-LOD samples.
+fn ps_keep_waterfall_default_for(is_amd: bool, wine: bool, missing_barycentrics: bool) -> bool {
+    is_amd && !wine && missing_barycentrics
+}
+
 /// Whether the device supports `SV_Barycentrics`
 /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
 pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
@@ -267,6 +275,29 @@ fn required_shader_caps_covers_all_probe_combinations() {
 
 #[cfg(test)]
 #[test]
+fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
+    let cases = [
+        // (is_amd, wine, missing_barycentrics, expected)
+        (false, false, false, false), // Windows NVIDIA/Intel with barycentrics
+        (false, false, true, false),  // Windows NVIDIA/Intel without barycentrics
+        (false, true, false, false),  // Wine NVIDIA/Intel with barycentrics
+        (false, true, true, false),   // Wine NVIDIA/Intel without barycentrics
+        (true, false, false, false),  // Windows AMD RDNA 2+ (native barycentrics)
+        (true, false, true, true),    // Windows AMD RDNA 1 (RX 5000): the only case on
+        (true, true, false, false),   // Wine AMD RDNA 2+ (RADV)
+        (true, true, true, false),    // Wine AMD RDNA 1 (RADV)
+    ];
+    for (is_amd, wine, missing_barycentrics, expected) in cases {
+        assert_eq!(
+            ps_keep_waterfall_default_for(is_amd, wine, missing_barycentrics),
+            expected,
+            "is_amd={is_amd} wine={wine} missing_barycentrics={missing_barycentrics}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn shader_caps_refusal_names_missing_caps_and_cards() {
     for wine in [false, true] {
         let bary_only = shader_caps_refusal(true, false, wine);
@@ -416,9 +447,100 @@ pub(super) fn require_ray_queries(device: &ID3D12Device) {
     }
 }
 
-/// The process' exit code for a GPU without ray tracing (not 3: that is
-/// `abort()`'s on Windows and under Wine).
+/// The process' exit code for a GPU the runtime cannot run on: no ray
+/// tracing, missing shader capabilities, or no usable D3D12 device at all
+/// (not 3: that is `abort()`'s on Windows and under Wine).
 const EXIT_UNSUPPORTED_GPU: i32 = 78;
+
+/// Stops the run when [`create`] failed with `error`: before, the run went on
+/// with no host, and the game crashed later at an unrelated address
+/// (0xC0000005). One line says the adapter's refusal, or the setup step that
+/// failed after the device was made, and what to check; then the process
+/// exits with [`EXIT_UNSUPPORTED_GPU`]. The test binary returns instead, so
+/// tests on a machine without a card still skip.
+pub(super) fn stop_without_device(error: &windows::core::Error) {
+    let text = match setup_failed() {
+        Some(step) => setup_refusal(step, &error.to_string(), error.code().0),
+        None => no_device_refusal(&error.to_string(), on_wine()),
+    };
+    // (to stderr as well when the log leaves this crate's lines out: it ends
+    // the run)
+    if tracing::enabled!(tracing::Level::ERROR) {
+        tracing::error!("{text}");
+    } else {
+        eprintln!("{text}");
+    }
+    if !cfg!(test) {
+        std::process::exit(EXIT_UNSUPPORTED_GPU);
+    }
+}
+
+/// The text a run stopped for having no usable D3D12 device: `error` is the
+/// last adapter's refusal ([`create`]).
+fn no_device_refusal(error: &str, wine: bool) -> String {
+    format!(
+        "host device: no usable D3D12 device ({error}), so the runtime stops here instead of starting the game \
+         with nothing to draw with. It needs a DirectX 12 GPU with enhanced barriers, mesh shaders and DXR: \
+         check that the GPU driver is current, that a laptop runs the game on its discrete GPU, and that \
+         D3D12\\D3D12Core.dll beside palmline.exe is the one the package ships (enhanced barriers come from that \
+         runtime). Supported GPUs: {SUPPORTED_GPUS}.{}",
+        if wine {
+            " Under Wine/Proton the device comes from vkd3d-proton: check that vkd3d-proton and the Vulkan driver \
+             are current."
+        } else {
+            ""
+        }
+    )
+}
+
+/// The step of [`create`] after the device was made that failed, if one did:
+/// its queues, fences and event are no adapter's missing feature.
+static SETUP_FAILED: Mutex<Option<&'static str>> = Mutex::new(None);
+
+fn setup_failed() -> Option<&'static str> {
+    *SETUP_FAILED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `result` of setup step `what` of [`create`], remembered if it failed.
+fn step<T>(what: &'static str, result: windows::core::Result<T>) -> windows::core::Result<T> {
+    if result.is_err() {
+        *SETUP_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
+    }
+    result
+}
+
+/// The text a run stopped for a setup step that failed after the device was
+/// made ([`step`]).
+fn setup_refusal(what: &str, error: &str, code: i32) -> String {
+    format!(
+        "host device: the D3D12 device was made, but {what} failed ({error}, HRESULT {code:#010x}), so the \
+         runtime stops here. This is no missing GPU feature: update the GPU driver and close other programs \
+         using the GPU heavily; if it keeps happening, attach play.log to a report."
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn a_setup_failure_names_its_step_and_code_and_is_no_missing_feature() {
+    let text = setup_refusal("creating the copy fence", "Not enough memory resources", 0x8007000E_u32 as i32);
+    assert!(text.starts_with("host device: the D3D12 device was made, but creating the copy fence failed"));
+    assert!(text.contains("HRESULT 0x8007000e"), "{text}");
+    assert!(text.contains("no missing GPU feature"));
+    assert!(!text.contains("D3D12Core.dll"));
+    assert_eq!(step("x", Ok::<u8, windows::core::Error>(1)).ok(), Some(1));
+}
+
+#[cfg(test)]
+#[test]
+fn a_run_without_a_device_says_why_and_what_to_check() {
+    let text = no_device_refusal("the host device has no D3D12 enhanced barriers", false);
+    assert!(text.starts_with("host device: no usable D3D12 device (the host device has no D3D12 enhanced barriers)"));
+    for needle in ["driver", "discrete GPU", "D3D12\\D3D12Core.dll", SUPPORTED_GPUS] {
+        assert!(text.contains(needle), "{needle:?} missing from {text:?}");
+    }
+    assert!(!text.contains("vkd3d"));
+    assert!(no_device_refusal("x", true).contains("vkd3d-proton"));
+}
 
 #[cfg(test)]
 #[test]
@@ -726,24 +848,34 @@ pub(super) fn create() -> windows::core::Result<Host> {
         // its device proxy (the native queue behind it is ours to submit on).
         let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
             Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
+            None => step(
+                "creating the direct queue",
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                }),
+            )?,
         };
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
-            ..Default::default()
-        })?;
-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
-        let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let event = CreateEventW(None, false, false, None)?;
+        let compute: ID3D12CommandQueue = step(
+            "creating the compute queue",
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: crate::queues::COMPUTE_TYPE,
+                ..Default::default()
+            }),
+        )?;
+        let fence: ID3D12Fence = step("creating the direct fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let compute_fence: ID3D12Fence =
+            step("creating the compute fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let copy_queue: ID3D12CommandQueue = step(
+            "creating the copy queue",
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            }),
+        )?;
+        let copy_fence: ID3D12Fence = step("creating the copy fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let tiles_fence: ID3D12Fence = step("creating the tiles fence", device.CreateFence(0, D3D12_FENCE_FLAG_NONE))?;
+        let event = step("creating the fence event", CreateEventW(None, false, false, None))?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
@@ -764,8 +896,13 @@ pub(super) fn create() -> windows::core::Result<Host> {
         }
         // larp's AMD workarounds (BVH fences, first-lane heap indices, coherent views, killed
         // pixels leaving at the kill): on an AMD card only.
-        let is_amd = vendor == 0x1002;
+        let is_amd = desc.as_ref().is_some_and(desc_amd);
         palmline_shader::emit::set_host_amd(is_amd);
+        if !is_amd && vendor == 0x1002 {
+            tracing::info!(
+                "host device: the adapter reports AMD's vendor id but names another maker's card (DXVK hides it); the AMD workarounds stay off"
+            );
+        }
         // AMD RDNA 2, by what its driver lacks: byte offset views
         // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`);
         // iceboerg00/larp-amd 39da78c.
@@ -777,6 +914,17 @@ pub(super) fn create() -> windows::core::Result<Host> {
                 || options[1] == 0
         };
         palmline_shader::emit::set_host_rdna2(rdna2);
+        // Windows AMD RDNA 1 (no native `SV_Barycentrics`): pixel shaders keep the
+        // console's waterfall loops (`PALMLINE_PS_KEEP_WATERFALL`).
+        let ps_keep_waterfall_default =
+            ps_keep_waterfall_default_for(is_amd, on_wine(), barycentrics_supported(&device) == Some(false));
+        palmline_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
+        if palmline_shader::emit::ps_keep_waterfall_enabled() {
+            tracing::info!(
+                default = ps_keep_waterfall_default,
+                "shader translation: pixel shaders keep the console's waterfall loops (PALMLINE_PS_KEEP_WATERFALL)"
+            );
+        }
         if is_amd {
             tracing::info!(
                 bvh_fences = palmline_shader::emit::bvh_fences_enabled(),
@@ -1245,12 +1393,12 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU ([`desc_amd`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+            .is_some_and(|d| desc_amd(&d))
     }
 
     /// The host adapter's PCI vendor and device id, if the adapter can say.
@@ -1447,4 +1595,47 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
         "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
          16368 MB of its own memory, budget not given by the system"
     );
+}
+
+/// Whether an adapter of PCI vendor `vendor` named `description` is AMD's
+/// (`0x1002`). Under Wine, DXVK's DXGI reports a card it hides with AMD's
+/// vendor id: an NVIDIA card unless NVAPI is on (`dxgi.hideNvidiaGpu`), an
+/// Intel card when asked or with XeSS loaded (`dxgi.hideIntelGpu`). The
+/// description keeps the card's name, so such a card is not taken for AMD.
+fn amd_adapter(vendor: u32, description: &str) -> bool {
+    let name = description.to_ascii_uppercase();
+    vendor == 0x1002 && !name.contains("NVIDIA") && !name.contains("INTEL")
+}
+
+/// [`amd_adapter`] of the adapter `desc` describes: what [`Host::is_amd`]
+/// answers and the shader translator is told.
+fn desc_amd(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    amd_adapter(desc.VendorId, &String::from_utf16_lossy(&desc.Description[..end]))
+}
+
+#[cfg(test)]
+mod amd_adapter_tests {
+    use super::{amd_adapter, desc_amd};
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+
+    fn desc(vendor: u32, name: &str) -> DXGI_ADAPTER_DESC1 {
+        let mut desc = DXGI_ADAPTER_DESC1 { VendorId: vendor, ..Default::default() };
+        for (slot, unit) in desc.Description.iter_mut().zip(name.encode_utf16()) {
+            *slot = unit;
+        }
+        desc
+    }
+
+    #[test]
+    fn an_adapter_with_amds_id_and_another_makers_name_is_not_amd() {
+        assert!(desc_amd(&desc(0x1002, "AMD Radeon RX 7900 XTX")));
+        assert!(!desc_amd(&desc(0x1002, "NVIDIA GeForce RTX 3080")));
+        assert!(!desc_amd(&desc(0x10de, "NVIDIA GeForce RTX 3080")));
+        // The name ends at its first NUL.
+        assert!(desc_amd(&desc(0x1002, "AMD Radeon RX 6800\0NVIDIA")));
+        assert!(!amd_adapter(0x1002, "Intel(R) Arc(TM) A770 Graphics"));
+        assert!(!amd_adapter(0x1002, "Intel(R) UHD Graphics 770"));
+        assert!(!amd_adapter(0x8086, "AMD"));
+    }
 }

@@ -572,7 +572,7 @@ pub(in crate::emit) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) 
                         && !name.starts_with("v_cmpx")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    v.src.to_vec()
                 }
                 _ => continue,
             };

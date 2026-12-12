@@ -84,9 +84,9 @@ pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (u
             _ => None,
         };
         let ops: Vec<Operand> = match &inst.fields {
-            Fields::Valu(v) => v.src.clone(),
+            Fields::Valu(v) => v.src.to_vec(),
             Fields::Sop { dst, src, .. } => {
-                let mut o = src.clone();
+                let mut o = src.to_vec();
                 if matches!(name, "s_addk_i32" | "s_mulk_i32") {
                     o.extend(dst.iter().copied());
                 }
@@ -95,7 +95,7 @@ pub(in crate::emit) fn wave_local(p: &Program, st: &Structured) -> Result<(), (u
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
-            Fields::Ds { data, .. } if name == "ds_add_rtn_u32" && lds_counter => data.clone(),
+            Fields::Ds { data, .. } if name == "ds_add_rtn_u32" && lds_counter => data.to_vec(),
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();

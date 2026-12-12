@@ -506,6 +506,37 @@ pub struct PoolBounds {
     pub getter: &'static [u8],
 }
 
+/// The world's teardown (a save loaded, or the mode changed): the function
+/// at `rva` destroys one object of a list by its handle. It first asks the
+/// object registry whether the handle is still live and breaks (`int3`)
+/// when it is not; destroying one object of the list can take others of it
+/// along, so a later handle of the same list can already be gone, and the
+/// break ends the game. `bytes` is its head, from the prologue to the
+/// `int3`: `push rsi; push rdi; push rbx; sub rsp, 30h; mov esi, ecx; call
+/// <registered>; test al, al; jne +1; int3`.
+#[derive(Debug, Clone, Copy)]
+pub struct WorldUnload {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+    /// The registry's check its call names (`fn(handle: u32) -> bool`).
+    pub registered_rva: usize,
+}
+
+/// A character's ground check: it takes the contacts under the feet, a
+/// list at `[rsi]` and their count at `[rsi+1Eh]`, and reads the list when
+/// the count is not 0. Moved at that moment (a teleport), the list can be
+/// gone while the count is not: a read near 0. `bytes` from the count's
+/// load on: `movzx ebx, word [rsi+1Eh]; test bx, bx; je <none>; cmp byte
+/// [rsp+D8h], 0`; `none_rva` the check's own way out for no contacts,
+/// whose first bytes are `none_bytes` (`test bx, bx; setne al`).
+#[derive(Debug, Clone, Copy)]
+pub struct GroundCheck {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+    pub none_rva: usize,
+    pub none_bytes: &'static [u8],
+}
+
 /// A direct call in title code: where it is and its five bytes.
 pub use crate::mips::CallSite;
 
@@ -1416,6 +1447,11 @@ pub struct Hooks {
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
     pub fence_wait: Option<FenceWait>,
+    /// The title's device lookup (path, read only) -> the device: every file
+    /// the title opens by name passes it (`palmline_hle::filelog`,
+    /// `PALMLINE_FILE_LOG`; located by VISE 0.3.2's notes, MIT, and
+    /// DeV2047's port, GPL-3.0).
+    pub file_device: Option<Function>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -1499,6 +1535,11 @@ pub struct Hooks {
     /// the `int3` ends the game unless it is stepped over. Cards short of
     /// memory stall that way while streaming is refused.
     pub stall_break: Option<usize>,
+    /// The world teardown's destroy of one object (`apps/palmline`
+    /// `hooks::title_guards::world_unload`).
+    pub world_unload: Option<WorldUnload>,
+    /// A character's ground check (`hooks::title_guards::ground_check`).
+    pub ground_check: Option<GroundCheck>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1516,6 +1557,12 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    // push rsi, rdi, rbx; sub rsp, 30h; mov ebx, edx; mov rsi, rcx.
+    file_device: Some(Function {
+        rva: 0x96_8490,
+        entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x89, 0xD3, 0x48, 0x89, 0xCE],
+        rip_relative: &[],
+    }),
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,
@@ -2421,6 +2468,26 @@ const HOOKS: &[Hooks] = &[Hooks {
     // test bl, 1; jz back; int3; jmp short back (eb 94), at the end of the
     // watchdog's function (.pdata: 0x227_9A30 to 0x227_9DAD).
     stall_break: Some(0x227_9DAA),
+    // From sixm (traidy2222), `docs/native-crash-guards.md`: checked there
+    // against the disassembly of this build. The call's target:
+    // 0x81_0BBE + 0x0475_5A22 = 0x4F6_65E0.
+    world_unload: Some(WorldUnload {
+        rva: 0x81_0BB0,
+        bytes: &[
+            0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x89, 0xCE, 0xE8, 0x22, 0x5A, 0x75, 0x04, 0x84, 0xC0, 0x75, 0x01, 0xCC,
+        ],
+        registered_rva: 0x4F6_65E0,
+    }),
+    // The `je`'s target: 0x33A_E930 + 0xA3 = 0x33A_E9D3.
+    ground_check: Some(GroundCheck {
+        rva: 0x33A_E923,
+        bytes: &[
+            0x0F, 0xB7, 0x5E, 0x1E, 0x66, 0x85, 0xDB, 0x0F, 0x84, 0xA3, 0x00, 0x00, 0x00, 0x80, 0xBC, 0x24, 0xD8, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+        none_rva: 0x33A_E9D3,
+        none_bytes: &[0x66, 0x85, 0xDB, 0x0F, 0x95, 0xC0],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2576,6 +2643,23 @@ mod tests {
         assert_eq!(jne[..2], [0x0F, 0x85]);
         let to = b.context_rva + b.context.len() + i32::from_le_bytes(jne[2..].try_into().unwrap()) as usize;
         assert_eq!(to, 0x50E_73E6);
+    }
+
+    /// The world teardown's call names the registry check the table gives,
+    /// and its break follows the check's `jne +1`; the ground check's `je`
+    /// lands on its own way out.
+    #[test]
+    fn the_null_guards_name_their_own_targets() {
+        let w = HOOKS[0].world_unload.expect("the retail build's world teardown");
+        assert_eq!(w.bytes[9], 0xE8, "call rel32");
+        let rel = i32::from_le_bytes(w.bytes[10..14].try_into().unwrap());
+        assert_eq!((w.rva + 14).wrapping_add_signed(rel as isize), w.registered_rva);
+        assert_eq!(w.bytes[14..], [0x84, 0xC0, 0x75, 0x01, 0xCC]);
+        let g = HOOKS[0].ground_check.expect("the retail build's ground check");
+        assert_eq!(g.bytes[7..9], [0x0F, 0x84], "je rel32");
+        let rel = i32::from_le_bytes(g.bytes[9..13].try_into().unwrap());
+        assert_eq!((g.rva + 13).wrapping_add_signed(rel as isize), g.none_rva);
+        assert_eq!(g.bytes.len(), 21);
     }
 
     /// Each full test of the render-phase ring is `mov eax, [queued]`,

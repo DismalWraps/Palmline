@@ -674,8 +674,8 @@ pub(crate) fn private_resident() -> u64 {
     c.pagefile as u64
 }
 
-/// The host GPU, created on first use; `None` without one (a run then
-/// behaves as before: nothing executes).
+/// The host GPU, created on first use; `None` only in the test binary when
+/// no usable device exists (a run stops with code 78: `device::stop_without_device`).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 pub(crate) fn initialized<T>(cell: &OnceLock<Option<T>>) -> Option<&T> {
@@ -700,7 +700,8 @@ pub(crate) fn host() -> Option<&'static Host> {
             Some(host)
         }
         Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            // (a run stops there; only the test binary goes on with None)
+            device::stop_without_device(&e);
             None
         }
     })
@@ -1417,10 +1418,68 @@ mod timing_switch_tests {
     }
 }
 
+/// One test run alone in a process of its own: the test binary started again
+/// for that test, for tests that read or change process-wide state other tests
+/// of the binary also touch.
+#[cfg(test)]
+pub(crate) mod alone_in_process {
+    /// Set, to the test's name, in the process [`start`] starts.
+    const MARKER: &str = "PALMLINE_TEST_ALONE_OF";
+
+    /// Where the process is the one [`start`] made for the test `name` of
+    /// `module` (a `module_path!()`), runs `body`; where there is no marker,
+    /// starts that process with `envs` set; a process with the marker set for
+    /// another test (or by the caller) fails, so that isolation is never
+    /// skipped.
+    pub(crate) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+        match std::env::var(MARKER) {
+            Ok(of) if of == name => body(),
+            Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
+            Err(_) => start(module, name, envs),
+        }
+    }
+
+    /// Starts the test binary for the test `name` of `module` alone, with
+    /// `envs` set, and checks it passed.
+    pub(crate) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
+        let path = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+            .env(MARKER, name)
+            .envs(envs.iter().copied())
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+    }
+}
+
 #[cfg(test)]
 mod initialized_host_tests {
-    use super::initialized;
+    use super::{HOST, initialized, late, settle_for_fence};
     use std::sync::OnceLock;
+
+    #[test]
+    fn early_fence_wait_does_not_create_a_host() {
+        // `PALMLINE_GPU_TIMING=0` keeps `late()` true in the process of its
+        // own, so `settle_now` reaches its `host_if_initialized()` branch.
+        super::alone_in_process::alone(
+            module_path!(),
+            "early_fence_wait_does_not_create_a_host",
+            &[("PALMLINE_GPU_TIMING", "0")],
+            || {
+                assert!(late());
+                assert!(HOST.get().is_none());
+                settle_for_fence();
+                assert!(HOST.get().is_none(), "a CPU fence wait initialized D3D12");
+            },
+        );
+    }
 
     #[test]
     fn optional_lookup_does_not_initialize_the_cell() {

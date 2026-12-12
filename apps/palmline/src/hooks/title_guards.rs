@@ -7,8 +7,13 @@
 //!   pool state.
 //! - [`stall_break`]: a watchdog's break for a debugger, which ends the
 //!   game on the PC.
+//! - [`world_unload`] and [`ground_check`]: null reads of the title's
+//!   (an object of the old world already gone when it is destroyed on a
+//!   save load or a mode change; a character's ground contacts gone at a
+//!   teleport), ported from sixm's native crash guards (traidy2222,
+//!   GPL-3.0-or-later). `PALMLINE_TITLE_NULL_GUARDS=0` leaves both out.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// An empty box (`min > max` on every axis), on 16 bytes as the scan's
 /// `vmovaps` loads want it: what the guarded getter gives for a slot whose
@@ -179,6 +184,220 @@ pub fn stall_break(blake3_hex: &str, base: usize, image_size: usize) {
     tracing::debug!("hook: the frame-stall break at title+{rva:#x} is stepped over");
 }
 
+// ------------------------------------------------------ null-read guards
+
+/// The switch of [`world_unload`] and [`ground_check`]: on unless `0`.
+const NULL_GUARDS: &str = "PALMLINE_TITLE_NULL_GUARDS";
+
+/// How often the world teardown met an object already gone and left it be.
+static GONE_OBJECTS: AtomicU64 = AtomicU64::new(0);
+/// How often a ground check found a count of contacts and no list.
+static NO_CONTACT_LIST: AtomicU64 = AtomicU64::new(0);
+
+/// `jmp [rip+0]; <to>`.
+fn jump_to(to: usize) -> [u8; 14] {
+    let mut bytes = [0u8; 14];
+    bytes[..2].copy_from_slice(&[0xFF, 0x25]);
+    bytes[6..].copy_from_slice(&(to as u64).to_le_bytes());
+    bytes
+}
+
+/// A conditional near jump (`0F <cc> rel32`) whose target is set later by
+/// [`aim`]; where its displacement lies.
+fn branch(code: &mut Vec<u8>, condition: u8) -> usize {
+    code.extend_from_slice(&[0x0F, condition, 0, 0, 0, 0]);
+    code.len() - 4
+}
+
+/// Aims the branch whose displacement lies at `displacement` at `target`,
+/// both offsets in `code`.
+fn aim(code: &mut [u8], displacement: usize, target: usize) {
+    let relative = i32::try_from(target as isize - displacement as isize - 4).expect("a branch inside the stub");
+    code[displacement..displacement + 4].copy_from_slice(&relative.to_le_bytes());
+}
+
+/// `mov rax, <counter>; lock inc qword [rax]`.
+fn count(code: &mut Vec<u8>, counter: &'static AtomicU64) {
+    code.extend_from_slice(&[0x48, 0xB8]);
+    code.extend_from_slice(&(counter.as_ptr() as u64).to_le_bytes());
+    code.extend_from_slice(&[0xF0, 0x48, 0xFF, 0x00]);
+}
+
+const JE: u8 = 0x84;
+
+/// The stub over the world teardown's head (`head`, the table's
+/// `WorldUnload::bytes`): its prologue as it was, the registry's check
+/// (`registered`, called by its address); a live object goes on at
+/// `resume` (the code after the `int3`, with the flags of `jne` taken),
+/// a gone one is counted and the function returns 0 by its own epilogue
+/// (`add rsp, 30h; pop rbx; pop rdi; pop rsi; ret`) instead of breaking.
+fn world_unload_stub(head: &[u8], resume: usize, registered: usize, counter: &'static AtomicU64) -> Vec<u8> {
+    // push rsi; push rdi; push rbx; sub rsp, 30h; mov esi, ecx
+    let mut code = head[..9].to_vec();
+    code.extend_from_slice(&[0x48, 0xB8]); // mov rax, registered
+    code.extend_from_slice(&(registered as u64).to_le_bytes());
+    code.extend_from_slice(&[0xFF, 0xD0, 0x84, 0xC0]); // call rax; test al, al
+    let gone = branch(&mut code, JE);
+    code.extend_from_slice(&jump_to(resume));
+    let out = code.len();
+    aim(&mut code, gone, out);
+    count(&mut code, counter);
+    code.extend_from_slice(&[0x31, 0xC0]); // xor eax, eax
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3]);
+    code
+}
+
+/// The stub over the ground check's bytes (`bytes`, the table's
+/// `GroundCheck::bytes`): the count's load and test as they were; no
+/// contacts takes the check's own way out (`none`) as before; a count with
+/// no list (`[rsi]` null) is counted and takes it too, with a count of 0;
+/// otherwise the `cmp` as it was and on at `resume`, which reads its flags.
+/// `rax` is kept around the counting (pushed below the frame, which the
+/// stub does not move).
+fn ground_check_stub(bytes: &[u8], resume: usize, none: usize, counter: &'static AtomicU64) -> Vec<u8> {
+    // movzx ebx, word [rsi+1Eh]; test bx, bx
+    let mut code = bytes[..7].to_vec();
+    let no_count = branch(&mut code, JE);
+    code.extend_from_slice(&[0x48, 0x83, 0x3E, 0x00]); // cmp qword [rsi], 0
+    let no_list = branch(&mut code, JE);
+    code.extend_from_slice(&bytes[13..]); // cmp byte [rsp+D8h], 0
+    code.extend_from_slice(&jump_to(resume));
+    let counted = code.len();
+    aim(&mut code, no_list, counted);
+    code.push(0x50); // push rax
+    count(&mut code, counter);
+    code.push(0x58); // pop rax
+    let out = code.len();
+    aim(&mut code, no_count, out);
+    code.extend_from_slice(&[0x31, 0xDB]); // xor ebx, ebx
+    code.extend_from_slice(&jump_to(none));
+    code
+}
+
+/// Whether the null-read guards are wanted (`PALMLINE_TITLE_NULL_GUARDS`,
+/// on unless `0`); said once when they are not.
+fn null_guards_wanted() -> bool {
+    if std::env::var_os(NULL_GUARDS).is_some() && !palmline_core::switch::on(NULL_GUARDS) {
+        return false;
+    }
+    true
+}
+
+/// Says in the log, every 10 s at most and only when they grew, how often
+/// the guards acted; one thread for both, started with the first guard.
+fn report_guards() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new().name("palmline-title-guards".into()).spawn(|| {
+            let mut said = (0, 0);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let now = (GONE_OBJECTS.load(Ordering::Relaxed), NO_CONTACT_LIST.load(Ordering::Relaxed));
+                if now.0 != said.0 {
+                    tracing::warn!(
+                        "title guard: the world teardown met {} object(s) already gone and left them be (title+0x810bb0; the title would have stopped)",
+                        now.0
+                    );
+                }
+                if now.1 != said.1 {
+                    tracing::warn!(
+                        "title guard: {} ground check(s) found contacts counted and no list, and took no ground (title+0x33ae923; the title would have read near 0)",
+                        now.1
+                    );
+                }
+                said = now;
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::debug!("title guard: no thread to report the guards' counts ({e})");
+        }
+    });
+}
+
+/// Whether `rva..rva + len` lies inside an image of `image_size` bytes.
+fn inside(rva: usize, len: usize, image_size: usize) -> bool {
+    rva.checked_add(len).is_some_and(|end| end <= image_size)
+}
+
+/// Guards the world teardown's destroy of one object in the image at
+/// `base` (`palmline_game::hooks::Hooks::world_unload`): loading a save or
+/// changing the mode destroys the old world's objects from a list, and
+/// destroying one can take others of the list along; the title asks its
+/// registry whether each is live and breaks (ending the game) on one that
+/// is not. With the guard a gone object is left be and the teardown goes
+/// on; a live one is destroyed as before. Only for the build the table is
+/// for and only when the function's head is the table's, byte for byte;
+/// what was done is said in the log. Call before the title runs.
+pub fn world_unload(blake3_hex: &str, base: usize, image_size: usize) {
+    const WITHOUT: &str = "an object already gone stops the game as before";
+    let Some(w) = palmline_game::hooks::hooks(blake3_hex).and_then(|h| h.world_unload) else {
+        tracing::debug!("title guard: none for this build (world teardown)");
+        return;
+    };
+    if !null_guards_wanted() {
+        tracing::info!("title guard: the world teardown is left as the title's ({NULL_GUARDS}=0)");
+        return;
+    }
+    if !inside(w.rva, w.bytes.len(), image_size) || !inside(w.registered_rva, 1, image_size) {
+        tracing::warn!("title guard: the world teardown lies outside the image: {WITHOUT}");
+        return;
+    }
+    let stub = world_unload_stub(w.bytes, base + w.rva + w.bytes.len(), base + w.registered_rva, &GONE_OBJECTS);
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; `jump_stub` compares the head (whole instructions, entered
+    // only at the function's start) before writing; the stub does what they
+    // did and leaves by the title's own code; no title code runs yet.
+    match unsafe { palmline_loader::jump_stub(base + w.rva, w.bytes, &stub) } {
+        Ok(_) => {
+            tracing::info!("title guard: the world teardown at title+{:#x} leaves an object already gone be instead of stopping the game", w.rva);
+            report_guards();
+        }
+        Err(e) => tracing::warn!("title guard: the world teardown at title+{:#x} is left as it is ({e}): {WITHOUT}", w.rva),
+    }
+}
+
+/// Guards a character's ground check in the image at `base`
+/// (`palmline_game::hooks::Hooks::ground_check`): moved at that moment (a
+/// teleport), its list of contacts can be gone while their count is not,
+/// and the check reads the missing list. With the guard such a check takes
+/// its own way out for no contacts (no ground this once; the next check
+/// finds it). Only for the build the table is for and only when the bytes
+/// and the way out are the table's; what was done is said in the log. Call
+/// before the title runs.
+pub fn ground_check(blake3_hex: &str, base: usize, image_size: usize) {
+    const WITHOUT: &str = "a ground check with no list reads near 0 as before";
+    let Some(g) = palmline_game::hooks::hooks(blake3_hex).and_then(|h| h.ground_check) else {
+        tracing::debug!("title guard: none for this build (ground check)");
+        return;
+    };
+    if !null_guards_wanted() {
+        tracing::info!("title guard: the ground check is left as the title's ({NULL_GUARDS}=0)");
+        return;
+    }
+    if !inside(g.rva, g.bytes.len(), image_size) || !inside(g.none_rva, g.none_bytes.len(), image_size) {
+        tracing::warn!("title guard: the ground check lies outside the image: {WITHOUT}");
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above), read only.
+    let none_same = unsafe { std::slice::from_raw_parts((base + g.none_rva) as *const u8, g.none_bytes.len()) } == g.none_bytes;
+    if !none_same {
+        tracing::warn!("title guard: the ground check's way out at title+{:#x} is not the table's: {WITHOUT}", g.none_rva);
+        return;
+    }
+    let stub = ground_check_stub(g.bytes, base + g.rva + g.bytes.len(), base + g.none_rva, &NO_CONTACT_LIST);
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; `jump_stub` compares the bytes (whole instructions, entered
+    // only at the first) before writing; the stub does what they did, on
+    // the same frame; no title code runs yet.
+    match unsafe { palmline_loader::jump_stub(base + g.rva, g.bytes, &stub) } {
+        Ok(_) => {
+            tracing::info!("title guard: the ground check at title+{:#x} finds no ground when its list of contacts is gone", g.rva);
+            report_guards();
+        }
+        Err(e) => tracing::warn!("title guard: the ground check at title+{:#x} is left as it is ({e}): {WITHOUT}", g.rva),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +426,119 @@ mod tests {
         let getter: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(bounds_or_empty as *const ()) };
         assert_eq!(getter(0x1234_5000), 0x1234_5070);
         assert_eq!(getter(0), std::ptr::from_ref(&EMPTY_BOUNDS) as usize);
+    }
+
+    /// Executable memory for a stub test: `entry` at 0 (then a jump to the
+    /// stub), the title's code that follows the guarded bytes at 64, its
+    /// way out at 128, the stub at 192.
+    struct Harness(*mut u8);
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    impl Harness {
+        fn new(entry: &[u8], on: &[u8], out: &[u8], make: impl FnOnce(usize, usize) -> Vec<u8>) -> Self {
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // SAFETY: a fresh page of ours, written inside its 512 bytes.
+            unsafe {
+                let p = VirtualAlloc(std::ptr::null(), 512, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+                assert!(!p.is_null());
+                let h = Self(p);
+                let stub = make(p.add(64) as usize, p.add(128) as usize);
+                let to_stub = jump_to(p.add(192) as usize);
+                for (offset, bytes) in [(0, entry), (entry.len(), &to_stub[..]), (64, on), (128, out), (192, &stub[..])] {
+                    assert!(offset + bytes.len() <= 512);
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(offset), bytes.len());
+                }
+                FlushInstructionCache(GetCurrentProcess(), p.cast(), 512);
+                h
+            }
+        }
+
+        fn call(&self, a: usize, b: usize) -> u64 {
+            // SAFETY: the harness's code is a function of two arguments.
+            let f: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(self.0) };
+            f(a, b)
+        }
+    }
+
+    extern "system" fn registered(handle: u32) -> u8 {
+        u8::from(handle != 7)
+    }
+
+    /// The table's head of the world teardown, from sixm's
+    /// `native_guards.rs` (the call's displacement is not run: the stub
+    /// calls the check by its address).
+    const WORLD_HEAD: [u8; 19] = [
+        0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x89, 0xCE, 0xE8, 0x22, 0x5A, 0x75, 0x04, 0x84, 0xC0, 0x75, 0x01, 0xCC,
+    ];
+
+    /// A gone object returns 0 through the function's own epilogue and is
+    /// counted; live ones go on to the code after the break.
+    #[test]
+    fn an_object_already_gone_is_left_be_and_the_next_is_destroyed() {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        // What the title does on from its check, with its own frame's end:
+        // mov eax, esi; add rsp, 30h; pop rbx; pop rdi; pop rsi; ret.
+        let on = [0x89, 0xF0, 0x48, 0x83, 0xC4, 0x30, 0x5B, 0x5F, 0x5E, 0xC3];
+        let h = Harness::new(&[], &on, &[0xCC], |resume, _| {
+            world_unload_stub(&WORLD_HEAD, resume, registered as *const () as usize, &COUNT)
+        });
+        assert_eq!(h.call(7, 0), 0, "gone: the check's own no");
+        assert_eq!(COUNT.load(Ordering::Relaxed), 1);
+        assert_eq!(h.call(0xFB797, 0), 0xFB797);
+        assert_eq!(h.call(0xFB798, 0), 0xFB798);
+        assert_eq!(COUNT.load(Ordering::Relaxed), 1);
+    }
+
+    /// From sixm: no list with a count takes the way out with no contacts
+    /// and is counted; the flag compared after the count reaches the code
+    /// that follows.
+    #[test]
+    fn a_ground_check_without_its_list_finds_no_ground() {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let g = palmline_game::hooks::hooks(crate::hooks::RETAIL_BUILD)
+            .and_then(|h| h.ground_check)
+            .expect("the retail build's ground check");
+        // rbx, rsi kept; rsi = the contacts; the second argument at +D8h,
+        // where the title's frame has its flag.
+        let entry = [
+            0x53, 0x56, 0x48, 0x81, 0xEC, 0xE8, 0, 0, 0, // push rbx; push rsi; sub rsp, E8h
+            0x48, 0x89, 0xCE, // mov rsi, rcx
+            0x88, 0x94, 0x24, 0xD8, 0, 0, 0, // mov [rsp+D8h], dl
+        ];
+        let end = [0x48, 0x81, 0xC4, 0xE8, 0, 0, 0, 0x5E, 0x5B, 0xC3];
+        // setne al; movzx eax, al; shl eax, 16; or eax, ebx: the flag, the count.
+        let on = [&[0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0, 0xC1, 0xE0, 0x10, 0x09, 0xD8][..], &end].concat();
+        // The title's own way out, then movzx eax, al.
+        let none = [g.none_bytes, &[0x0F, 0xB6, 0xC0], &end].concat();
+        let h = Harness::new(&entry, &on, &none, |resume, out| ground_check_stub(g.bytes, resume, out, &COUNT));
+        let list = [0u64; 8];
+        let contacts = |list: usize, count: u64| [list, 0, 0, (count << 48) as usize];
+        let call = |c: &[usize; 4], flag: usize| h.call(c.as_ptr() as usize, flag);
+        let at = list.as_ptr() as usize;
+        assert_eq!(call(&contacts(at, 3), 0), 3);
+        assert_eq!(call(&contacts(at, 3), 1), (1 << 16) | 3);
+        assert_eq!(call(&contacts(at, 0), 0), 0);
+        assert_eq!(COUNT.load(Ordering::Relaxed), 0);
+        assert_eq!(call(&contacts(0, 3), 0), 0, "a count and no list");
+        assert_eq!(COUNT.load(Ordering::Relaxed), 1);
+    }
+
+    /// The table's head of the world teardown is the one the stub test
+    /// runs.
+    #[test]
+    fn the_world_teardown_test_runs_the_tables_head() {
+        let w = palmline_game::hooks::hooks(crate::hooks::RETAIL_BUILD)
+            .and_then(|h| h.world_unload)
+            .expect("the retail build's world teardown");
+        assert_eq!(w.bytes, WORLD_HEAD);
     }
 }

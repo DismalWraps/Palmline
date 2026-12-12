@@ -134,6 +134,13 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// and counts the 16-pixel tiles they hold rounding up.
 const GRID: i32 = 16;
 
+/// The most tiles of [`GRID`] pixels a side of the render size has. The
+/// title's tiled lighting lists a tile as `y << 8 | x`, with nothing of `x`
+/// masked (`shaders/replace/b8f3f7979d6bbc50.compute.hlsl`, its stores at
+/// 0x1060): tile 256 of a row is listed as tile 0 of another, so past pixel
+/// 4096 no tile is lit.
+const MAX_TILES: i32 = 256;
+
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
@@ -374,10 +381,39 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: the scale taken of it ([`scaled_size`]), held to the tiles the
+/// title's lighting reaches ([`lit_scale`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = lit_scale(width, height, asked);
+    let size = scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches \
+                 (said once)"
+            );
+        }
+    }
+    size
+}
+
+/// `scale`, or the largest one that keeps both sides of the render size
+/// within [`MAX_TILES`]: one scale for the two, so the picture keeps its
+/// shape.
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+/// Each side `scale` of the output's, to the nearest line of the title's
+/// grid ([`GRID`]) that is not past the output's.
+fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -1186,6 +1222,63 @@ impl Drop for Feature {
     }
 }
 
+/// What every upscaler (DLSS, FSR, XeSS) is handed at a dispatch beyond
+/// the title's description, made sound across a change of size. The title
+/// need not ask a reset on the dispatch where the render or output size
+/// changed, and its pre-exposure may be 0 there (its new targets start
+/// zeroed): a history of the old size reprojected into the new one, or a
+/// colour divided by a pre-exposure of 0, is one frame much too bright or
+/// empty.
+#[derive(Debug, Default)]
+struct Handoff {
+    /// Render and output size of the last dispatch.
+    sizes: Option<[u32; 4]>,
+    /// A reset asked (by the title, or by a change of size) that no
+    /// evaluation has taken yet.
+    reset_owed: bool,
+    /// The last pre-exposure that was finite and above 0.
+    pre_exposure: Option<f32>,
+}
+
+/// A dispatch's reset and pre-exposure, as [`Handoff`] made them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Handed {
+    pub(crate) reset: bool,
+    pub(crate) pre_exposure: f32,
+}
+
+impl Handoff {
+    /// The title's dispatch of `render` into `upscale`, with its reset and
+    /// pre-exposure.
+    fn take(&mut self, render: [u32; 2], upscale: [u32; 2], title_reset: bool, pre_exposure: f32) -> Handed {
+        let sizes = [render[0], render[1], upscale[0], upscale[1]];
+        // A new size: the history is of the old one. The context's first
+        // dispatch the same: frame generation must not blend across a
+        // context the title made anew.
+        if self.sizes.replace(sizes) != Some(sizes) {
+            self.reset_owed = true;
+        }
+        self.reset_owed |= title_reset;
+        // Not sound (0 from a zeroed exposure, negative, not finite): the
+        // last sound one, else 1 (the runtimes' default).
+        let pre_exposure = if pre_exposure.is_finite() && pre_exposure > 0.0 {
+            self.pre_exposure = Some(pre_exposure);
+            pre_exposure
+        } else {
+            self.pre_exposure.unwrap_or(1.0)
+        };
+        Handed { reset: self.reset_owed, pre_exposure }
+    }
+
+    /// The dispatch was evaluated (`ok`) or recorded nothing: only an
+    /// evaluation takes the reset owed.
+    fn evaluated(&mut self, ok: bool) {
+        if ok {
+            self.reset_owed = false;
+        }
+    }
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -1202,6 +1295,17 @@ struct Context {
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: its side ([`crate::xess`]); none otherwise.
     xess: Option<crate::xess::Context>,
+    /// The reset and pre-exposure each dispatch hands its upscaler
+    /// ([`Handoff`]).
+    handoff: Mutex<Handoff>,
+}
+
+impl Context {
+    /// A dispatch's upscaler evaluated (`ok`) or did not
+    /// ([`Handoff::evaluated`]).
+    fn handed(&self, ok: bool) {
+        self.handoff.lock().unwrap_or_else(|e| e.into_inner()).evaluated(ok);
+    }
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1333,6 +1437,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         refused: Mutex::new(None),
         fsr,
         xess,
+        handoff: Mutex::new(Handoff::default()),
     };
     tracing::info!(
         upscaler = name(upscaler),
@@ -1711,11 +1816,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    // A change of the render or output size resets history on its own
+    // dispatch, and an unsound pre-exposure is not passed on ([`Handoff`]),
+    // for every upscaler and the frame generation after it.
+    let handed = ctx.handoff.lock().unwrap_or_else(|e| e.into_inner()).take(render, upscale, reset, pre_exposure);
     if let Some(fsr) = &ctx.fsr {
-        return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+        let code = crate::fsr::dispatch(fsr, ctx.flags, desc, title_list, handed);
+        ctx.handed(code == FFX_OK);
+        return code;
     }
     if let Some(xess) = &ctx.xess {
-        return crate::xess::dispatch(xess, ctx.flags, desc, title_list);
+        let code = crate::xess::dispatch(xess, ctx.flags, desc, title_list, handed);
+        ctx.handed(code == FFX_OK);
+        return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
@@ -1795,7 +1908,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
             let _held = lock();
-            if feature.history.skipped(dispatch) && !reset {
+            if feature.history.skipped(dispatch) && !handed.reset {
                 // Said for the first few: a release build counts resets nowhere else.
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Relaxed) < 3 {
@@ -1805,7 +1918,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            let reset = feature.history.needs_reset(dispatch, handed.reset);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1819,12 +1932,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            map.set_f32(c"DLSS.Pre.Exposure", handed.pre_exposure);
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result);
+            ctx.handed(succeeded(result));
             (result, reset)
         };
         // NGX left the list in a state of its own.
@@ -1877,7 +1991,92 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{GRID, Handoff, History, MAX_TILES, lit_scale, parse_negate_jitter, parse_preset, scaled_size};
+
+    #[test]
+    fn a_size_change_resets_history_on_its_own_dispatch() {
+        let mut handoff = Handoff::default();
+        // The context's first dispatch: no history of its own.
+        assert!(handoff.take([1280, 720], [2560, 1440], false, 1.0).reset);
+        handoff.evaluated(true);
+        assert!(!handoff.take([1280, 720], [2560, 1440], false, 1.0).reset);
+        handoff.evaluated(true);
+        // A lower render size; the title asked no reset.
+        assert!(handoff.take([1152, 648], [2560, 1440], false, 1.0).reset);
+        handoff.evaluated(true);
+        assert!(!handoff.take([1152, 648], [2560, 1440], false, 1.0).reset);
+        handoff.evaluated(true);
+        // A change of the output size the same.
+        assert!(handoff.take([1152, 648], [1920, 1080], false, 1.0).reset);
+    }
+
+    #[test]
+    fn a_reset_is_owed_until_an_evaluation_takes_it() {
+        let mut handoff = Handoff::default();
+        handoff.take([1280, 720], [2560, 1440], false, 1.0);
+        handoff.evaluated(true);
+        // The new size's dispatch recorded nothing (no host copy yet, a failed call).
+        assert!(handoff.take([1152, 648], [2560, 1440], false, 1.0).reset);
+        handoff.evaluated(false);
+        assert!(handoff.take([1152, 648], [2560, 1440], false, 1.0).reset);
+        handoff.evaluated(true);
+        assert!(!handoff.take([1152, 648], [2560, 1440], false, 1.0).reset);
+        handoff.evaluated(true);
+        // The title's own reset (a camera cut) is owed the same way.
+        assert!(handoff.take([1152, 648], [2560, 1440], true, 1.0).reset);
+        handoff.evaluated(false);
+        assert!(handoff.take([1152, 648], [2560, 1440], false, 1.0).reset);
+    }
+
+    #[test]
+    fn an_unsound_pre_exposure_is_not_passed_on() {
+        let mut handoff = Handoff::default();
+        let pre = |h: &mut Handoff, p: f32| h.take([1280, 720], [2560, 1440], false, p).pre_exposure;
+        // None sound yet: 1, the runtimes' default.
+        assert_eq!(pre(&mut handoff, 0.0), 1.0);
+        assert_eq!(pre(&mut handoff, 0.25), 0.25);
+        for unsound in [0.0, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(pre(&mut handoff, unsound), 0.25);
+        }
+        assert_eq!(pre(&mut handoff, 2.0), 2.0);
+    }
+
+    /// The render size for an output and a scale asked for.
+    fn rendered(width: i32, height: i32, scale: f64) -> (i32, i32) {
+        scaled_size(width, height, lit_scale(width, height, scale))
+    }
+
+    #[test]
+    fn a_render_size_stays_within_the_tiles_the_lighting_lists() {
+        // Native at 5120x1440 was dark right of x = 4096.
+        assert_eq!(rendered(5120, 1440, 1.0), (4096, 1152));
+        assert_eq!(rendered(5120, 2880, 1.0), (4096, 2304));
+        assert_eq!(rendered(7680, 2160, 2.0 / 3.0), (4096, 1152));
+        for (width, height) in [(5120, 1440), (5120, 2160), (5120, 2880), (7680, 2160), (7680, 4320), (2160, 5120)] {
+            for scale in [1.0, 0.95, 0.81, 0.8, 0.77, 0.58, 1.0 / 3.0] {
+                let (w, h) = rendered(width, height, scale);
+                let tile = [(w - 1) / GRID, (h - 1) / GRID];
+                assert!(tile.iter().all(|&t| t < MAX_TILES), "{width}x{height} at {scale}: {w}x{h}");
+                // What the title lists for the last tile reads back as it.
+                let listed = tile[1] << 8 | tile[0];
+                assert_eq!([listed & 0xff, listed >> 8], tile);
+            }
+        }
+    }
+
+    #[test]
+    fn a_render_size_the_lighting_reaches_is_the_one_asked_for() {
+        assert_eq!(rendered(5120, 1440, f64::from(0.77f32)), (3936, 1104));
+        assert_eq!(rendered(5120, 1440, f64::from(2.0f32 / 3.0)), (3408, 960));
+        assert_eq!(rendered(5120, 1440, f64::from(0.58f32)), (2976, 832));
+        assert_eq!(rendered(5120, 1440, 0.5), (2560, 720));
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [1.0, 0.77, 0.5] {
+                assert_eq!(lit_scale(width, height, scale), scale);
+            }
+        }
+        assert_eq!(rendered(3840, 2160, 1.0), (3840, 2160));
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;

@@ -194,16 +194,45 @@ impl<'a> Lower<'a> {
         if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
             return Err("integer operand modifiers");
         }
+        self.src_bits(inst, k, &op)
+    }
+
+    /// Source `k` (`op`) as bits with its SDWA selection; its `abs`/`neg`
+    /// modifiers are the caller's to apply or refuse.
+    fn src_bits(&mut self, inst: &Inst, k: usize, op: &Operand) -> Result<V, Why> {
         match self.src0 {
             Some(x) if k == 0 => Ok(x),
             _ => {
-                let x = self.operand(inst, &op)?;
+                let x = self.operand(inst, op)?;
                 Ok(match Self::sdwa_src(inst, k) {
                     Some((sel, sext)) => self.select_bits(x, sel, sext),
                     None => x,
                 })
             }
         }
+    }
+
+    /// Source `k` as bits, with its SDWA selection and its `abs`/`neg`
+    /// modifiers as moves of the sign bit, as the hardware applies them to
+    /// a move or a select: a denormal or a NaN's payload passes through,
+    /// where a host `fabs`/`fneg` may flush or quiet it.
+    pub(super) fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let (abs, neg) = (v.abs >> k & 1 != 0, v.neg >> k & 1 != 0);
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let mut x = self.src_bits(inst, k, &op)?;
+        let c = self.cur;
+        if abs {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if neg {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
     }
 
     pub(super) fn unary(&mut self, op: u32, f: V) -> V {

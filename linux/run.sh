@@ -344,6 +344,7 @@ EOF
 
 TAIL_PID=""
 cleanup() {
+  palmline_gpu_guard_stop
   palmline_inhibit_idle_stop
   if [[ -n "$TAIL_PID" ]]; then
     kill "$TAIL_PID" 2>/dev/null || true
@@ -360,6 +361,8 @@ fi
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
   palmline_inhibit_idle_start || true
+  # PALMLINE_GPU_GUARD=1: stopped short of the card driver's memory limit.
+  palmline_gpu_guard_start || exit 1
 fi
 
 set +e

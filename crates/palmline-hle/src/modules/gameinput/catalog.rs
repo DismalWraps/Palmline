@@ -235,7 +235,7 @@ pub(super) fn list() -> String {
 /// Values the keyboard's side of the file reads that the list does not
 /// offer (the F1 menu's profile, and the extras of
 /// `docs/controls.example.ini`).
-const EXTRA_KEYS: [&str; 8] = [
+const EXTRA_KEYS: [&str; 9] = [
     "mouse_sensitivity",
     "profile",
     "lmb_melee",
@@ -244,6 +244,7 @@ const EXTRA_KEYS: [&str; 8] = [
     "flight_mouse",
     "stick_drag_range",
     "puzzle_auto",
+    "wheel_phone_back",
 ];
 
 /// Whether the keyboard's side of the file knows `key`.

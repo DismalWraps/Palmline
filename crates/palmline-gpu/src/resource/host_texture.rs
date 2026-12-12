@@ -422,7 +422,7 @@ pub(super) fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset)) = &in_pool {
+        if let Some((pool_heap, offset, placement)) = &in_pool {
             let _zone = palmline_tracy::zone!("host texture: CreatePlacedResource2");
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
@@ -438,7 +438,7 @@ pub(super) fn host_texture(
                 )
             };
             match (made, texture.take()) {
-                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
+                (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap, Some(*placement)) => {
                     pooled.set(true);
                     if crate::poolheap::init_on() {
                         crate::poolheap::to_init(&t, state);

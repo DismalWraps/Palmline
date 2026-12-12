@@ -239,3 +239,127 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
 }
+
+/// The soft working-set range `(least, most)` in bytes that
+/// [`prioritize_ram`] asks for on a PC with `total` bytes of RAM, `avail`
+/// of them free now: at least 4 GiB of the free RAM left to Windows, the
+/// desktop and the driver; the floor at most half the RAM and 12 GiB.
+/// `None` with less than 5 GiB free.
+fn working_set_target(total: u64, avail: u64) -> Option<(usize, usize)> {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    const ALIGN: u64 = 64 * MIB;
+    const LEFT_TO_WINDOWS: u64 = 4 * GIB;
+    const MOST_FLOOR: u64 = 12 * GIB;
+    const MOST_CEILING: u64 = 24 * GIB;
+    let headroom = avail.saturating_sub(LEFT_TO_WINDOWS);
+    if headroom < GIB {
+        return None;
+    }
+    let least = (headroom.min(total / 2).min(MOST_FLOOR) & !(ALIGN - 1)).max(GIB);
+    let ceiling = total.saturating_sub(2 * GIB).min(MOST_CEILING);
+    let most = avail
+        .saturating_sub(2 * GIB)
+        .max(least.saturating_add(2 * GIB))
+        .min(ceiling)
+        .max(least.saturating_add(ALIGN));
+    let most = (most & !(ALIGN - 1)).max(least.saturating_add(ALIGN));
+    Some((usize::try_from(least).ok()?, usize::try_from(most).ok()?))
+}
+
+/// `PALMLINE_RAM_PRIORITY=1` (off by default, an A/B for a measuring run):
+/// asks Windows to trim the game's cold pages (textures not drawn lately,
+/// shadow buffers, caches) to the page file less, on PCs that page during
+/// long sessions. Only soft hints that need no rights: the process's memory
+/// priority set to normal, and a soft working-set floor
+/// ([`working_set_target`], `SetProcessWorkingSetSizeEx` with no flags,
+/// halved until Windows takes it). Nothing is locked in RAM; a large floor
+/// can still leave less to other programs, hence off by default.
+pub fn prioritize_ram() {
+    use windows_sys::Win32::System::Memory::{GetProcessWorkingSetSizeEx, SetProcessWorkingSetSizeEx};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, ProcessMemoryPriority,
+        SetProcessInformation,
+    };
+    if !palmline_core::switch::on("PALMLINE_RAM_PRIORITY") {
+        return;
+    }
+    // SAFETY: the pseudo handle of this process.
+    let process = unsafe { GetCurrentProcess() };
+    let priority = MEMORY_PRIORITY_INFORMATION { MemoryPriority: MEMORY_PRIORITY_NORMAL };
+    // SAFETY: a plain process setting; `priority` outlives the call.
+    let priority_set = unsafe {
+        SetProcessInformation(process, ProcessMemoryPriority, (&raw const priority).cast(), size_of_val(&priority) as u32)
+    } != 0;
+    // SAFETY: a zeroed plain structure with its length set.
+    let mut memory: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    memory.dwLength = size_of_val(&memory) as u32;
+    // SAFETY: as above.
+    if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 {
+        tracing::info!(priority_set, "RAM priority (PALMLINE_RAM_PRIORITY): memory priority normal; RAM size not known, no floor");
+        return;
+    }
+    let (total_mib, free_mib) = (memory.ullTotalPhys >> 20, memory.ullAvailPhys >> 20);
+    let Some((least, most)) = working_set_target(memory.ullTotalPhys, memory.ullAvailPhys) else {
+        tracing::info!(
+            priority_set,
+            total_mib,
+            free_mib,
+            "RAM priority (PALMLINE_RAM_PRIORITY): memory priority normal; under 5 GiB free, no floor"
+        );
+        return;
+    };
+    // Halved while Windows refuses it (a quota smaller than asked).
+    const SMALLEST: usize = 256 << 20;
+    let mut floor = least;
+    let mut taken = false;
+    while floor >= SMALLEST {
+        // SAFETY: soft bounds (no flags) of this process's working set.
+        if unsafe { SetProcessWorkingSetSizeEx(process, floor, most.max(floor + SMALLEST), 0) } != 0 {
+            taken = true;
+            break;
+        }
+        floor /= 2;
+    }
+    let (mut now_least, mut now_most, mut flags) = (0usize, 0usize, 0u32);
+    // SAFETY: plain out values for this process.
+    unsafe { GetProcessWorkingSetSizeEx(process, &mut now_least, &mut now_most, &mut flags) };
+    tracing::info!(
+        priority_set,
+        floor_taken = taken,
+        floor_mib = now_least >> 20,
+        most_mib = now_most >> 20,
+        total_mib,
+        free_mib,
+        "RAM priority (PALMLINE_RAM_PRIORITY): memory priority normal, soft working-set floor"
+    );
+}
+
+#[cfg(test)]
+mod ram_priority_tests {
+    use super::working_set_target;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn the_floor_leaves_windows_its_share() {
+        // 32 GB with 24 free: the floor at its 12 GiB cap, the ceiling 22 GiB.
+        let (least, most) = working_set_target(32 * GIB, 24 * GIB).unwrap();
+        assert_eq!((least as u64, most as u64), (12 * GIB, 22 * GIB));
+        // 16 GB with 10 free: 6 GiB, 8 GiB.
+        let (least, most) = working_set_target(16 * GIB, 10 * GIB).unwrap();
+        assert_eq!((least as u64, most as u64), (6 * GIB, 8 * GIB));
+        // Under 5 GiB free: no floor.
+        assert!(working_set_target(16 * GIB, 4 * GIB).is_none());
+        assert!(working_set_target(8 * GIB, 4 * GIB + 512 * 1024 * 1024).is_none());
+        // Every case: the floor below the ceiling, 4 GiB of the free RAM left.
+        for total in [8, 12, 16, 24, 32, 64, 128] {
+            for free in 5..total {
+                let (least, most) = working_set_target(total * GIB, free * GIB).unwrap();
+                assert!((least as u64) < most as u64, "{total} {free}");
+                assert!(least as u64 + 4 * GIB <= free * GIB, "{total} {free}");
+            }
+        }
+    }
+}

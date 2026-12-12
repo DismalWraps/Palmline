@@ -15,7 +15,7 @@ use super::doubts::{OWN_WRITE, follow};
 use super::holds::{GAVE_UP_OTHER_VIEW, HOLDING, held};
 use super::hosted::Hosted;
 use super::placed::told;
-use super::uploads::{Bytes, Late, Pending, with_queue};
+use super::uploads::{Late, Pending, drop_for_release, with_queue};
 
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
@@ -325,14 +325,8 @@ pub(super) fn release(start: u64, len: u64, why: usize) -> u64 {
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
-                }
-                drop(state);
-                p.late.settled.notify_all();
+                let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
+                freed += bytes;
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);

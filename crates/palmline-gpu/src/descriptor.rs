@@ -377,6 +377,25 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
+/// Makes null the host slots that still show a view the title has ended
+/// of a resource placed in an alias pool placement before `before`
+/// (`crate::poolheap::placement_of`), so the slot no longer holds that
+/// resource and with it the superseded placement's heap. `ended`: only the
+/// views of these table entries (sorted), or all. The caller holds every
+/// submission back and nothing runs ([`crate::host`] `reclaim_pool_views`).
+/// The slots made null.
+pub(crate) fn reclaim_pool_views(before: u64, ended: Option<&[u32]>) -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .filter_map(|&(_, _, h)| {
+            // SAFETY: registered heaps are live (removed when dropped).
+            unsafe { &*(h as *const Heap) }.host.get()?.as_ref()
+        })
+        .map(|host| host.reclaim_pool_views(before, ended))
+        .sum()
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {

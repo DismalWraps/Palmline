@@ -258,6 +258,37 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     (layout, access, sync)
 }
 
+/// A title texture barrier's sync pair as sent ([`Read::texture`]). The title's
+/// SyncAfter NONE ("not accessed after this barrier in the same
+/// ExecuteCommandLists scope") is true of the console's list but not where
+/// the host sends several of its lists in one call and a later one uses the
+/// texture again (D3D12 debug layer error 1417, hundreds of thousands a
+/// session); the same of its SyncBefore NONE, where an earlier host list of
+/// the call used it. With `all` (`PALMLINE_BARRIERS_TITLE_SYNC_ALL=1`) both
+/// become ALL: a wait, nothing more. Not the SyncBefore of a depth texture
+/// with unordered access (`depth_unordered`): the debug layer then loses the
+/// entry's layout change (error 1334). Off by default until a run in the
+/// game has shown what the waits cost.
+fn title_sync(before: u32, after: u32, depth_unordered: bool, all: bool) -> [u32; 2] {
+    let widen = |sync: u32, may: bool| if all && may && sync == SYNC_NONE { SYNC_ALL } else { sync };
+    [widen(before, !depth_unordered), widen(after, true)]
+}
+
+/// `PALMLINE_BARRIERS_TITLE_SYNC_ALL=1`: the title's texture barriers' sync NONE
+/// is sent as ALL ([`title_sync`]); read once.
+fn title_sync_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::on("PALMLINE_BARRIERS_TITLE_SYNC_ALL");
+        if on {
+            tracing::info!(
+                "PALMLINE_BARRIERS_TITLE_SYNC_ALL: the title's texture barriers' SyncBefore / SyncAfter NONE are sent as ALL"
+            );
+        }
+        on
+    })
+}
+
 /// The layout a title texture's host texture is made in for the layout the
 /// title creates it with ([`side`]'s; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
@@ -296,13 +327,48 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether the barrier range `sub` (a `D3D12_BARRIER_SUBRESOURCE_RANGE`,
+/// one index where its second word is 0) covers subresource `subresource`
+/// (flat: mip + slice * mips + plane * mips * slices) of a texture of
+/// `shape` (mips, slices, planes). None past the texture's last.
+pub(crate) fn covers(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> Option<bool> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total {
+        return None;
+    }
+    if sub[1] == 0 {
+        return Some(sub[0] == ALL_SUBRESOURCES || sub[0] == subresource);
+    }
+    let mip = subresource % mips;
+    let slice = subresource / mips % slices;
+    let plane = subresource / (mips * slices);
+    let within = |at: u32, first: u32, n: u32| at >= first && at - first < n;
+    Some(within(mip, sub[0], sub[1]) && within(slice, sub[2], sub[3]) && within(plane, sub[4], sub[5]))
+}
+
+/// The host layout of subresource `subresource` of a texture of `shape`
+/// that starts in `initial`, after the barrier entries `(range, layout)`
+/// in their order. None for a subresource past the texture's last.
+pub(crate) fn layout_after(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    covers(shape, WHOLE, subresource)?;
+    Some(entries.into_iter().fold(initial, |layout, (sub, stated)| {
+        if covers(shape, sub, subresource) == Some(true) { stated } else { layout }
+    }))
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -761,6 +827,10 @@ impl Read {
         for g in &mut self.kept {
             if !g.global_takes() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
+                // COMMON after: a SyncAfter that covers EXECUTE_INDIRECT (or ALL)
+                // now orders the indirect arguments' read, which the refused
+                // access pair did not when it was kept.
+                self.orders_indirect |= g.orders_indirect();
                 self.any_access += 1;
             }
         }
@@ -806,7 +876,7 @@ impl Read {
             }
         }
         self.textures.push(Texture {
-            sync: [before.2, after.2],
+            sync: title_sync(before.2, after.2, depth_unordered, title_sync_all()),
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
@@ -1665,6 +1735,29 @@ pub(crate) mod stats {
 }
 
 #[cfg(test)]
+mod title_sync_tests {
+    use super::{SYNC_ALL, SYNC_COPY as SYNC_COPY_BIT, SYNC_NONE, title_sync};
+
+    #[test]
+    fn off_the_title_sync_is_sent_as_it_is() {
+        assert_eq!(title_sync(SYNC_NONE, SYNC_NONE, false, false), [SYNC_NONE, SYNC_NONE]);
+        assert_eq!(title_sync(SYNC_NONE, SYNC_NONE, true, false), [SYNC_NONE, SYNC_NONE]);
+    }
+
+    #[test]
+    fn on_none_becomes_all_and_other_scopes_stay() {
+        assert_eq!(title_sync(SYNC_NONE, SYNC_NONE, false, true), [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(title_sync(SYNC_COPY_BIT, SYNC_NONE, false, true), [SYNC_COPY_BIT, SYNC_ALL]);
+        assert_eq!(title_sync(SYNC_NONE, SYNC_COPY_BIT, false, true), [SYNC_ALL, SYNC_COPY_BIT]);
+    }
+
+    #[test]
+    fn a_depth_texture_with_unordered_access_keeps_its_sync_before() {
+        assert_eq!(title_sync(SYNC_NONE, SYNC_NONE, true, true), [SYNC_NONE, SYNC_ALL]);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1713,5 +1806,88 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+}
+
+#[cfg(test)]
+mod orders_indirect_tests {
+    use super::*;
+
+    #[test]
+    fn recomputes_orders_indirect_after_common_rewrite() {
+        let plain = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        };
+
+        // Access pairs refused by `global_takes()` do not satisfy `orders_indirect()`
+        // before `host_access()`, even when `sync[1]` covers `SYNC_EXECUTE_INDIRECT` or
+        // `SYNC_ALL`. Rewriting access to `ACCESS_COMMON` makes them conservatively order
+        // execute-indirect.
+        let promoted_indirect = Global {
+            sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!promoted_indirect.orders_indirect());
+
+        let mut exec = Read::default();
+        exec.take(plain);
+        exec.take(promoted_indirect);
+        assert!(!exec.orders_indirect);
+        exec.widen();
+        assert!(!exec.orders_indirect);
+        exec.host_access();
+        assert!(exec.orders_indirect);
+        assert_eq!(exec.any_access, 1);
+        assert_eq!(exec.kept.len(), 2);
+        assert_eq!(exec.kept[1].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        let promoted_all = Global {
+            sync: [SYNC_COPY, SYNC_ALL],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        assert!(!promoted_all.orders_indirect());
+
+        let mut all = Read::default();
+        all.take(promoted_all);
+        assert!(!all.orders_indirect);
+        all.widen();
+        assert!(!all.orders_indirect);
+        all.host_access();
+        assert!(all.orders_indirect);
+        assert_eq!(all.any_access, 1);
+        assert_eq!(all.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        // Incompatible accesses whose `sync[1]` covers neither `SYNC_ALL` nor
+        // `SYNC_EXECUTE_INDIRECT` still do not order indirect after promotion.
+        let promoted_non_indirect = Global {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        };
+        let mut non_indirect = Read::default();
+        non_indirect.take(plain);
+        non_indirect.take(promoted_non_indirect);
+        non_indirect.widen();
+        non_indirect.host_access();
+        assert!(!non_indirect.orders_indirect);
+        assert_eq!(non_indirect.any_access, 1);
+        assert_eq!(non_indirect.kept[1].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        // Promoting a non-indirect entry never clears an existing indirect-ordering flag.
+        let already_indirect = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        };
+        assert!(already_indirect.orders_indirect());
+
+        let mut preserved = Read::default();
+        preserved.take(already_indirect);
+        preserved.take(promoted_non_indirect);
+        assert!(preserved.orders_indirect);
+        preserved.widen();
+        preserved.host_access();
+        assert!(preserved.orders_indirect);
+        assert_eq!(preserved.any_access, 1);
+        assert_eq!(preserved.kept.len(), 2);
     }
 }

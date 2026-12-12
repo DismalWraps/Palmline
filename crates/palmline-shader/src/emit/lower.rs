@@ -71,8 +71,11 @@ mod perm;
 // What the rest of the crate and of `emit` takes from here.
 pub use switches::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, heap_nonuniform_programs, host_float_bits,
-    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_rdna2,
+    host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_rdna2,
+    set_ps_keep_waterfall_default,
 };
+#[cfg(test)]
+pub(super) use switches::{TEST_PS_KEEP_WATERFALL, ps_keep_waterfall_for};
 #[cfg(test)]
 pub(crate) use switches::resolve_host_float_bits;
 #[cfg(test)]
@@ -908,7 +911,7 @@ fn round16(p: &Program) -> Vec<Option<u8>> {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+pub(super) mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -1235,6 +1238,252 @@ mod int_image_load_tests {
         }
     }
 
+    #[test]
+    fn ps_keep_waterfall_override_table() {
+        for (default, override_val, expected) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(""), false),
+            (true, Some(""), true),
+            (false, Some("invalid"), false),
+            (true, Some("invalid"), true),
+            (false, Some("1"), true),
+            (false, Some("true"), true),
+            (false, Some("ON"), true),
+            (true, Some("0"), false),
+            (true, Some("false"), false),
+            (true, Some("OFF"), false),
+            (true, Some(" 0 "), false),
+            (false, Some(" 1 "), true),
+        ] {
+            assert_eq!(
+                super::ps_keep_waterfall_for(default, override_val),
+                expected,
+                "default={default} override={override_val:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ps_keep_waterfall_keeps_offset_loop_in_pixel_only() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                super::TEST_PS_KEEP_WATERFALL.set(None);
+            }
+        }
+        let _guard = ResetGuard;
+
+        const VCC_LO: u8 = 106;
+        const EXEC_LO: u8 = 126;
+        let s_load_dwordx8_soffset = |dst: u8, base: u8, soffset: u8| -> [u32; 2] {
+            [
+                0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+                (soffset as u32) << 25,
+            ]
+        };
+        let v_cmp_eq_u32 = |src0: u16, vsrc1: u8| -> u32 {
+            0x7C00_0000 | (0xC2 << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        };
+        let s_and_saveexec_b32 = |sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | ((sdst as u32) << 16) | (0x3C << 8) | (src0 as u32)
+        };
+        let s_xor_b32 = |sdst: u8, src0: u8, src1: u8| -> u32 {
+            0x8000_0000 | (0x12 << 23) | ((sdst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+        };
+        let s_cbranch_execnz = |rel_dwords: i16| -> u32 {
+            0xBF80_0000 | (9 << 16) | (rel_dwords as u16) as u32
+        };
+
+        let run = |stage: HwStage, keep: bool| -> (resource::Resources, super::Lowered, Vec<(bool, bool)>) {
+            let mut words = vec![s_mov_b32(1, 0x80)];
+            if stage == HwStage::Cs {
+                words.push(s_mov_b32(5, 0x80));
+                words.extend_from_slice(&s_load_dwordx4(8, 4));
+            }
+            // Per-lane descriptor byte offset in v1 (lane_id * 32) and 2D coords in v2, v3.
+            words.extend_from_slice(&vop3(0x365, 0, 193, 128, 0)); // v_mbcnt_lo_u32_b32 v0, -1, 0
+            words.push(vop2(0x1A, 1, 0, 128 + 5)); // v_lshlrev_b32 v1, 5, v0
+            words.push(vop1(0x001, 2, 128)); // v_mov_b32 v2, 0
+            words.push(vop1(0x001, 3, 128)); // v_mov_b32 v3, 0
+            words.push(s_mov_b32(20, EXEC_LO)); // save EXEC
+
+            let loop_start = words.len();
+            words.push(vop1(0x002, 22, 256 + 1)); // v_readfirstlane_b32 s22, v1
+            words.push(v_cmp_eq_u32(22, 1)); // v_cmp_eq_u32 vcc_lo, s22, v1
+            words.push(s_and_saveexec_b32(21, VCC_LO)); // s_and_saveexec_b32 s21, vcc_lo
+            words.extend_from_slice(&s_load_dwordx8_soffset(12, 0, 22));
+            words.extend_from_slice(&image_load_2d(4, 2, 12, 0xF));
+            words.push(s_xor_b32(EXEC_LO, EXEC_LO, 21));
+            let rel = -((words.len() + 1 - loop_start) as i16);
+            words.push(s_cbranch_execnz(rel));
+
+            words.push(s_mov_b32(EXEC_LO, 20)); // restore EXEC
+            let (layout, used, io, outputs) = if stage == HwStage::Ps {
+                words.extend_from_slice(&[0xF800_180F, 0x0706_0504, S_ENDPGM]);
+                let target = super::SigElement {
+                    name: "SV_Target".into(),
+                    index: 0,
+                    kind: 16,
+                    comp: 9,
+                    interp: 0,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 15,
+                    half: false,
+                };
+                (
+                    vec![RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    }],
+                    vec![UsedResource {
+                        kind: ResourceType::Srv,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 8,
+                        user_data: 0,
+                        slot: 0,
+                    }],
+                    StageIo::Ps {
+                        inputs: Vec::new(),
+                        input_addr: 0,
+                        db_shader_control: 0,
+                        patches: Vec::new(),
+                    },
+                    vec![target],
+                )
+            } else {
+                words.extend_from_slice(&buffer_store_dword(4, 8, 0));
+                words.push(S_ENDPGM);
+                (
+                    vec![
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    vec![
+                        UsedResource {
+                            kind: ResourceType::Srv,
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            lower_bound: 0,
+                            stride: 0,
+                            dwords: 8,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        UsedResource {
+                            kind: ResourceType::Uav,
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            lower_bound: 0,
+                            stride: 0,
+                            dwords: 4,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    StageIo::Cs(ComputeIo {
+                        rsrc2: 7 << 1,
+                        threads: [32, 1, 1],
+                    }),
+                    Vec::new(),
+                )
+            };
+
+            let native = NativeProgram {
+                stage,
+                wave64: false,
+                vgprs: 8,
+                layout,
+                used,
+                io,
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            super::TEST_PS_KEEP_WATERFALL.set(Some(keep));
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let lowered = super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs,
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            let handles = super::super::shader::HEAP_HANDLES.with(|h| h.borrow().clone());
+            super::TEST_PS_KEEP_WATERFALL.set(None);
+            (res, lowered, handles)
+        };
+
+        // Pixel shader, flag OFF: offset waterfall is collapsed and emits nonUniform=true.
+        let (ps_off_res, ps_off_low, ps_off_handles) = run(HwStage::Ps, false);
+        assert!(!ps_off_res.waterfall.loads.is_empty(), "expected collapsed PS waterfall loads with flag OFF");
+        assert!(!ps_off_res.waterfall.compares.is_empty(), "expected collapsed PS waterfall compares with flag OFF");
+        assert!(
+            ps_off_handles.iter().any(|&(_, non_uniform)| non_uniform),
+            "expected nonUniform=true heap handle with flag OFF, got {ps_off_handles:?}"
+        );
+
+        // Pixel shader, flag ON: offset waterfall loop is kept and heap handle stays uniform.
+        let (ps_on_res, ps_on_low, ps_on_handles) = run(HwStage::Ps, true);
+        assert!(ps_on_res.waterfall.loads.is_empty(), "expected PS offset waterfall loads kept with flag ON");
+        assert!(ps_on_res.waterfall.compares.is_empty(), "expected PS offset waterfall compares kept with flag ON");
+        assert!(
+            !ps_on_handles.is_empty() && ps_on_handles.iter().all(|&(_, non_uniform)| !non_uniform),
+            "expected all uniform heap handles with flag ON, got {ps_on_handles:?}"
+        );
+        assert_ne!(ps_off_low.dxil, ps_on_low.dxil, "flag OFF and ON should emit distinct DXIL");
+
+        // Compute shader, flag ON: unaffected, still collapses the offset waterfall.
+        let (cs_on_res, cs_on_low, cs_on_handles) = run(HwStage::Cs, true);
+        assert!(!cs_on_res.waterfall.loads.is_empty(), "expected CS waterfall still collapsed with flag ON");
+        assert!(
+            cs_on_handles.iter().any(|&(_, non_uniform)| non_uniform),
+            "expected CS heap handle to remain nonUniform=true with flag ON, got {cs_on_handles:?}"
+        );
+
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = ps_off_low.dxil.clone();
+            v.validate(&mut copy).expect("PS flag OFF DXIL validation failed");
+            let mut copy = ps_on_low.dxil.clone();
+            v.validate(&mut copy).expect("PS flag ON DXIL validation failed");
+            let mut copy = cs_on_low.dxil.clone();
+            v.validate(&mut copy).expect("CS flag ON DXIL validation failed");
+        }
+    }
+
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
@@ -1359,7 +1608,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// ([`dxil_records`]).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(in crate::emit) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
         dxil_records(dxil, |blk, code, ops| {
             if blk == Some(14) && code == 1 && ops.len() > 1 {
@@ -1729,6 +1978,22 @@ mod int_image_load_tests {
         let names = dxil_names(&emit_image_load_cs(&and_or_body));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn v_mov_b32_abs_neg_moves_the_sign_bit_without_a_float_abs() {
+        // VOP3 `v_mov_b32_e64 v0, -|v5|` (op 0x181, abs and neg of source 0).
+        let w0 = (0x35u32 << 26) | (0x181u32 << 16) | (1u32 << 8);
+        let w1 = (1u32 << 29) | (256 + 5);
+        let names = dxil_names(&emit_image_load_cs(&[w0, w1]));
+        assert!(!names.iter().any(|n| n == "dx.op.unary.f32"), "{names:?}");
+    }
+
+    #[test]
+    fn v_cvt_rpi_i32_f32_floors_and_compares_the_fraction() {
+        // VOP1 `v_cvt_rpi_i32_f32 v0, v5` (opcode 0x0c).
+        let names = dxil_names(&emit_image_load_cs(&[vop1(0x0c, 0, 256 + 5)]));
+        assert!(names.iter().any(|n| n == "dx.op.unary.f32"), "{names:?}");
     }
 
     #[test]

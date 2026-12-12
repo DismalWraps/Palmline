@@ -6,7 +6,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
 publish = false
-include = ["src/**", "LICENSE", "Cargo.toml"]
+include = ["src/**", "natives/**", "LICENSE", "Cargo.toml"]
 
 [dependencies]
 palmline-mod-abi = { path = "../palmline-mod-abi", version = "1.0.0" }

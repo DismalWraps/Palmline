@@ -859,6 +859,20 @@ impl Module {
     ///
     /// Blocks with observable side effects after a discard are left unchanged.
     /// Returns the number of discard calls moved.
+    /// The exits of a finished program: a pixel program's discards moved to
+    /// one exit block ([`Self::unify_pixel_discards`], with
+    /// `defer_discards`), then every return sent to one block
+    /// ([`Self::single_return`], with `single_return`). In that order: the
+    /// first acts only while two or more blocks return, which the second
+    /// ends. Returns the discard calls moved.
+    pub fn join_exits(&mut self, defer_discards: bool, single_return: bool) -> usize {
+        let moved = if defer_discards { self.unify_pixel_discards() } else { 0 };
+        if single_return {
+            self.single_return();
+        }
+        moved
+    }
+
     pub fn unify_pixel_discards(&mut self) -> usize {
         let Some(&discard_fn) = self.func_ids.get("dx.op.discard") else {
             return 0;
@@ -1603,17 +1617,17 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    words: Vec<u32>,
+    bytes: Vec<u8>,
     cur: u64,
     bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
+    /// Per open block: abbreviation width, byte offset after its length word.
     stack: Vec<(u32, usize)>,
 }
 
 impl Writer {
     fn with_capacity(words: usize) -> Self {
         Self {
-            words: Vec::with_capacity(words),
+            bytes: Vec::with_capacity(words * 4),
             cur: 0,
             bits: 0,
             stack: Vec::with_capacity(4),
@@ -1631,7 +1645,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -1653,7 +1667,7 @@ impl Writer {
 
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur = 0;
             self.bits = 0;
         }
@@ -1670,15 +1684,16 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
-        self.stack.push((width, self.words.len()));
+        self.bytes.extend_from_slice(&0u32.to_le_bytes());
+        self.stack.push((width, self.bytes.len()));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let words = ((self.bytes.len() - start) / 4) as u32;
+        self.bytes[start - 4..start].copy_from_slice(&words.to_le_bytes());
     }
 
     /// An unabbreviated record.
@@ -1707,11 +1722,7 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        let mut out = Vec::with_capacity(self.words.len() * 4);
-        for &w in &self.words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
+        self.bytes
     }
 }
 
@@ -1744,10 +1755,35 @@ mod tests {
             ops.extend(bytes.iter().map(|&b| u64::from(b)));
             w_ref.record(6, &ops);
             w_ref.exit();
-            w_ref.align();
-            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(got, expected);
+            assert_eq!(got, w_ref.finish());
         }
+    }
+
+    /// The bytes of a stream with nested blocks, records of every width and a tail that ends
+    /// inside a word, as the word writer made them: block lengths and padding pinned.
+    #[test]
+    fn writer_preserves_nested_block_lengths_and_tail_padding() {
+        let mut writer = Writer::default();
+        writer.bytes(b"BC\xc0\xde");
+        writer.enter(8, 3);
+        writer.record(2, &[0, 31, 32, u64::MAX]);
+        writer.enter(12, 4);
+        writer.record_bytes(6, &[7], b"dx.op");
+        writer.exit();
+        writer.record(4, &[17, 63, 64]);
+        writer.exit();
+        writer.emit(5, 3);
+
+        assert_eq!(
+            writer.finish(),
+            [
+                0x42, 0x43, 0xc0, 0xde, 0x21, 0x0c, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+                0x13, 0x08, 0xe0, 0x03, 0x83, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0x27, 0x0c, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x63,
+                0x18, 0x07, 0x39, 0xe0, 0x83, 0x1b, 0xbc, 0x03, 0x3c, 0x00, 0x00, 0x23,
+                0x86, 0xe8, 0x0f, 0x40, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+            ],
+        );
     }
 
     #[test]
@@ -2052,6 +2088,35 @@ mod pixel_discard_tests {
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
         assert_eq!(reachable_returns(&module).len(), 3);
         assert!(!module.write().is_empty());
+    }
+
+    /// Two returning blocks, the first discarding: (module, that block).
+    fn two_returns_one_discarding() -> (Module, usize) {
+        let (mut module, discard) = module_with_discard();
+        let entry = module.new_block();
+        let early = module.new_block();
+        let late = module.new_block();
+        let opcode = module.i32(82);
+        let zero = module.i32(0);
+        let condition = module.cmp(entry, pred::EQ, zero, zero);
+        module.terminate(entry, Term::CondBr(condition, early, late));
+        module.call(early, discard, vec![opcode, condition]);
+        module.terminate(early, Term::Ret);
+        module.terminate(late, Term::Ret);
+        (module, early)
+    }
+
+    #[test]
+    fn discards_are_deferred_where_every_return_is_joined_too() {
+        let (mut module, early) = two_returns_one_discarding();
+        assert_eq!(module.join_exits(true, true), 1);
+        assert!(module.blocks[early].body.is_empty());
+        assert_eq!(reachable_returns(&module).len(), 1);
+        // Without the discards' pass only the returns are joined.
+        let (mut plain, early) = two_returns_one_discarding();
+        assert_eq!(plain.join_exits(false, true), 0);
+        assert_eq!(plain.blocks[early].body.len(), 1);
+        assert_eq!(reachable_returns(&plain).len(), 1);
     }
 }
 

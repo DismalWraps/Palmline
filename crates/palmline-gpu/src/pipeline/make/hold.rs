@@ -29,8 +29,47 @@ pub(super) static HOLD: AtomicBool = AtomicBool::new(false);
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
 /// are made beside the title.
+///
+/// With `PALMLINE_MENU_INPUT_EARLY=1` the menu takes input once the listed
+/// pipelines are queued ([`give_input_early`]); the workers keep their
+/// warm-up ([`warming_up`]) and the render-phase build still waits for
+/// every queued pipeline ([`wait_until_all_made`]).
 pub fn holding_input() -> bool {
+    HOLD.load(Ordering::Relaxed) && !INPUT_EARLY.load(Ordering::Relaxed)
+}
+
+/// Whether the workers' warm-up runs: from the title's first creation of a
+/// pipeline until the queue has been empty for [`HOLD_EMPTY`] with the
+/// listed pipelines queued; [`holding_input`] unless the menu got its input
+/// early.
+pub(super) fn warming_up() -> bool {
     HOLD.load(Ordering::Relaxed)
+}
+
+/// The menu got its input before the warm-up ended ([`give_input_early`]).
+static INPUT_EARLY: AtomicBool = AtomicBool::new(false);
+
+/// Whether the menu may take input during the warm-up: asked for
+/// (`PALMLINE_MENU_INPUT_EARLY=1`), the render-phase detour placed (the
+/// barrier that keeps the world's load behind every queued pipeline), and
+/// not a preload run.
+pub(super) fn input_early_allowed(asked: bool, hooked: bool, preload: bool) -> bool {
+    asked && hooked && !preload
+}
+
+/// Called once the listed pipelines are queued: gives the menu its input
+/// if [`input_early_allowed`]. Opens the world-load window then too
+/// ([`note_hold_ended`]), as a start can now come before the warm-up ends.
+pub(super) fn give_input_early(hooked: bool) {
+    let asked = palmline_core::switch::on("PALMLINE_MENU_INPUT_EARLY");
+    let preload = preload_asked(std::env::var("PALMLINE_PRELOAD").ok().as_deref());
+    if input_early_allowed(asked, hooked, preload) && !INPUT_EARLY.swap(true, Ordering::Relaxed) {
+        note_hold_ended();
+        tracing::info!(
+            waiting = WAITING.load(Ordering::Relaxed),
+            "pipelines (PALMLINE_MENU_INPUT_EARLY): the menu takes input during the warm-up; the render phases still wait for every queued pipeline"
+        );
+    }
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);

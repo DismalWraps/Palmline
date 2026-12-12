@@ -402,6 +402,59 @@ impl Host {
         crate::pieces::copies_waited();
     }
 
+    /// `PALMLINE_COPY_BEHIND_QUEUES=1` (off by default): the copy queue
+    /// runs what is sent to it from here on behind everything sent to the
+    /// host queues so far, signalled or not: a fence of its own per host
+    /// queue (one for both could be reached early by the other queue),
+    /// signalled now on it, and a wait on the copy queue for it. Without it
+    /// the copy queue may write a buffer of the pieces while lists of a host
+    /// queue that write it still run (D3D12 debug layer error 1047, seen on
+    /// an RX 7900 XT), a suspect of card stops on RDNA 4 after a load. Costs
+    /// overlap of uploads with the frame, hence off until measured. No
+    /// cycle: a host queue waits only for copy signals sent before this
+    /// ([`Host::behind_copies`]). Under the submission lock, as the sends are.
+    pub(super) fn copies_behind_queues(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static STATE: std::sync::Mutex<Option<([ID3D12Fence; 2], [u64; 2])>> = std::sync::Mutex::new(None);
+        let on = *ON.get_or_init(|| {
+            let on = palmline_core::switch::on("PALMLINE_COPY_BEHIND_QUEUES");
+            if on {
+                tracing::info!("PALMLINE_COPY_BEHIND_QUEUES: copy-queue uploads wait for the host queues' work sent before them");
+            }
+            on
+        });
+        if !on {
+            return;
+        }
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.is_none() {
+            // SAFETY: our device.
+            let make = || unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) };
+            match make().and_then(|a| make().map(|b| [a, b])) {
+                Ok(fences) => *state = Some((fences, [0; 2])),
+                Err(e) => {
+                    tracing::warn!("PALMLINE_COPY_BEHIND_QUEUES: no fence to order the uploads behind the host queues ({e})");
+                    return;
+                }
+            }
+        }
+        let Some((fences, values)) = state.as_mut() else { return };
+        for queue in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            values[queue] += 1;
+            let (fence, value) = (&fences[queue], values[queue]);
+            // SAFETY: our queues and a fence of ours; the copy queue waits
+            // for a value signalled just before on the host queue.
+            unsafe {
+                if let Err(e) = self.queues[queue].Signal(fence, value) {
+                    fail(format_args!("a host queue could not signal the uploads' fence ({e})"));
+                }
+                if let Err(e) = self.copy_queue.Wait(fence, value) {
+                    fail(format_args!("the copy queue could not be told to wait for a host queue ({e})"));
+                }
+            }
+        }
+    }
+
     /// The title's waits put a submission to host queue `queue` behind the
     /// flights `after` names (per host queue, [`Host::execute_late`]): the
     /// other queue's fence value its work is behind by the title's waits,
@@ -547,6 +600,7 @@ impl Host {
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
+        let sent_lists = order.len();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             self.submit(&runs, true, false, queue, after)
@@ -610,6 +664,9 @@ impl Host {
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
         drop(submitted);
+        if queue == crate::queues::GRAPHICS {
+            crate::dlssfg::graphics_submitted(self, sent_lists);
+        }
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -722,6 +779,9 @@ impl Host {
         };
         if due && let Some(_guard) = try_enter_sweep(&SWEEPING) {
             sweep();
+            if !behind {
+                super::retiring::reclaim_pool_views();
+            }
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
     }

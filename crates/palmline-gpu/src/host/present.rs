@@ -194,7 +194,18 @@ pub(super) struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// Intel's proxy (`crate::xefg`) is the swap chain.
+    intel: bool,
+    /// What Intel's tags in lists sent ahead read (`crate::xefg::tag`), each
+    /// with the submission of the list: let go once that one has finished,
+    /// not when the list is used again, so the input copies come free for
+    /// the next frames.
+    kept: Vec<(u64, crate::xefg::Keep)>,
 }
+
+/// How long a retirement or resize of Intel's swap chain waits for the
+/// graphics queue at most.
+const XEFG_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
@@ -518,7 +529,28 @@ impl Host {
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
+            let idle = !crate::xefg::active() || self.graphics_idle(XEFG_IDLE);
             *presenter = None;
+            // Every proxy reference is gone with it; the card has settled.
+            crate::xefg::retire("its window was destroyed", std::time::Duration::from_millis(500), idle);
+        }
+        // Intel's swap chain takes no FP16/scRGB: made again as ours.
+        if let Some(p) = presenter.as_ref()
+            && p.intel
+            && p.format != format
+            && !crate::xefg::supports(format)
+        {
+            tracing::warn!(
+                format = format.0,
+                "XeSS frame generation: the title's format is not supported; palmline's own presentation takes over"
+            );
+            settle_now(WHY_SYNC);
+            let idle = self.graphics_idle(XEFG_IDLE);
+            crate::dlssfg::before_resize();
+            SHOWN_IN.store(0, Ordering::Release);
+            *presenter = None;
+            crate::xefg::retire("an unsupported format", std::time::Duration::from_millis(500), idle);
+            crate::xefg::refuse();
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -530,11 +562,26 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        if !p.kept.is_empty() {
+            let finished = FINISHED.load(Ordering::Acquire);
+            p.kept.retain(|(flown, _)| *flown > finished);
+        }
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            if p.intel {
+                // The lists that tagged have run (settled above); Intel's own
+                // work on the queue it was given has too, or the resize waits
+                // for a later present.
+                if !self.graphics_idle(XEFG_IDLE) {
+                    tracing::warn!("XeSS frame generation: the graphics queue did not finish in time; the resize waits");
+                    return None;
+                }
+                p.kept.clear();
+                crate::xefg::resizing();
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -570,12 +617,21 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; palmline's own stays out.
         let streamline = crate::slfg::live();
+        // Intel's swap chain generates (`crate::xefg`): palmline's own frame
+        // generation stays out, and the colour without the interface
+        // (consumed at every present, as `crate::dlssfg::present` does) is
+        // Intel's input.
+        let intel = p.intel;
+        let hudless = if intel { crate::hudless::presented(&shown.texture) } else { None };
         if !streamline
+            && !intel
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // A frame read back at once is shown as it is.
+        let tag_now = intel && !read_now;
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -632,14 +688,47 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
+            // Intel's inputs of this frame, recorded into this list: the list
+            // first goes behind every compute flight in the air (the copies
+            // may have been written there), and holds them until it has run.
+            let kept = std::cell::RefCell::new(None);
+            let capture_free = |back_state: D3D12_RESOURCE_STATES| {
+                let matching = hudless.as_ref().filter(|h| {
+                    let d = h.GetDesc();
+                    (d.Width, d.Height, d.Format) == (u64::from(width), height, format)
+                });
+                self.xefg_order();
+                *kept.borrow_mut() = match matching {
+                    // The interface-free capture rests as a copy's destination.
+                    Some(h) => crate::xefg::tag(&p.swap_chain, list, h, D3D12_RESOURCE_STATE_COPY_DEST, [width, height], true),
+                    // The back buffer is the swap chain's until its buffers
+                    // are made again, which waits for every list: never held
+                    // here, or that resize fails.
+                    None => crate::xefg::tag(&p.swap_chain, list, &back, back_state, [width, height], false),
+                };
+            };
+            if intel && !tag_now {
+                // A frame read back at once is not tagged: its inputs serve no
+                // later present.
+                crate::xefg::not_tagged(&p.swap_chain);
+            }
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
+                if tag_now {
+                    // The picture before any interface plane.
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    capture_free(state);
+                }
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    if tag_now {
+                        // Taken now, before the interface planes go over it.
+                        capture_free(state);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -675,6 +764,14 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            let kept = match (slot, kept.into_inner()) {
+                // Waited for: the list's own hold, let go at its next reset.
+                (None, Some(kept)) => {
+                    copy.hold(kept);
+                    None
+                }
+                (_, kept) => kept,
+            };
             let flown = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -688,6 +785,9 @@ impl Host {
                     0
                 }
             };
+            if let Some(kept) = kept {
+                p.kept.push((flown, kept));
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -703,7 +803,14 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                if intel {
+                    crate::xefg::before_present(&p.swap_chain);
+                }
+                let result = p.swap_chain.Present(0, present_flags());
+                if intel {
+                    crate::xefg::after_present(&p.swap_chain, result.is_ok());
+                }
+                presented(result);
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -805,23 +912,48 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
+            // Made before any swap chain: nothing after Intel's can fail and
+            // leave its session standing without a presenter.
+            let copy = self.new_list()?;
+            copy.close();
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = match proxied {
-                Some(Ok(swap_chain)) => {
+            if proxied.is_some() && crate::xefg::wanted() {
+                tracing::warn!("XeSS frame generation: Streamline's frame generation has the swap chain; Intel's is not made");
+                crate::xefg::refuse();
+            }
+            // Intel's frame generation, asked for this run: its proxy owns the
+            // window's swap chain, or ours is made as always.
+            let intel = match proxied.is_none().then(|| {
+                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+            }) {
+                Some(crate::xefg::Made::Intel(chain)) => Some(chain),
+                Some(crate::xefg::Made::Unsafe) => {
+                    // The window may still be owned: no second swap chain.
+                    return Err(windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,
+                        "XeSS frame generation left the window's swap chain in an unknown state",
+                    ));
+                }
+                _ => None,
+            };
+            let is_intel = intel.is_some();
+            let swap_chain = match (intel, proxied) {
+                (Some(chain), _) => chain,
+                (None, Some(Ok(swap_chain))) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
                 }
-                Some(Err(e)) => {
+                (None, Some(Err(e))) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
                     factory
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
+                (None, None) => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
@@ -862,8 +994,6 @@ impl Host {
                 }
                 _ => {}
             }
-            let copy = self.new_list()?;
-            copy.close();
             tracing::info!(
                 width,
                 height,
@@ -881,7 +1011,87 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                intel: is_intel,
+                kept: Vec::new(),
             })
+        }
+    }
+
+    /// Before Intel's tags are recorded into a present's list: the graphics
+    /// queue runs nothing sent from here on before every compute flight in
+    /// the air (the frame's depth and motion vector copies may be written
+    /// there). A wait on the queue, never on the CPU.
+    fn xefg_order(&self) {
+        let latest = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+            flights.iter().filter(|f| f.0 > waited).map(|f| f.0).max()
+        });
+        if let Some(Some(latest)) = latest {
+            self.order(crate::queues::GRAPHICS, latest, crate::queues::WHY_SHARED);
+        }
+    }
+
+    /// At the process's end: Intel's swap chain dropped after the card
+    /// settled, then its contexts ended. Waits for the presenter's lock at
+    /// most `limit`.
+    pub(crate) fn xefg_end(&self, limit: std::time::Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        let mut presenter = loop {
+            match self.presenter.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    tracing::warn!("XeSS frame generation: the presenter is busy at exit; its session is left to the process end");
+                    return;
+                }
+            }
+        };
+        let mut idle = true;
+        if presenter.as_ref().is_some_and(|p| p.intel) {
+            settle_now(WHY_SYNC);
+            idle = self.graphics_idle(XEFG_IDLE);
+            SHOWN_IN.store(0, Ordering::Release);
+            *presenter = None;
+        }
+        drop(presenter);
+        crate::xefg::retire("the process ends", std::time::Duration::from_millis(200), idle);
+    }
+
+    /// Whether everything sent to the graphics queue so far, by us and by
+    /// Intel's swap chain (which records its work on the queue it was given),
+    /// has run: a fresh fence signalled on the queue, waited at most `limit`.
+    /// False on a timeout or a removed device.
+    fn graphics_idle(&self, limit: std::time::Duration) -> bool {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        // SAFETY: plain object creation, a signal on our queue, and a wait
+        // on an event of ours that is closed after it.
+        unsafe {
+            let Ok(fence) = self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) else { return false };
+            if self.queues[crate::queues::GRAPHICS].Signal(&fence, 1).is_err() {
+                return false;
+            }
+            let done = |f: &ID3D12Fence| {
+                let v = f.GetCompletedValue();
+                v >= 1 && v != u64::MAX
+            };
+            if done(&fence) {
+                return true;
+            }
+            let Ok(event) = CreateEventW(None, false, false, None) else { return false };
+            let waited = fence.SetEventOnCompletion(1, event).is_ok()
+                && WaitForSingleObject(event, limit.as_millis().min(u128::from(u32::MAX - 1)) as u32) == WAIT_OBJECT_0;
+            let finished = waited && done(&fence);
+            if finished {
+                let _ = CloseHandle(event);
+            } else {
+                // The signal may still be queued: the fence and the event it
+                // would set stay alive for the rest of the run.
+                std::mem::forget(fence);
+            }
+            finished
         }
     }
 }

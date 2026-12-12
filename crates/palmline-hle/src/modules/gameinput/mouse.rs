@@ -1325,6 +1325,9 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("PALMLINE_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
+        // On by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
+        let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
+        WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
         let puzzle_auto = puzzle_auto_from(&custom, std::env::var("PALMLINE_PUZZLE_AUTO").ok().as_deref());
         PUZZLE_AUTO.store(puzzle_auto as u8, Ordering::Relaxed);
         if puzzle_auto != PuzzleAuto::Off {
@@ -1831,6 +1834,8 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
 /// the missing keys take the preset's value (filled in at load, so the
 /// Classic PC profile picks up new bindings without turning Custom).
 const PRESET_ADDITIONS: &[&str] = &[
+    "radio_wheel",
+    "headlights",
     "left_stick_drag",
     "right_stick_drag",
     "flight_throttle_up",
@@ -1988,7 +1993,7 @@ fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) ->
     let profile = infer_profile(entries);
     if profile == Profile::Classic {
         if matches_preset(entries, profile) {
-            // Older Classic files may omit the puzzle and flight keys.
+            // Older Classic files may omit the vehicle, puzzle and flight keys.
             for &(key, value) in profile.preset() {
                 if PRESET_ADDITIONS.contains(&key) && !has_binding(entries, key) {
                     entries.insert(key.to_owned(), value.to_owned());
@@ -2696,27 +2701,93 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
+    let Some(clip) = centre_clip(hwnd) else {
+        return;
+    };
+    // SAFETY: plain calls with a local rectangle.
+    unsafe {
+        let _ = SetCursorPos(clip.left, clip.top);
+        ClipCursor(&clip);
+    }
+}
+
+/// The centre of a client rectangle (client coordinates); `None` for an
+/// empty one (a minimized window).
+fn client_centre(left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i32)> {
+    (right > left && bottom > top).then_some(((left + right) / 2, (top + bottom) / 2))
+}
+
+/// The 1×1 clip at the window's client centre on screen, where a captured
+/// cursor is kept ([`clip_cursor_to_client_center`]).
+#[cfg(windows)]
+fn centre_clip(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT::default();
+    // SAFETY: plain calls on the title's window with local out values.
     unsafe {
-        let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let (x, y) = client_centre(rc.left, rc.top, rc.right, rc.bottom)?;
+        let mut c = POINT { x, y };
+        ClientToScreen(hwnd, &mut c);
+        Some(RECT { left: c.x, top: c.y, right: c.x + 1, bottom: c.y + 1 })
+    }
+}
+
+/// When the captured cursor's clip was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often [`keep_clipped`] checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+/// Whether a check of the clip is due at `now`, the last at `last` (µs).
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Puts the captured cursor's clip back if it is not the window's any more,
+/// at most every [`CLIP_CHECK_US`] unless `force` (a move, a resize, a
+/// display change), and only while the window is in front. The capture
+/// clips the cursor once, and Windows drops or replaces a clip whenever
+/// another window takes the front even for a moment (a notification, an
+/// overlay) or the window moves or changes display: the hidden cursor then
+/// went where the mouse took it, and clicks landed on the windows behind.
+#[cfg(windows)]
+fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    #[cfg(test)]
+    if with_mock_os(|mock| {
+        if force {
+            mock.ops.push(MockOsOp::ClipCenter(hwnd as usize));
+        }
+    })
+    .is_some()
+    {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
             return;
         }
-        let mut center = POINT {
-            x: (rc.left + rc.right) / 2,
-            y: (rc.top + rc.bottom) / 2,
+        let Some(want) = centre_clip(hwnd) else {
+            return;
         };
-        ClientToScreen(hwnd, &mut center);
-        let _ = SetCursorPos(center.x, center.y);
-        let clip = RECT {
-            left: center.x,
-            top: center.y,
-            right: center.x + 1,
-            bottom: center.y + 1,
-        };
-        ClipCursor(&clip);
+        let mut clip = RECT::default();
+        let same = GetClipCursor(&mut clip) != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            clip_cursor_to_client_center(hwnd);
+        }
     }
 }
 
@@ -2997,9 +3068,9 @@ pub fn handle_window_message(
     }
 
     match message {
-        wm::WM_SIZE | wm::WM_MOVE => {
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
             if owns_capture(target) {
-                os_clip_center(hwnd);
+                keep_clipped(hwnd, true);
             }
             false
         }
@@ -3198,6 +3269,7 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
+            keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
@@ -3468,6 +3540,124 @@ static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 /// puzzle is detected. Experimental.
 static PUZZLE_AUTO: AtomicU8 = AtomicU8::new(0);
 
+/// `wheel_phone_back` (on by default; no environment variable): at the
+/// wheel, after the phone key (D-pad Up), a lean key that is also bound to B
+/// (Classic PC: Ctrl) sends B, the phone's back / put-away prompt, instead of
+/// leaning.
+static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
+
+/// How long after the last phone input (D-pad, A or B) the phone counts as
+/// open at the wheel. Past it a lean key leans again, as before.
+const WHEEL_PHONE_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// How long a back press keeps the phone's B in place of the lean, so a
+/// second press can leave a nested phone screen before Ctrl leans again.
+const WHEEL_PHONE_BACK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the phone is likely open at the wheel. Nothing in the title is
+/// read: the phone key (D-pad Up) pressed at the wheel opens it, phone input
+/// (D-pad, A, B) keeps it open, and [`WHEEL_PHONE_IDLE`] without any, or
+/// leaving the wheel, closes it. A back press gets the shorter
+/// [`WHEEL_PHONE_BACK_GRACE`].
+#[derive(Clone, Copy, Debug, Default)]
+struct WheelPhone {
+    up_was_held: bool,
+    last_input: Option<Instant>,
+    last_back: Option<Instant>,
+}
+
+impl WheelPhone {
+    fn open_at(&self, now: Instant) -> bool {
+        self.last_input.is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_IDLE)
+            || self.last_back.is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_BACK_GRACE)
+    }
+
+    /// One poll: whether the phone counts as open after it.
+    fn step(&mut self, now: Instant, at_wheel: bool, up_held: bool, phone_input: bool, back_held: bool) -> bool {
+        if !at_wheel {
+            *self = Self::default();
+            return false;
+        }
+        let mut open = self.open_at(now);
+        if up_held && !self.up_was_held {
+            self.last_input = Some(now);
+            self.last_back = None;
+            open = true;
+        }
+        self.up_was_held = up_held;
+        if open {
+            if back_held {
+                // B may be held across several polls: it stays B until it is
+                // let go, then a short window for another back.
+                self.last_input = None;
+                self.last_back = Some(now);
+            } else if phone_input {
+                self.last_back = None;
+                self.last_input = Some(now);
+            }
+        }
+        let open = self.open_at(now);
+        if !open {
+            self.last_input = None;
+            self.last_back = None;
+        }
+        open
+    }
+}
+
+static WHEEL_PHONE: Mutex<WheelPhone> = Mutex::new(WheelPhone { up_was_held: false, last_input: None, last_back: None });
+
+/// Shift or Ctrl, either side.
+fn is_lean_key(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+}
+
+/// The generic key (Shift 0x10 / Ctrl 0x11) of a lean key.
+fn lean_side(vk: u8) -> u8 {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => 0x10,
+        _ => 0x11,
+    }
+}
+
+/// Whether lean key `side` (0x10 Shift, 0x11 Ctrl) is also bound to B.
+fn lean_is_b(cfg: &Bindings, side: u8) -> bool {
+    cfg.buttons.iter().any(|&(vk, bit)| bit == B && is_lean_key(vk) && lean_side(vk) == side)
+}
+
+/// At the wheel the lean keys only lean, so the phone's B prompt, shown as
+/// Ctrl in Classic PC, did nothing: whether a lean key bound to B is held.
+fn wheel_phone_back_held(cfg: &Bindings, keys: &[KeyState]) -> bool {
+    (lean_is_b(cfg, 0x10) && key_held(keys, 0x10)) || (lean_is_b(cfg, 0x11) && key_held(keys, 0x11))
+}
+
+/// While the phone is open at the wheel (`phone_open`), a held lean key
+/// bound to B presses B and no longer leans.
+fn apply_wheel_phone_back(cfg: &Bindings, keys: &[KeyState], phone_open: bool, buttons: &mut u32, left_y: &mut f32) {
+    if !phone_open {
+        return;
+    }
+    let (shift_b, ctrl_b) = (lean_is_b(cfg, 0x10), lean_is_b(cfg, 0x11));
+    let (shift, ctrl) = (key_held(keys, 0x10), key_held(keys, 0x11));
+    if (shift_b && shift) || (ctrl_b && ctrl) {
+        *buttons |= B;
+    }
+    // Shift leans forward, Ctrl back (`apply_driving_overrides`), unless it is B now.
+    let lean = |held: bool, is_b: bool| if held && !is_b { 1.0 } else { 0.0 };
+    *left_y = lean(shift, shift_b) - lean(ctrl, ctrl_b);
+}
+
+/// The phone inputs that keep [`WheelPhone`] open: keys bound to the D-pad,
+/// A or B, not counting the handbrake (A) or radio (D-pad Left) keys.
+fn phone_input_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons.iter().any(|&(vk, bit)| {
+        bit & (UP | DOWN | LEFT | RIGHT | A | B) != 0
+            && vk != cfg.handbrake_vk
+            && !cfg.radio_vks.contains(&vk)
+            && bound_vk_held(keys, mb, vk)
+    })
+}
+
 /// The automatic puzzle drag's mode: the controls file's `puzzle_auto`, else
 /// `PALMLINE_PUZZLE_AUTO`, else off. A value neither reads is as unset.
 fn puzzle_auto_from(custom: &HashMap<String, String>, env: Option<&str>) -> PuzzleAuto {
@@ -3700,6 +3890,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    if !driving {
+        WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false, false);
+    }
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
@@ -3735,6 +3928,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
+        let up_held = cfg.buttons.iter().any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
+        // Stepped on every poll: turning the option off or a cinematic
+        // camera clears what was inferred.
+        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !cinematic;
+        let phone_open = WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(
+            Instant::now(),
+            phone_enabled,
+            phone_enabled && up_held,
+            phone_enabled && phone_input_held(&cfg, keys, mb),
+            phone_enabled && wheel_phone_back_held(&cfg, keys),
+        );
+        apply_wheel_phone_back(&cfg, keys, phone_open, &mut buttons, &mut left_y);
     } else if flying {
         apply_flight_overrides(
             &cfg,
@@ -3856,6 +4061,21 @@ mod tests {
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
+    fn the_clip_is_checked_at_most_every_50_ms_unless_forced() {
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
+    #[test]
+    fn a_minimized_window_has_no_centre_to_clip_to() {
+        assert_eq!(client_centre(0, 0, 3440, 1440), Some((1720, 720)));
+        assert_eq!(client_centre(0, 0, 0, 0), None);
+        assert_eq!(client_centre(10, 10, 10, 500), None);
+    }
+
+    #[test]
     #[cfg(windows)]
     fn gamepad_cursor_hides_only_over_foreground_client_area() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -3871,6 +4091,69 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    /// The phone's back / put-away prompt is B, Ctrl in Classic PC, but at
+    /// the wheel Ctrl only leaned.
+    #[test]
+    fn wheel_phone_ctrl_presses_b_only_while_the_phone_is_open() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let ctrl = [ks(0xA2)];
+        assert!(wheel_phone_back_held(&b, &ctrl));
+        assert!(!wheel_phone_back_held(&b, &[ks(0xA0)]));
+        let run = |open: bool, keys: &[KeyState]| {
+            let mut buttons = eval_buttons(&b, keys, 0, true, false, false);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&b, keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            apply_wheel_phone_back(&b, keys, open, &mut buttons, &mut ly);
+            (buttons, ly)
+        };
+        // Phone closed: Ctrl leans back, as before.
+        assert_eq!(run(false, &ctrl), (0, -1.0));
+        // Phone open: Ctrl is B and does not lean; Shift still leans forward.
+        assert_eq!(run(true, &ctrl), (B, 0.0));
+        assert_eq!(run(true, &[ks(0xA0)]), (0, 1.0));
+        assert_eq!(run(true, &[ks(0xA0), ks(0xA3)]), (B, 1.0));
+        // Modern PC: Ctrl is not B, so it keeps leaning.
+        let m = build_bindings(&HashMap::new());
+        let (mut buttons, mut ly) = (0u32, -1.0f32);
+        apply_wheel_phone_back(&m, &ctrl, true, &mut buttons, &mut ly);
+        assert_eq!((buttons, ly), (0, -1.0));
+    }
+
+    #[test]
+    fn wheel_phone_opens_on_the_phone_key_and_closes_when_idle_or_off_the_wheel() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut p = WheelPhone::default();
+        assert!(!p.step(at(0), true, false, false, false), "closed until the phone key");
+        assert!(p.step(at(10), true, true, false, false), "D-pad Up opens it");
+        assert!(p.step(at(20), true, true, false, false), "held, still open");
+        assert!(p.step(at(7_000), true, false, true, false), "phone input keeps it open");
+        assert!(p.step(at(14_000), true, false, false, false), "8 s after the last input");
+        assert!(!p.step(at(15_100), true, false, false, false), "idle 8 s: closed");
+        assert!(!p.step(at(15_200), true, false, true, false), "other input does not reopen it");
+        assert!(!p.step(at(15_250), true, false, true, true), "back alone does not open the phone");
+        assert!(p.step(at(15_300), true, true, false, false), "a new press does");
+        assert!(p.step(at(15_350), true, false, true, true), "B is passed on while the phone is open");
+        assert!(p.step(at(15_360), true, false, true, true), "a held back key stays B");
+        assert!(p.step(at(15_400), true, false, false, false), "a short grace after it is let go");
+        assert!(p.step(at(16_000), true, false, true, true), "a second back reaches the nested screen");
+        assert!(p.step(at(16_010), true, false, false, false), "the second back also gets a grace");
+        assert!(p.step(at(17_999), true, false, false, false), "the grace is just under two seconds");
+        assert!(!p.step(at(18_011), true, false, false, false), "past it Ctrl leans again");
+        assert!(!p.step(at(18_020), false, false, false, false), "leaving the wheel closes it");
+        let mut q = WheelPhone::default();
+        assert!(q.step(at(19_000), true, true, false, false), "open before leaving the wheel");
+        assert!(!q.step(at(19_010), false, false, false, false), "leaving the wheel closes it at once");
+        assert!(!q.step(at(19_020), true, false, false, true), "back alone does not reopen it");
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        // The handbrake (Space, A) and radio (Q, D-pad Left) keys are not phone input.
+        assert!(!phone_input_held(&b, &[ks(0x20)], 0));
+        assert!(!phone_input_held(&b, &[ks(b'Q')], 0));
+        assert!(phone_input_held(&b, &[ks(0x26)], 0));
+        assert!(phone_input_held(&b, &[ks(0x0D)], 0));
+        assert!(phone_input_held(&b, &[ks(0x08)], 0));
     }
 
     #[test]
@@ -4833,6 +5116,11 @@ mod tests {
         let filled = with_preset_additions(&old, Profile::Classic);
         assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("NUM8, I"));
         assert_eq!(filled.get("left_stick_drag").map(String::as_str), Some("MOUSE4"));
+        assert_eq!(filled.get("radio_wheel").map(String::as_str), Some("Q"));
+        assert_eq!(filled.get("headlights").map(String::as_str), Some("H"));
+        let bindings = build_bindings(&filled);
+        assert_eq!(bindings.radio_vks, vec![b'Q']);
+        assert_eq!(bindings.headlights_vks, vec![b'H']);
         // Without the profile line, the old exact layout is Classic PC too.
         old.remove("profile");
         assert_eq!(infer_profile(&old), Profile::Classic);

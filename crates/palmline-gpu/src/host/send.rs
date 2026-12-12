@@ -84,6 +84,13 @@ fn one_list_for_runs(opt: bool, runs: usize, barrier_allowed: bool) -> bool {
     opt && barrier_allowed && runs > 1
 }
 
+/// Whether copies of `classes` go behind the host queues' work
+/// ([`Host::copies_behind_queues`]): all but the fed heap's alone, which
+/// no host queue writes.
+fn copies_need_queues(mut classes: impl Iterator<Item = CopyClass>) -> bool {
+    classes.any(|class| !matches!(class, CopyClass::Heap))
+}
+
 fn copy_runs_emit(
     list: &ID3D12GraphicsCommandList,
     copies: &[CopyRef<'_>],
@@ -791,6 +798,9 @@ impl Host {
         if count == 0 {
             return;
         }
+        if copies_need_queues(copies.iter().map(|c| c.class)) {
+            self.copies_behind_queues();
+        }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
@@ -1379,6 +1389,17 @@ impl Host {
             retire(t);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_fed_heap_alone_skips_the_host_queues() {
+    use CopyClass::{Heap, Object, Pieces, Taken};
+    assert!(!copies_need_queues([].into_iter()));
+    assert!(!copies_need_queues([Heap, Heap].into_iter()));
+    assert!(copies_need_queues([Heap, Object].into_iter()));
+    assert!(copies_need_queues([Pieces].into_iter()));
+    assert!(copies_need_queues([Taken, Heap].into_iter()));
 }
 
 #[cfg(test)]

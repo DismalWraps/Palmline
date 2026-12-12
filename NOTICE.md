@@ -397,6 +397,115 @@ Stability changes ported on 2026-12-12 (all GPL-3.0; each fitted to Palmline's c
   switchable for a test (3e86a659, `PALMLINE_D3D12_BACKGROUND_OFF`, off by
   default); a small minidump beside the crash log (d77ec38c).
 
+More changes ported on 2026-12-12 (all GPL-3.0; each fitted to Palmline's code):
+- larp (gamingwithhomie/larp): an early CPU fence wait no longer makes the
+  D3D12 device (88394f66, #6123, Logan); a texture read released mid-read
+  gives its upload bytes back (aad14254, #3732, Zeref; with mythical's
+  634b0af in ZerefDragnee1l/Schockgeber); queued XAsync work holds the call
+  that scheduled it (9670f4c6, #4913, s3lverd); on NVIDIA under Wine, ray
+  tracing builds wait for the position copies and structures that take
+  updates are kept whole (2b581cc9, #6204, lysergia25); cached pipeline
+  blobs checked before they are read (013de34, #3518, Zeref; also arshiatxd/
+  miamiVice 99796bc); pixel shaders may keep the console's waterfall loops
+  (2de369b, #5437, Imontlaji; `PALMLINE_PS_KEEP_WATERFALL`); lane-pair webs
+  on every host (64dd250, #5459, Jake Lancaster); the DXIL bitcode writer
+  writes bytes (f2cb0c1d, #4316, ilovetoscam); no usable D3D12 device stops
+  the run with a message (99f0563, #6116, vanya890).
+- miamiVice (arshiatxd): pipeline workers past the first two pause while
+  memory is short (61de7c8, b61cc85; `PALMLINE_PIPELINE_RAM_FLOOR_MB`); the
+  title's texture barrier sync NONE sent as ALL (50ba2ba, after jaxe
+  251ce4f; `PALMLINE_BARRIERS_TITLE_SYNC_ALL`, off by default).
+- Schockgeber (ZerefDragnee1l/freaky-larp): a barrier rewritten to COMMON
+  orders the indirect read again (42edfd9).
+- Amelo32/larp, taking larp pull requests: `write_if_changed` stages under
+  a name of its own process (4e2e51ad, #3522, turnip; moving it into place
+  is tried again while another program holds the file, after the idea of
+  iamsandakelum/Ravana 1e10286 and 6380e49, written anew); saves: a torn
+  manifest no longer displaces the last complete save, with a blob count
+  beside it (18d1a60f, #5264, Kaan Koç; also in Schockgeber aa24b01), the
+  kill-at-every-step test (9213ef43, #5133, liam-mcelhaney122, after
+  VIctory, GPL-3.0-or-later) and the free-space check before unchanged blobs
+  are copied (64c7f0d3, #3946, Youness El Alami).
+- larp-amd-integration (pharos-off): pad input renews Windows' idle timers
+  at most every 15 s, and a used pad that disconnects does not hand the
+  game to the keyboard (88be20e, from larp-amd #968, #845, #564).
+
+The SDK's command names (`crates/palmline-sdk/natives/`, generated into
+`crates/palmline-sdk/src/natives.rs` by our own `natives/gen.py`) come from
+the community native database (RAGEngineer & Contributors, MIT; its licence is
+`natives/LICENSE-natives-database` and below) and from the commands sixm named
+itself (traidy2222/sixm, `crates/larp-mod-api/natives/ours.json` at 9407a71,
+GPL-3.0-or-later; where a comment named an earlier game of the series, it now
+says "the previous game"). Where each command's handler lies in build 1.0.2.1
+(`crates/palmline-game/src/native_catalog.tsv`) is sixm's survey of the
+executable (`catalog.tsv`, same commit and licence); a place is used only
+after the mapped image proved it by the handler's `movabs` of its hash. The
+database's licence:
+
+    MIT License
+
+    Copyright (c) 2026 RAGEngineer & Contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Further changes ported on 2026-12-12 (all GPL-3.0 or GPL-3.0-or-later; each
+fitted to Palmline's code; switches off by default unless said):
+- larp (larpcity, https://github.com/larpcity/larp): readback copies bracketed
+  by COPY_SOURCE (2447376c, #2259, Juliano Laranjeira); the upscaled render
+  size kept within the lighting's 256 tiles (b6326a02, #6127, Jeff Mitchell);
+  Ctrl at the wheel puts the phone away (8a86de91, #6034, mihalij with
+  vanya890); the partial-wave shader tests (64dd250e, #5459, Jake Lancaster);
+  the reaper bounded by entries, after the idea of f24b7cf1 and 8d4bc75d
+  (ExzoTikStyle); menu input during the pipeline warm-up
+  (`PALMLINE_MENU_INPUT_EARLY`, d132c7c1, ExzoTikStyle); the frame-generation
+  midframe pacer (`PALMLINE_FG_MIDFRAME`, ef2e77cc, #5629, brutalizer69, with
+  the reasoning of 5b16ba56, lysergia25); an empty `PALMLINE_LOG` read as
+  unset (54ffb81e, #5312, Avttok); the relaunch handle and title arguments
+  (9f925240, #4970), fread's overflow check (f42ed230, #4945) and the
+  descriptor-slot refusal warning (d63d3e00, #4967), all three by Saurabh
+  Bhoir; radio and headlight keys for older Classic profiles (d54186ec,
+  #5869, vanya890); the mouse clip put back (f4c3c8ab, #3189, Jeff Mitchell
+  with 0nezer0); AMD workarounds only for an adapter AMD's by name too
+  (f3a7cd50) and pixel discards deferred before joined returns (0b5b5e33),
+  both by lysergia25.
+- miamiVice (arshiatxd/miamiVice): upscaler history reset on a size change
+  (04a43b4); sign-bit abs/neg, exact rpi rounding and level-query coordinates
+  (281cde9, a port of larp d09d7bbb by egemego); copy-queue uploads behind the
+  host queues' work (`PALMLINE_COPY_BEHIND_QUEUES`, 50ba2ba, a port of jaxe
+  251ce4f).
+- larp-amd-integration (pharos-off): the drawn-pipelines list ages, at most
+  6,000 kept (3408d50, larp-amd-fix); views of a superseded alias-pool
+  placement made null (`PALMLINE_POOL_VIEW_RECLAIM`, 6e31e2b, TibixDev).
+- Allan (LadrilloEnBici): RAM priority, a soft working-set floor
+  (`PALMLINE_RAM_PRIORITY`, 9f06668).
+- gen-larp (bo00fish): the benchmark and its "steady 30" verdict, Shift+F9
+  (36df56f, bacdbad; `crates/palmline-gpu/src/overlay/bench.rs`).
+- VIctoryLarp2077 (DeV2047real): the files the game opens, to
+  `logs\files.log` (`PALMLINE_FILE_LOG`, 9a98578); the lookup's address from
+  VISE's notes (letilav0/VISE, MIT, licence below).
+- VIctory-xmem-lab (danfq, DanFQ, TrademarkPoIicy, goldfishdev): what the
+  game's `Sleep(0)` does (`PALMLINE_YIELD`, ce9da11, 7c687bb); the card driver
+  memory guard of `linux/run.sh` (`PALMLINE_GPU_GUARD`, 5ea8221, 128cb86).
+- freaky-larp-d4r (Schockgeber): Proton under Snap's Steam (573b8a9,
+  DekompileDisDih); Linux audio and pipeline-wait findings in the
+  troubleshooting page (e199b2e, 2d56203, 7d8f3b4).
+
 The built-in mods under `mods/` are ports, each with a NOTICE.md of its own:
 `mods/lightbar` of lightbar by keiranross (GPL-3.0),
 `mods/open-interiors` of open-all-interiors by AvixWinner (GPL-3.0; the location
@@ -450,6 +559,32 @@ resources carry their names follows ProjectLeonida-mandy's notes
 (`docs/rpf.md`, `docs/resource_names.md`, GPL-3.0); the model store's count
 and which files hold the names are our own reading. The files themselves are
 made on the player's PC and never shipped.
+
+Larger ports of 2026-12-12 (each fitted to Palmline's code):
+- sixm (traidy2222/sixm, GPL-3.0-or-later; `docs/native-crash-guards.md`,
+  `mods/sixm/src/native_guards.rs`, `crashfix.rs`, `code_patch.rs` at
+  9407a71): the guards over an object already gone at the world's teardown
+  and a ground check with no contacts list, their bytes, ways out and stub
+  tests (`apps/palmline/src/hooks/title_guards.rs`, `PALMLINE_TITLE_NULL_GUARDS`).
+- Ravana (iamsandakelum/ravana, Sandakelum Senevirathna, GPL-3.0-or-later):
+  the placement of the title's threads by
+  their priority on hybrid CPUs (6349648, with 2c750d2 and fa41ce9 read),
+  written anew for Palmline's placement (`crates/palmline-hle/src/modules/placement.rs`,
+  `PALMLINE_CORES_BY_PRIORITY`).
+- LarpCity-1.3.1-AMD-XeSS (BeanStalknJimmy, GPL-3.0; f8d9dad, 8d9c5f3): Intel
+  XeSS frame generation 2x with XeLL through Intel's swap chain, its ring of
+  input copies and its place in the present (`crates/palmline-gpu/src/xefg.rs`,
+  `dlssfg/intel.rs`, `host/present.rs`, `PALMLINE_XESS_FG`); its ABI declarations
+  follow Intel's SDK headers in their first Rust form by MrEikka (jaxe) as
+  ported by iceboerg00. The same design: Avennitro10's larpcity-xess-fg,
+  LadrilloEnBici's Allan, Gatewayzero's larp-zer0-amd. Intel's libraries are
+  not part of Palmline.
+- larp (larpcity/larp, GPL-3.0; 51ad22ea, #6196 by ExzoTikStyle and vanya890 on
+  #3913 by ZerefDragnee1l): instruction words and operands held inline instead
+  of in a heap list each, and the registers an instruction reads listed once
+  as they are found (`crates/palmline-shader/src/gfx10/`, `ir.rs`), with its
+  test programs whose translations must keep their bytes
+  (`crates/palmline-shader/tests/translation_parity.rs`).
 
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

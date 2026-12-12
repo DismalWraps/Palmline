@@ -49,7 +49,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 22] = [
+const RUNTIME_ONLY: [&str; 31] = [
     // Whether the driver compiles again in the background, not what it is
     // given.
     "PALMLINE_D3D12_BACKGROUND_OFF",
@@ -74,6 +74,18 @@ const RUNTIME_ONLY: [&str; 22] = [
     "PALMLINE_STACKS_AT_KILL",
     "PALMLINE_TITLE_WATCHDOG",
     "PALMLINE_CARD_WAIT_BOUND_S",
+    // A/B switches of memory, queue order and frame pacing, the menu's
+    // input during the warm-up, and the benchmark: none reaches a
+    // pipeline's description.
+    "PALMLINE_RAM_PRIORITY",
+    "PALMLINE_POOL_VIEW_RECLAIM",
+    "PALMLINE_COPY_BEHIND_QUEUES",
+    "PALMLINE_MENU_INPUT_EARLY",
+    "PALMLINE_FG_MIDFRAME",
+    "PALMLINE_BENCH_SECONDS",
+    "PALMLINE_BENCH_DIR",
+    "PALMLINE_FILE_LOG",
+    "PALMLINE_YIELD",
 ];
 /// Nor do these: the input mapping and button prompts, the mouse, pad,
 /// DualSense and driving knobs, and the input recordings, all read only in
@@ -545,6 +557,9 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(palmline_shader::emit::host_nvidia())]);
+    if palmline_shader::emit::ps_keep_waterfall_enabled() {
+        hash.update(b"ps_keep_waterfall");
+    }
     hash.update(&palmline_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(palmline_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in palmline_shader::SWITCHES {

@@ -355,13 +355,22 @@ pub fn track(
     }
     // Unproven, an offset read stays the first lane's (one uniform entry),
     // which is what the hardware reads outside a waterfall loop.
-    for (block, (accesses, mut reads, loads)) in offset_at {
-        reads.sort_unstable();
-        reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
-            out.waterfall.compares.extend(proof.compares);
-            out.waterfall.reads.extend(proof.reads);
-            out.waterfall.loads.extend(loads);
+    // On Windows AMD RDNA 1 (`PALMLINE_PS_KEEP_WATERFALL`) pixel shaders keep the
+    // console's own bounded waterfall loops, so `amdxc64.dll` never makes a WQM
+    // waterfall loop of its own for `createHandleFromHeap(..., nonUniform=true)`.
+    // Keeping the per-lane loop means implicit-LOD samples run inside a loop that
+    // other lanes of the quad may have left; by strict DXIL rules their
+    // derivatives are undefined there, though that driver handles it and the
+    // hang is avoided.
+    if !(stage == HwStage::Ps && crate::emit::ps_keep_waterfall_enabled()) {
+        for (block, (accesses, mut reads, loads)) in offset_at {
+            reads.sort_unstable();
+            reads.dedup();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+                out.waterfall.loads.extend(loads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();

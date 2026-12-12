@@ -12,7 +12,7 @@ use super::creation::CREATED;
 use super::guard::{
     Compile, GUARD_CAUGHT, NEXT_SLOT, SKIPPED_BAD, WORKER_SLOT, amd_host, guard_start,
 };
-use super::hold::{finished, holding_input};
+use super::hold::{finished, warming_up};
 use super::priority::{
     BOOSTED, BOOSTS, BOOST_NONE, PRIORITY_LOCKS, after_made, boost_on_pop, keep_full_speed, register_worker,
     set_own_priority, set_own_thread_priority, worker_id,
@@ -189,7 +189,7 @@ fn next(worker: usize) -> Arc<Pending> {
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
+/// made while the title stands at its menu ([`warming_up`]), where it
 /// has little to do itself. On a 32-thread PC (16 cores) the
 /// driver's compiles run side by side, at a cost each: the 176 compute
 /// pipelines over 0.2 s that one run made one or two at a time took 344 s
@@ -294,7 +294,7 @@ pub(crate) fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
+/// ([`warming_up`]): one for each logical processor, up to 24 and to what
 /// the memory lets ([`memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
 pub(super) fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
@@ -338,8 +338,95 @@ pub(super) fn workers() -> bool {
     })
 }
 
+/// Workers that go on making pipelines however little memory is left.
+pub(super) const MEMORY_KEEP_WORKERS: usize = 2;
+
+/// How long a worker paused for memory waits before it looks again.
+const MEMORY_PAUSE: Duration = Duration::from_millis(250);
+
+/// The memory left under which the workers past the first
+/// [`MEMORY_KEEP_WORKERS`] pause, when `PALMLINE_PIPELINE_RAM_FLOOR_MB` is not
+/// set. A cold run on 16 GB had 822 to 907 MiB free at the end with 2,676 hard
+/// page faults a second: each driver compile then paged the title out.
+const DEFAULT_PIPELINE_RAM_FLOOR_MB: u64 = 1536;
+
+/// `PALMLINE_PIPELINE_RAM_FLOOR_MB=<n>` in bytes: `0` never pauses; unset or
+/// junk is the default.
+pub(super) fn parse_pipeline_memory_floor(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_PIPELINE_RAM_FLOOR_MB)
+        .saturating_mul(1 << 20)
+}
+
+fn pipeline_memory_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let floor = parse_pipeline_memory_floor(std::env::var("PALMLINE_PIPELINE_RAM_FLOOR_MB").ok().as_deref());
+        tracing::info!(
+            floor_mb = floor >> 20,
+            keep = MEMORY_KEEP_WORKERS,
+            "host pipeline workers: those past the first two pause while free memory or commit headroom is under the floor (PALMLINE_PIPELINE_RAM_FLOOR_MB, 0: never)"
+        );
+        floor
+    })
+}
+
+/// Whether worker `index` waits instead of taking a pipeline: it is past the
+/// first [`MEMORY_KEEP_WORKERS`] and the memory left (`left`, unknown: go on)
+/// is under `floor` (0: never).
+pub(super) fn pauses_for_memory(index: usize, left: Option<u64>, floor: u64) -> bool {
+    index >= MEMORY_KEEP_WORKERS && floor > 0 && left.is_some_and(|a| a < floor)
+}
+
+/// The lower of free physical RAM and Windows commit headroom (either alone
+/// if the other cannot be read): with a small page file the commit runs out
+/// first (two 16 GB logs froze 60 s on one compile with 2-3 GB of RAM free
+/// and 908-1194 MiB of commit headroom). Sampled at most every 100 ms.
+fn memory_left() -> Option<u64> {
+    static LAST: Mutex<Option<(Instant, Option<u64>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, left)) = *last
+        && at.elapsed() < Duration::from_millis(100)
+    {
+        return left;
+    }
+    let left = lower_known(
+        crate::host::available_physical_ram(),
+        super::residency::SystemCommit::sample().map(|c| c.headroom()),
+    );
+    *last = Some((Instant::now(), left));
+    left
+}
+
+/// The lower of two amounts, either alone where the other is not known.
+pub(super) fn lower_known(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Says once when the workers start pausing for memory and once when they
+/// go on again.
+fn note_memory_pause(paused: bool) {
+    static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if PAUSED.swap(paused, Ordering::Relaxed) != paused {
+        let free_mb = crate::host::available_physical_ram().map(|a| a >> 20);
+        let commit_headroom_mb = super::residency::SystemCommit::sample().map(|c| c.headroom() >> 20);
+        if paused {
+            tracing::info!(
+                ?free_mb,
+                ?commit_headroom_mb,
+                "host pipeline workers: free memory or commit headroom under the floor, all but two paused"
+            );
+        } else {
+            tracing::info!(?free_mb, ?commit_headroom_mb, "host pipeline workers: memory back over the floor, all working again");
+        }
+    }
+}
+
 /// Whether the workers run at normal priority while the title is held at
-/// its menu ([`holding_input`]), and below normal only from then on.
+/// its menu ([`warming_up`]), and below normal only from then on.
 /// `PALMLINE_PIPELINE_HOLD_PRIORITY=normal|below`.
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
@@ -414,11 +501,21 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         let mut raised: Option<bool> = None;
         loop {
             if let Some((i, steady)) = hold_role
-                && leaves(i, steady, holding_input())
+                && leaves(i, steady, warming_up())
             {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
                 return;
+            }
+            // Short of memory: all but the first workers wait, so that the
+            // driver's compiles do not page the title out ([`pauses_for_memory`]).
+            if slot >= MEMORY_KEEP_WORKERS {
+                let paused = pauses_for_memory(slot, memory_left(), pipeline_memory_floor());
+                note_memory_pause(paused);
+                if paused {
+                    std::thread::sleep(MEMORY_PAUSE);
+                    continue;
+                }
             }
             let asked = Instant::now();
             let p = next(slot);
@@ -431,7 +528,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             // while it is held at its menu, where it has little to do
             // ([`raise_in_hold`]); not over a raise a waiter made meanwhile
             // ([`set_own_priority`]).
-            let want = raised_now(holding_input(), raise_in_hold());
+            let want = raised_now(warming_up(), raise_in_hold());
             raised = set_own_priority(lock, mark, raised, want, |normal| {
                 set_own_thread_priority(normal);
             });

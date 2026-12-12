@@ -9,7 +9,7 @@ use crate::pipeline::host::HostPipeline;
 
 use super::Pending;
 use super::claims::{BUSY, HERE_NOW, MADE_HERE, WORKERS, claim, make_here, until_made, wait_lasting};
-use super::hold::holding_input;
+use super::hold::warming_up;
 use super::priority::boost_maker;
 use super::watchdog::{HEARTBEAT, feeder};
 use super::workers::{REQUESTED, start};
@@ -47,7 +47,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             Some(base) => crate::pipeline::created::note_quad(&base.key),
             // The next start makes it and keeps it while the title is held
             // (`Pending::played`), as it is drawn with in play.
-            None if p.graphics.is_some() && !holding_input() && p.made.get().is_none() => {
+            None if p.graphics.is_some() && !warming_up() && p.made.get().is_none() => {
                 crate::pipeline::created::note_played(&p.key)
             }
             None => {}
@@ -313,7 +313,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     // Where this thread's time went if it made the pipeline (`crate::pipeline::spent`).
     let [translating, reading, loading, making, ..] =
         if here { crate::pipeline::spent::take() } else { [0; crate::pipeline::spent::PARTS] };
-    let holding = holding_input();
+    let holding = warming_up();
     if !holding {
         IN_PLAY[0].fetch_add(1, Ordering::Relaxed);
         IN_PLAY[1].fetch_add(u64::try_from(waited.as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);

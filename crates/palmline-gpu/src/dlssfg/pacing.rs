@@ -11,6 +11,7 @@ use windows::Win32::System::Threading::{
 
 use super::DROPPED;
 use super::asking::{generated_each, held};
+use super::midframe::{TARGET as MIDFRAME_TARGET, disarm, midframe_on};
 use super::presenting::{PRESENTING, Shown, WAITING, pacer_wake_event, take_due};
 
 /// Whether the steps between shown pictures start when the card has made
@@ -229,6 +230,9 @@ pub(super) fn pacer() {
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
+            if midframe_on() {
+                p.mid.drain(&p.fence);
+            }
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
@@ -245,15 +249,39 @@ pub(super) fn pacer() {
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
-            if made || took >= most {
+            // Armed (`PALMLINE_FG_MIDFRAME`), the anchor waits until the
+            // picture is made: the cap does not end it.
+            let mid_armed = midframe_on() && MIDFRAME_TARGET.load(std::sync::atomic::Ordering::Acquire) != 0;
+            if made || (!mid_armed && took >= most) {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
+                if mid_armed {
+                    let step = p.interval / (each + 1);
+                    if took < step / 2 {
+                        // A short card queue (bound by the CPU, capped, a
+                        // menu): the timer steps pace it.
+                        disarm();
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at += took;
+                        }
+                    } else {
+                        // Bound by the card: the title's picture goes at
+                        // the midframe point; the timer only in case the
+                        // frame stops (a pause, a stall).
+                        let safety = since + p.interval.mul_f32(1.5);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at = safety;
+                        }
+                    }
+                } else {
+                    let shift = took.min(most);
+                    for (at, _) in p.waiting.iter_mut() {
+                        *at += shift;
+                    }
                 }
             } else if let (Some(fe), Some(we)) = (fence_event, wake_event) {
-                let remaining = most - took;
+                // Past the cap only while armed: in steps of a millisecond.
+                let remaining = most.saturating_sub(took).max(Duration::from_millis(1));
                 let fence = p.fence.clone();
                 if let Some(wait_ms) = pacer_wait_ms(remaining) {
                     // SAFETY: live fence and event handles; reset any stale signal and drop lock before blocking.
@@ -293,19 +321,25 @@ pub(super) fn pacer() {
                 continue;
             } else {
                 presenting = WAITING
-                    .wait_timeout(presenting, (most - took).min(Duration::from_micros(500)))
+                    .wait_timeout(presenting, most.saturating_sub(took).clamp(Duration::from_micros(100), Duration::from_micros(500)))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
             }
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        // Presents whose card completion the midframe pacer still reads.
+        let observing = midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
+            None if observing => {
+                WAITING.wait_timeout(presenting, Duration::from_micros(500)).unwrap_or_else(|e| e.into_inner()).0
+            }
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let wait = if observing { (at - now).min(Duration::from_micros(500)) } else { at - now };
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -313,7 +347,14 @@ pub(super) fn pacer() {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = palmline_tracy::zone!("frame generation: show a waiting picture");
                         p.meter.skipped += skipped;
+                        let before = p.sent;
                         p.show(host, shown);
+                        if midframe_on() {
+                            disarm();
+                            if p.sent > before {
+                                p.mid.watch(p.sent, false, false);
+                            }
+                        }
                     }
                     presenting
                 }

@@ -341,6 +341,23 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+/// Whether the keyboard's stand-in pad is listed: while no host pad is, but
+/// in pad mode only until a host pad was used.
+fn offers_stand_in(any_pad: bool, mode: mouse::ControlsMode, host_pad_used: bool) -> bool {
+    !any_pad && !(mode == mouse::ControlsMode::Pad && host_pad_used)
+}
+
+#[cfg(test)]
+#[test]
+fn a_used_pad_that_is_gone_leaves_pad_mode_without_a_pad() {
+    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    assert!(!offers_stand_in(true, Auto, true));
+    assert!(offers_stand_in(false, Auto, true));
+    assert!(offers_stand_in(false, Mnk, true));
+    assert!(offers_stand_in(false, Pad, false));
+    assert!(!offers_stand_in(false, Pad, true));
+}
+
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
@@ -386,6 +403,48 @@ struct Packets {
     /// Per slot, what was down when last read: XInput's button bits, and
     /// above them the two triggers past half way.
     down: [u32; PADS],
+    /// When the Windows idle timers were last renewed for pad input
+    /// ([`renew_idle_timers`]).
+    idle_renewed: Option<Instant>,
+}
+
+/// How often pad input renews the Windows idle timers at most.
+const IDLE_RENEW_EVERY: Duration = Duration::from_secs(15);
+
+/// Whether pad input at `now` renews the idle timers, last renewed at `last`.
+fn idle_renew_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.duration_since(last) >= IDLE_RENEW_EVERY)
+}
+
+/// Renews the Windows idle timers (display and system) for pad input:
+/// XInput and HID input do not, so a long pad-only session dimmed, locked or
+/// put to sleep the display under a running game. Only while the game has
+/// the focus, at most every [`IDLE_RENEW_EVERY`].
+fn renew_idle_timers(last: &mut Option<Instant>) {
+    let now = Instant::now();
+    if !idle_renew_due(*last, now) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        if !host::has_focus() {
+            return;
+        }
+        use windows_sys::Win32::System::Power::{ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+        // SAFETY: a plain call; without ES_CONTINUOUS the two flags only
+        // reset the idle timers once.
+        unsafe { SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+    }
+    *last = Some(now);
+}
+
+#[cfg(test)]
+#[test]
+fn pad_input_renews_the_idle_timers_at_most_every_fifteen_seconds() {
+    let start = Instant::now();
+    assert!(idle_renew_due(None, start));
+    assert!(!idle_renew_due(Some(start), start + Duration::from_secs(14)));
+    assert!(idle_renew_due(Some(start), start + IDLE_RENEW_EVERY));
 }
 
 impl Packets {
@@ -412,6 +471,9 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            renew_idle_timers(&mut self.idle_renewed);
+        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -499,17 +561,24 @@ fn with_keys(pad: PadState, keys: &PadState) -> PadState {
 }
 
 /// The performance panel's keys (`palmline_gpu::overlay::perf`): F3 shows
-/// or hides it, F9 adds its details or takes them away. The title is not
+/// or hides it, F9 adds its details or takes them away; Shift+F9 starts or
+/// ends a benchmark run (`palmline_gpu::overlay::bench`). The title is not
 /// given them.
 fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     use std::sync::atomic::AtomicBool;
     const KEYS: [(u8, fn()); 2] =
         [(0x72, palmline_gpu::overlay::perf::toggle), (0x78, palmline_gpu::overlay::perf::toggle_details)];
     static HELD: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+    // Shift (either, or the generic code).
+    let shift = keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1));
     for (i, (key, press)) in KEYS.into_iter().enumerate() {
         let held = keys.iter().any(|k| k.virtual_key == key);
         if HELD[i].swap(held, Ordering::Relaxed) != held && held {
-            press();
+            if key == 0x78 && shift {
+                palmline_gpu::overlay::bench::toggle();
+            } else {
+                press();
+            }
         }
     }
     keys.retain(|k| KEYS.iter().all(|&(key, _)| k.virtual_key != key));
@@ -1128,7 +1197,11 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        // In pad mode a used pad that is gone leaves the title without a pad
+        // until it is back (the title then says the controller is
+        // disconnected), not with the keyboard's stand-in.
+        let fallback = offers_stand_in(any_pad, mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed))
+            .then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick

@@ -82,6 +82,36 @@ pub fn verified(blake3_hex: &str, base: usize, size: usize) -> &'static Result<V
     })
 }
 
+/// The commands of the native catalog (`palmline_game::native_catalog`) that
+/// the image at `base` proves one by one: each handler at the catalog's place
+/// must carry its own hash (`movabs rcx, <hash>`) within its first bytes,
+/// or it is left out. Only for the build the catalog was read from; `(the
+/// proven commands as hash and address, how many were left out)`. The first
+/// call checks, later ones get the same answer. Call before the title runs.
+pub fn catalog_proven(blake3_hex: &str, base: usize, size: usize) -> &'static (Vec<(u64, usize)>, usize) {
+    static DONE: OnceLock<(Vec<(u64, usize)>, usize)> = OnceLock::new();
+    DONE.get_or_init(|| {
+        let Some(build) = palmline_game::KNOWN_BUILDS.first() else { return (Vec::new(), 0) };
+        if !build.blake3.eq_ignore_ascii_case(blake3_hex) {
+            return (Vec::new(), 0);
+        }
+        // SAFETY: as in `verified`: the image is mapped at `base` for `size`
+        // bytes, readable, and no title code runs yet that could change it.
+        let read = |rva: usize, len: usize| -> Option<&'static [u8]> {
+            (rva.checked_add(len)? <= size).then(|| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) })
+        };
+        let mut proven = Vec::new();
+        let mut left_out = 0;
+        for n in palmline_game::native_catalog::catalog() {
+            match palmline_game::native_catalog::checked_handler(n.hash, &read) {
+                Ok(rva) => proven.push((n.hash, base + rva)),
+                Err(_) => left_out += 1,
+            }
+        }
+        (proven, left_out)
+    })
+}
+
 /// With `PALMLINE_MOD_TICK` set: checks the commands of the build at `base`
 /// (`size` bytes mapped) and arms the calls after each in-game tick. Call
 /// before the title runs, after `reflex` placed the tick's hook.

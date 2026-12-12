@@ -600,7 +600,7 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
 /// variable set to its value, or taken out (`None`). The settings menu's
 /// restart gives it the start switches chosen in this run.
 pub(crate) fn relaunch_with(args: Vec<std::ffi::OsString>, env: &[(String, Option<String>)]) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -628,6 +628,12 @@ pub(crate) fn relaunch_with(args: Vec<std::ffi::OsString>, env: &[(String, Optio
         }
         command.spawn()
     });
+    if duplicated && !me.is_null() {
+        // Our duplicate: the child has its own inherited copy by now (or
+        // never started), so this process's goes back.
+        // SAFETY: a handle `DuplicateHandle` made for us above.
+        unsafe { CloseHandle(me) };
+    }
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
@@ -667,6 +673,10 @@ fn end() {
         palmline_tracy::thread_name("palmline: end cleanup");
         // Release any stiff DualSense triggers and stop pad rumble before terminating.
         super::gameinput::shutdown();
+        *at.lock().unwrap_or_else(|e| e.into_inner()) = "ending XeSS frame generation";
+        // Intel's frame generation, if it presents: its swap chain and
+        // contexts ended in order, never holding the end up past the limit.
+        palmline_gpu::xefg::shutdown(std::time::Duration::from_millis(1500));
         *at.lock().unwrap_or_else(|e| e.into_inner()) = "saving the pipeline cache";
         // Compiled host pipelines kept for the next run.
         palmline_gpu::pipeline::save_pipeline_cache();

@@ -25,6 +25,7 @@ use crate::host::{Host, transition};
 use super::{DROPPED, Generator, LATE, OVER_REST, Over, PICTURE_REST, PRESENTED};
 use super::camera::View;
 use super::inputs::{describe, texture};
+use super::midframe::{Midframe, disarm};
 use super::pacing::{ShownMeter, pace_from_made};
 
 /// A list of ours and its allocator, our fence's value behind its last
@@ -197,6 +198,8 @@ pub(super) struct Presenting {
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     pub(super) meter: ShownMeter,
+    /// The midframe pacer at 2x on one graphics queue (`PALMLINE_FG_MIDFRAME`).
+    pub(super) mid: Midframe,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -239,6 +242,7 @@ pub(super) fn wake_pacer() {
 
 impl Drop for Presenting {
     fn drop(&mut self) {
+        disarm();
         if !self.event.is_invalid() {
             // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
             unsafe {
@@ -274,6 +278,7 @@ impl Presenting {
             failures: 0,
             anchor: None,
             meter: ShownMeter::new(),
+            mid: Midframe::new(),
         })
     }
 
@@ -448,6 +453,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     pub(super) fn catch_up(&mut self, host: &Host) {
+        disarm();
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {

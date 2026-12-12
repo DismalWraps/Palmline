@@ -3,6 +3,9 @@
 //! polls sleep where its render thread ends a frame and where one of its
 //! pools has run out, and only the place tells those apart.
 //!
+//! `PALMLINE_YIELD` picks what its `Sleep(0)` does: the host's yield by
+//! default (see [`Yield`]).
+//!
 //! The optional `PALMLINE_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
 //! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
 #![allow(non_snake_case)]
@@ -33,10 +36,91 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
+    palmline_gpu::framewaits::title_sleep(place, ms, || title_sleep(ms));
+}
+
+/// What the title's `Sleep(0)` does. Its frame pacing waits on a memory
+/// word and calls `Sleep(0)` each time that wait times out, thousands of
+/// times a second; under Wine each is three system calls (`getrusage`,
+/// `sched_yield`, `getrusage`). Any other timeout goes to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Yield {
+    /// `host` (or `wine`): the host's `Sleep(0)`, as without the setting.
+    Host,
+    /// `spin` or `spin:<n>`: `n` pause instructions, no system call; the
+    /// core stays the title's.
+    Spin(u32),
+    /// `sleep:<us>`: a real sleep of at least `us` microseconds, giving the
+    /// core to other threads (the host's timer granularity comes on top).
+    Sleep(u32),
+}
+
+/// Pauses of a bare `spin`: about the time Wine's yield takes.
+const YIELD_SPIN: u32 = 64;
+
+/// A `PALMLINE_YIELD` value; empty is `host`. A count follows `:` or `-`.
+fn parse_yield(value: &str) -> Option<Yield> {
+    let value = value.trim().to_ascii_lowercase();
+    match value.as_str() {
+        "" | "host" | "wine" => return Some(Yield::Host),
+        "spin" => return Some(Yield::Spin(YIELD_SPIN)),
+        _ => {}
+    }
+    let (kind, n) = value.split_once([':', '-'])?;
+    let n: u32 = n.trim().parse().ok()?;
+    match kind {
+        "spin" if (1..=10_000).contains(&n) => Some(Yield::Spin(n)),
+        "sleep" if (1..=1000).contains(&n) => Some(Yield::Sleep(n)),
+        _ => None,
+    }
+}
+
+/// The `PALMLINE_YIELD` mode, read once.
+fn yield_mode() -> Yield {
+    static MODE: OnceLock<Yield> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("PALMLINE_YIELD").unwrap_or_default();
+        let mode = parse_yield(&value).unwrap_or_else(|| {
+            tracing::warn!(
+                value = value.trim(),
+                "PALMLINE_YIELD: expected host, spin, spin:<1 to 10000> or sleep:<1 to 1000>; using host"
+            );
+            Yield::Host
+        });
+        if mode != Yield::Host {
+            tracing::info!(?mode, "the title's Sleep(0) (PALMLINE_YIELD)");
+        }
+        mode
+    })
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtDelayExecution(alertable: u8, interval: *const i64) -> i32;
+}
+
+/// The title's `Sleep(ms)`, with `PALMLINE_YIELD` for a zero timeout.
+fn title_sleep(ms: u32) {
+    if ms == 0 {
+        match yield_mode() {
+            Yield::Host => {}
+            Yield::Spin(n) => {
+                for _ in 0..n {
+                    spin_loop();
+                }
+                return;
+            }
+            Yield::Sleep(us) => {
+                // Relative, in 100 ns units.
+                let interval = -10 * i64::from(us);
+                // SAFETY: reads the interval, which outlives the call.
+                unsafe { NtDelayExecution(0, &interval) };
+                return;
+            }
+        }
+    }
     // SAFETY: plain wait.
-    palmline_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
-    });
+    unsafe { windows_sys::Win32::System::Threading::Sleep(ms) }
 }
 
 /// Maximum spin window accepted from the environment. Longer windows
@@ -186,6 +270,20 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
     };
+
+    #[test]
+    fn yield_modes_parse() {
+        assert_eq!(parse_yield(""), Some(Yield::Host));
+        assert_eq!(parse_yield(" Wine "), Some(Yield::Host));
+        assert_eq!(parse_yield("host"), Some(Yield::Host));
+        assert_eq!(parse_yield("spin"), Some(Yield::Spin(YIELD_SPIN)));
+        assert_eq!(parse_yield("spin:200"), Some(Yield::Spin(200)));
+        assert_eq!(parse_yield("sleep:50"), Some(Yield::Sleep(50)));
+        assert_eq!(parse_yield("sleep-100"), Some(Yield::Sleep(100)));
+        for bad in ["nt", "sleep", "sleep:0", "sleep:5000", "spin:0", "sleep:x", "1"] {
+            assert_eq!(parse_yield(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn spin_setting_is_off_by_default_and_bounded() {

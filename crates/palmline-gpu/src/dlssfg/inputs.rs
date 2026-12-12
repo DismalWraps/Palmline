@@ -1,7 +1,7 @@
 //! A frame's depth and motion vectors copied at the title's upscaler
 //! dispatch, its camera read there, kept by list until a present takes them.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -140,6 +140,9 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
+    if crate::xefg::active() {
+        return ring_copies(depth_desc, depth_key, vectors_desc, vectors_key);
+    }
     let mut slot = held(&COPIES);
     if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
@@ -166,6 +169,54 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     Some(made)
 }
 
+/// With Intel's frame generation (`crate::xefg`): copies written again only
+/// once nothing holds them but this ring. Every list that names a pair (the
+/// title's that writes it, the present's that Intel's tag reads it in) holds
+/// a share until it has run, so a free pair has no write or read left on
+/// either queue.
+static RING: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+/// The most pairs in [`RING`].
+const RING_MOST: usize = 4;
+
+/// Frames whose copies found the whole ring in flight (since the start).
+pub(crate) static RING_BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// A free pair of [`RING`] for textures of these sizes, else a new one while
+/// the ring has room; `None` with every pair in flight (the frame is then
+/// presented as it is).
+fn ring_copies(
+    depth_desc: D3D12_RESOURCE_DESC,
+    depth_key: (u64, u32, i32),
+    vectors_desc: D3D12_RESOURCE_DESC,
+    vectors_key: (u64, u32, i32),
+) -> Option<Arc<InputCopies>> {
+    let made_for = [depth_key, vectors_key];
+    let mut ring = held(&RING);
+    // Pairs of another size go once nothing holds them.
+    ring.retain(|c| c.made_for == made_for || Arc::strong_count(c) > 1);
+    if let Some(free) = ring.iter().find(|c| c.made_for == made_for && Arc::strong_count(c) == 1) {
+        return Some(free.clone());
+    }
+    if ring.len() >= RING_MOST {
+        RING_BUSY.fetch_add(1, Relaxed);
+        return None;
+    }
+    let like = |mut desc: D3D12_RESOURCE_DESC| {
+        desc.Alignment = 0;
+        desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        desc
+    };
+    let made = Arc::new(InputCopies {
+        depth: texture(&like(depth_desc), INPUT_REST)?,
+        vectors: texture(&like(vectors_desc), INPUT_REST)?,
+        made_for,
+    });
+    COPIES_MADE.fetch_add(1, Relaxed);
+    ring.push(made.clone());
+    Some(made)
+}
+
 /// What the card's time in [`dispatched`]'s copies goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
@@ -174,8 +225,9 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's frame generation (`crate::slfg`) and Intel's
+    // (`crate::xefg`) tag the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::active() {
         return;
     }
     let _zone = palmline_tracy::zone!("frame generation: copy the frame's inputs");
@@ -221,14 +273,28 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
-    // A list may record another upscaler dispatch before it is submitted.
-    pending.retain(|(k, _)| *k != key);
-    if pending.len() >= 8 {
-        pending.remove(0);
+    // A list may record another upscaler dispatch before it is submitted:
+    // the later is kept with the earlier's reset (a change of size's), so
+    // no frame is generated across the change.
+    if replace_pending(&mut pending, key, inputs, |later, earlier| later.reset |= earlier.reset) {
         UNSUBMITTED.fetch_add(1, Relaxed);
     }
-    pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
+}
+
+/// `later` as `list`'s inputs in place of any it had, `carry` taking over
+/// what of the earlier still counts; true where the oldest of eight lists
+/// never submitted was dropped for it.
+fn replace_pending<T>(pending: &mut Vec<(usize, T)>, list: usize, mut later: T, carry: impl FnOnce(&mut T, T)) -> bool {
+    if let Some(earlier) = take_pending(pending, list) {
+        carry(&mut later, earlier);
+    }
+    let dropped = pending.len() >= 8;
+    if dropped {
+        pending.remove(0);
+    }
+    pending.push((list, later));
+    dropped
 }
 
 fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
@@ -275,6 +341,23 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
+#[cfg(test)]
+#[test]
+fn a_second_dispatch_on_a_list_keeps_the_first_ones_reset() {
+    let carry = |later: &mut (bool, u32), earlier: (bool, u32)| later.0 |= earlier.0;
+    let mut pending = vec![(2, (false, 20))];
+    // The change of size's dispatch (reset), then another on the same list before it is submitted.
+    assert!(!replace_pending(&mut pending, 1, (true, 10), carry));
+    assert!(!replace_pending(&mut pending, 1, (false, 11), carry));
+    assert_eq!(take_pending(&mut pending, 1), Some((true, 11)));
+    assert_eq!(take_pending(&mut pending, 2), Some((false, 20)));
+    // Eight lists never submitted: the oldest goes.
+    let mut full: Vec<(usize, (bool, u32))> = (0..8).map(|k| (k, (false, 0))).collect();
+    assert!(replace_pending(&mut full, 9, (false, 9), carry));
+    assert_eq!(full.len(), 8);
+    assert_eq!(take_pending(&mut full, 0), None);
+}
+
 /// Inputs gathered so far are let go: no present takes them.
 pub(super) fn forget_inputs() {
     {
@@ -284,4 +367,5 @@ pub(super) fn forget_inputs() {
     }
     *held(&SUBMITTED) = None;
     *held(&COPIES) = None;
+    held(&RING).clear();
 }

@@ -83,6 +83,13 @@ fn build() -> &'static [u8; 32] {
             u8::from(palmline_shader::emit::loop_exit()),
             u8::from(palmline_shader::emit::join_edges()),
         ]);
+        // And whether pixel shaders keep the console's own waterfall loops (Windows
+        // RDNA 1, `PALMLINE_PS_KEEP_WATERFALL`): its default comes from the host, so
+        // the name in `SWITCHES` alone does not tell. Only while on, so other hosts
+        // keep their key.
+        if palmline_shader::emit::ps_keep_waterfall_enabled() {
+            hash.update(b"ps_keep_waterfall");
+        }
         // And whether functions return from one block (under Wine).
         hash.update(&[u8::from(palmline_shader::emit::single_return())]);
         // And whether the host is NVIDIA's, whose graphics stages read user data at rows

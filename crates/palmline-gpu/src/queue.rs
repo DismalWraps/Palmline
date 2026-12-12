@@ -424,7 +424,11 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                     Some(_) => None,
                 };
                 match held.remove(0) {
-                    Held::Wait(..) => {}
+                    Held::Wait(fence, value) => {
+                        if all && crate::fence::value(fence.as_this()) < value {
+                            UNMET_AT_PRESENT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     Held::Value(wait) => {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
@@ -438,6 +442,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && met.is_none() {
+                            UNMET_AT_PRESENT.fetch_add(1, Ordering::Relaxed);
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
@@ -1301,7 +1306,19 @@ extern "system" fn present(
     }
     // The profiler's frame: from present to present.
     palmline_tracy::frame_mark();
+    // Intel's latency wait for the next frame, outside every layer lock.
+    crate::xefg::after_title_present();
     S_OK
+}
+
+/// Waits a present ran a queue past without their being met (since the
+/// start): what was behind them may have run before its producer.
+static UNMET_AT_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+/// [`UNMET_AT_PRESENT`]: a change between two presents marks the frame's
+/// producers as of unknown order (`crate::xefg`).
+pub(crate) fn unmet_at_present() -> u64 {
+    UNMET_AT_PRESENT.load(Ordering::Relaxed)
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.

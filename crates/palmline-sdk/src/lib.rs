@@ -42,6 +42,8 @@ use abi::{PlmEventData, PlmHostV1, PlmModHandle, PlmModV1, PlmVec3};
 
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+/// The title's script commands by name (generated: `natives/gen.py`).
+pub mod natives;
 
 #[cfg(test)]
 mod tests;

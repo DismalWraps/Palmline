@@ -529,6 +529,18 @@ palmline_sdk::register!(id = "hello", |m| {
   `game_blake3`, `game_api`.
 - `Game`: everything of `Host`, plus `player_ped`, `position`, `set_position`,
   `key_down`, `call::<N>(Command(hash), &args)`.
+- `natives`: the title's script commands by name, as `Command` constants
+  per namespace and flat (`natives::GET_ENTITY_COORDS`,
+  `natives::entity::GET_ENTITY_COORDS`), with `ALL`, `by_name` and `named`
+  and each command's signature as its doc. About 1,850 names from the
+  community native database (MIT) and sixm's own findings; regenerate with
+  `python crates/palmline-sdk/natives/gen.py`. A name does not make a command
+  callable: the host calls the commands of its verified table and those of
+  the native catalog (about 6,800 commands of the supported build, sixm's
+  survey) whose handler the image proves at the start (it carries its own
+  hash in its first bytes), and answers `Unsupported` for the rest. The
+  parameter types are the sources' reading (`Any`, `p0` where unknown), and
+  wrong values can crash the game.
 
 **Testing without the game:** the feature `mock` brings
 `palmline_sdk::mock::MockHost`, a host in plain Rust that loads your mod's
@@ -1029,7 +1041,8 @@ one SDK mod is `ready`; without one nothing of this runs.
   watchdog starts. The log says per mod `mod hello: started (0.1.0)` or
   `mod host: hello 0.1.0 does not run: <reason>`, then
   `mod host: 1 of 1 SDK mods run, after each in-game tick; game API: 19
-  verified script commands (PLAYER_PED_ID, ...)`. On a build whose
+  verified script commands (PLAYER_PED_ID, ...); native catalog: N more
+  commands proven by the image, M left out`. On a build whose
   commands differ the mods still run, with no game API
   (`PLM_HOST_GAME_API` clear; `game API` reads `no game API: <reason>`).
 - **The tick.** After each of the game's in-game ticks, on its update

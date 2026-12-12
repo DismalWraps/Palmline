@@ -37,6 +37,7 @@ Stock `palmline` only supported keyboard-as-gamepad buttons with no mouse input.
 | **Pause** | `Esc` or `P` | Menu |
 | **Palmline Settings Menu** ([f1-menu.md](f1-menu.md)) | **`F1`** | `View` + `Menu` |
 | **Palmline Performance Overlay** | **`F9`** | — |
+| **Benchmark** (start, or end without a result) | **`Shift + F9`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 | *(reserved for the F2 menu and the hotkey slots)* | `F2`, `Alt + Num1` … `Alt + Num9` | `RB` + `D-pad Left` (F2) |
 | **Mod menu by Raxu** (built in, on by default; [modding.md](modding.md#the-built-in-mod-menu-by-raxu)) | **`F2`**; `F4` acts on its prompt, `F4` + `1`/`2`/`3` its presets, `Ctrl` + `1`…`9` its row keys | `RB` + `D-pad Left` |
@@ -53,6 +54,7 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+- **Putting the phone away at the wheel** (`wheel_phone_back`, on by default). The phone's back / put-away prompt is **B**, which Classic PC shows as `Ctrl`, but at the wheel `Ctrl` leans. After you press the phone key (`T` / `Up`) at the wheel, a lean key bound to B (Classic PC: `Ctrl`) sends B instead of leaning until 8 seconds pass without phone input (arrow keys, `Enter`, `Backspace`, `Ctrl`) or you leave the driver's seat; after a back press it stays B for 2 more seconds, for a nested phone screen. `Backspace` always works too. Nothing of the game is read: the phone is guessed open from your keys. Set `wheel_phone_back = 0` to keep `Ctrl` a lean key.
 - **Vehicle camera auto-center** (`vehicle_auto_center`, or `PALMLINE_VEHICLE_AUTO_CENTER`): `auto` by default, which holds the camera free for 1.5 s after you move the mouse and then centres it smoothly (with a pad alone it centres as the game does); `1` is the game's own behaviour, `0` keeps the camera where you left it. F8 cycles auto, off, on in the game.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.

@@ -72,6 +72,60 @@ pub fn heap_first_lane_enabled() -> bool {
     )
 }
 
+/// Default for [`ps_keep_waterfall_enabled`]; set once when the host device is made (`true`
+/// only on Windows AMD cards without native `SV_Barycentrics`, that is RDNA 1 / RX 5000).
+static PS_KEEP_WATERFALL_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`ps_keep_waterfall_enabled`] as this, whatever the host and
+    /// the variable.
+    pub(in crate::emit) static TEST_PS_KEEP_WATERFALL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Sets the host's default for [`ps_keep_waterfall_enabled`].
+pub fn set_ps_keep_waterfall_default(on: bool) {
+    PS_KEEP_WATERFALL_DEFAULT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether pixel shaders keep the console's own bounded waterfall loops instead of collapsing
+/// `offset_at` loops into `createHandleFromHeap(..., nonUniform=true)`
+/// (`crate::resource::track`).
+///
+/// On Windows AMD RDNA 1 (`amdxc64.dll`), `createHandleFromHeap(..., nonUniform=true)` feeding
+/// implicit-LOD `dx.op.sample` / `sampleBias` hangs the device (`0x887A0006`, page fault none:
+/// a WQM waterfall deadlock in the driver). Keeping the console's bounded loop keeps
+/// `nonUniform=false` with per-lane sampling. On by default on Windows AMD without native
+/// `SV_Barycentrics` (RDNA 1), off elsewhere; `PALMLINE_PS_KEEP_WATERFALL=0|1` (or
+/// `off`/`on`, `false`/`true`) says it for the run.
+pub fn ps_keep_waterfall_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PS_KEEP_WATERFALL.get() {
+        return v;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED
+        .get_or_init(|| parse_ps_keep_waterfall(std::env::var("PALMLINE_PS_KEEP_WATERFALL").ok().as_deref()));
+    asked.unwrap_or_else(|| PS_KEEP_WATERFALL_DEFAULT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `PALMLINE_PS_KEEP_WATERFALL`'s value as on, off, or none (unset, empty or not understood:
+/// the host's default).
+fn parse_ps_keep_waterfall(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => Some(true),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    }
+}
+
+/// [`ps_keep_waterfall_enabled`] for a host default `default` and the variable's value.
+#[cfg(test)]
+pub(in crate::emit) fn ps_keep_waterfall_for(default: bool, value: Option<&str>) -> bool {
+    parse_ps_keep_waterfall(value).unwrap_or(default)
+}
+
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card

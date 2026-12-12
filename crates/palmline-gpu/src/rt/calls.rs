@@ -16,7 +16,7 @@ use crate::sparse::Span;
 
 use super::{
     C, C_CALL_BUILDS, C_CALL_COPIES, C_CALL_REHYDRATES, C_COMPACTED, C_COMPACTED_FROM,
-    C_COMPACTED_TO, C_COMPACT_UNFLAGGED, C_COMPACT_UNREAD, C_COPIES, C_COPY_OTHER_MODE,
+    C_COMPACTED_TO, C_COMPACT_UNREAD, C_COPIES, C_COPY_OTHER_MODE,
     C_COPY_WITHOUT, C_NO_LIST, C_NO_MEMORY, C_POST_ASKED, C_POST_OTHER_TYPE, C_REHYDRATE_OVER,
     C_SCRATCH_NONE, C_SCRATCH_NOT_OWNED, C_SCRATCH_UNALIGNED, C_TRANSFORMS, ready,
 };
@@ -29,7 +29,7 @@ use super::leaves::leaf_flags;
 use super::live::keep_span;
 use super::passes::{MOST_GROUPS, pre_copy_uav_targets, uav_barrier_for};
 use super::pool::{POS, Range, X_COPIED, allocate};
-use super::record::record;
+use super::record::{AsClone, keeps_whole, record};
 use super::structures::{Structure, gone, map, map_read, put};
 
 // ---- the hooks ----
@@ -250,8 +250,8 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
-/// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
-/// compacted size the card has written compacts the host structure to that size; any other
+/// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION`, not kept
+/// whole ([`super::record::kept_whole`]), whose compacted size the card has written compacts the host structure to that size; any other
 /// copy is a clone, counted by why. The copy is made at its destination, in its block, when
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
@@ -275,8 +275,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|from| {
         let compact = (mode == COMPACT)
             .then(|| {
-                if !from.compactable {
-                    C[C_COMPACT_UNFLAGGED].fetch_add(1, Ordering::Relaxed);
+                if let Some(why) = AsClone::of(from.compactable, || keeps_whole(from.updatable)) {
+                    why.count();
                     return None;
                 }
                 let n = from.compacted_size();
@@ -305,6 +305,12 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
+        // (rebuilt to take updates since its size was read: not compacted, and too small a
+        // range for a clone)
+        if compact.is_some() && keeps_whole(from.updatable) {
+            gone(m, dest);
+            return;
+        }
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an

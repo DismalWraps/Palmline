@@ -23,13 +23,15 @@
 //!   first person), [`streaming`] (mip streaming's decisions, video planes)
 //! - the picture: [`dof`] (the depth of field, switched while the title runs)
 //! - the title's own faults: [`title_guards`] (a pool scan's null bounds,
-//!   a load phase's racing workers, a watchdog's break)
+//!   a load phase's racing workers, a watchdog's break, an object already
+//!   gone at the world's teardown, a ground check with no contacts list)
 //! - the streets: [`population`] (fewer people and cars, switched while the
 //!   title runs)
 
 mod audio;
 mod dof;
 mod fence_wait;
+mod files;
 mod heaps;
 mod interface;
 mod menu_pause;
@@ -51,10 +53,11 @@ pub use audio::{audio_mix_unlock, spatial_audio_init};
 pub use audio::speech;
 pub use dof::depth_of_field;
 pub use fence_wait::fence_wait;
+pub use files::file_log;
 pub use heaps::{bvh_memory, capacities, range_allocator};
 pub use interface::{ui_pool_for_resolution, ultrawide_output};
 pub use menu_pause::menu_pause;
-pub use mod_tick::{mod_tick, verified as verified_commands};
+pub use mod_tick::{catalog_proven, mod_tick, verified as verified_commands};
 pub(crate) use interface::{RETAIL_BUILD, ui_pool_bytes_for_layout};
 pub(crate) use phases::ingame_tick_hooked;
 pub use pager::{stream_pager, streamed_final};
@@ -65,7 +68,7 @@ pub use streaming::video_planes;
 #[cfg(feature = "diagnostics")]
 pub use streaming::mip_counts;
 pub use tables::{descriptor_tables, global_tables, view_pool_free};
-pub use title_guards::{fw_pool_worker, pool_bounds, stall_break};
+pub use title_guards::{fw_pool_worker, ground_check, pool_bounds, stall_break, world_unload};
 pub use upscaler::{camera_source, frame_reset_for_hud, upscaler_mode, upscaler_mode_pick_only};
 pub(crate) use upscaler::title_tls_block;
 pub use wcheap::wcheap_final;

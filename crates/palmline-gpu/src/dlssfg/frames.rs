@@ -27,6 +27,7 @@ use super::camera::{View, single};
 use super::features::{Evaluation, evaluate, evaluation_failure, make_feature};
 use super::give_up::{failures_in_a_row, give_up, gives_up, to_try};
 use super::inputs::{SUBMITTED, forget_inputs};
+use super::midframe;
 use super::pacing::{clamp_step, pace_from_made, pacer};
 use super::presenting::{CARD_KEPT, Made, Of, PRESENTING, Presenting, Shown, wake_pacer};
 
@@ -423,7 +424,20 @@ pub(crate) fn present(
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    let before = p.sent;
     p.show(host, Shown::Generated(0));
+    // At 2x on one graphics queue: the title's picture at a point of the
+    // next frame's lists (`midframe::graphics_submitted`).
+    if midframe::midframe_on() {
+        let lists = midframe::LISTS.swap(0, Relaxed);
+        let target = p.mid.arm(lists, each);
+        if p.sent > before {
+            p.mid.watch(p.sent, true, false);
+            midframe::TARGET.store(target, std::sync::atomic::Ordering::Release);
+        } else {
+            midframe::disarm();
+        }
+    }
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
@@ -439,8 +453,10 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    midframe::disarm();
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;

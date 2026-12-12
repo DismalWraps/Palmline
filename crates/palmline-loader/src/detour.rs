@@ -384,6 +384,69 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     unsafe { patch(target, old, &new) }
 }
 
+/// The most bytes a [`jump_stub`]'s code may have.
+pub const MAX_JUMP_STUB: usize = 256;
+
+/// Puts `stub` (position-independent code that never returns to where it
+/// was entered: each of its ways out jumps to an absolute address of the
+/// title's, or returns from the title's function itself) in a page of ours
+/// near `target` and writes a jump to it over the instructions `old` there
+/// (whole instructions, five bytes or more; what is left of them becomes
+/// `int3`, never run). Unlike [`call_stub`] nothing is pushed: the stub runs
+/// on the title's own frame, so it can read the frame's slots at their
+/// offsets and leave by the function's own epilogue. The page is never
+/// freed. On an error the code is as it was. Returns where the stub lies.
+///
+/// # Safety
+/// `target` is mapped code whose bytes `old` are whole instructions that no
+/// branch enters but at their first; `stub` may run in their place; no
+/// thread is executing those bytes (stubs go in before the title runs).
+pub unsafe fn jump_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<usize, DetourError> {
+    if old.len() < 5 {
+        return Err(DetourError::Length(old.len()));
+    }
+    if stub.is_empty() || stub.len() > MAX_JUMP_STUB {
+        return Err(DetourError::Length(stub.len()));
+    }
+    // SAFETY: mapped code, by contract; compared before a page is taken.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let room = stub.len().next_multiple_of(16);
+    let at = {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + room <= PAGE;
+        let index = match pages.iter().position(serves) {
+            Some(index) => index,
+            None => {
+                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+                pages.push((page as usize, 0));
+                pages.len() - 1
+            }
+        };
+        let (page, used) = pages[index];
+        // SAFETY: our page, executable whenever code in it can run.
+        unsafe {
+            let mut was = 0u32;
+            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut was) == 0 {
+                return Err(DetourError::Protect(page));
+            }
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + used) as *mut u8, stub.len());
+            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut was);
+            FlushInstructionCache(GetCurrentProcess(), (page + used) as *const _, stub.len());
+        }
+        pages[index].1 = used + room;
+        page + used
+    };
+    let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
+    let mut new = vec![0xCCu8; old.len()];
+    new[0] = 0xE9;
+    new[1..5].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }?;
+    Ok(at)
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -507,6 +570,43 @@ mod tests {
                 .expect("detour must succeed on executable page");
             assert_ne!(ORIG.load(Ordering::Acquire), 0);
             assert_eq!(func(5), 147);
+
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// A jump stub runs in place of the instructions it covers and goes on
+    /// at the code after them; other bytes than the expected are refused
+    /// and the code is left as it was.
+    #[test]
+    fn jump_stub_runs_in_place_and_refuses_other_code() {
+        // 0x00: 89 c8      mov eax, ecx
+        // 0x02: 83 c0 01   add eax, 1
+        // 0x05: c3         ret
+        let code = [0x89, 0xc8, 0x83, 0xc0, 0x01, 0xc3];
+        // SAFETY: a private executable page of the test's, freed at the end.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), mem, code.len());
+            let func: extern "system" fn(u32) -> u32 = std::mem::transmute(mem);
+            assert_eq!(func(5), 6);
+
+            // mov eax, ecx; add eax, 2; jmp [rip+0] <the ret>
+            let mut stub = vec![0x89, 0xc8, 0x83, 0xc0, 0x02];
+            stub.extend_from_slice(&JUMP);
+            stub.extend_from_slice(&(mem as u64 + 5).to_le_bytes());
+            let other = [0x89, 0xc8, 0x83, 0xc0, 0x07];
+            assert!(matches!(jump_stub(mem as usize, &other, &stub), Err(DetourError::OtherCode(_))));
+            assert_eq!(func(5), 6, "refused: the code is as it was");
+
+            jump_stub(mem as usize, &code[..5], &stub).expect("the stub goes in");
+            assert_eq!(func(5), 7);
+            assert_eq!(*mem.cast::<u8>(), 0xE9);
+            assert!(matches!(jump_stub(mem as usize, &code[..5], &stub), Err(DetourError::OtherCode(_))));
 
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }

@@ -244,10 +244,15 @@ pub fn run(
     // TrustNo1's Darner ab62c477: the frame-stall watchdog's break is
     // stepped over instead of ending the game.
     crate::hooks::stall_break(&hash, image.base(), image.info().size_of_image as usize);
+    // sixm's null-read guards: an object of the old world already gone at
+    // a save load or mode change, a ground check whose contacts are gone.
+    crate::hooks::world_unload(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::ground_check(&hash, image.base(), image.info().size_of_image as usize);
     // A close through the console names itself in the log and crashes.log.
     palmline_hle::outside_close::watch();
     palmline_hle::modules::kernel::report_host_aborts();
     palmline_hle::runtime::use_console_timers();
+    palmline_hle::runtime::prioritize_ram();
     // Every thread's stack when the title stops for good (the stall observer).
     palmline_hle::modules::d3d12x::stacks_at_stall(palmline_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
@@ -257,6 +262,7 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    crate::hooks::file_log(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());

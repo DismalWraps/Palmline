@@ -83,7 +83,7 @@ impl Synthetic {
             offset,
             encoding: Encoding::Vop1,
             opcode: 0,
-            words: vec![VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)],
+            words: crate::gfx10::Words::from([VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)]),
         }
     }
 

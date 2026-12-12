@@ -50,6 +50,7 @@ macro_rules! eprintln {
 }
 
 pub mod dof;
+pub mod filelog;
 pub mod firstperson;
 mod host;
 pub mod mousehook;

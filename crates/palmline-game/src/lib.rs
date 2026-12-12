@@ -7,6 +7,7 @@ pub mod gps_route;
 pub mod hooks;
 pub mod mips;
 pub mod models;
+pub mod native_catalog;
 pub mod prompts;
 pub mod raxu_data;
 pub mod settings;

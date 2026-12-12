@@ -111,6 +111,17 @@ fn only_disk_warmed_unasked_pipelines_become_eligible_for_recreation() {
 }
 
 #[test]
+fn menu_input_comes_early_only_when_asked_behind_the_phase_barrier_and_not_in_a_preload() {
+    use super::hold::input_early_allowed;
+    assert!(input_early_allowed(true, true, false));
+    assert!(!input_early_allowed(false, true, false));
+    // Without the render-phase detour nothing holds the world's load.
+    assert!(!input_early_allowed(true, false, false));
+    // A preload run takes no input.
+    assert!(!input_early_allowed(true, true, true));
+}
+
+#[test]
 fn preload_runs_only_when_asked_for() {
     assert!(!preload_asked(None));
     // `set PALMLINE_PRELOAD=0 && palmline ...` in cmd keeps the space before `&&`.
@@ -1049,4 +1060,30 @@ fn a_departing_worker_clears_only_its_own_maker() {
     // The successor's own guard clears it.
     drop(Making::new(&taken.maker, worker_id(5)));
     assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn workers_past_two_pause_while_memory_is_short() {
+    use super::workers::{lower_known, parse_pipeline_memory_floor, pauses_for_memory};
+    let floor = parse_pipeline_memory_floor(None);
+    assert_eq!(floor, 1536 << 20);
+    assert_eq!(parse_pipeline_memory_floor(Some(" 2048 ")), 2048 << 20);
+    assert_eq!(parse_pipeline_memory_floor(Some("junk")), 1536 << 20);
+    assert_eq!(parse_pipeline_memory_floor(Some("0")), 0);
+    // A cold run's 850 MiB free: workers 2 and up wait, 0 and 1 go on.
+    assert!(!pauses_for_memory(0, Some(850 << 20), floor));
+    assert!(!pauses_for_memory(1, Some(850 << 20), floor));
+    assert!(pauses_for_memory(2, Some(850 << 20), floor));
+    assert!(pauses_for_memory(5, Some(850 << 20), floor));
+    // Enough left, unknown, or no floor: all work.
+    assert!(!pauses_for_memory(5, Some(4 << 30), floor));
+    assert!(!pauses_for_memory(5, None, floor));
+    assert!(!pauses_for_memory(5, Some(0), 0));
+    // 3 GiB of RAM free but 908 MiB of commit headroom pauses them.
+    let left = lower_known(Some(3 << 30), Some(908 << 20));
+    assert_eq!(left, Some(908 << 20));
+    assert!(pauses_for_memory(2, left, floor));
+    assert_eq!(lower_known(None, Some(5)), Some(5));
+    assert_eq!(lower_known(Some(7), None), Some(7));
+    assert_eq!(lower_known(None, None), None);
 }

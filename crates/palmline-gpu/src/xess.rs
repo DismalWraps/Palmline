@@ -31,8 +31,8 @@
 //! one lock ([`lock`]). A context is initialised for one output size, quality setting and set
 //! of flags; where those change, a new context is made, and the old one is destroyed once the
 //! last host list that recorded it has run (each holds it, [`crate::host::HostList::hold`]).
-//! XeSS Frame Generation (Darner's `DARNER_XESS_FG`, which takes over the swap chain) is not
-//! ported.
+//! XeSS Frame Generation is [`crate::xefg`] (`PALMLINE_XESS_FG=2`), whose libraries are looked
+//! for in the folder this one is found in.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -351,7 +351,7 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 /// The library is validly signed (Authenticode), unless `PALMLINE_XESS_VERIFY=0`.
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     if std::env::var("PALMLINE_XESS_VERIFY").is_ok_and(|v| v.trim() == "0") {
         tracing::warn!(path = %path.display(), "XeSS: the library's signature is not checked (PALMLINE_XESS_VERIFY=0)");
@@ -770,7 +770,7 @@ const OUTPUT: usize = 6;
 /// `ffxDispatch` on an XeSS context: the upscaling recorded by XeSS into the title's host list
 /// where the dispatch stands, with the host list and host resources in place of the title's,
 /// and the layer's sharpening behind it ([`crate::sharpen`]; XeSS has none).
-pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
+pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This, handed: crate::dlss::Handed) -> u32 {
     let _zone = palmline_tracy::zone!("upscaler: XeSS dispatch");
     // `FfxApiResource`: the resource first, its state at 0x28, 0x30 bytes each, from 0x18.
     let named: [This; 7] = std::array::from_fn(|i| read::<usize>(desc, 0x18 + 0x30 * i) as This);
@@ -779,8 +779,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let pre_exposure: f32 = read(desc, 0x194);
-    let reset = read::<u8>(desc, 0x198) != 0;
+    // The title's reset or a change of size since the last dispatch, and a
+    // sound pre-exposure (`crate::dlss::Handed`).
+    let pre_exposure = handed.pre_exposure;
+    let reset = handed.reset;
     let asked = asked();
     let exposure_texture = !named[EXPOSURE].is_null();
     let responsive = asked.reactive && !named[REACTIVE].is_null();

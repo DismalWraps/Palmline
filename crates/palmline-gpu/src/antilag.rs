@@ -167,6 +167,8 @@ fn wanted() -> bool {
 fn fg_enabled() -> bool {
     crate::dlssfg::generated_each() != 0
         || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+        // Intel's swap chain brings XeLL: one latency provider.
+        || crate::xefg::active()
 }
 
 /// The driver's interface, or why there is none; looked for at the first

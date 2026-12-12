@@ -105,6 +105,8 @@ mod buffer_tests;
 mod mesh_tests;
 #[cfg(test)]
 mod intel_tests;
+#[cfg(test)]
+mod partial_wave_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -129,7 +131,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, heap_nonuniform_programs, host_float_bits,
-    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_rdna2,
+    host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_rdna2,
+    set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use shader::{

@@ -313,12 +313,41 @@ fn read_back(
     Ok(())
 }
 
+/// What a copy out of a subresource of a title texture needs around it, by
+/// the host layout the subresource has where the copy stands (`None`: the
+/// texture has no such subresource).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyBracket {
+    /// No such subresource: nothing is recorded.
+    Invalid,
+    /// Its layout holds the copy's read: waits before and after the copy.
+    Held,
+    /// Its layout does not: taken from this layout to COPY_SOURCE and back.
+    Around(u32),
+}
+
+fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE) => CopyBracket::Held,
+        Some(layout) => CopyBracket::Around(layout),
+    }
+}
+
 /// The title's copy of a readback item's level, where it states it
 /// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// False if there is no list or host copy, or no such subresource.
+///
+/// On the console the title copies the level as plain memory and states
+/// no barrier for it, so the texture may be in a layout that does not
+/// hold a copy's read (a target's, unordered access): a title texture's
+/// subresource is then taken to COPY_SOURCE and back around the copy, and
+/// otherwise the copy waits for the work before it and the work after it
+/// waits for the copy (on AMD the phone's photos came out black without
+/// it). A texture of the layer's own is moved by [`uses`].
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
@@ -327,8 +356,24 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list_work(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list_work(this), crate::resource::host_copy(resource)) else {
         return false;
+    };
+    let texture = &copy.texture;
+    let title_owned = copy.rest().is_none();
+    let bracket = if title_owned {
+        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+            CopyBracket::Invalid => return false,
+            CopyBracket::Held => None,
+            CopyBracket::Around(layout) => Some(crate::barriers::around(
+                texture,
+                [subresource, 0, 0, 0, 0, 0],
+                layout,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            )),
+        }
+    } else {
+        None
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -337,6 +382,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([there, _]) = &bracket {
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(there));
+    } else if title_owned {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -351,6 +401,11 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    if let Some([_, back]) = &bracket {
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(back));
+    } else if title_owned {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true
@@ -428,6 +483,90 @@ pub(super) extern "system" fn resolve(
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
             }
+        }
+    }
+}
+
+/// The layout a readback item's copy finds its subresource in, and what
+/// the copy records around it by that layout.
+#[cfg(test)]
+mod copy_bracket_tests {
+    use super::{CopyBracket, copy_bracket};
+    use crate::barriers::{
+        ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS, WHOLE,
+        covers, holds, layout_after,
+    };
+
+    // D3D12_BARRIER_LAYOUT_RENDER_TARGET, _SHADER_RESOURCE.
+    const RENDER_TARGET: u32 = 2;
+    const SHADER_RESOURCE: u32 = 6;
+
+    #[test]
+    fn copy_source_holds_only_its_layouts() {
+        for layout in [LAYOUT_COMMON, 1, LAYOUT_COPY_SOURCE, 19] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout}");
+        }
+        for layout in [RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST, SHADER_RESOURCE, u32::MAX] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout}");
+        }
+    }
+
+    #[test]
+    fn each_subresource_follows_the_entries_that_cover_it() {
+        // 4 mips, 3 slices, 1 plane.
+        let shape = [4, 3, 1];
+        let mip2_slice0 = 2;
+        let mip1_slice2 = 1 + 2 * 4;
+        let entries = [
+            (WHOLE, SHADER_RESOURCE),
+            ([mip2_slice0, 0, 0, 0, 0, 0], RENDER_TARGET),
+            // Mips 1 and 2 of slices 1 and 2.
+            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+        assert_eq!(layout_after(shape, LAYOUT_COMMON, entries, mip2_slice0), Some(RENDER_TARGET));
+        assert_eq!(layout_after(shape, LAYOUT_COMMON, entries, mip1_slice2), Some(LAYOUT_UNORDERED_ACCESS));
+        assert_eq!(layout_after(shape, LAYOUT_COMMON, entries, 0), Some(LAYOUT_COPY_SOURCE));
+        // Mip 3 of slice 1: only the whole-texture entry covers it.
+        assert_eq!(layout_after(shape, LAYOUT_COMMON, entries, 3 + 4), Some(SHADER_RESOURCE));
+        assert_eq!(layout_after(shape, LAYOUT_COMMON, entries, 12), None);
+    }
+
+    #[test]
+    fn ranges_cover_planes_and_stop_at_their_end() {
+        // 2 mips, 1 slice, 2 planes: index 2 and 3 are the second plane.
+        let shape = [2, 1, 2];
+        let second_plane = [0, 2, 0, 1, 1, 1];
+        assert_eq!(covers(shape, second_plane, 0), Some(false));
+        assert_eq!(covers(shape, second_plane, 2), Some(true));
+        assert_eq!(covers(shape, second_plane, 3), Some(true));
+        assert_eq!(covers(shape, second_plane, 4), None);
+        // A range that reaches past the last mip does not wrap.
+        assert_eq!(covers(shape, [1, u32::MAX, 0, 1, 0, 2], 1), Some(true));
+        assert_eq!(covers(shape, [1, u32::MAX, 0, 1, 0, 2], 0), Some(false));
+    }
+
+    #[test]
+    fn a_missing_subresource_records_nothing() {
+        // 2 mips, 3 slices, 2 planes: 12 subresources.
+        let shape = [2, 3, 2];
+        let entries = [(WHOLE, LAYOUT_COPY_SOURCE)];
+        let last = layout_after(shape, LAYOUT_COMMON, entries, 11);
+        assert_eq!(copy_bracket(last), CopyBracket::Held);
+        for subresource in [12, 13, u32::MAX] {
+            let layout = layout_after(shape, LAYOUT_COMMON, entries, subresource);
+            assert_eq!(layout, None);
+            assert_eq!(copy_bracket(layout), CopyBracket::Invalid);
+        }
+    }
+
+    #[test]
+    fn layouts_that_do_not_hold_the_read_are_bracketed() {
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
+            assert_eq!(copy_bracket(Some(layout)), CopyBracket::Held);
+        }
+        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS, RENDER_TARGET] {
+            assert_eq!(copy_bracket(Some(layout)), CopyBracket::Around(layout));
         }
     }
 }

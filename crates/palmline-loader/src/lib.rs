@@ -77,7 +77,7 @@ pub use crash::{
 pub use after::call_after;
 #[cfg(windows)]
 pub use console_insn::replace_before_start as replace_console_instructions;
-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
+pub use detour::{DetourError, MAX_JUMP_STUB, call_site, call_stub, detour, jump_stub, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

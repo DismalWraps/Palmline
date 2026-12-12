@@ -59,7 +59,10 @@
 //!
 //! Whatever the mode, the priorities the title gives its threads reach the
 //! host as the title sets them; with `PALMLINE_TITLE_PRIORITIES=1` raised
-//! from idle and lowest to below normal ([`SetThreadPriority`]).
+//! from idle and lowest to below normal ([`SetThreadPriority`]). With
+//! `PALMLINE_CORES_BY_PRIORITY=1` on a hybrid CPU in `fast` or `ccd`, a
+//! title thread set below normal runs on all processors and goes back to
+//! the better cores at normal or above ([`by_priority`]).
 #![allow(non_snake_case)]
 // Title code calls this through its import table, passing pointers the real
 // API would trust.
@@ -583,7 +586,9 @@ fn title_priorities() -> bool {
 }
 
 /// A title image's priority for a thread: [`title_priority`]'s with
-/// `PALMLINE_TITLE_PRIORITIES=1`, else as the title sets it.
+/// `PALMLINE_TITLE_PRIORITIES=1`, else as the title sets it. With
+/// `PALMLINE_CORES_BY_PRIORITY=1` the thread is then placed by the priority
+/// it has ([`by_priority`]).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     let given = if title_priorities() { title_priority(priority) } else { priority };
     if given != priority {
@@ -595,7 +600,122 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             )
         });
     }
-    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, given)
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let Some(plan) = by_priority() else { return set(thread, given) };
+    // One at a time, from the priority's write to the placement, so that two
+    // calls for one thread never leave it where the older priority puts it.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let done = set(thread, given);
+    if done != 0 {
+        place_by_priority(thread, plan);
+    }
+    done
+}
+
+/// What `GetThreadPriority` answers when it cannot tell
+/// (`THREAD_PRIORITY_ERROR_RETURN`).
+const PRIORITY_UNKNOWN: i32 = 0x7FFF_FFFF;
+
+/// The two masks of [`by_priority`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ByPriority {
+    /// The better cores ([`bound_to`]).
+    better: usize,
+    /// All the process's processors.
+    all: usize,
+}
+
+/// The processors a title thread at `priority` runs on with
+/// `PALMLINE_CORES_BY_PRIORITY=1`: at normal or above the better cores, below
+/// normal all of the process's processors.
+fn mask_for_priority(priority: i32, plan: ByPriority) -> usize {
+    if priority >= 0 { plan.better } else { plan.all }
+}
+
+/// Whether the host's cores are of more than one kind (efficiency class),
+/// from `(class, processors)` of each core.
+fn mixed_kinds(cores: &[(u8, u64)]) -> bool {
+    cores.iter().any(|core| core.0 != cores[0].0)
+}
+
+/// `PALMLINE_CORES_BY_PRIORITY=1` (off by default), after Ravana's
+/// placement by priority (iamsandakelum/ravana 6349648, GPL-3.0-or-later):
+/// on a CPU with cores of more than one kind (a hybrid CPU's performance and
+/// efficiency cores) where the title's threads are bound to the better ones
+/// (`PALMLINE_CORES=fast` or `ccd`), a title thread whose priority the title
+/// sets below normal may run on all of the process's processors, the
+/// efficiency cores among them, and goes back to the better cores when its
+/// priority is set to normal or above. The threads that record the title's
+/// lists and the layer's frame threads keep to the better cores, which the
+/// title's background threads no longer crowd. Nothing changes on a CPU
+/// whose cores are all of one kind, nor in the other modes. Off by default:
+/// the gain is not measured here, and background threads the title's loads
+/// wait for run slower on efficiency cores.
+fn by_priority() -> Option<ByPriority> {
+    static PLAN: OnceLock<Option<ByPriority>> = OnceLock::new();
+    *PLAN.get_or_init(|| {
+        const NAME: &str = "PALMLINE_CORES_BY_PRIORITY";
+        if !palmline_core::switch::on(NAME) {
+            return None;
+        }
+        let Some(better) = bound_to() else {
+            tracing::info!("thread placement: {NAME}=1 not used: the title's threads are not bound to better cores");
+            return None;
+        };
+        if !classed_cores().is_ok_and(|cores| !cores.is_empty() && mixed_kinds(&cores)) {
+            tracing::info!("thread placement: {NAME}=1 not used: the CPU's cores are all of one kind");
+            return None;
+        }
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut all, mut system) = (0usize, 0usize);
+        if get(process, &mut all, &mut system) == 0 || all & better != better {
+            tracing::warn!("thread placement: {NAME}=1 not used: the host would not say the process's processors");
+            return None;
+        }
+        tracing::info!(
+            better = listed(better as u64),
+            all = listed(all as u64),
+            "thread placement: the title's threads at normal priority or above keep to the better cores, those it \
+             sets below normal run on all of the process's processors ({NAME}=1)"
+        );
+        Some(ByPriority { better, all })
+    })
+}
+
+/// Title threads moved by their priority, and moves the host refused.
+static BY_PRIORITY_MOVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Places `thread` by the priority the host says it has
+/// ([`mask_for_priority`]); nothing where the host cannot tell it.
+fn place_by_priority(thread: *mut c_void, plan: ByPriority) {
+    let level = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32)(thread);
+    if level == PRIORITY_UNKNOWN {
+        return;
+    }
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let mask = mask_for_priority(level, plan);
+    let was = set(thread, mask);
+    if was == 0 {
+        if BY_PRIORITY_MOVES[1].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: the host refused to place a title thread by its priority"
+            );
+        }
+        return;
+    }
+    if was != mask {
+        let moved = BY_PRIORITY_MOVES[0].fetch_add(1, Relaxed) + 1;
+        if moved.is_power_of_two() {
+            tracing::info!(
+                moved,
+                last_to = if mask == plan.better { "the better cores" } else { "all processors" },
+                "thread placement: title threads moved by their priority so far"
+            );
+        }
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -618,7 +738,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{ByPriority, CONSOLE_PROCESSORS, Mode, largest_cache_mask, mask_for_priority, mixed_kinds, parse_mode};
     use std::ffi::OsStr;
 
     /// The title's idle and lowest threads run below normal; the others as
@@ -741,5 +861,26 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
+    }
+
+    /// By priority: normal and above (up to time critical) on the better
+    /// cores, below normal (down to idle) on all of the process's processors.
+    #[test]
+    fn threads_below_normal_run_anywhere_the_others_on_the_better_cores() {
+        let plan = ByPriority { better: 0x0fff, all: 0xffff };
+        for p in [0, 1, 2, 15] {
+            assert_eq!(mask_for_priority(p, plan), 0x0fff, "priority {p}");
+        }
+        for p in [-1, -2, -15] {
+            assert_eq!(mask_for_priority(p, plan), 0xffff, "priority {p}");
+        }
+    }
+
+    /// Only a CPU with cores of more than one class counts as mixed.
+    #[test]
+    fn mixed_kinds_need_two_efficiency_classes() {
+        assert!(!mixed_kinds(&[(0, 0b11), (0, 0b1100)]));
+        assert!(!mixed_kinds(&[(1, 0b11)]));
+        assert!(mixed_kinds(&[(1, 0b11), (1, 0b1100), (0, 0b1_0000)]));
     }
 }

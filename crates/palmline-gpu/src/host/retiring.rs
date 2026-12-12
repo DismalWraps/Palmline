@@ -176,6 +176,74 @@ pub(super) fn should_sweep_before_submit(behind: bool, now: u64, last_swept: u64
     !behind || now > last_swept + SWEEP_SETTLE_MS
 }
 
+/// `PALMLINE_POOL_VIEW_RECLAIM=1` (off by default): after the alias pool
+/// was placed anew (a renderer reset: a change of resolution or frame
+/// generation), host slots that still show a view the title has ended, of
+/// a resource placed in an earlier placement, are made null, so that the
+/// earlier placement's heap goes. Without it such a slot keeps that heap
+/// (up to the pool's size of card memory) until the title writes the slot
+/// again, which may be never.
+fn pool_view_reclaim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::on("PALMLINE_POOL_VIEW_RECLAIM"))
+}
+
+/// [`pool_view_reclaim`], before a submission starts with none in the air:
+/// at most once a second, and only when views ended since the last pass or
+/// the pool was placed anew. Every submission is held back meanwhile (the
+/// idle retire gate), so no list runs while slots are written.
+pub(super) fn reclaim_pool_views() {
+    if !pool_view_reclaim() {
+        return;
+    }
+    static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+    let before = crate::regions::pool_placements();
+    if before < 2 {
+        return;
+    }
+    let now = now_ms();
+    let ended = crate::descriptor::ended_count();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if !reclaim_due(*last, before, ended, now) {
+        return;
+    }
+    let Some(_gate) = try_enter_idle_retire_gate() else { return };
+    // A new placement reconsiders every slot (views ended before it was
+    // superseded too); later passes only the entries ended since, while
+    // the log still has them all.
+    let entries = (last.0 == before).then(|| crate::descriptor::ended_in(last.1, ended)).flatten().map(|mut entries| {
+        entries.sort_unstable();
+        entries.dedup();
+        entries
+    });
+    let count = crate::descriptor::reclaim_pool_views(before, entries.as_deref());
+    if count > 0 || last.0 != before {
+        tracing::info!(placement = before, count, "alias pool: ended views of earlier placements made null (PALMLINE_POOL_VIEW_RECLAIM)");
+    }
+    *last = (before, ended, now);
+}
+
+/// Whether a pass of [`reclaim_pool_views`] is due, the last one's
+/// `(placement, ended count, time)` given: on a placement after the first
+/// at once when it is new, else when views ended since and a second passed.
+fn reclaim_due(last: (u64, u64, u64), placement: u64, ended: u64, now: u64) -> bool {
+    placement >= 2 && (last.0 != placement || (last.1 != ended && now >= last.2 + 1000))
+}
+
+#[cfg(test)]
+#[test]
+fn reclaim_passes_on_a_new_placement_then_once_a_second_on_ended_views() {
+    // The pool's first placement: nothing is superseded.
+    assert!(!reclaim_due((0, 0, 0), 1, 5, 10_000));
+    // A new placement: at once.
+    assert!(reclaim_due((0, 0, 0), 2, 5, 10_000));
+    assert!(reclaim_due((2, 5, 10_000), 3, 5, 10_100));
+    // The same placement: only with views ended since, a second after the last.
+    assert!(!reclaim_due((2, 5, 10_000), 2, 5, 20_000));
+    assert!(!reclaim_due((2, 5, 10_000), 2, 9, 10_500));
+    assert!(reclaim_due((2, 5, 10_000), 2, 9, 11_000));
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory).
 pub(super) fn sweep() {
@@ -257,10 +325,73 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// never completion side effects such as `rt::Remake`.
 pub(super) type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 pub(super) static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-/// Approximate upload bytes currently queued in `palmline-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
+/// The charges ([`reaper_charge`]) of what `palmline-reaper` holds; a batch
+/// that would push them over `REAPER_BYTE_BUDGET`, or the entries held over
+/// `REAPER_ENTRY_BUDGET`, is dropped inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_ENTRIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+/// The most entries the reaper holds: entries of a few bytes each (or of an
+/// unknown size) bounded by bytes alone could pile up there without limit.
+const REAPER_ENTRY_BUDGET: usize = 4096;
+/// The least an entry is charged.
+const MIN_ENTRY_BYTES: usize = 4096;
+/// The charge of an entry of unknown size (0 bytes given): at most 64 of
+/// them held at once, fewer beside sized ones. A bound of their count, not
+/// of what they hold.
+const UNKNOWN_ENTRY_BYTES: usize = REAPER_BYTE_BUDGET / 64;
+
+/// What an entry of `bytes` is charged against `REAPER_BYTE_BUDGET`.
+fn reaper_charge(bytes: usize) -> usize {
+    if bytes == 0 { UNKNOWN_ENTRY_BYTES } else { bytes.max(MIN_ENTRY_BYTES) }
+}
+
+/// Whether a batch of `entries` charged `charge` fits beside what the
+/// reaper holds (`held_bytes`, `held_entries`).
+fn reaper_fits(held_bytes: usize, held_entries: usize, charge: usize, entries: usize) -> bool {
+    held_bytes.saturating_add(charge) <= REAPER_BYTE_BUDGET
+        && held_entries.saturating_add(entries) <= REAPER_ENTRY_BUDGET
+}
+
+/// Takes `charge` and `entries` on the reaper's account if they fit; else
+/// leaves the account as it was.
+fn reaper_admit(charge: usize, entries: usize) -> bool {
+    let bytes = REAPER_BYTES.fetch_add(charge, Ordering::Relaxed);
+    let held = REAPER_ENTRIES.fetch_add(entries, Ordering::Relaxed);
+    if reaper_fits(bytes, held, charge, entries) {
+        return true;
+    }
+    reaper_settle(charge, entries);
+    false
+}
+
+/// Gives `charge` and `entries` back to the reaper's account.
+fn reaper_settle(charge: usize, entries: usize) {
+    REAPER_BYTES.fetch_sub(charge, Ordering::Relaxed);
+    REAPER_ENTRIES.fetch_sub(entries, Ordering::Relaxed);
+}
+
+/// Hands `batch` (charged `charge`) to the reaper if it fits and the
+/// thread runs; else it is dropped here.
+fn reaper_send(charge: usize, batch: Vec<ReleaseEntry>) {
+    let entries = batch.len();
+    if crate::perf_flags::opt_release_held()
+        && reaper_fits(0, 0, charge, entries)
+        && let Some(tx) = reaper_tx()
+        && reaper_admit(charge, entries)
+    {
+        if let Err(
+            std::sync::mpsc::TrySendError::Full((charge, batch))
+            | std::sync::mpsc::TrySendError::Disconnected((charge, batch)),
+        ) = tx.try_send((charge, batch))
+        {
+            reaper_settle(charge, entries);
+            drop(batch);
+        }
+        return;
+    }
+    drop(batch);
+}
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     #[cfg(test)]
@@ -317,11 +448,10 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                while let Ok((bytes, batch)) = rx.recv() {
+                while let Ok((charge, batch)) = rx.recv() {
+                    let entries = batch.len();
                     drop(batch);
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                    }
+                    reaper_settle(charge, entries);
                 }
             })
             .inspect_err(|e| {
@@ -337,7 +467,8 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
 /// uploads/shadows) is handed to the bounded `palmline-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// and within `REAPER_BYTE_BUDGET` and `REAPER_ENTRY_BUDGET`, falling back to
+/// inline drop otherwise.
 pub(super) fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
@@ -372,57 +503,38 @@ pub(super) fn bury(finished: u64) {
     if release_done.is_empty() {
         return;
     }
-    let batch_bytes = release_done
+    let charge = release_done
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if crate::perf_flags::opt_release_held()
-        && batch_bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
-        if prev.saturating_add(batch_bytes) <= REAPER_BYTE_BUDGET {
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((bytes, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
-            ) = tx.try_send((batch_bytes, release_done))
-            {
-                if bytes != 0 {
-                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
-    }
-    drop(release_done);
+        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(reaper_charge(*b)));
+    reaper_send(charge, release_done);
 }
 
 /// Immediately offloads an already-settled release-only object to `palmline-reaper`
 /// when `PALMLINE_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if crate::perf_flags::opt_release_held()
-        && bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-    }
-    drop(object);
+    reaper_send(reaper_charge(bytes), vec![(0, bytes, Box::new(object))]);
+}
+
+#[cfg(test)]
+#[test]
+fn the_reaper_is_bounded_by_entries_as_well_as_bytes() {
+    // Small and unknown sizes are charged at least their floor.
+    assert_eq!(reaper_charge(1), MIN_ENTRY_BYTES);
+    assert_eq!(reaper_charge(1 << 20), 1 << 20);
+    assert_eq!(reaper_charge(0), UNKNOWN_ENTRY_BYTES);
+    // Bytes alone.
+    assert!(reaper_fits(0, 0, REAPER_BYTE_BUDGET, 1));
+    assert!(!reaper_fits(1, 0, REAPER_BYTE_BUDGET, 1));
+    // Entries: 4096 of the smallest fit in the bytes, one more does not.
+    assert!(reaper_fits(0, 0, REAPER_ENTRY_BUDGET * MIN_ENTRY_BYTES / 4, REAPER_ENTRY_BUDGET));
+    assert!(!reaper_fits(0, 1, MIN_ENTRY_BYTES, REAPER_ENTRY_BUDGET));
+    // At most 64 of unknown size.
+    assert!(reaper_fits(63 * UNKNOWN_ENTRY_BYTES, 63, UNKNOWN_ENTRY_BYTES, 1));
+    assert!(!reaper_fits(64 * UNKNOWN_ENTRY_BYTES, 64, UNKNOWN_ENTRY_BYTES, 1));
+    // A batch is taken whole or not at all (other tests may hold some of
+    // the account meanwhile, so only refusals are checked here).
+    assert!(!reaper_admit(REAPER_BYTE_BUDGET + 1, 1));
+    assert!(!reaper_admit(0, REAPER_ENTRY_BUDGET + 1));
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

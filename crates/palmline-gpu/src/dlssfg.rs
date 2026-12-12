@@ -109,6 +109,8 @@ mod features;
 mod frames;
 mod give_up;
 mod inputs;
+mod intel;
+mod midframe;
 mod pacing;
 mod presenting;
 mod report;
@@ -119,6 +121,7 @@ pub use asking::{ask, ask_generator, generated_each, running, status, unavailabl
 pub(crate) use asking::asked_count;
 pub use availability::prepare;
 pub(crate) use frames::{before_resize, present};
+pub(crate) use midframe::graphics_submitted;
 pub use inputs::{Camera, set_camera_source};
 pub(crate) use inputs::camera_now;
 pub(crate) use inputs::{Dispatched, discard_recording, dispatched, submitted, texture};
@@ -127,6 +130,7 @@ pub(crate) use inputs::CARD_INPUTS;
 #[cfg(feature = "diagnostics")]
 pub(crate) use report::report;
 pub(crate) use streamline::for_streamline;
+pub(crate) use intel::{XEFG_INPUT_STATE, XefgInputs, take_for_xefg};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;

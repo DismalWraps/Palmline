@@ -107,6 +107,15 @@ Once configured, you can start the game simply with:
 - FSR 4 itself (not 3.1) and its ML frame generation need a Proton that reads `PROTON_FSR4_UPGRADE` and ships an `amdxc64.dll` exporting `UpdateFfxApiProviderEx` (GE-Proton 11, proton-cachyos). On AMD, when `PROTONPATH` is unset, the scripts pick the newest such Proton before Proton Experimental (which runs FSR 3.1 only) and `linux/run.sh` sets `PROTON_FSR4_UPGRADE=1`. The log's `runs=` on the `FSR: the title's upscaler context made` line says which version runs. Keep that Proton recent: GE-Proton 11-3 (July 2026) crashed RADV 26.2 in `vkCreateComputePipelines` right after host ray tracing started; GE-Proton 11-16 runs. `linux/tests/proton-selection.sh` tests this choice on fake Proton trees (no Steam or GPU needed); `palmline-check` runs it. Frame generation: `PALMLINE_FRAME_GENERATION=2x` with `PALMLINE_FRAME_GENERATOR=fsr`.
 - `PALMLINE_AMD_GLASS_PREPASS=1` by default: the breakable-glass prepass is left out only for AMD's Windows compiler (`amdxc64`), which RADV is not.
 
+### Steam Deck and other AMD APUs: the card driver's memory limit
+
+On an APU the card's memory is the PC's RAM, under the kernel's limit for the card's driver (amdgpu GTT size and `ttm.pages_limit`; 8 GiB on a 16 GB Steam Deck as SteamOS ships it). A run that reaches that limit gets no error: the kernel's swap-out of GPU memory can deadlock and the whole desktop stops, compositor included, until the machine is restarted. Reported on a Steam Deck with 7757 of 8192 MiB in use while the game was still loading.
+
+- `PALMLINE_GPU_GUARD=1` (or `PALMLINE_STEAMDECK=1`) in `linux.env` makes `linux/run.sh` read the driver's use (`mem_info_gtt_used` of the first AMD card) every 50 ms and kill the game at `PALMLINE_GPU_GUARD_PERCENT` of the limit (default `85`, 50 to 95), saying why first (`stopped: ...`). A run that would start above the line is not started. Off by default: on a host whose limit is low it stops runs that would have fitted.
+- With the guard on, the game is also stopped when everything stood still for memory for `PALMLINE_RAM_GUARD_STALL` percent of the last 10 s (`full` in `/proc/pressure/memory`; default `40`, `0` turns this part off): with a higher driver limit, the rest of the RAM runs out instead.
+- A higher limit needs kernel parameters, for example `amdgpu.gttsize=12288 ttm.pages_limit=3145728` (12 GiB), and a reboot. This is a change to your system; the scripts never make it.
+- `linux/tests/gpu-guard.sh` tests the guard on a stand-in DRM folder (no card needed); `palmline-check` runs it.
+
 ---
 
 ## Screen Blanking

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use super::Pending;
-use super::hold::{HOLD, PHASES_DONE, progress};
+use super::hold::{HOLD, PHASES_DONE, give_input_early, holding_input, progress};
 use super::workers::{QUEUED, start};
 use super::world_load::{
     HOLD_ENDED_MS, PHASES_HOOKED, in_world_load, keep_world_load, world_load_admits,
@@ -72,7 +72,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         && !p.computes()
         && in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
-            HOLD.load(Ordering::Relaxed),
+            holding_input(),
             PHASES_DONE.load(Ordering::Relaxed),
             HOLD_ENDED_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
@@ -187,6 +187,7 @@ pub(super) fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        give_input_early(PHASES_HOOKED.load(Ordering::Acquire));
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {

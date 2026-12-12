@@ -186,13 +186,82 @@ impl ImportResolver for WithTitleDlls<'_> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if holds(path, bytes) {
         return Ok(());
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-    Ok(())
+    publish(path, bytes, PUBLISH_PATIENCE)
+}
+
+/// Whether the file at `path` holds exactly `bytes`.
+fn holds(path: &Path, bytes: &[u8]) -> bool {
+    std::fs::read(path).is_ok_and(|existing| existing == bytes)
+}
+
+/// How long [`publish`] keeps trying to move a refused staging file: a virus
+/// scanner holds a file just written for a moment, and Windows refuses its
+/// rename until the scan ends.
+const PUBLISH_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `<file-name>.<pid>.tmp` next to `path`: two starts of the runtime that
+/// prepare the same image (a double click, the launcher beside a script, a
+/// leftover instance) each stage into a file of their own, so neither
+/// truncates the other's. The pid is appended to the whole file name, so
+/// `image.dll` and `image.exe` never share a staging file.
+fn staging_path(path: &Path, pid: u32) -> PathBuf {
+    let name = path.file_name().map(|n| n.to_string_lossy());
+    path.with_file_name(format!("{}.{pid}.tmp", name.unwrap_or_default()))
+}
+
+/// Whether a refused rename is worth trying again: access denied or a
+/// sharing violation, what a scanner's hold on the staging file gives.
+fn held(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32)) || error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Stages `bytes` in [`staging_path`] and renames it over `path`. A rename
+/// refused while the file is held is tried again for up to `patience`, then
+/// the staged bytes are copied over `path` instead. The staging file is
+/// removed on every way out. If `path` ends up holding exactly `bytes`
+/// (another start published the same image first and may run from it), that
+/// copy is accepted.
+fn publish(path: &Path, bytes: &[u8], patience: std::time::Duration) -> Result<()> {
+    let tmp = staging_path(path, std::process::id());
+    let result = std::fs::write(&tmp, bytes)
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| move_into_place(&tmp, path, patience));
+    let _ = std::fs::remove_file(&tmp);
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) if holds(path, bytes) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// [`publish`]'s move of `tmp` to `path`, with its retries and the copy.
+fn move_into_place(tmp: &Path, path: &Path, patience: std::time::Duration) -> Result<()> {
+    let began = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(50);
+    loop {
+        let error = match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        if !held(&error) || holds(path, &std::fs::read(tmp).unwrap_or_default()) {
+            return Err(error).with_context(|| format!("renaming to {}", path.display()));
+        }
+        if began.elapsed() >= patience {
+            tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "preparing the title image: the rename stayed refused (a virus scanner's hold?); copying the bytes instead"
+            );
+            return std::fs::copy(tmp, path)
+                .map(|_| ())
+                .with_context(|| format!("renaming to {} was refused ({error}); copying", path.display()));
+        }
+        std::thread::sleep(pause.min(patience.saturating_sub(began.elapsed())));
+        pause = (pause * 2).min(std::time::Duration::from_secs(1));
+    }
 }
 
 impl LoadedImage {
@@ -549,4 +618,128 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod publish_tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use super::{publish, staging_path, write_if_changed};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "palmline-loader-publish-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pattern(seed: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+    }
+
+    fn staging_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn a_written_image_holds_its_bytes_and_leaves_no_staging_file() {
+        let dir = tmp_dir("bytes");
+        let path = dir.join("image.dll");
+        let bytes = pattern(7, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let changed = pattern(9, 4096);
+        write_if_changed(&path, &changed).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        assert!(staging_files(&dir).is_empty(), "{:?}", staging_files(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_staging_name_is_the_whole_file_name_and_the_process() {
+        let dll = staging_path(Path::new("image.dll"), 42);
+        assert_eq!(dll, PathBuf::from("image.dll.42.tmp"));
+        assert_ne!(dll, staging_path(Path::new("image.exe"), 42));
+        assert_ne!(dll, staging_path(Path::new("image.dll"), 43));
+    }
+
+    /// The old staging name was `image.tmp` for every start: another start's
+    /// staging file must be left alone.
+    #[test]
+    fn another_starts_staging_file_is_left_alone() {
+        let dir = tmp_dir("neighbour");
+        let neighbour = dir.join("image.tmp");
+        std::fs::write(&neighbour, b"other start, mid-write").unwrap();
+        let path = dir.join("image.dll");
+        let bytes = pattern(3, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&neighbour).unwrap(), b"other start, mid-write");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_publish_removes_its_staging_file() {
+        let dir = tmp_dir("fails");
+        let path = dir.join("image.dll");
+        // A folder at the destination: the rename and the copy both fail.
+        std::fs::create_dir(&path).unwrap();
+        publish(&path, &pattern(1, 4096), Duration::from_millis(200)).unwrap_err();
+        assert!(staging_files(&dir).is_empty(), "{:?}", staging_files(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A destination another start has open (as a mapped image is) cannot be
+    /// replaced: with the same bytes that is the image wanted, with others an
+    /// error.
+    #[test]
+    fn a_destination_in_use_is_taken_only_with_the_same_bytes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp_dir("in-use");
+        let path = dir.join("image.dll");
+        let bytes = pattern(5, 4096);
+        std::fs::write(&path, &bytes).unwrap();
+        // Shared for reading only: no rename, no write while it is open.
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        publish(&path, &bytes, Duration::from_millis(200)).unwrap();
+        publish(&path, &pattern(6, 4096), Duration::from_millis(200)).unwrap_err();
+        drop(open);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(staging_files(&dir).is_empty(), "{:?}", staging_files(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A staging file held for a moment (as by a virus scanner) is moved once
+    /// the hold ends.
+    #[test]
+    fn a_rename_refused_for_a_moment_is_tried_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp_dir("held");
+        let path = dir.join("image.dll");
+        let bytes = pattern(8, 4096);
+        std::fs::write(&path, pattern(2, 4096)).unwrap();
+        // The destination held without delete sharing for 300 ms.
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(hold);
+        });
+        publish(&path, &bytes, Duration::from_secs(5)).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(staging_files(&dir).is_empty(), "{:?}", staging_files(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
