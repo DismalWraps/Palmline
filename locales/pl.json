@@ -735,7 +735,7 @@
         "setting.water_tessellation_quality.label": "Teselacja wody",
         "setting.weapon_texture_limit.about": "Najwyższa jakość tekstur broni.",
         "setting.weapon_texture_limit.label": "Limit tekstur broni",
-        "setting.weather_fix.about": "Eksperymentalne, domyślnie wyłączone: naprawia zablokowaną pogodę gry (prawie zawsze słonecznie): wygasłe wstrzymania pogody, blokady pogody pozostawione przez skrypty oraz porę roku osiągniętego rozdziału fabuły. Pogoda nadal zmienia się powoli, według własnego harmonogramu gry: zmiany można oczekiwać w ciągu jednego lub dwóch dni w grze. Tylko wersja gry 1.0.2.1.",
+        "setting.weather_fix.about": "Domyślnie włączone: naprawia zablokowaną pogodę gry (prawie zawsze słonecznie): wygasłe wstrzymania pogody, blokady pogody pozostawione przez skrypty oraz porę roku osiągniętego rozdziału fabuły. Pogoda nadal zmienia się powoli, według własnego harmonogramu gry: zmiany można oczekiwać w ciągu jednego lub dwóch dni w grze. Tylko wersja gry 1.0.2.1.",
         "setting.weather_fix.label": "Poprawka pogody",
         "setting.weather_fix.status.active": "Aktywna: aktualizacja pogody jest przechwycona.",
         "setting.weather_fix.status.differs": "Pominięta: kod gry nie jest taki, jak oczekiwano (zobacz log).",

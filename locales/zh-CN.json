@@ -739,7 +739,7 @@
         "setting.water_tessellation_quality.label": "水面曲面细分",
         "setting.weapon_texture_limit.about": "武器最高纹理品质。",
         "setting.weapon_texture_limit.label": "武器纹理上限",
-        "setting.weather_fix.about": "实验性功能，默认关闭：修复游戏中卡住的天气（几乎总是晴天）：已过期的天气保持、脚本遗留的天气锁定，以及已到达的剧情章节对应的季节。天气仍会按游戏自身的日程缓慢变化：预计在一到两个游戏日内出现变化。仅限游戏版本 1.0.2.1。",
+        "setting.weather_fix.about": "默认开启：修复游戏中卡住的天气（几乎总是晴天）：已过期的天气保持、脚本遗留的天气锁定，以及已到达的剧情章节对应的季节。天气仍会按游戏自身的日程缓慢变化：预计在一到两个游戏日内出现变化。仅限游戏版本 1.0.2.1。",
         "setting.weather_fix.label": "天气修复",
         "setting.weather_fix.status.active": "已生效：已挂钩天气更新。",
         "setting.weather_fix.status.differs": "已跳过：游戏代码与预期不符（请查看日志）。",

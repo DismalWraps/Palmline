@@ -739,7 +739,7 @@
         "setting.water_tessellation_quality.label": "Tessellation de l'eau",
         "setting.weapon_texture_limit.about": "Qualité maximale des textures des armes.",
         "setting.weapon_texture_limit.label": "Textures armes",
-        "setting.weather_fix.about": "Expérimental, désactivé par défaut : corrige la météo bloquée du jeu (presque toujours ensoleillée) : les maintiens de météo expirés, les verrous de météo que les scripts laissent derrière eux, et la saison du chapitre de l'histoire atteint. La météo change toujours lentement, selon le propre calendrier du jeu : comptez un changement en un ou deux jours de jeu. Version du jeu 1.0.2.1 uniquement.",
+        "setting.weather_fix.about": "Activé par défaut : corrige la météo bloquée du jeu (presque toujours ensoleillée) : les maintiens de météo expirés, les verrous de météo que les scripts laissent derrière eux, et la saison du chapitre de l'histoire atteint. La météo change toujours lentement, selon le propre calendrier du jeu : comptez un changement en un ou deux jours de jeu. Version du jeu 1.0.2.1 uniquement.",
         "setting.weather_fix.label": "Correctif météo",
         "setting.weather_fix.status.active": "Actif : la mise à jour de la météo est accrochée.",
         "setting.weather_fix.status.differs": "Non appliqué : le code du jeu n'est pas celui attendu (voir le journal).",

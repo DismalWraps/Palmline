@@ -109,7 +109,7 @@ impl Target {
             Target::GpsLineColour => Some("turquoise"),
             Target::DepthOfField => Some("on"),
             Target::FpsMode => Some("off"),
-            Target::WeatherFix => Some("off"),
+            Target::WeatherFix => Some("on"),
         }
     }
 
@@ -572,7 +572,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "weather_fix",
         page: Page::Picture,
         label: "Weather fix",
-        about: "Experimental, off by default: puts right the game's stuck weather (nearly always sunny): weather holds that have run out, weather locks that scripts leave behind, and the season of the story chapter reached. The weather still changes slowly, by the game's own schedule: expect a change within an in-game day or two. Game build 1.0.2.1 only.",
+        about: "On by default: puts right the game's stuck weather (nearly always sunny): weather holds that have run out, weather locks that scripts leave behind, and the season of the story chapter reached. The weather still changes slowly, by the game's own schedule: expect a change within an in-game day or two. Game build 1.0.2.1 only.",
         target: Target::WeatherFix,
         choices: SWITCH,
         when: When::Start("the weather hook is placed once, before the game starts"),
@@ -770,9 +770,9 @@ mod weather_fix_tests {
         assert_eq!(choices, [("off", 0.0), ("on", 1.0)]);
         // The hook is placed before the title runs, or not at all.
         assert!(matches!(s.when, When::Start(_)));
-        // The layer's own: nothing of it goes into the title's settings block; off by default.
+        // The layer's own: nothing of it goes into the title's settings block; on by default.
         assert!(!s.target.in_block());
-        assert_eq!(s.target.layer_default(), Some("off"));
+        assert_eq!(s.target.layer_default(), Some("on"));
     }
 }
 

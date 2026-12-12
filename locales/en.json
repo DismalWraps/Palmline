@@ -736,7 +736,7 @@
         "setting.water_tessellation_quality.label": "Water tessellation",
         "setting.weapon_texture_limit.about": "Highest texture quality of weapons.",
         "setting.weapon_texture_limit.label": "Weapon texture limit",
-        "setting.weather_fix.about": "Experimental, off by default: puts right the game's stuck weather (nearly always sunny): weather holds that have run out, weather locks that scripts leave behind, and the season of the story chapter reached. The weather still changes slowly, by the game's own schedule: expect a change within an in-game day or two. Game build 1.0.2.1 only.",
+        "setting.weather_fix.about": "On by default: puts right the game's stuck weather (nearly always sunny): weather holds that have run out, weather locks that scripts leave behind, and the season of the story chapter reached. The weather still changes slowly, by the game's own schedule: expect a change within an in-game day or two. Game build 1.0.2.1 only.",
         "setting.weather_fix.label": "Weather fix",
         "setting.weather_fix.status.active": "Active: the weather update is hooked.",
         "setting.weather_fix.status.differs": "Left out: the game's code is not as expected (see the log).",

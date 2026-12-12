@@ -1,5 +1,5 @@
 //! The title's stuck weather, build 1.0.2.1 only: the settings'
-//! `weather_fix` row (`PALMLINE_WEATHER_FIX`), off by default.
+//! `weather_fix` row (`PALMLINE_WEATHER_FIX`), on by default.
 //!
 //! The title picks each in-game day's weather from the active cycle of the
 //! active season set (winter, spring, summer, autumn; two cycles each).
@@ -74,9 +74,9 @@ use std::time::{Duration, Instant};
 use palmline_loader::callhook::{self, Regs};
 
 /// Whether the fix is on where the settings file and `PALMLINE_WEATHER_FIX`
-/// say nothing. Off: no run on a save that has the stuck weather is known
-/// yet (see `docs/weather.md`).
-pub const DEFAULT_ON: bool = false;
+/// say nothing. On: the hook is placed only where the game's code is the
+/// one checked, and otherwise leaves the weather to the game.
+pub const DEFAULT_ON: bool = true;
 
 /// The retail build these offsets are for (1.0.2.1, the BLAKE3 of the exe).
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -242,7 +242,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
 unsafe fn place(wanted: bool, blake3_hex: &str, base: usize, size: usize) -> u8 {
     if !wanted {
         tracing::debug!(
-            "weather fix: off (the weather_fix option or PALMLINE_WEATHER_FIX=1 turns it on), nothing placed"
+            "weather fix: off (weather_fix = off or PALMLINE_WEATHER_FIX=0), nothing placed"
         );
         return PLACED_NOT_ASKED;
     }

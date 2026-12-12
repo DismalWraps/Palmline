@@ -736,7 +736,7 @@
         "setting.water_tessellation_quality.label": "Su mozaiklemesi",
         "setting.weapon_texture_limit.about": "Silahların en yüksek doku kalitesi.",
         "setting.weapon_texture_limit.label": "Silah doku sınırı",
-        "setting.weather_fix.about": "Deneysel, varsayılan olarak kapalı: oyunun takılı kalan havasını düzeltir (neredeyse hep güneşli): süresi dolmuş hava beklemelerini, betiklerin geride bıraktığı hava kilitlerini ve ulaşılan hikâye bölümünün mevsimini. Hava yine yavaş, oyunun kendi takvimine göre değişir: bir iki oyun günü içinde bir değişiklik bekleyin. Yalnızca oyun sürümü 1.0.2.1.",
+        "setting.weather_fix.about": "Varsayılan olarak açık: oyunun takılı kalan havasını düzeltir (neredeyse hep güneşli): süresi dolmuş hava beklemelerini, betiklerin geride bıraktığı hava kilitlerini ve ulaşılan hikâye bölümünün mevsimini. Hava yine yavaş, oyunun kendi takvimine göre değişir: bir iki oyun günü içinde bir değişiklik bekleyin. Yalnızca oyun sürümü 1.0.2.1.",
         "setting.weather_fix.label": "Hava düzeltmesi",
         "setting.weather_fix.status.active": "Etkin: hava güncellemesine hook yerleştirildi.",
         "setting.weather_fix.status.differs": "Atlandı: oyunun kodu beklendiği gibi değil (günlüğe bakın).",

@@ -2,13 +2,13 @@
 
 In this game build the weather can stay on one preset, usually clear and sunny, and the season on the first
 chapter's winter, for a whole playthrough. That is the game's own behaviour, on the consoles as here; Palmline
-does not cause it. The `weather_fix` option puts three things right. It is **off by default** and experimental.
+does not cause it. The `weather_fix` option puts three things right. It is **on by default**.
 
-## Turning it on
+## Turning it off
 
-- `F1` → Picture → *Weather* → *Weather fix* → on, then start the game again (the row says it takes effect at the next start), or
-- `weather_fix = on` in `data\7952987A\settings.ini`, or
-- `PALMLINE_WEATHER_FIX=1` (`PALMLINE_WEATHER_FIX=0` keeps it off, whatever the file says).
+- `F1` → Picture → *Weather* → *Weather fix* → off, then start the game again (the row says it takes effect at the next start), or
+- `weather_fix = off` in `data\7952987A\settings.ini`, or
+- `PALMLINE_WEATHER_FIX=0` (`PALMLINE_WEATHER_FIX=1` keeps it on, whatever the file says).
 
 It is read once, at the start. `play.log` then has one line: `weather fix: on for build 1.0.2.1 ...`, or why it
 was left out. On any other game build nothing is read or changed, and the row says so.
@@ -23,7 +23,7 @@ was left out. On any other game build nothing is read or changed, and the row sa
 
 Which weather a day gets stays the game's schedule: four seasons of two cycles each, every cycle many 24-hour
 patterns. An in-game day is about 48 minutes. Winter is mostly clear by design; the later seasons bring the
-showers and storms. So after turning the fix on, expect the sky to start changing within an in-game day or two,
+showers and storms. So expect the sky to start changing within an in-game day or two,
 not at once.
 
 Not covered: rain falling under a clear sky, or a rainy sky with no rain. That is a different fault, and nothing

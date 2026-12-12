@@ -737,7 +737,7 @@
         "setting.water_tessellation_quality.label": "Teselado del agua",
         "setting.weapon_texture_limit.about": "Calidad máxima de textura de las armas.",
         "setting.weapon_texture_limit.label": "Límite de textura de armas",
-        "setting.weather_fix.about": "Experimental, desactivado por defecto: corrige el clima atascado del juego (casi siempre soleado): retenciones de clima ya vencidas, bloqueos de clima que dejan los scripts y la estación del capítulo de la historia alcanzado. El clima sigue cambiando despacio, según el propio calendario del juego: espera un cambio en uno o dos días de juego. Solo build 1.0.2.1.",
+        "setting.weather_fix.about": "Activado por defecto: corrige el clima atascado del juego (casi siempre soleado): retenciones de clima ya vencidas, bloqueos de clima que dejan los scripts y la estación del capítulo de la historia alcanzado. El clima sigue cambiando despacio, según el propio calendario del juego: espera un cambio en uno o dos días de juego. Solo build 1.0.2.1.",
         "setting.weather_fix.label": "Corrección del clima",
         "setting.weather_fix.status.active": "Activo: la actualización del clima está enganchada.",
         "setting.weather_fix.status.differs": "Omitido: el código del juego no es el esperado (ver el registro).",
