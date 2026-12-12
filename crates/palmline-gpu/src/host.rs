@@ -86,7 +86,8 @@ pub(crate) use landing::set_line_landing;
 pub(crate) use mapped::{copy_mapped, read_into, read_title, write_mapped};
 pub use mapped::on_wine;
 pub(crate) use moments::{
-    available_physical_ram, long_ago, moment, note_used, now_ms, now_us, ram_idle_ms, thread_id, tick,
+    again_on_oom, available_physical_ram, long_ago, moment, note_used, now_ms, now_us, ram_idle_ms, relieving,
+    thread_id, tick,
 };
 pub(crate) use notes::{
     d3d12_gbv_on, log_removal_context, note_buffer, note_texture, submitting_now, trail,
@@ -712,10 +713,27 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// build notes every command for it ([`HostList::note_op`]); a build
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
+/// the card stood in. `PALMLINE_D3D12_DRED=hw` is the lighter mode
+/// ([`dred_hw`]), not this one.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| palmline_core::switch::on("PALMLINE_D3D12_DRED"))
+    *ON.get_or_init(|| !dred_hw() && palmline_core::switch::on("PALMLINE_D3D12_DRED"))
+}
+
+/// `PALMLINE_D3D12_DRED=hw`: the runtime's page-fault data alone (the
+/// faulting address and the named allocations it lies in), without
+/// breadcrumbs, the lists' notes or their stamps ([`dred_on`] stays off).
+/// The full mode changes the timing of every list it records; a removal
+/// that comes after minutes of steady play may need its address without
+/// that change.
+pub(crate) fn dred_hw() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PALMLINE_D3D12_DRED").is_ok_and(|v| v.trim().eq_ignore_ascii_case("hw")))
+}
+
+/// Either mode of device-removed data ([`dred_on`], [`dred_hw`]).
+pub(crate) fn dred_any() -> bool {
+    dred_on() || dred_hw()
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -800,7 +818,7 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || palmline_core::switch::on("PALMLINE_NAME_OBJECTS")
+        dred_any() || aftermath_wanted() || palmline_core::switch::on("PALMLINE_NAME_OBJECTS")
     })
 }
 
@@ -1038,9 +1056,14 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// command `done`: those between the barriers around it (work between
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
-/// device-removed data on).
+/// device-removed data on). A barrier of either kind bounds them, because
+/// the host lists record the newer one (`D3D12_AUTO_BREADCRUMB_OP_BARRIER`);
+/// with the older one alone the range ran far past the barriers around the
+/// stop.
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
+    let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
+        *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
+    };
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
@@ -1798,5 +1821,35 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+}
+
+#[cfg(test)]
+mod in_flight_tests {
+    use super::*;
+
+    /// A compute list as the host records one: a marker, the command, a
+    /// barrier of the newer kind.
+    #[test]
+    fn the_newer_barrier_bounds_the_commands_in_flight() {
+        const MARKER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_SETMARKER;
+        const BARRIER: D3D12_AUTO_BREADCRUMB_OP = D3D12_AUTO_BREADCRUMB_OP_BARRIER;
+        let history = [
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+            BARRIER,
+            MARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+            BARRIER,
+        ];
+        let markers = [(0, "first".to_owned()), (3, "second".to_owned()), (6, "third".to_owned())];
+        // Stopped at the barrier behind the indirect execution.
+        let text = in_flight(&history, &markers, 5);
+        assert!(text.starts_with(", commands 3..6 between its barriers:"), "{text}");
+        assert!(text.contains("command 4 (op 5): second"), "{text}");
+        assert!(!text.contains("first") && !text.contains("third"), "{text}");
     }
 }

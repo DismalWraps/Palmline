@@ -107,6 +107,19 @@ pub(super) fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, pa
     true
 }
 
+/// Binds the buffer of zeros (`crate::shadow::zeros`, 64 KiB, the most a
+/// constant buffer view reads) as the root constant buffer at `param`: what
+/// one left unset, or one without a host copy of its memory, reads. False if
+/// there is no such buffer.
+pub(super) fn root_cbv_zeros(sent: &mut Sent, list: &HostList, param: u32, compute: bool) -> bool {
+    let Some(gpu) = crate::shadow::zeros() else {
+        return false;
+    };
+    // SAFETY: an open list; the buffer of zeros lives as long as the process.
+    unsafe { sent.set(list, compute, param, Arg::Cbv, gpu) };
+    true
+}
+
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

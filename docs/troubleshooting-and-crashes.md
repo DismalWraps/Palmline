@@ -31,7 +31,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   1. `set PALMLINE_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that `play.log` to the issue. If it says no list was in flight and no page fault, the device was removed outside palmline's command lists: check the shader heap above first.
   2. `set PALMLINE_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
   3. `set PALMLINE_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
-  Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
+  Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal. After a removal with a short `TdrDelay` it names `palmline.exe tdr --delay 10`, which raises it from an Administrator terminal (`palmline.exe tdr --remove` undoes it).
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Palmline\cache` after updating drivers or `palmline.exe`.

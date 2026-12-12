@@ -179,6 +179,49 @@ pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
     found
 }
 
+/// `PALMLINE_ALIAS_INIT` (on; `0` turns it off): each texture placed in
+/// the pool's heap is initialised (a barrier from the undefined layout to
+/// the one it was made in, with the discard flag) on the graphics queue
+/// ahead of the first submission after it was made ([`to_init`],
+/// `crate::host` `pool_init_send`). D3D12 asks it of a placed texture
+/// before its first use (`CreatePlacedResource`: a target or depth texture
+/// is cleared, discarded or copied into whole first); a committed one
+/// comes ready. The title, whose pool memory on the console needs nothing
+/// of the sort, takes a target into use at its first frame with no
+/// discard. Measured in Clancy's fork on an 8 GB budget (RX 7800 XT): with
+/// the pool shared, the card was lost at the world's first frames in 12 of
+/// 62 runs without this and in 0 of 25 with it, the frame times alike.
+pub(crate) fn init_on() -> bool {
+    const NAME: &str = "PALMLINE_ALIAS_INIT";
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var_os(NAME).is_none() || palmline_core::switch::on(NAME);
+        if !on {
+            tracing::info!("alias pool: members placed in its heap are not initialised ahead of their first use ({NAME}=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// Textures placed in the pool's heap and not initialised yet, with the
+/// host layout each was made in ([`init_on`]).
+static TO_INIT: std::sync::Mutex<Vec<(ID3D12Resource, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Texture `texture`, just placed in the pool's heap in host layout
+/// `layout`, is initialised ahead of the next submission ([`init_on`]).
+pub(crate) fn to_init(texture: &ID3D12Resource, layout: u32) {
+    TO_INIT.lock().unwrap_or_else(|e| e.into_inner()).push((texture.clone(), layout));
+}
+
+/// The textures [`to_init`] gave since the last call.
+pub(crate) fn take_to_init() -> Vec<(ID3D12Resource, u32)> {
+    let mut all = TO_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
+        return Vec::new();
+    }
+    std::mem::take(&mut *all)
+}
+
 /// A placement the host refused: the caller made the copy on its own.
 pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);

@@ -21,7 +21,8 @@ use super::live::{BOTTOMS, Holds, bottom, keep_holds, keep_span};
 use super::misses::misses_for;
 use super::pool::Range;
 use super::slabs::Lease;
-use super::views::heap_slots;
+use super::blocks::in_structure_memory;
+use super::views::{drop_unbuilt, dropped_unbuilt, heap_slots};
 
 /// Why a structure gets no host structure. Those [`header`] and [`describe`] find (a format, a
 /// stride, procedural, the layout, a description that cannot be read) are of the description
@@ -358,6 +359,23 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         };
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
+    }
+    // A top level in the title's structure memory whose first build has not been recorded yet:
+    // the dispatch is dropped until it has been, instead of tracing our empty top level. With a
+    // warm driver cache the title's first builds are recorded before the first dispatches that
+    // trace them. With a cold one (the driver making pipelines as they are first used) they are
+    // recorded seconds later, and a program that traced the empty top level there never ended:
+    // 3592426e3e9142d8 (Primary_GatherVBuffer_WithFar) in the first world frames after a driver
+    // cache rebuild, device removed with 0x887A0006. A view of an address outside that memory
+    // still gets the empty one. Only with ray tracing on: with it off (above) the empty top
+    // level is the designed answer for every view, a translation whose rays all miss, and
+    // dropping those dispatches would leave their outputs unwritten.
+    if drop_unbuilt()
+        && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
+    {
+        count(hash, P_DROPPED);
+        dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
+        return None;
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);

@@ -7,6 +7,27 @@
 //! (`console`).
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+/// `println!` and `eprintln!` for this crate, over `palmline_core::out`:
+/// the standard ones panic when the write fails (a closed pipe, a full
+/// disk), which from a hook the title calls ends the game. They are
+/// defined before the modules, so every one of them says its lines
+/// through these. (Tests keep the standard ones, whose lines the test
+/// harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::palmline_core::out::stdout(format_args!($($line)*))
+    };
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::palmline_core::out::stderr(format_args!($($line)*))
+    };
+}
+
 mod advisor;
 mod agility;
 mod bridge;
@@ -35,6 +56,8 @@ mod raxu_menu;
 mod run;
 mod shader;
 mod subrender;
+#[cfg(windows)]
+mod tdr_cmd;
 mod trainer;
 mod translate;
 mod ziplogs;
@@ -260,6 +283,19 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Show or raise Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`), so that
+    /// slow frames are not reset as a hung GPU. Changing it needs an
+    /// administrator terminal and a restart of Windows; only run by hand.
+    #[cfg(windows)]
+    Tdr {
+        /// Seconds the GPU may take before Windows resets it (5 to 60). Only
+        /// raises: a value already at or above it is kept.
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u32>,
+        /// Delete both values: Windows' defaults again.
+        #[arg(long, conflicts_with = "delay")]
+        remove: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -420,6 +456,8 @@ fn main() -> Result<()> {
                 nvprofile::status(&exes)
             }
         }
+        #[cfg(windows)]
+        Command::Tdr { delay, remove } => tdr_cmd::command(delay, remove),
     }
 }
 

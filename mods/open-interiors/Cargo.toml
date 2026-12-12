@@ -1,0 +1,21 @@
+[package]
+name = "palmline-mod-open-interiors"
+description = "Built-in mod: the story's unavailable flag cleared on 733 places with interiors."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "open_interiors"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+palmline-sdk = { path = "../../crates/palmline-sdk" }
+
+[dev-dependencies]
+palmline-sdk = { path = "../../crates/palmline-sdk", features = ["mock"] }
+
+[lints]
+workspace = true

@@ -329,16 +329,15 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for: the frame interval it asks for and the least step of its game clock.",
+        about: "Frames a second the title aims for. The game clock follows each frame's real time at every cap, so the game runs no faster with more frames.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply. 0 is the title's own "no limit" (a frame time of
-        // 1 ms). Above 60, and at 0, the interval the title then asks for
-        // is still its 60 Hz display's (16.7 ms), so the layer's frame
-        // clock takes the rate's own (`palmline_gpu::frame::rate_asked`),
-        // and at 0 the game clock's least step, which the title would take
-        // from the display's refresh, is 1 ms (`apps/palmline`
-        // `title_frame_rate`).
+        // 1 ms). At 40, above 60, and at 0, the interval the title then
+        // asks for is its 60 Hz display's (16.7 ms), so the layer's frame
+        // clock takes the rate's own (`palmline_gpu::frame::rate_asked`).
+        // The game clock's least step is 1 ms at every cap (`apps/palmline`
+        // `title_frame_rate`), so the clock follows each frame's real time.
         target: field(0x660, Kind::U32),
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("240", 240.0), c("uncapped", 0.0)],
         when: When::Now,

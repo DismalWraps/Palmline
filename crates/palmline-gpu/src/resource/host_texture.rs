@@ -440,6 +440,9 @@ pub(super) fn host_texture(
             match (made, texture.take()) {
                 (Ok(()), Some(t)) if crate::poolheap::hold(&t, pool_heap) => {
                     pooled.set(true);
+                    if crate::poolheap::init_on() {
+                        crate::poolheap::to_init(&t, state);
+                    }
                     return Ok(Some(t));
                 }
                 (made, _) => {

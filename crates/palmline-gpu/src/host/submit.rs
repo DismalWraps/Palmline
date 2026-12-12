@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
-use super::{FINISHED, Host, dred_on, fault_in, in_flight, last_notes};
+use super::{FINISHED, Host, dred_any, dred_hw, dred_on, fault_in, in_flight, last_notes};
 use super::{enter_submit_guard, sign_extended_fault};
 use super::landing::Closed;
 #[cfg(feature = "diagnostics")]
@@ -645,6 +645,9 @@ impl Host {
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number);
+        // The alias pool's textures placed since the last submission are
+        // initialised ahead of it (`crate::poolheap::init_on`).
+        self.pool_init_send(number);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -842,6 +845,9 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
+        // The alias pool's textures placed since the last submission are
+        // initialised ahead of it (`crate::poolheap::init_on`).
+        self.pool_init_send(this_submission);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -1474,6 +1480,26 @@ impl Host {
         None
     }
 
+    /// [`Host::removal_data`] for a thread that finds the removal outside a
+    /// submission (`failure::fail`): the lists are those of the flights
+    /// still in the line, so that a list that stopped is matched to its
+    /// markers. Without them every list read `None` and every command
+    /// `no marker`. It does not wait if another thread holds the line (or
+    /// this one does): no list is named then.
+    pub(super) fn removal_data_in_line(&self) -> String {
+        let line = match super::landing::LINE.try_lock() {
+            Ok(line) => Some(line),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        };
+        let flights = line.as_deref().map(super::mapped::flights_of).unwrap_or_default();
+        let runs: Vec<&HostList> = flights
+            .iter()
+            .flat_map(|f| f.order.iter().filter_map(|&i| f.lists.get(i).map(crate::list::Detached::host)))
+            .collect();
+        self.removal_data(&runs)
+    }
+
     /// With `PALMLINE_D3D12_DRED`: the faulting address and the allocations
     /// it lies in (by the names we give them) or the title memory copy just
     /// below it; for each list that did not finish, the command it stopped
@@ -1483,7 +1509,7 @@ impl Host {
     pub(super) fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_any() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
         };
         let mut text = String::new();
         let mut fault_va = None;
@@ -1534,6 +1560,10 @@ impl Host {
                 Ok(crumbs) => crumbs,
                 // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
                 // (0x887A0004), which reads like the removal's reason: it is not.
+                Err(_) if dred_hw() => {
+                    text.push_str("; no breadcrumbs: PALMLINE_D3D12_DRED=hw records page faults only");
+                    return text;
+                }
                 Err(_) if !dred_on() => {
                     text.push_str(
                         "; no breadcrumbs: device-removed data is off (PALMLINE_D3D12_DRED=1 records the command \

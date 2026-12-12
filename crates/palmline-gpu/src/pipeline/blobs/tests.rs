@@ -563,3 +563,89 @@ fn a_blob_name_is_its_parts_hashed() {
     let name = name("compute", root, &places, &[b"dxil"], "state");
     assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
 }
+
+#[test]
+fn creation_failure_preserves_healthy_errors_and_recognizes_confirmed_removal() {
+    use windows::Win32::Foundation::E_FAIL;
+
+    let healthy = creation_failure(E_INVALIDARG.into(), || Ok(()));
+    assert_eq!(healthy.code(), E_INVALIDARG);
+    assert!(!device_lost(healthy.code()));
+
+    let hung = creation_failure(E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into()));
+    assert_eq!(hung.code(), DXGI_ERROR_DEVICE_HUNG);
+
+    let generic = creation_failure(E_FAIL.into(), || Err(E_FAIL.into()));
+    assert_eq!(generic.code(), DXGI_ERROR_DEVICE_REMOVED);
+
+    let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || {
+        panic!("explicit device removal needs no follow-up query")
+    });
+    assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+}
+
+/// Waits until the writer has finished with every entry `store` gave it.
+fn await_writer(store: &Store) {
+    let began = Instant::now();
+    while !store.pending.lock().unwrap().is_empty() {
+        assert!(began.elapsed() < HANG_GUARD, "the writer still had entries after {HANG_GUARD:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn device_loss_does_not_retry_a_cached_pso() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false, 0);
+    let bytes = fs::read(entry(&store)).unwrap();
+    for code in [
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    ] {
+        let calls = RefCell::new(Vec::new());
+        let result = pipeline_in(
+            Some(&store),
+            PSO,
+            "graphics",
+            |cached| -> windows::core::Result<()> {
+                calls.borrow_mut().push(cached.is_some());
+                Err(code.into())
+            },
+            |_| panic!("a failed PSO has no blob to persist"),
+        );
+        assert_eq!(result.unwrap_err().code(), code);
+        assert_eq!(fs::read(entry(&store)).unwrap(), bytes);
+        assert_eq!(calls.into_inner(), [true], "cached vs fresh attempts for {code:?}");
+    }
+}
+
+/// Out of memory with the blob on a working device: made without it, and
+/// the entry on disk is the blob that was there, not replaced.
+#[test]
+fn cached_oom_on_a_healthy_device_retries_without_the_blob_and_keeps_it() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false, 0);
+    let bytes = fs::read(entry(&store)).unwrap();
+    let calls = RefCell::new(Vec::new());
+    let result = pipeline_in(
+        Some(&store),
+        PSO,
+        "graphics",
+        |cached| {
+            calls.borrow_mut().push(cached.is_some());
+            if cached.is_some() {
+                return Err(creation_failure(E_OUTOFMEMORY.into(), || Ok(())));
+            }
+            Ok(7)
+        },
+        |_| Ok(Arc::from(BLOB_B)),
+    );
+    assert_eq!(calls.into_inner(), [true, false]);
+    assert_eq!(result.unwrap(), 7);
+    await_writer(&store);
+    assert_eq!(fs::read(entry(&store)).unwrap(), bytes);
+}

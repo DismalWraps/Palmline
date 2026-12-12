@@ -325,8 +325,20 @@ pub(crate) fn walks_bound(hash: &str) {
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
-pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+///
+/// False: the dispatch is dropped ([`drop_unbuilt`]). Its walks read node memory that no
+/// build ever writes in the console's layout, because the host builds structures of its own
+/// and with ray tracing off nothing is built at all. Such a walk can run without end: on an
+/// RX 6800 the device was removed 1-2 s after the first dispatch of 6d7fe7745ab9c6d8
+/// (RaytraceVBuffer) in 5 of 5 runs, and on any card maker a walk over memory no one wrote is
+/// a read of whatever lies there. What the program would trace is not there either way, so
+/// the drop loses nothing it could have found. This holds whether ray tracing is on or off,
+/// so the drop does not depend on it.
+pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+    let run = !drop_unbuilt();
+    if !run {
+        dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
+    } else {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
@@ -344,6 +356,34 @@ pub(crate) fn walks_unbuilt(hash: &str) {
             Some(e) => e.1 += 1,
             None => u.push((hash.to_owned(), 1)),
         }
+    }
+    run
+}
+
+/// Whether a dispatch that would run over structures nothing has built is dropped: one that
+/// traces a top level of the title's structure memory not built yet
+/// (`super::structures::structure`), or a program that walks the console's structures
+/// ([`walks_unbuilt`]). On unless `PALMLINE_DROP_UNBUILT_RT` is set to an off word, which runs
+/// them as before. Read once.
+pub(super) fn drop_unbuilt() -> bool {
+    const NAME: &str = "PALMLINE_DROP_UNBUILT_RT";
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os(NAME).is_none() || palmline_core::switch::on(NAME))
+}
+
+/// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule, `why` it was (and the
+/// top level's address `title`, 0 where there is none): said once per program.
+pub(super) fn dropped_unbuilt(hash: &str, title: u64, why: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            title = format_args!("{title:#x}"),
+            why,
+            "host ray tracing: a dispatch over structures nothing has built is dropped (PALMLINE_DROP_UNBUILT_RT=0 runs it)"
+        );
     }
 }
 

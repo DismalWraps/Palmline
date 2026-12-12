@@ -143,6 +143,17 @@ pub(crate) fn probe_view_limit() {
     });
 }
 
+/// Whether a failed host heap make for `key` (branch, sampler, the title's
+/// count, the size tried) has not been warned about yet: the first failure
+/// of each warns, its retries (a second apart, `descriptor::Heap::host`)
+/// log at debug, so a make that never succeeds does not warn once a second
+/// for the whole run.
+fn heap_make_failure_first(key: (u8, bool, u32, u32)) -> bool {
+    static WARNED: std::sync::Mutex<Option<std::collections::HashSet<(u8, bool, u32, u32)>>> =
+        std::sync::Mutex::new(None);
+    WARNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -231,7 +242,11 @@ impl HostHeap {
                     (heap, count, size)
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
+                    if heap_make_failure_first((0, sampler, count, size)) {
+                        tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
+                    } else {
+                        tracing::debug!(error = %e, count, sampler, "host descriptor heap: not made");
+                    }
                     return None;
                 }
             }
@@ -239,7 +254,11 @@ impl HostHeap {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
                 Err(e) => {
-                    tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
+                    if heap_make_failure_first((1, sampler, count, count + extra)) {
+                        tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
+                    } else {
+                        tracing::debug!(error = %e, count, sampler, "host descriptor heap: not made");
+                    }
                     return None;
                 }
             }
@@ -247,14 +266,18 @@ impl HostHeap {
             let size = null + 1;
             // The title's slots end where the translator was told.
             let end = title_end(size);
-            if count > end {
+            if count > end && heap_make_failure_first((3, sampler, count, end)) {
                 tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
             }
             let fitted = count.min(end);
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
-                    tracing::warn!(error = %e, count, size, "host view heap: not made");
+                    if heap_make_failure_first((2, sampler, count, size)) {
+                        tracing::warn!(error = %e, count, size, "host view heap: not made");
+                    } else {
+                        tracing::debug!(error = %e, count, size, "host view heap: not made");
+                    }
                     return None;
                 }
             }
@@ -298,7 +321,7 @@ impl HostHeap {
         };
         let strides = table("element strides by view heap slot");
         let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
+            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -373,7 +396,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
-            let shifts = h.shifts.as_ref().map(|s| s.2.clone());
+            let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             let strides = h.table_strides.clone();
             crate::descriptor::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, strides);
             #[cfg(feature = "diagnostics")]
@@ -464,6 +487,15 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_heap_make_warns_once_per_kind() {
+        let key = (99u8, true, 12345, 6789);
+        assert!(heap_make_failure_first(key), "the first failure of a kind warns");
+        assert!(!heap_make_failure_first(key), "a retry of the same make does not");
+        assert!(heap_make_failure_first((99, true, 12345, 6790)), "a different make warns again");
+        assert!(heap_make_failure_first((98, false, 12345, 6789)), "a different branch warns again");
+    }
 
     /// A sampler heap's null fill stops at the title's slots, leaving the
     /// linear samplers after them; a view heap's covers it all. The block is

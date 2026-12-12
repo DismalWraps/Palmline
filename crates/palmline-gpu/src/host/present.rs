@@ -603,6 +603,15 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
+            // The shown texture and the planes over it stay alive until this
+            // list has run: the copy reads them, and with the list sent ahead
+            // ([`late`]) the title can release a texture while a copy that
+            // reads it is still to run on the card. The back buffer is not
+            // kept: a resize (`ResizeBuffers`) wants no reference of ours left.
+            copy.keep(&shown.texture);
+            for plane in &over {
+                copy.keep(&plane.0.texture);
+            }
             let list = &copy.list;
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).

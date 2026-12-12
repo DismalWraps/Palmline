@@ -47,7 +47,12 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
+use windows::core::{Error, HRESULT};
 
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
@@ -804,11 +809,53 @@ pub(crate) static TWINS: AtomicU64 = AtomicU64::new(0);
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    pipeline_in(
+        store(),
+        name,
+        kind,
+        |blob| {
+            // SAFETY: a plain query of the device that just refused the creation.
+            create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
+        },
+        cached_blob,
+    )
+}
+
+/// Errors after which no creation on the same device can succeed: trying
+/// again (without the blob, or without the geometry stage) only adds
+/// failed compiles behind the first error and hides it in the log.
+pub(super) fn device_lost(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// The error of a failed creation, as [`device_lost`] can read it: D3D12
+/// can answer a creation with a generic error after it has removed its
+/// device, so the removal reason (`removed_reason`) is asked then. A device
+/// that reports a reason it does not name as a loss is reported removed.
+fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed_reason() {
+        Ok(()) => error,
+        Err(reason) if device_lost(reason.code()) => reason,
+        Err(reason) => {
+            tracing::debug!(
+                creation_error = %error,
+                removal_reason = %reason,
+                "pipeline creation: reporting device removal as DXGI_ERROR_DEVICE_REMOVED"
+            );
+            DXGI_ERROR_DEVICE_REMOVED.into()
+        }
+    }
 }
 
 fn pipeline_in<T>(
@@ -867,6 +914,13 @@ fn pipeline_in<T>(
                     });
                     return Ok(pso);
                 }
+                // The device is lost: the blob is not to blame, and making the
+                // pipeline without it cannot succeed either. The entry stays.
+                Err(e) if device_lost(e.code()) => return Err(e),
+                // Out of memory on a working device: the pipeline is made
+                // without the blob (that needs less at once), but the blob is
+                // not counted refused and its entry is not replaced.
+                Err(e) if e.code() == E_OUTOFMEMORY => (format!("out of memory with its blob: {e}"), false),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());

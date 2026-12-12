@@ -3,7 +3,8 @@
 Builds Palmline and puts a ready program folder together, in one go.
 .DESCRIPTION
 1. builds palmline.exe and the replacement shaders (cargo build --release);
-2. builds the built-in mod menu (scripts\build-raxu-menu.ps1);
+2. builds the built-in mod menu (scripts\build-raxu-menu.ps1) and the built-in mods
+   (scripts\build-builtin-mods.ps1: mods\<id>\, each off until switched on in F1);
 3. downloads Microsoft's Agility SDK 1.620.2 from NuGet once and takes its D3D12Core.dll;
 4. copies everything into -Out: palmline.exe, shader-replace\, builtin\raxu-menu\, D3D12\.
 Run it from anywhere; it finds the repository by its own place.
@@ -44,10 +45,12 @@ if (-not (Test-Path $exe)) { Fail "No $exe after the build." }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 
-Step 2 'Building the mod menu (F2)'
+Step 2 'Building the mod menu (F2) and the built-in mods'
 $ErrorActionPreference = 'Continue'
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-raxu-menu.ps1') -Out (Join-Path $Out 'builtin\raxu-menu')
 if ($LASTEXITCODE -ne 0) { Fail 'The mod menu did not build (see above).' }
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build-builtin-mods.ps1') -Out (Join-Path $Out 'mods')
+if ($LASTEXITCODE -ne 0) { Fail 'The built-in mods did not build (see above).' }
 $ErrorActionPreference = 'Stop'
 
 Step 3 "Microsoft's Agility SDK $agility (D3D12Core.dll)"

@@ -21,6 +21,35 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+/// `println!`, `eprintln!` and `eprint!` for this crate, over
+/// `palmline_core::out`: the standard ones panic when the write fails (a
+/// closed pipe, a full disk). The crash report and the threads' stacks
+/// are said from here, in a process that is already going down, where a
+/// second panic would lose the report. They are defined before the
+/// modules, so every one of them says its lines through these. (Tests
+/// keep the standard ones, whose lines the test harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::palmline_core::out::stdout(format_args!($($line)*))
+    };
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::palmline_core::out::stderr(format_args!($($line)*))
+    };
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprint {
+    ($($text:tt)*) => {
+        ::palmline_core::out::stderr_text(format_args!($($text)*))
+    };
+}
+
 mod console_insn;
 mod crash;
 mod detour;
@@ -43,6 +72,7 @@ mod windows;
 
 pub use crash::{
     blame_crashes_on, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    step_over_breaks,
 };
 pub use after::call_after;
 #[cfg(windows)]

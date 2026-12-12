@@ -1103,6 +1103,34 @@ Arguments: a handle takes two slots, a vector two (`x, y` in the first,
 | `GET_ENTITY_HEADING` | `0x91D0AAF83DCF226A` | `(handle) -> float radians` | our reading | verified, not yet called in game |
 | `SET_WANTED_LEVEL` | `0x88C97E5E37D82C5F` | `(handle ped, int level)`, 0 clears, above 0 raises (NativeDB: VI_RAISE_PLAYER_WANTED_LEVEL) | our reading; ProjectLeonida-mandy's menu calls the same inner function | verified; called by the trainer, not yet seen in game |
 | `GET_WANTED_LEVEL` | `0xF6740262543ACD06` | `(handle ped) -> int` | our reading | verified, not yet called in game |
+| `SET_ENTITY_VELOCITY` | `0x91692E90E3664484` | `(handle, vec3)` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_ENTITY_VELOCITY` | `0x27306B56B7FA2D4E` | not called by a mod yet | VISE (MIT), its native table | verified, not yet called in game |
+| `SET_ENTITY_ROTATION` | `0x0121BBE16337CEB2` | `(handle, vec3 radians, int order 2, 0)` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_ENTITY_ROTATION` | `0x3CD34B701F635079` | `(handle, int order 2) -> vec3 radians` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_ENTITY_FORWARD_VECTOR` | `0xA44F6468DBED263F` | `(handle) -> vec3` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_ENTITY_SPEED` | `0x5ACC207E04945AEF` | `(handle) -> float` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_ENTITY_HEIGHT_ABOVE_GROUND` | `0x5F709C16F2C4A451` | `(handle) -> float` | VISE (MIT), its native table | verified, not yet called in game |
+| `IS_ENTITY_IN_AIR` | `0xB68DFF497791C813` | `(handle) -> bool` | VISE (MIT), its native table | verified, not yet called in game |
+| `SET_ENTITY_ANGULAR_VELOCITY` | `0x6C024422F1CAC1EA` | `(handle, vec3)` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_VEHICLE_PED_IS_USING` | `0xE5D157829F6B52FE` | `(handle ped, 0) -> handle` | VISE (MIT), its native table | verified, not yet called in game |
+| `IS_PED_IN_ANY_VEHICLE` | `0xE2DA35F466854298` | not called by a mod yet | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_PED_IN_VEHICLE_SEAT` | `0x8F49AC9944BF22DD` | `(handle vehicle, int seat) -> handle` | VISE (MIT), its native table | verified, not yet called in game |
+| `IS_VEHICLE_SIREN_ON` | `0x2BD8340A7E0612F6` | `(handle) -> bool` | VISE (MIT), its native table | verified, not yet called in game |
+| `IS_VEHICLE_SIREN_AUDIO_ON` | `0xC32047AEEAF9E21B` | `(handle) -> bool` | VISE (MIT), its native table | verified, not yet called in game |
+| `SET_VEHICLE_HAS_MUTED_SIRENS` | `0xA8F21F3C1960BF50` | `(handle, bool)` | VISE (MIT), its native table | verified, not yet called in game |
+| `SET_VEHICLE_SPECIAL_LIGHTS` | `0x1B9107B9A2DDFF65` | `(handle, bool)` | VISE (MIT), its native table | verified, not yet called in game |
+| `SET_VEHICLE_SIREN` | `0xBF8DB1700AE93DC1` | `(handle, bool)` | VISE (MIT), its native table | verified, not yet called in game |
+| `IS_VEHICLE_ON_ALL_WHEELS` | `0xD69AB11FF2A2EE6A` | `(handle) -> bool` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_VEHICLE_ESTIMATED_MAX_SPEED` | `0x6EAD60F401AD0CBB` | `(handle) -> float` | VISE (MIT), its native table | verified, not yet called in game |
+| `SET_UNAVAILABLE_CONTENT_LOCATION` | `0x4FE6BB85FEA33ED6` | `(u32 place hash, bool false)` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_VEHICLE_CLASS` | `0xB9A1D69F41F0839E` | `(handle) -> int` | VISE (MIT), its native table | verified, not yet called in game |
+| `IS_LAW_ENFORCEMENT_VEHICLE` | `0x1A222320871FDED3` | `(handle) -> bool` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_CONTROL_NORMAL` | `0xACD84A9C13C36472` | `(0, u32 input name hash) -> float` | VISE (MIT), its native table | verified, not yet called in game |
+| `IS_CONTROL_JUST_PRESSED` | `0xE224B6D0A7FBE8EF` | not called by a mod yet | VISE (MIT), its native table | verified, not yet called in game |
+| `DISABLE_CONTROL_ACTION` | `0xF863094301664992` | not called by a mod yet | VISE (MIT), its native table | verified, not yet called in game |
+| `DOES_ENTITY_EXIST` | `0xD1F0E9882BD42914` | `(handle) -> bool` | VISE (MIT), its native table | verified, not yet called in game |
+| `GET_ENTITY_SPEED_VECTOR` | `0x95BE623A0D24F67E` | `(handle, bool false) -> vec3` | VISE (MIT), its native table | verified, not yet called in game |
+| `IS_VEHICLE_HANDBRAKE_ON` | `0x2BDACD959D4223F0` | `(handle) -> bool` | VISE (MIT), its native table | verified, not yet called in game |
 
 What the less plain ones do, as read:
 
@@ -1153,6 +1181,25 @@ where the factory's code did not pass. The trainer's heal, god mode,
 factory spawn, seat and clothes call the game's internal functions listed
 in `palmline_game::title_code` instead (not script commands; mods cannot
 call them).
+
+---
+
+### The built-in mods
+
+The package ships three SDK mods of its own in `mods\` (source in the repository's
+`mods\`, built by `scripts\build-builtin-mods.ps1`, each with its source in its folder).
+Each is **off** until switched on in F1 > Mod settings; their actions can be put on a
+hotkey slot (F1 > Mod hotkeys). None has been run in the game yet (2026-12-12).
+
+| Mod | Settings | Action | From |
+|---|---|---|---|
+| `lightbar`: driving an emergency vehicle, the game's siren button goes lights only, then lights and siren, then off | `enabled`, `police_only` | `cycle`: the next stage | lightbar by keiranross (GPL-3.0) |
+| `open-interiors`: the story's "unavailable" flag cleared on 733 places with interiors, every 20 s (best on a save of its own) | `story_places` | | open-all-interiors by AvixWinner (GPL-3.0) |
+| `flying-cars`: at speed, nose up (stick back, Down or Num 5) and the car flies where its nose points | `enabled`, `invert_pitch` | `toggle` | FlyingCars by iMex6K (MIT) |
+
+Input names for `GET_CONTROL_NORMAL` and the like are the game's name hash of the name
+(`joaat`, Jenkins one-at-a-time over the lowercase name: `INPUT_VEH_MOVE_UD` is
+`0x8A81C00C`; `mods/flying-cars/src/game.rs`).
 
 ---
 

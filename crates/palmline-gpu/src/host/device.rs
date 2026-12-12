@@ -17,7 +17,39 @@ use windows::core::{Interface, w};
 
 use crate::pipeline::{WindowsIdentity, set_windows_identity};
 
-use super::{Host, dred_on};
+/// `PALMLINE_D3D12_BACKGROUND_OFF=1`: the device is asked for no background
+/// work (`D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK`), so the
+/// driver no longer compiles shaders again on its "D3D Background Thread"s
+/// while the title runs. Off by default, for an A/B test: in VI-M's runs an
+/// NVIDIA driver (621.47) crashed in `SetPipelineState` with all six of
+/// those threads compiling at that moment; that the two belong together is
+/// likely, not proven. They also took 1.4 of 12 logical processors in play
+/// on a 6-core PC whose processors were all busy. Windows allows the change
+/// only in developer mode; without it the log says so and the driver stays
+/// as it is.
+fn background_off(device: &ID3D12Device) {
+    const NAME: &str = "PALMLINE_D3D12_BACKGROUND_OFF";
+    if !palmline_core::switch::on(NAME) {
+        return;
+    }
+    let result = device.cast::<ID3D12Device6>().and_then(|d6| {
+        // SAFETY: a live device; no event, no answer asked for.
+        unsafe {
+            d6.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                None,
+                None,
+            )
+        }
+    });
+    match result {
+        Ok(()) => tracing::info!("host device: background work off: no shader recompiles on the D3D Background Threads ({NAME}=1)"),
+        Err(e) => tracing::warn!(%e, "host device: background work could not be turned off ({NAME}=1; Windows wants developer mode for it)"),
+    }
+}
+
+use super::{Host, dred_any, dred_on};
 use super::is_nvidia_blackwell_description;
 use super::notes::{d3d12_debug_on, d3d12_gbv_on};
 use super::mapped::on_wine;
@@ -615,15 +647,23 @@ pub(super) fn create() -> windows::core::Result<Host> {
             }
         }
         // Device-removed data (the command that faulted, the faulting
-        // address), read when the device is removed.
-        if dred_on() {
+        // address), read when the device is removed. With
+        // `PALMLINE_D3D12_DRED=hw` the faulting address only: no
+        // breadcrumbs, whose recording changes the lists' timing.
+        if dred_any() {
             let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
             if D3D12GetDebugInterface(&mut dred).is_ok()
                 && let Some(dred) = dred
             {
-                dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                if dred_on() {
+                    dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                }
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!("device-removed data on (PALMLINE_D3D12_DRED): breadcrumbs and page faults");
+                if dred_on() {
+                    tracing::info!("device-removed data on (PALMLINE_D3D12_DRED): breadcrumbs and page faults");
+                } else {
+                    tracing::info!("device-removed data on (PALMLINE_D3D12_DRED=hw): page faults only");
+                }
             } else {
                 tracing::warn!("device-removed data asked (PALMLINE_D3D12_DRED) but this D3D12 gave no settings for it");
             }
@@ -655,6 +695,9 @@ pub(super) fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
+        // PALMLINE_D3D12_BACKGROUND_OFF=1 asks the device for none, for an
+        // A/B test ([`background_off`]).
+        background_off(&device);
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();

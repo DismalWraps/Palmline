@@ -1,0 +1,28 @@
+# A built-in mod of the Palmline package (mods\flying-cars\, with its source in src\).
+# Off until switched on in F1 > Mod settings (or with its hotkey).
+
+[mod]
+id = "flying-cars"
+name = "Flying cars"
+version = "0.1.0"
+description = "At speed, pull the nose up (stick back, Down arrow or Num 5) and the car takes off and flies where its nose points; it lands on all four wheels. Ported from FlyingCars by iMex6K (MIT)."
+authors = ["iMex6K (FlyingCars)", "The Palmline contributors"]
+license = "GPL-3.0-or-later"
+source = "https://github.com/DismalWraps/Palmline/tree/main/mods/flying-cars"
+kind = "native"
+entry = "flying_cars.dll"
+abi = "1.0"
+game = ["1.0.2.1"]
+
+[actions]
+toggle = "Flying cars on/off"
+
+[settings.enabled]
+type = "bool"
+default = false
+label = "Flying cars (at speed, nose up to take off)"
+
+[settings.invert_pitch]
+type = "bool"
+default = false
+label = "Flying cars: stick forward pulls the nose up"

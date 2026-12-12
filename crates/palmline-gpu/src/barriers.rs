@@ -351,6 +351,24 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
     ]
 }
 
+/// The barrier that initialises every subresource of `texture`, a texture
+/// placed in a heap and not used yet, in host layout `layout`, the one it
+/// was made in: from the undefined layout, with the discard flag
+/// (`crate::poolheap::init_on`).
+pub(crate) fn discard_whole(texture: &ID3D12Resource, layout: u32) -> Texture {
+    use windows::core::Interface;
+    // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (d3d12.h).
+    const DISCARD: u32 = 0x1;
+    Texture {
+        sync: [SYNC_NONE, SYNC_ALL],
+        access: [ACCESS_NO_ACCESS, ACCESS_COMMON],
+        layout: [LAYOUT_UNDEFINED, layout],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: DISCARD,
+    }
+}
+
 /// Diagnostics (the pass recorder's and the capture's copies inside a
 /// title list): the two barriers around a copy out of the first
 /// subresource of title texture `texture` where a command of the title's

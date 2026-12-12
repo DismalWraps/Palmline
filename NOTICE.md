@@ -351,6 +351,58 @@ characters' models in `crates/palmline-game/src/models.rs` (Vicki, Stefanie,
 Cal, Brian, Dre'Quan) are facts taken from that menu's quick picks; their
 names are ours, checked against those hashes.
 
+The script commands added on 2026-12-12 to build 1.0.2.1's verified table
+(`crates/palmline-game/src/commands.rs`, the rows after "commands for the built-in
+mods") are named, with hash and handler, by VISE's native table (letilav0/VISE,
+MIT, `profiles/natives.1.0.2.1.json`; its licence below); every entry and `movabs`
+place was read again from the executable and is checked by a test against it.
+
+Stability changes ported on 2026-12-12 (all GPL-3.0; each fitted to Palmline's code):
+- nocx (wtalal7025/nocx, commit a1a6b5b): a root constant buffer the title
+  left unset, or whose memory has no host copy, reads the buffer of zeros
+  (`crates/palmline-gpu/src/draw/bind.rs`, `draw/roots.rs`).
+- larp (larpcity, https://github.com/larpcity/larp): a panicking
+  DirectStorage request fails instead of ending its worker (4c51d532, #4371,
+  s3lverd); console lines that cannot be written no longer end the game
+  (e59310e2, #2755, Thiago Diogo with ExzoTikStyle; `crates/palmline-core/src/out.rs`);
+  a negative ray t min in the replacement shaders clamped to +0 (35746f06,
+  #4871, montesbelosent-cloud); a mip level copied from upload memory outside
+  the lock (13d9b4f1, #4448, owsware); `palmline tdr`, which shows and raises
+  Windows' GPU timeout by hand (daf77783, #4990, Kevin Rojo); the removal
+  report's lists bound by either barrier (398c650, #566, Arthur, as taken
+  into hako6998/hako d30499e3).
+- vodka-rdna (VGLALALA, after skuza-oss/vodka and SousaTrashBin/larp 747eec1):
+  ray-tracing dispatches over structures nothing has built are dropped
+  (48c2cb4); `PALMLINE_D3D12_DRED=hw`, page-fault data without breadcrumbs
+  (4a4dec9, after skuza-oss/vodka a446760).
+- Legend (fixafail/Legend): the present copy list keeps the shown texture
+  alive (c30727f); the plane pass's view slots fenced (31a4125); a placed
+  heap's out-of-memory pause ends when a heap is released (012b41d).
+- clancy-larp (ka1qux): placed-buffer heaps recover from a transient
+  out-of-memory (02fa805, larp #4620); textures placed in the alias pool are
+  initialised before first use (6944a2d, 848fdc1; `PALMLINE_ALIAS_INIT`).
+- larp-amd-9070xt (fredericogasparini), taking larp pull requests: no
+  pipeline retries after a device loss (6151622, #4682, h1nt); refused host
+  memory relieved and tried again (f90cf48, #5124, liam-mcelhaney122); a
+  failed descriptor heap make tried again (c039a15, #4942, Saurabh Bhoir); a
+  view heap shift keeps its buffer alive (045bf1f, #5468, yaro). With
+  janderjann/larp-Maxx 9396d4f/d8103ce and CheatoOfficial/pascalvodka 146826e:
+  out of memory keeps the pipeline blob.
+- VIctory-xmem-RDNA3 (Tim van Oudheusden, chefulano): a pool scan's null
+  bounds and the pool load phase serialised (b0e4d81, 5056558;
+  `apps/palmline/src/hooks/title_guards.rs`, `PALMLINE_FWPOOL_GUARD`).
+- Darner (trustno1-coder, TrustNo1's version): the frame-stall watchdog's
+  break stepped over (ab62c477); the alias pool at 3 GiB of pages (3ac48252).
+- VI-M (moritz-eckhard-nickel): the driver's background shader compiles
+  switchable for a test (3e86a659, `PALMLINE_D3D12_BACKGROUND_OFF`, off by
+  default); a small minidump beside the crash log (d77ec38c).
+
+The built-in mods under `mods/` are ports, each with a NOTICE.md of its own:
+`mods/lightbar` of lightbar by keiranross (GPL-3.0),
+`mods/open-interiors` of open-all-interiors by AvixWinner (GPL-3.0; the location
+hashes only), `mods/flying-cars` of FlyingCars by iMex6K (MIT, its licence
+text in `mods/flying-cars/NOTICE.md`).
+
 The multiplayer transport (`crates/palmline-net`) uses renet and
 renet_netcode (Lucas Poffo and contributors, MIT OR Apache-2.0, used under
 MIT).

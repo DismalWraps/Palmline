@@ -3,7 +3,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use super::{dred_on, host};
+use super::{dred_any, host};
 use super::notes::log_removal_context;
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -123,8 +123,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
-                text.push_str(&host.removal_data(&[]));
+            if dred_any() && !has_dred_report(&text) {
+                text.push_str(&host.removal_data_in_line());
             }
             log_removal_context();
         }

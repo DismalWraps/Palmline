@@ -150,6 +150,52 @@ const FATAL: [i32; 6] = [
     EXCEPTION_BREAKPOINT,
 ];
 
+/// Title `int3`s that are only a break for a debugger: the title's own code
+/// goes on after them with a short jump (`int3; jmp short`), which is what
+/// happens on a console, where no debugger is attached. A PC process without
+/// one ends there instead, so these are stepped over as a debugger would.
+/// Set once, from the build's table, before title code runs.
+static STEPPED_OVER: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+
+/// Steps over the `int3` at each of `addresses` whenever it fires (see
+/// [`STEPPED_OVER`]), as long as a short jump (`eb`) follows it. Once; the
+/// first list stays.
+pub fn step_over_breaks(addresses: Vec<usize>) {
+    let _ = STEPPED_OVER.set(addresses);
+}
+
+/// Whether the `int3` at `at`, with `next` the byte after it, is one of
+/// `sites` and only a break: the short jump after it is the title's way on.
+fn only_a_break(sites: &[usize], at: usize, next: u8) -> bool {
+    next == 0xeb && sites.contains(&at)
+}
+
+/// Steps over a breakpoint at one of `sites` (see [`STEPPED_OVER`]) and
+/// says so once per site. Every other breakpoint is left to the handlers
+/// after this one: it is a title assertion, and fatal.
+unsafe fn step_over_break(info: *mut EXCEPTION_POINTERS, sites: &[usize]) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    // The byte after is read only for a listed site: its instruction lies in
+    // the title's code, which is mapped and readable.
+    // SAFETY: as above.
+    if !sites.contains(&at) || !only_a_break(sites, at, unsafe { ((at + 1) as *const u8).read() }) {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&at) {
+        seen.push(at);
+        tracing::warn!(site = %locate(at), "a title break for a debugger (int3) was stepped over, as a debugger would");
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
+
 /// Console CPUs are Zen 2: titles use AMD-only instructions Intel CPUs
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
 /// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
@@ -395,6 +441,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // A break the title's code goes on after: stepped over before it is
+    // reported as a fatal breakpoint.
+    // SAFETY: as above.
+    if let Some(sites) = STEPPED_OVER.get()
+        && unsafe { step_over_break(info, sites) }
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
@@ -434,6 +488,80 @@ fn stacks_at_kill() -> bool {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // SAFETY: as above.
+    unsafe { write_dump(info) };
+}
+
+/// Writes a small minidump (every thread's stack and the loaded modules, no
+/// heap) next to the crash log as `crash-<process>.dmp`, once a run: a crash
+/// inside a driver says little without what its own threads were doing.
+/// Only the newest [`DUMPS_KEPT`] are kept. Nothing is written without a
+/// crash log ([`log_crashes_to`]), which lies in the data folder, never in
+/// the game's; the file stays on this PC, as `zip-logs` does not take it.
+///
+/// # Safety
+/// `info` comes from the system, for an exception being dispatched.
+unsafe fn write_dump(info: *const EXCEPTION_POINTERS) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        MINIDUMP_EXCEPTION_INFORMATION, MiniDumpNormal, MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules,
+        MiniDumpWriteDump,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(dir) = LOG.get().and_then(|f| f.parent()) else { return };
+    if info.is_null() || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    prune_dumps(dir, DUMPS_KEPT - 1);
+    let path = dir.join(format!("crash-{}.dmp", std::process::id()));
+    let Ok(file) = std::fs::File::create(&path) else { return };
+    // SAFETY: our own process and thread, an open file, and the exception the
+    // caller passes on.
+    let written = unsafe {
+        let exception = MINIDUMP_EXCEPTION_INFORMATION {
+            ThreadId: GetCurrentThreadId(),
+            ExceptionPointers: info.cast_mut(),
+            ClientPointers: 0,
+        };
+        MiniDumpWriteDump(
+            GetCurrentProcess(),
+            GetCurrentProcessId(),
+            file.as_raw_handle(),
+            MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules,
+            &raw const exception,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if written == 0 {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return;
+    }
+    append_to_log(&format!("minidump: {}", path.display()));
+}
+
+/// Minidumps left next to the crash log.
+const DUMPS_KEPT: usize = 5;
+
+/// Removes the oldest `crash-*.dmp` in `dir` until `keep` are left.
+fn prune_dumps(dir: &std::path::Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut dumps: Vec<_> = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("crash-") && name.ends_with(".dmp")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    dumps.sort();
+    let extra = dumps.len().saturating_sub(keep);
+    for (_, path) in dumps.drain(..extra) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
@@ -1168,6 +1296,31 @@ mod tests {
 
 
 #[cfg(test)]
+mod dump_tests {
+    /// Only the newest dumps are kept, and nothing else in the folder goes.
+    #[test]
+    fn only_the_newest_dumps_are_kept() {
+        // Beside the test program (the build's target folder), not in the
+        // system's temporary folder.
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.parent().unwrap().join(format!("dump-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH;
+        for n in 0..4u64 {
+            let file = std::fs::File::create(dir.join(format!("crash-{n}.dmp"))).unwrap();
+            file.set_modified(old + std::time::Duration::from_secs(n + 1)).unwrap();
+        }
+        std::fs::write(dir.join("crashes.log"), "x").unwrap();
+        super::prune_dumps(&dir, 2);
+        let left: Vec<_> = (0..4).filter(|n| dir.join(format!("crash-{n}.dmp")).exists()).collect();
+        let log = dir.join("crashes.log").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, [2, 3]);
+        assert!(log);
+    }
+}
+
+#[cfg(test)]
 mod handler_tests {
     use super::*;
 
@@ -1184,6 +1337,34 @@ mod handler_tests {
 #[cfg(test)]
 mod handler_record_tests {
     use super::*;
+
+    /// A listed break followed by a short jump is stepped over to the jump;
+    /// one followed by anything else, or not listed, is left alone.
+    #[test]
+    fn a_listed_break_before_a_short_jump_is_stepped_over() {
+        let code: [u8; 4] = [0xcc, 0xeb, 0x94, 0xcc];
+        let at = code.as_ptr() as usize;
+        // An exception of `kind` at `at` with `sites` listed: whether it was
+        // stepped over, and where the thread goes on.
+        let step = |kind, sites: &[usize]| {
+            // SAFETY: C records; zero is a valid empty value.
+            let mut record: windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+            record.ExceptionCode = kind;
+            record.ExceptionAddress = at as *mut _;
+            context.Rip = at as u64;
+            let mut pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+            // SAFETY: the records above, `at` readable.
+            let stepped = unsafe { step_over_break(&mut pointers, sites) };
+            (stepped, context.Rip)
+        };
+        assert_eq!(step(EXCEPTION_BREAKPOINT, &[at + 3]), (false, at as u64), "not listed");
+        assert_eq!(step(EXCEPTION_BREAKPOINT, &[at]), (true, at as u64 + 1));
+        assert_eq!(step(EXCEPTION_ACCESS_VIOLATION, &[at]), (false, at as u64), "not a breakpoint");
+        // An int3 followed by another (padding between functions) is no break.
+        assert!(!only_a_break(&[at + 3], at + 3, 0xcc));
+    }
 
     #[test]
     fn handler_ignores_missing_record_or_context() {

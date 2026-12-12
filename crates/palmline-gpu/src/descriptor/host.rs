@@ -151,8 +151,10 @@ pub(crate) struct HostHeap {
     /// (`palmline_shader::emit::SLOT_SHIFTS`; 0 for any other view), written
     /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
-    /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
-    shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
+    /// mapping ([`Shifts`], which owns the buffer, so that a clone such as
+    /// `stage::REGION`'s never outlives the mapping it writes). Every slot
+    /// of the heap lies below that count.
+    shifts: Option<(u64, std::sync::Arc<Shifts>)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -237,12 +239,12 @@ impl HostHeap {
     /// The GPU address of the table of raw view shifts by host slot (view
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
-        self.shifts.as_ref().map(|s| s.1)
+        self.shifts.as_ref().map(|s| s.0)
     }
 
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
-        self.shifts.as_ref().map(|s| &s.0)
+        self.shifts.as_ref().map(|s| s.1.buffer())
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -250,13 +252,13 @@ impl HostHeap {
     /// view made so; see the field). Written with the slot's descriptor,
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
-        write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
+        write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
     }
 
     /// Host slot `index` is about to hold a descriptor that is no structure
     /// view: its structure mark goes first (`buffer_slots::unmark_structure`).
     pub(crate) fn unmark_structure(&self, index: u32) {
-        buffer_slots::unmark_structure(self.shifts.as_ref().map(|s| &*s.2), index);
+        buffer_slots::unmark_structure(self.shifts.as_ref().map(|s| &*s.1), index);
     }
 
     /// Host slot `index`, past the title's, now holds a view whose stride table word is `word`

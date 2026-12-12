@@ -22,6 +22,8 @@
 //! - the world: [`world`] (streamed textures' bands, settings, rain, LOD,
 //!   first person), [`streaming`] (mip streaming's decisions, video planes)
 //! - the picture: [`dof`] (the depth of field, switched while the title runs)
+//! - the title's own faults: [`title_guards`] (a pool scan's null bounds,
+//!   a load phase's racing workers, a watchdog's break)
 //! - the streets: [`population`] (fewer people and cars, switched while the
 //!   title runs)
 
@@ -38,6 +40,7 @@ mod population;
 mod record_set;
 mod streaming;
 mod tables;
+mod title_guards;
 mod upscaler;
 mod wcheap;
 mod world;
@@ -62,6 +65,7 @@ pub use streaming::video_planes;
 #[cfg(feature = "diagnostics")]
 pub use streaming::mip_counts;
 pub use tables::{descriptor_tables, global_tables, view_pool_free};
+pub use title_guards::{fw_pool_worker, pool_bounds, stall_break};
 pub use upscaler::{camera_source, frame_reset_for_hud, upscaler_mode, upscaler_mode_pick_only};
 pub(crate) use upscaler::title_tls_block;
 pub use wcheap::wcheap_final;

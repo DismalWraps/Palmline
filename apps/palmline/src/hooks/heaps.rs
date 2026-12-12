@@ -12,8 +12,15 @@ use super::interface::RETAIL_BUILD;
 const WC_HEAP: u64 = 0xF000_0000;
 
 /// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// (3 GiB): the title turns the count into bytes in 32 bits. 2 GiB was too
+/// few at native 3840x2160 with every quality row at its most: the title's
+/// own capacity check (`cmp rax, rcx; jbe; int3` at +0x247_3E88, the pool's
+/// bytes as pages << 16) asked for 2406 MiB on an RTX 5090 and stopped
+/// every start. The pool is reserved and committed only where the title
+/// touches it (`palmline_hle` `alias_pool_pages`), so a larger one costs no
+/// memory until it is used. 0x8000 already set bit 31 of the byte count, so
+/// the title's compares of it are unsigned, and 0xC000 adds no new case.
+const ALIAS_PAGES: u32 = 0xC000;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);

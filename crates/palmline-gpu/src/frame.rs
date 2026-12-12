@@ -13,9 +13,10 @@
 //! `frame_rate`, `PALMLINE_FRAME_RATE`) gives the interval it asks for from
 //! a table of its 60 Hz display (`+0x247ab10`, table `+0x61ece60`): 33.3 ms
 //! at 30, 16.7 ms at 40 and 60, and 16.7 ms too for a cap above the
-//! display's and for its "no limit" (0). For those two the clock takes the
-//! cap's own interval instead ([`rate_asked`]): 8.3 ms at 120, no wait at
-//! all uncapped. Ported from VIctory-RT's `VICTORY_FRAME_INTERVAL_MS`
+//! display's and for its "no limit" (0). Where that is not the cap's own
+//! the clock takes the cap's instead ([`rate_asked`]): 25 ms at 40, 8.3 ms
+//! at 120, no wait at all uncapped. (The game clock steps by each frame's
+//! real time at every cap, `apps/palmline` `title_frame_rate`.) Ported from VIctory-RT's `VICTORY_FRAME_INTERVAL_MS`
 //! (`victory-gpu` `frame`), here following the setting.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -71,13 +72,14 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 }
 
 /// The interval of the clock's own for a frame-rate cap of `rate` frames a
-/// second, where the title's table has none: above 60 (up to its 1000)
-/// the cap's, uncapped (0) none at all. `None` where the title's interval
-/// is the cap's (30, 40, 60) or for no cap known.
+/// second, where the title's table gives another: 40 (the table's is 60's)
+/// and the others between 30 and 60, above 60 (up to its 1000) the cap's,
+/// uncapped (0) none at all. `None` where the title's interval is the
+/// cap's (30, 60) or for no cap known.
 fn cap_interval(rate: u32) -> Option<Duration> {
     match rate {
         0 => Some(Duration::ZERO),
-        61..=1000 => Some(Duration::from_nanos((1e9 / f64::from(rate)).round() as u64)),
+        31..=59 | 61..=1000 => Some(Duration::from_nanos((1e9 / f64::from(rate)).round() as u64)),
         _ => None,
     }
 }
@@ -99,7 +101,7 @@ fn restart(c: &mut Option<Clock>, interval: Duration, title: Duration) {
 }
 
 /// The frame-rate cap the title is about to make current (its settings'
-/// apply, `palmline_hle::settings`). Above 60 and uncapped the clock ticks
+/// apply, `palmline_hle::settings`). At 40, above 60 and uncapped the clock ticks
 /// at the cap's interval in place of the one the title asks for; a change
 /// back gives the title's again. Said in the log when it changes.
 pub fn rate_asked(rate: u32) {
@@ -330,12 +332,12 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
-    /// The title's table has 30, 40 and 60 (and its "no limit" as 60);
-    /// the clock's own interval is for 120 and uncapped.
+    /// The title's table has 30, 40 and 60 (40 and its "no limit" as 60);
+    /// the clock's own interval is for 40, 120 and uncapped.
     #[test]
     fn the_cap_gives_an_interval_only_where_the_titles_table_has_none() {
         assert_eq!(cap_interval(30), None);
-        assert_eq!(cap_interval(40), None);
+        assert_eq!(cap_interval(40), Some(Duration::from_millis(25)));
         assert_eq!(cap_interval(60), None);
         assert_eq!(cap_interval(u32::MAX), None);
         assert_eq!(cap_interval(120), Some(Duration::from_nanos(8_333_333)));

@@ -1,0 +1,20 @@
+# A built-in mod of the Palmline package (mods\open-interiors\, with its source in src\).
+# Off until switched on in F1 > Mod settings.
+
+[mod]
+id = "open-interiors"
+name = "Open all story places"
+version = "0.1.0"
+description = "Clears the story's unavailable flag on 733 places with interiors, every 20 s, so they are open before the story gets there. Best tried on a save of its own. Ported from open-all-interiors by AvixWinner (GPL-3.0)."
+authors = ["AvixWinner (open-all-interiors)", "The Palmline contributors"]
+license = "GPL-3.0-or-later"
+source = "https://github.com/DismalWraps/Palmline/tree/main/mods/open-interiors"
+kind = "native"
+entry = "open_interiors.dll"
+abi = "1.0"
+game = ["1.0.2.1"]
+
+[settings.story_places]
+type = "bool"
+default = false
+label = "Open all story places (733 interiors; best on a save of its own)"

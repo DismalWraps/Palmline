@@ -485,6 +485,27 @@ pub struct CopyBack {
     pub set_a_pointers: &'static [usize],
 }
 
+/// The bounds scan of one of the title's pools (the function at
+/// title+0x50E_7220, run on entity position updates): for every allocated
+/// slot it loads `rcx = [entry + 0x188]` and calls a getter
+/// (`lea rax, [rcx + 0x70]; ret`) for the slot's bounds, then reads them
+/// (`vmovaps`, two 16-byte loads) and skips the slot when `min <= max`
+/// fails on any axis. Unlike its sibling loop, it does not test the
+/// pointer for null first, and a slot being streamed out or torn down can
+/// hold null there: a read of 0x70.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolBounds {
+    /// The call of the getter, retargeted.
+    pub call: CallSite,
+    /// The code around it, compared before the call is changed: from the
+    /// pointer's load to the skip's `jne`.
+    pub context_rva: usize,
+    pub context: &'static [u8],
+    /// The getter, compared too.
+    pub getter_rva: usize,
+    pub getter: &'static [u8],
+}
+
 /// A direct call in title code: where it is and its five bytes.
 pub use crate::mips::CallSite;
 
@@ -1466,6 +1487,18 @@ pub struct Hooks {
     pub population: Option<Population>,
     pub frame_wait: Option<FrameWait>,
     pub phase_jobs: Option<PhaseJobs>,
+    pub pool_bounds: Option<PoolBounds>,
+    /// The load-time pool phase's worker (`fn(u32)`, run by eight workers at
+    /// once), whose runs the layer serialises (see `apps/palmline`'s
+    /// `hooks::title_guards`).
+    pub fw_pool_worker: Option<Function>,
+    /// The frame-stall watchdog's break: when three or more frames in a
+    /// row were slow and none of the jobs it lists explains it, the
+    /// watchdog breaks for a debugger and then jumps to its normal return
+    /// (`int3; jmp short`). On a console nothing happens there; on the PC
+    /// the `int3` ends the game unless it is stepped over. Cards short of
+    /// memory stall that way while streaming is refused.
+    pub stall_break: Option<usize>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2362,6 +2395,32 @@ const HOOKS: &[Hooks] = &[Hooks {
             },
         ],
     }),
+    // mov rcx, [rbx+r13+0x188]; call getter; vmovaps xmm1, [rax];
+    // vmovaps xmm2, [rax+0x10]; vcmpleps xmm0, xmm1, xmm2; vmovmskps eax,
+    // xmm0; not al; test al, 7; jne +0x50E_73E6 (the next slot). The
+    // getter: lea rax, [rcx+0x70]; ret.
+    pool_bounds: Some(PoolBounds {
+        call: CallSite { rva: 0x50E_7329, bytes: [0xE8, 0xE2, 0x02, 0x00, 0x00] },
+        context_rva: 0x50E_7321,
+        context: &[
+            0x4A, 0x8B, 0x8C, 0x2B, 0x88, 0x01, 0x00, 0x00, 0xE8, 0xE2, 0x02, 0x00, 0x00, 0xC5, 0xF8, 0x28, 0x08, 0xC5,
+            0xF8, 0x28, 0x50, 0x10, 0xC5, 0xF0, 0xC2, 0xC2, 0x02, 0xC5, 0xF8, 0x50, 0xC0, 0xF6, 0xD0, 0xA8, 0x07, 0x0F,
+            0x85, 0x9C, 0x00, 0x00, 0x00,
+        ],
+        getter_rva: 0x50E_7610,
+        getter: &[0x48, 0x8D, 0x41, 0x70, 0xC3],
+    }),
+    // push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp;
+    // push rbx; sub rsp, 0x48: its whole prologue (.pdata: 0x524_7960 to
+    // 0x524_8167, prologue 16 bytes).
+    fw_pool_worker: Some(Function {
+        rva: 0x524_7960,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48],
+        rip_relative: &[],
+    }),
+    // test bl, 1; jz back; int3; jmp short back (eb 94), at the end of the
+    // watchdog's function (.pdata: 0x227_9A30 to 0x227_9DAD).
+    stall_break: Some(0x227_9DAA),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2500,6 +2559,24 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pool scan's call lies in the code compared around it and names
+    /// the getter compared, whose offset is the one the guard adds.
+    #[test]
+    fn the_pool_bounds_call_lies_in_its_context_and_names_the_getter() {
+        let b = HOOKS[0].pool_bounds.expect("the retail build's pool scan");
+        let at = b.call.rva - b.context_rva;
+        assert_eq!(b.context[at..at + 5], b.call.bytes);
+        assert_eq!(b.context[..at], [0x4A, 0x8B, 0x8C, 0x2B, 0x88, 0x01, 0x00, 0x00], "mov rcx, [rbx+r13+0x188]");
+        let rel = i32::from_le_bytes(b.call.bytes[1..5].try_into().unwrap());
+        assert_eq!((b.call.rva + 5).wrapping_add_signed(rel as isize), b.getter_rva);
+        assert_eq!(b.getter, [0x48, 0x8D, 0x41, 0x70, 0xC3], "lea rax, [rcx+0x70]; ret");
+        // The skip: jne rel32 to the next slot, the last six bytes.
+        let jne = &b.context[b.context.len() - 6..];
+        assert_eq!(jne[..2], [0x0F, 0x85]);
+        let to = b.context_rva + b.context.len() + i32::from_le_bytes(jne[2..].try_into().unwrap()) as usize;
+        assert_eq!(to, 0x50E_73E6);
+    }
 
     /// Each full test of the render-phase ring is `mov eax, [queued]`,
     /// `cmp eax, <slots>`, `je rel32`, its load naming the table's count.

@@ -387,29 +387,40 @@ fn store_fence() {
 /// out: the unlock of the lock its maker holds, at every view made. So a
 /// dword is stored only when its slot's shift changes, and the table is
 /// never read back.
-pub(crate) struct Shifts {
+pub(crate) struct Shifts<B = ID3D12Resource> {
+    /// The buffer whose mapping `card` is. It goes with the last `Arc` of
+    /// the table, not with the heap that made it: `stage::REGION` keeps a
+    /// clone, and a heap dropped while it was owned by the heap alone left
+    /// the staging region writing into a freed mapping.
+    buffer: B,
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8 or 12: `raw_window`).
     held: Box<[std::sync::atomic::AtomicU8]>,
 }
 
-// SAFETY: the mapping stands for the run; a slot's dword has one writer at a
-// time ([`write_shift`]).
-unsafe impl Send for Shifts {}
+// SAFETY: `buffer` keeps the mapping for as long as `Shifts` lives; a slot's
+// dword has one writer at a time ([`write_shift`]).
+unsafe impl Send for Shifts<ID3D12Resource> {}
 
 // SAFETY: as above.
-unsafe impl Sync for Shifts {}
+unsafe impl Sync for Shifts<ID3D12Resource> {}
 
 /// Shifts stored to a table, and those its slot held already (diagnostics
 /// builds).
 #[cfg(feature = "diagnostics")]
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-impl Shifts {
-    /// Over the table mapped at `card`: `SLOT_STRIDES_COUNT` dwords of zero.
-    pub(super) fn new(card: *mut u32) -> Self {
+impl<B> Shifts<B> {
+    /// Over the table mapped at `card`, kept by `buffer`:
+    /// `SLOT_STRIDES_COUNT` dwords of zero.
+    pub(super) fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..palmline_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { card, held }
+        Self { buffer, card, held }
+    }
+
+    /// The buffer the table is mapped from.
+    pub(super) fn buffer(&self) -> &B {
+        &self.buffer
     }
 }
 
@@ -417,7 +428,7 @@ impl Shifts {
 /// holds a view that begins `shift` bytes early ([`HostHeap::set_shift`]).
 /// By the slot's one maker at a time: the thread a staging slot is with, a
 /// list's own slot, the title's writer of a slot of its heap.
-pub(in crate::descriptor) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
+pub(in crate::descriptor) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
@@ -456,7 +467,7 @@ pub(in crate::descriptor) fn write_shift(shifts: Option<&Shifts>, index: u32, sh
 /// only after a structure view's descriptor. (After Tim-van-Oudheusden
 /// VIctory-xmem-RDNA3 a700d12, which keeps such a mark in its table of
 /// strides.)
-pub(in crate::descriptor) fn unmark_structure(shifts: Option<&Shifts>, index: u32) {
+pub(in crate::descriptor) fn unmark_structure<B>(shifts: Option<&Shifts<B>>, index: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
@@ -489,7 +500,7 @@ mod structure_mark_tests {
     #[test]
     fn a_structure_mark_is_cleared_and_a_raw_shift_is_left() {
         let mut card = vec![0u32; SLOT_STRIDES_COUNT as usize];
-        let shifts = Shifts::new(card.as_mut_ptr());
+        let shifts = Shifts::new((), card.as_mut_ptr());
         write_shift(Some(&shifts), 3, SHIFT_STRUCTURE);
         write_shift(Some(&shifts), 4, 8);
         // SAFETY: the vector outlives `shifts`' writes; read back after them.
@@ -498,11 +509,48 @@ mod structure_mark_tests {
         unmark_structure(Some(&shifts), 3);
         unmark_structure(Some(&shifts), 4);
         unmark_structure(Some(&shifts), SLOT_STRIDES_COUNT);
-        unmark_structure(None, 3);
+        unmark_structure::<()>(None, 3);
         assert_eq!(read(3), 0, "the mark goes");
         assert_eq!(read(4), 8, "a raw view's shift stays");
         // Marked again: stored, as the held byte says 0 now.
         write_shift(Some(&shifts), 3, SHIFT_STRUCTURE);
         assert_eq!(read(3), SHIFT_STRUCTURE);
+    }
+
+    /// The table's buffer goes with its last handle, not with the heap's:
+    /// a clone (as `stage::REGION` keeps) still writes into live memory.
+    #[test]
+    fn shifts_keep_their_buffer_alive_after_the_heap_side_drops() {
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Backing {
+            dropped: Arc<AtomicBool>,
+            _mem: Box<[u32]>,
+        }
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut mem = vec![0u32; SLOT_STRIDES_COUNT as usize].into_boxed_slice();
+        let ptr = mem.as_mut_ptr();
+        let backing = Backing { dropped: dropped.clone(), _mem: mem };
+
+        let heap_side = Rc::new(Shifts::new(backing, ptr));
+        let stage_side = Rc::clone(&heap_side);
+        drop(heap_side);
+        assert!(!dropped.load(Ordering::SeqCst), "the clone keeps the buffer");
+
+        write_shift(Some(&*stage_side), 7, 12);
+        // SAFETY: `stage_side` still owns the memory behind `ptr`.
+        assert_eq!(unsafe { ptr.add(7).read_volatile() }, 12);
+        write_shift(Some(&*stage_side), SLOT_STRIDES_COUNT, 8);
+
+        drop(stage_side);
+        assert!(dropped.load(Ordering::SeqCst), "the last handle lets the buffer go");
     }
 }

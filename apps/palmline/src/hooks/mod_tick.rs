@@ -66,7 +66,8 @@ pub struct Verified {
 /// The script commands of the build at `base` (`size` bytes mapped), each
 /// checked against the image's bytes, all or none: the first call checks,
 /// later ones get the same answer. An error says why there are none. Call
-/// before the title runs, while nothing changes the image's code.
+/// before the title runs. A menu loaded beside it may already have hooked a
+/// handler's entry (`commands::verify` accepts such a jump).
 pub fn verified(blake3_hex: &str, base: usize, size: usize) -> &'static Result<Vec<Verified>, String> {
     static DONE: OnceLock<Result<Vec<Verified>, String>> = OnceLock::new();
     DONE.get_or_init(|| {

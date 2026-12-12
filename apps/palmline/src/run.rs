@@ -241,6 +241,9 @@ pub fn run(
     drop(original);
     palmline_loader::report_crashes();
     palmline_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // TrustNo1's Darner ab62c477: the frame-stall watchdog's break is
+    // stepped over instead of ending the game.
+    crate::hooks::stall_break(&hash, image.base(), image.info().size_of_image as usize);
     // A close through the console names itself in the log and crashes.log.
     palmline_hle::outside_close::watch();
     palmline_hle::modules::kernel::report_host_aborts();
@@ -268,6 +271,11 @@ pub fn run(
     // larpcity/larp 7141785: long sessions' type-0x1a record sets kept under the
     // 16-bit capacity wrap (`PALMLINE_RECORD_SET_GUARD=0` leaves it out).
     crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
+    // Tim van Oudheusden's VIctory-xmem b0e4d81 and 5056558: a pool scan's
+    // null bounds pointer skipped, the pool load phase's workers serialised
+    // (`PALMLINE_FWPOOL_GUARD=0` leaves those as they are).
+    crate::hooks::pool_bounds(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::fw_pool_worker(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

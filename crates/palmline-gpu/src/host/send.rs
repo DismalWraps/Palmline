@@ -175,7 +175,7 @@ impl Host {
     pub(super) fn own_pair(&self) -> Option<Prelude> {
         crate::made::at("allocator and list", 0);
         // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
+        let made: windows::core::Result<Prelude> = super::again_on_oom(|| unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator =
                     self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
@@ -185,7 +185,7 @@ impl Host {
                 list.Close()?;
                 Ok((allocator, list))
             })()
-        };
+        });
         match made {
             Ok(pair) => Some(pair),
             Err(e) => {
@@ -1329,6 +1329,54 @@ impl Host {
         for u in uploads {
             retire(u.buffer);
             retire(u.host);
+        }
+    }
+
+    /// Ahead of submission `number`'s lists: every texture placed in the
+    /// alias pool's heap since the last submission is initialised, one
+    /// barrier from the undefined layout to the one it was made in with the
+    /// discard flag (`crate::barriers::discard_whole`,
+    /// `crate::poolheap::init_on`). On the graphics queue behind every
+    /// compute flight, as a member shares memory with others that one may
+    /// still use.
+    pub(super) fn pool_init_send(&self, number: u64) {
+        let textures = crate::poolheap::take_to_init();
+        if textures.is_empty() {
+            return;
+        }
+        let _zone = palmline_tracy::zone!("pool_init_send");
+        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |_| true);
+        let barriers: Vec<crate::barriers::Texture> =
+            textures.iter().map(|(t, layout)| crate::barriers::discard_whole(t, *layout)).collect();
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for the alias pool's initialisations"));
+        };
+        crate::cardzones::layer(&list, true, "layer: alias pool initialisations");
+        // SAFETY: the list's last submission finished; live textures (held
+        // by `textures`, retired below until this submission has finished).
+        let sent = unsafe {
+            (|| -> windows::core::Result<()> {
+                crate::barriers::record_textures(&list, &barriers);
+                crate::cardzones::layer_close(&list);
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    list.Close()?;
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = sent {
+            fail(format_args!("the alias pool's initialisations could not be sent ({e})"));
+        }
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+        static TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let total = TOTAL.fetch_add(textures.len() as u64, Ordering::Relaxed) + textures.len() as u64;
+        tracing::debug!(now = textures.len(), total, submission = number, "alias pool: members initialised (discarded) ahead of their first use");
+        // Until this submission has finished (it is counted started).
+        for t in textures {
+            retire(t);
         }
     }
 }

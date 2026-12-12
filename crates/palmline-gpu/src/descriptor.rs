@@ -65,9 +65,47 @@ pub(crate) struct Heap {
     memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
-    /// 3); slots written before wait in `pending`.
+    /// 3); slots written before wait in `pending`. Only a made heap is
+    /// published here (never `Some(None)`): a make that failed is tried
+    /// again ([`Heap::host`]).
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     pending: std::sync::Mutex<Vec<u32>>,
+    /// When the last make of the host heap failed ([`retry_now_ms`]; 0:
+    /// never).
+    failed_ms: std::sync::atomic::AtomicU64,
+}
+
+/// How long a failed host heap make rests before the next try: `host()` is
+/// called several times per draw, and a make that cannot succeed must not
+/// become a `CreateDescriptorHeap` call on every one of them.
+const RETRY_AFTER_MS: u64 = 1000;
+
+/// Whether a make may be tried at `now_ms`, the last failure at `failed_ms`
+/// (0: never failed).
+fn retry_due(failed_ms: u64, now_ms: u64) -> bool {
+    failed_ms == 0 || now_ms.saturating_sub(failed_ms) >= RETRY_AFTER_MS
+}
+
+/// Milliseconds since this module's first retry-clock ask (never 0 after
+/// the first millisecond, and a failure stores at least 1).
+fn retry_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Queues slot `index` of a `count`-slot heap for replay when its host heap
+/// is made. The push is unconditional, so queueing stays O(1) per write;
+/// the replay reads the current records, so neither the order of the
+/// queue nor its repeats matter. Once the queue grows past twice the slot
+/// count it is sorted and its repeats dropped in one pass, so it stays
+/// near `2 * count` while a make keeps failing, and on the normal start
+/// path (fewer distinct writes) it is never sorted at all.
+fn queue_pending(pending: &mut Vec<u32>, count: u32, index: u32) {
+    pending.push(index);
+    if pending.len() as u64 > u64::from(count) * 2 {
+        pending.sort_unstable();
+        pending.dedup();
+    }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -92,19 +130,47 @@ impl Heap {
         {
             return None;
         }
+        self.host_made_by(|pending| {
+            let step = u64::from(increment(self.desc.kind)?);
+            let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+            for i in pending.drain(..) {
+                h.mirror(i, self.start + u64::from(i) * step, false);
+            }
+            Some(h)
+        })
+    }
+
+    /// [`Heap::host`] past its checks of the heap's kind, the host heap
+    /// made by `make` from the queued writes.
+    fn host_made_by(&self, make: impl FnOnce(&mut Vec<u32>) -> Option<host::HostHeap>) -> Option<&host::HostHeap> {
+        // A failed make rests for RETRY_AFTER_MS, checked before the lock
+        // so that the several calls per draw cost nothing meanwhile.
+        let failed = || self.failed_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if !retry_due(failed(), retry_now_ms()) {
+            return None;
+        }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         // A recorder can take the fast path as soon as the OnceLock is
         // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
+        if let Some(h) = self.host.get() {
+            return h.as_ref();
+        }
+        let now = retry_now_ms();
+        if !retry_due(failed(), now) {
+            return None;
+        }
+        let made = make(&mut pending);
+        // A make that failed (a passing `CreateDescriptorHeap` out of
+        // memory) is not published: the next call after the rest tries
+        // again, and the queued writes wait for it. Before, the failure was
+        // kept for the run and every draw on this heap was dropped.
+        let Some(made) = made else {
+            self.failed_ms.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
+            return None;
+        };
+        // Under `pending`'s lock, which every make takes: nothing else set it.
+        let _ = self.host.set(Some(made));
+        self.host.get().and_then(Option::as_ref)
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -140,7 +206,7 @@ const SHADER_VISIBLE: u32 = 1;
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0, memory: None, host: Default::default(), pending: Default::default(), failed_ms: Default::default() })
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
@@ -197,7 +263,9 @@ fn mirror(handle: u64, by: host::By) {
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        // Queued for the replay when the make succeeds, bounded while it
+        // keeps failing ([`queue_pending`]).
+        None => queue_pending(&mut pending, heap.desc.count, index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
@@ -1909,6 +1977,7 @@ pub(crate) extern "system" fn create_heap(
         memory,
         host: std::sync::OnceLock::new(),
         pending: Default::default(),
+        failed_ms: std::sync::atomic::AtomicU64::new(0),
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
@@ -1949,6 +2018,64 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_host_heap_make_is_not_kept() {
+        // A make that fails is not kept: the cell stays empty, and a write
+        // queued before stays queued for the retry. A second call at once
+        // lands inside the rest and does not try to make it again.
+        let heap = super::test_view_heap();
+        heap.pending.lock().unwrap().push(42);
+        let mut tries = 0;
+        assert!(heap.host_made_by(|_| { tries += 1; None }).is_none());
+        assert!(heap.host.get().is_none());
+        assert!(heap.host_made_by(|_| { tries += 1; None }).is_none());
+        assert!(heap.host.get().is_none());
+        assert_eq!(tries, 1, "the second call is inside the rest");
+        assert_eq!(*heap.pending.lock().unwrap(), [42], "queued writes survive failed makes");
+    }
+
+    #[test]
+    fn a_failed_make_rests_before_the_next_try() {
+        assert!(super::retry_due(0, 0));
+        assert!(!super::retry_due(100, 1099));
+        assert!(super::retry_due(100, 1100));
+    }
+
+    #[test]
+    fn queued_writes_stay_bounded_and_keep_every_distinct_slot() {
+        // Below the bound the queue is the plain pushes, repeats included.
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            super::queue_pending(&mut pending, 4, 7);
+        }
+        assert_eq!(pending, [7; 8]);
+        // Past twice the slot count, one sort and dedup drops the repeats.
+        super::queue_pending(&mut pending, 4, 7);
+        assert_eq!(pending, [7]);
+        for _ in 0..100 {
+            super::queue_pending(&mut pending, 4, 7);
+            assert!(pending.len() <= 8, "the queue stays within twice the slot count");
+        }
+        // Distinct slots are never lost to the dedup.
+        let mut pending = Vec::new();
+        for _ in 0..25 {
+            for i in [3u32, 0, 2, 1] {
+                super::queue_pending(&mut pending, 4, i);
+                assert!(pending.len() <= 8, "the queue stays within twice the slot count");
+            }
+        }
+        let mut sorted = pending.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted, [0, 1, 2, 3]);
+        // Below the bound nothing is reordered.
+        let mut pending = Vec::new();
+        for i in [9u32, 4, 7, 0] {
+            super::queue_pending(&mut pending, 10, i);
+        }
+        assert_eq!(pending, [9, 4, 7, 0]);
+    }
+
     use super::{SHAPES, due, fill_text, normalize_placed_desc, paired_runs, shape_of};
 
     fn runs(src: &[(u64, u32)], dst: &[(u64, u32)], step: u32) -> Vec<(u64, u64, u32)> {

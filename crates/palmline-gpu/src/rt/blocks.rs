@@ -76,6 +76,13 @@ pub(super) fn blocks() -> std::sync::MutexGuard<'static, Blocks> {
     BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the card address `at` lies in a block of the title's structure memory ([`Block`],
+/// named by its card address): a top level the title allocated, built or not.
+pub(super) fn in_structure_memory(at: u64) -> bool {
+    let b = blocks();
+    b.by_gpu.range(..=at).next_back().is_some_and(|(&gpu, block)| at < gpu + block.width)
+}
+
 /// Buffers made one after another that met streamed memory's range, at most, before the
 /// making is given up (a block or slab then has no buffer).
 const ASIDE_MOST: usize = 16;

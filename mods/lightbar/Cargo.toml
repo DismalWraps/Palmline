@@ -1,0 +1,21 @@
+[package]
+name = "palmline-mod-lightbar"
+description = "Built-in mod: emergency lights and siren in stages, on the game's own siren button."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "lightbar"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+palmline-sdk = { path = "../../crates/palmline-sdk" }
+
+[dev-dependencies]
+palmline-sdk = { path = "../../crates/palmline-sdk", features = ["mock"] }
+
+[lints]
+workspace = true

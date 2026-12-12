@@ -202,6 +202,7 @@ What each step needs, per distribution and with Nix, is in
 | [`crates/palmline-sdk`](crates/palmline-sdk), [`crates/palmline-mod-abi`](crates/palmline-mod-abi) | The mod SDK and the interface between mods and Palmline |
 | [`crates/palmline-modhost`](crates/palmline-modhost) | Loads and runs mods |
 | [`third_party/raxu-menu`](third_party/raxu-menu) | The built-in mod menu (F2) by Raxu |
+| [`mods`](mods) | The built-in mods (lights and siren in stages, open story places, flying cars), each off until switched on in F1 > Mod settings |
 | [`site`](site) | The project page (GitHub Pages) |
 
 ## Documentation

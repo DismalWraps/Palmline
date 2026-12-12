@@ -543,6 +543,233 @@ const TABLES: &[Commands] = &[Commands {
             entry: &[0x56, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x55],
             id: 0x3E8_8606,
         },
+        // From here on: commands for the built-in mods (lightbar, open-interiors, flying-cars),
+        // named with hash and handler by VISE (letilav0/VISE, MIT, profiles/natives.1.0.2.1.json);
+        // each entry and movabs place read again from the executable (the test at the end).
+        // VISE natives.1.0.2.1.json (ENTITY::SET_ENTITY_VELOCITY); entry and movabs read from the executable.
+        Command {
+            name: "SET_ENTITY_VELOCITY",
+            hash: 0x9169_2E90_E366_4484,
+            handler: 0x3C1_4F10,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x40],
+            id: 0x3C1_4F62,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::GET_ENTITY_VELOCITY); entry and movabs read from the executable.
+        Command {
+            name: "GET_ENTITY_VELOCITY",
+            hash: 0x2730_6B56_B7FA_2D4E,
+            handler: 0x3C0_AAB0,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x4B],
+            id: 0x3C0_AB0E,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::SET_ENTITY_ROTATION); entry and movabs read from the executable.
+        Command {
+            name: "SET_ENTITY_ROTATION",
+            hash: 0x0121_BBE1_6337_CEB2,
+            handler: 0x3C1_4D00,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x4C],
+            id: 0x3C1_4D5E,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::GET_ENTITY_ROTATION); entry and movabs read from the executable.
+        Command {
+            name: "GET_ENTITY_ROTATION",
+            hash: 0x3CD3_4B70_1F63_5079,
+            handler: 0x3C0_A7B0,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x4B],
+            id: 0x3C0_A80E,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::GET_ENTITY_FORWARD_VECTOR); entry and movabs read from the executable.
+        Command {
+            name: "GET_ENTITY_FORWARD_VECTOR",
+            hash: 0xA44F_6468_DBED_263F,
+            handler: 0x3C0_9E60,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x47],
+            id: 0x3C0_9EBA,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::GET_ENTITY_SPEED); entry and movabs read from the executable.
+        Command {
+            name: "GET_ENTITY_SPEED",
+            hash: 0x5ACC_207E_0494_5AEF,
+            handler: 0x3C0_A900,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x45],
+            id: 0x3C0_A957,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::GET_ENTITY_HEIGHT_ABOVE_GROUND); entry and movabs read from the executable.
+        Command {
+            name: "GET_ENTITY_HEIGHT_ABOVE_GROUND",
+            hash: 0x5F70_9C16_F2C4_A451,
+            handler: 0x3C0_9FB0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x4C],
+            id: 0x3C0_A00E,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::IS_ENTITY_IN_AIR); entry and movabs read from the executable.
+        Command {
+            name: "IS_ENTITY_IN_AIR",
+            hash: 0xB68D_FF49_7791_C813,
+            handler: 0x3C0_DED0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3C],
+            id: 0x3C0_DF1E,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::SET_ENTITY_ANGULAR_VELOCITY); entry and movabs read from the executable.
+        Command {
+            name: "SET_ENTITY_ANGULAR_VELOCITY",
+            hash: 0x6C02_4422_F1CA_C1EA,
+            handler: 0x3C1_2E90,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x48, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x40],
+            id: 0x3C1_2EE2,
+        },
+        // VISE natives.1.0.2.1.json (PED::GET_VEHICLE_PED_IS_USING); entry and movabs read from the executable.
+        Command {
+            name: "GET_VEHICLE_PED_IS_USING",
+            hash: 0xE5D1_5782_9F6B_52FE,
+            handler: 0x4BF_5050,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x6A],
+            id: 0x4BF_50CC,
+        },
+        // VISE natives.1.0.2.1.json (PED::IS_PED_IN_ANY_VEHICLE); entry and movabs read from the executable.
+        Command {
+            name: "IS_PED_IN_ANY_VEHICLE",
+            hash: 0xE2DA_35F4_6685_4298,
+            handler: 0x4BF_5E90,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x53],
+            id: 0x4BF_5EF5,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::GET_PED_IN_VEHICLE_SEAT); entry and movabs read from the executable.
+        Command {
+            name: "GET_PED_IN_VEHICLE_SEAT",
+            hash: 0x8F49_AC99_44BF_22DD,
+            handler: 0x4A8_5110,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x4B],
+            id: 0x4A8_516E,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::IS_VEHICLE_SIREN_ON); entry and movabs read from the executable.
+        Command {
+            name: "IS_VEHICLE_SIREN_ON",
+            hash: 0x2BD8_340A_7E06_12F6,
+            handler: 0x4A8_A7E0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3C],
+            id: 0x4A8_A82E,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::IS_VEHICLE_SIREN_AUDIO_ON); entry and movabs read from the executable.
+        Command {
+            name: "IS_VEHICLE_SIREN_AUDIO_ON",
+            hash: 0xC320_47AE_EAF9_E21B,
+            handler: 0x4A8_A780,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3C],
+            id: 0x4A8_A7CE,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::SET_VEHICLE_HAS_MUTED_SIRENS); entry and movabs read from the executable.
+        Command {
+            name: "SET_VEHICLE_HAS_MUTED_SIRENS",
+            hash: 0xA8F2_1F3C_1960_BF50,
+            handler: 0x4A9_3600,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x39],
+            id: 0x4A9_364B,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::_SET_VEHICLE_SPECIAL_LIGHTS); entry and movabs read from the executable.
+        Command {
+            name: "SET_VEHICLE_SPECIAL_LIGHTS",
+            hash: 0x1B91_07B9_A2DD_FF65,
+            handler: 0x4A9_4780,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x39],
+            id: 0x4A9_47CB,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::SET_VEHICLE_SIREN); entry and movabs read from the executable.
+        Command {
+            name: "SET_VEHICLE_SIREN",
+            hash: 0xBF8D_B170_0AE9_3DC1,
+            handler: 0x4A9_4660,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x39],
+            id: 0x4A9_46AB,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::IS_VEHICLE_ON_ALL_WHEELS); entry and movabs read from the executable.
+        Command {
+            name: "IS_VEHICLE_ON_ALL_WHEELS",
+            hash: 0xD69A_B11F_F2A2_EE6A,
+            handler: 0x4A8_A420,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3C],
+            id: 0x4A8_A46E,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::GET_VEHICLE_ESTIMATED_MAX_SPEED); entry and movabs read from the executable.
+        Command {
+            name: "GET_VEHICLE_ESTIMATED_MAX_SPEED",
+            hash: 0x6EAD_60F4_01AD_0CBB,
+            handler: 0x4A8_66B0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x45],
+            id: 0x4A8_6707,
+        },
+        // VISE natives.1.0.2.1.json (MISC::_SET_UNAVAILABLE_CONTENT_LOCATION); entry and movabs read from the executable.
+        Command {
+            name: "SET_UNAVAILABLE_CONTENT_LOCATION",
+            hash: 0x4FE6_BB85_FEA3_3ED6,
+            handler: 0x3CD_8AA0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x2E],
+            id: 0x3CD_8AE0,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::GET_VEHICLE_CLASS); entry and movabs read from the executable.
+        Command {
+            name: "GET_VEHICLE_CLASS",
+            hash: 0xB9A1_D69F_41F0_839E,
+            handler: 0x4A8_62E0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3B],
+            id: 0x4A8_632D,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::_IS_LAW_ENFORCEMENT_VEHICLE); entry and movabs read from the executable.
+        Command {
+            name: "IS_LAW_ENFORCEMENT_VEHICLE",
+            hash: 0x1A22_2320_871F_DED3,
+            handler: 0x4A8_9010,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3C],
+            id: 0x4A8_905E,
+        },
+        // VISE natives.1.0.2.1.json (PAD::GET_CONTROL_NORMAL); entry and movabs read from the executable.
+        Command {
+            name: "GET_CONTROL_NORMAL",
+            hash: 0xACD8_4A9C_13C3_6472,
+            handler: 0x4BC_A980,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3D],
+            id: 0x4BC_A9CF,
+        },
+        // VISE natives.1.0.2.1.json (PAD::IS_CONTROL_JUST_PRESSED); entry and movabs read from the executable.
+        Command {
+            name: "IS_CONTROL_JUST_PRESSED",
+            hash: 0xE224_B6D0_A7FB_E8EF,
+            handler: 0x4BC_F540,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x34],
+            id: 0x4BC_F586,
+        },
+        // VISE natives.1.0.2.1.json (PAD::DISABLE_CONTROL_ACTION); entry and movabs read from the executable.
+        Command {
+            name: "DISABLE_CONTROL_ACTION",
+            hash: 0xF863_0943_0166_4992,
+            handler: 0x4BC_94F0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x32],
+            id: 0x4BC_9534,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::DOES_ENTITY_EXIST); entry and movabs read from the executable.
+        Command {
+            name: "DOES_ENTITY_EXIST",
+            hash: 0xD1F0_E988_2BD4_2914,
+            handler: 0x3C0_7510,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3C],
+            id: 0x3C0_755E,
+        },
+        // VISE natives.1.0.2.1.json (ENTITY::GET_ENTITY_SPEED_VECTOR); entry and movabs read from the executable.
+        Command {
+            name: "GET_ENTITY_SPEED_VECTOR",
+            hash: 0x95BE_623A_0D24_F67E,
+            handler: 0x3C0_A880,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x4F],
+            id: 0x3C0_A8E2,
+        },
+        // VISE natives.1.0.2.1.json (VEHICLE::_IS_VEHICLE_HANDBRAKE_ON); entry and movabs read from the executable.
+        Command {
+            name: "IS_VEHICLE_HANDBRAKE_ON",
+            hash: 0x2BDA_CD95_9D42_23F0,
+            handler: 0x4A8_A160,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x3C],
+            id: 0x4A8_A1AE,
+        },
     ],
     candidates: &[
         // Own reading.
@@ -719,7 +946,7 @@ pub fn verify_one<'a>(c: &Command, read: &impl Fn(usize, usize) -> Option<&'a [u
         return Err(Mismatch::BadEntry { name: c.name });
     }
     let entry = read(c.handler, c.entry.len()).ok_or(Mismatch::OutOfImage { name: c.name, rva: c.handler })?;
-    if entry != c.entry {
+    if entry != c.entry && !detoured(entry, c.entry) {
         return Err(Mismatch::Entry { name: c.name, rva: c.handler, found: entry.to_vec() });
     }
     let want = c.id_bytes();
@@ -728,6 +955,20 @@ pub fn verify_one<'a>(c: &Command, read: &impl Fn(usize, usize) -> Option<&'a [u
         return Err(Mismatch::Hash { name: c.name, rva: c.id, found: id.to_vec() });
     }
     Ok(())
+}
+
+/// Whether `found` is `want` with its first instructions hooked: a `jmp rel32`
+/// over them, padded with up to three `nop`s, the rest unchanged. The Raxu
+/// menu (`third_party/raxu-menu`, `scriptthread.rs`) hooks PLAYER_PED_ID that
+/// way for its script tick, from its own thread, so whether the check here
+/// sees the hook or the title's bytes is a race. The command's hash after the
+/// entry is still checked, and calls go through the hook either way.
+fn detoured(found: &[u8], want: &[u8]) -> bool {
+    if found.len() != want.len() || found.len() < 5 || found[0] != 0xE9 {
+        return false;
+    }
+    let pad = found[5..].iter().take_while(|&&b| b == 0x90).count();
+    pad <= 3 && found[5 + pad..] == want[5 + pad..]
 }
 
 /// Checks every command of a table against the image. All or nothing: the
@@ -805,6 +1046,39 @@ mod tests {
             Err(Mismatch::Entry { name: "B", rva: 0x200, found }) => assert_eq!(found.len(), FAKE[1].entry.len()),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// PLAYER_PED_ID's entry, as the build's table has it.
+    const LONG: &[Command] = &[Command {
+        name: "L",
+        hash: 0x1122_3344_5566_7788,
+        handler: 0x100,
+        entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x37],
+        id: 0x14A,
+    }];
+
+    #[test]
+    fn a_menus_hook_over_the_entry_passes() {
+        // What the Raxu menu leaves: jmp rel32 to its trampoline, two nops.
+        let mut image = image_with(LONG, 0x400);
+        image[0x100..0x107].copy_from_slice(&[0xE9, 0x7B, 0xBB, 0xAB, 0xFB, 0x90, 0x90]);
+        assert_eq!(verify(LONG, reader(&image)), Ok(()));
+    }
+
+    #[test]
+    fn a_hook_with_changed_bytes_after_it_is_refused() {
+        let mut image = image_with(LONG, 0x400);
+        image[0x100..0x107].copy_from_slice(&[0xE9, 0x7B, 0xBB, 0xAB, 0xFB, 0x90, 0x90]);
+        image[0x10A] ^= 0xFF;
+        assert!(matches!(verify(LONG, reader(&image)), Err(Mismatch::Entry { name: "L", .. })));
+    }
+
+    #[test]
+    fn a_hook_still_needs_the_commands_hash() {
+        let mut image = image_with(LONG, 0x400);
+        image[0x100..0x107].copy_from_slice(&[0xE9, 0x7B, 0xBB, 0xAB, 0xFB, 0x90, 0x90]);
+        image[0x14C] ^= 0xFF;
+        assert!(matches!(verify(LONG, reader(&image)), Err(Mismatch::Hash { name: "L", .. })));
     }
 
     #[test]

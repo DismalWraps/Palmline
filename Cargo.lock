@@ -577,6 +577,27 @@ name = "palmline-mod-abi"
 version = "1.0.0"
 
 [[package]]
+name = "palmline-mod-flying-cars"
+version = "0.1.0"
+dependencies = [
+ "palmline-sdk",
+]
+
+[[package]]
+name = "palmline-mod-lightbar"
+version = "0.1.0"
+dependencies = [
+ "palmline-sdk",
+]
+
+[[package]]
+name = "palmline-mod-open-interiors"
+version = "0.1.0"
+dependencies = [
+ "palmline-sdk",
+]
+
+[[package]]
 name = "palmline-modhost"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,28 @@
+# A built-in mod of the Palmline package (mods\lightbar\, with its source in src\).
+# Off until switched on in F1 > Mod settings.
+
+[mod]
+id = "lightbar"
+name = "Lights and siren in stages"
+version = "0.1.0"
+description = "Driving an emergency vehicle, the siren button goes lights only, then lights and siren, then off. Ported from lightbar by keiranross (GPL-3.0)."
+authors = ["keiranross (lightbar)", "The Palmline contributors"]
+license = "GPL-3.0-or-later"
+source = "https://github.com/DismalWraps/Palmline/tree/main/mods/lightbar"
+kind = "native"
+entry = "lightbar.dll"
+abi = "1.0"
+game = ["1.0.2.1"]
+
+[actions]
+cycle = "Lights and siren: next stage"
+
+[settings.enabled]
+type = "bool"
+default = false
+label = "Lights and siren in stages (siren button: lights only, then siren, then off)"
+
+[settings.police_only]
+type = "bool"
+default = false
+label = "Police vehicles only (ambulances and fire trucks keep the game's siren)"

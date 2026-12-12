@@ -19,7 +19,7 @@ use super::{CAST_USE, Root, STORES, State};
 use super::fixed::RECTANGLES;
 use super::memo::Asker;
 use super::readable::CastUse;
-use super::roots::{Arg, root_srv_at, root_view, view_bias};
+use super::roots::{Arg, root_cbv_zeros, root_srv_at, root_view, view_bias};
 
 /// Draws that recorded their vertex buffers or index buffer on the host
 /// list, and draws that found both as recorded ([`State::input_buffers`]).
@@ -252,9 +252,10 @@ impl State {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
-            // the console's structures, which nothing builds.
-            if plan.memory && !plan.structures {
-                crate::rt::walks_unbuilt(&stage.shader.hash);
+            // the console's structures, which nothing builds: the dispatch is dropped
+            // (`PALMLINE_DROP_UNBUILT_RT=0` runs it).
+            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+                return false;
             }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
@@ -400,8 +401,14 @@ impl State {
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
-                        // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        // A root view left unset is undefined: zeros. A constant
+                        // buffer left so would keep no address, and its loads read at
+                        // address 0, a page fault of the card (nocx a1a6b5b, GPL-3.0).
+                        if srv {
+                            if !root_srv_at(&mut self.sent, list, None, param, compute) {
+                                return false;
+                            }
+                        } else if !root_cbv_zeros(&mut self.sent, list, param, compute) {
                             return false;
                         }
                         continue;
@@ -425,6 +432,12 @@ impl State {
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                        // No host copy of its memory: zeros, as a null view reads, and
+                        // not what the parameter held (nothing after a root signature
+                        // was set, and then a read at address 0).
+                        once!("root constant buffer: no host copy of its memory, it reads zeros");
+                        // (Without even the buffer of zeros the draw goes on as before.)
+                        let _ = root_cbv_zeros(&mut self.sent, list, param, compute);
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.

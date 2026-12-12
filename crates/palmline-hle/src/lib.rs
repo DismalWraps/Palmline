@@ -28,6 +28,27 @@ macro_rules! assert_layout {
     }};
 }
 
+/// `println!` and `eprintln!` for this crate, over `palmline_core::out`:
+/// the standard ones panic when the write fails (a closed pipe, a full
+/// disk), which from a hook the title calls ends the game. They are
+/// defined before the modules, so every one of them says its lines
+/// through these. (Tests keep the standard ones, whose lines the test
+/// harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::palmline_core::out::stdout(format_args!($($line)*))
+    };
+}
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::palmline_core::out::stderr(format_args!($($line)*))
+    };
+}
+
 pub mod dof;
 pub mod firstperson;
 mod host;

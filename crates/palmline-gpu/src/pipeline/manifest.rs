@@ -49,7 +49,10 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 21] = [
+const RUNTIME_ONLY: [&str; 22] = [
+    // Whether the driver compiles again in the background, not what it is
+    // given.
+    "PALMLINE_D3D12_BACKGROUND_OFF",
     "PALMLINE_PRELOAD",
     "PALMLINE_KEEP_GRAPHICS_PIPELINES",
     "PALMLINE_KEEP_DRAWN_PIPELINES",

@@ -225,15 +225,19 @@ pub fn render_scale(hash: &str, base: usize) {
     }
 }
 
-// ------------------------------------------------ uncapped game clock
+// ------------------------------------------------ game clock at any frame rate
 
 /// `+0x2241fd0`, the rate the game clock's least step is made of (`1 /
 /// rate`, `+0x6849844`, made at `+0x22435de` and `+0x2241190`): the
 /// frame-rate cap, or with no cap (0) the display mode's refresh over the
-/// sync interval (60 with the title's own modes), else 30. Uncapped, the
-/// game clock would step at least 1/60 s however short the frame, and the
-/// game would run faster than real time above 60 frames a second. From the
-/// cap's read (`cmp dword [rax+210h], 0`) to its `vcvtsi2ss`.
+/// sync interval (60 with the title's own modes), else 30. The clock's step
+/// (`+0x2226040` and the main one at `+0x2226833`) is the frame's real time,
+/// at most 1/15 s and at least that least step, so every frame shorter than
+/// 1/rate counted as 1/rate: the game ran faster than real time whenever
+/// frames came quicker than the cap, at 40 (whose interval in the title's
+/// table is 60's) up to half again, at 30 a little with each early frame,
+/// and uncapped at 1/60 s above 60 frames a second. From the cap's read
+/// (`cmp dword [rax+210h], 0`) to its `vcvtsi2ss`.
 const SIM_RATE_AT: usize = 0x224_1fdb;
 const SIM_RATE: [u8; 20] = [
     0x83, 0xb8, 0x10, 0x02, 0x00, 0x00, 0x00, // cmp dword [rax+210h], 0
@@ -242,21 +246,19 @@ const SIM_RATE: [u8; 20] = [
     0x8b, 0x80, 0x10, 0x02, 0x00, 0x00, // mov eax, [rax+210h]
 ];
 
-/// What goes at [`SIM_RATE_AT`]: the cap, and 1000 (a least step of 1 ms,
-/// the title's own frame time for no limit) for none. The setting stays
-/// live (the menu changes the cap while the title runs); VIctory-RT put a
-/// fixed rate there.
+/// What goes at [`SIM_RATE_AT`]: 1000 at every cap, a least step of 1 ms
+/// (the title's own frame time for no limit), so the game clock steps by
+/// each frame's real time whatever the frame rate; the cap only paces the
+/// frames (`palmline_gpu::frame`). The settings' read is left out with the
+/// call before it (the code after takes only `eax`).
 const SIM_RATE_CODE: [u8; 20] = [
-    0x8b, 0x80, 0x10, 0x02, 0x00, 0x00, // mov eax, [rax+210h]
-    0x85, 0xc0, // test eax, eax
-    0xb9, 0xe8, 0x03, 0x00, 0x00, // mov ecx, 1000
-    0x0f, 0x44, 0xc1, // cmove eax, ecx
-    0x0f, 0x1f, 0x40, 0x00, // nop
+    0xb8, 0xe8, 0x03, 0x00, 0x00, // mov eax, 1000
+    0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, // nop (8 bytes)
+    0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00, // nop (7 bytes)
 ];
 
-/// The game clock's least step follows the frame-rate cap uncapped too
-/// ([`SIM_RATE`]), in the image at `base`. Only the cap's 0 reads
-/// otherwise than before. Call before the title runs.
+/// The game clock steps by each frame's real time at every frame-rate cap
+/// ([`SIM_RATE`]), in the image at `base`. Call before the title runs.
 pub fn title_frame_rate(hash: &str, base: usize) {
     if hash != RETAIL_BUILD {
         tracing::warn!("frame rate: not build 1.0.2.1; uncapped, the game clock steps at least 1/60 s");
@@ -266,11 +268,11 @@ pub fn title_frame_rate(hash: &str, base: usize) {
     // code runs yet; whole instructions, replaced by as many bytes of whole
     // instructions without a relative operand.
     match unsafe { palmline_loader::patch(base + SIM_RATE_AT, &SIM_RATE, &SIM_RATE_CODE) } {
-        Ok(()) => tracing::debug!(
-            "hook: the game clock's rate at title+{SIM_RATE_AT:#x}: the frame-rate cap, 1000 uncapped (a least step of 1 ms)"
+        Ok(()) => tracing::info!(
+            "frame rate: the game clock steps by each frame's real time at every cap (least step 1 ms, title+{SIM_RATE_AT:#x})"
         ),
         Err(e) => tracing::warn!(
-            "frame rate: the game clock's rate at title+{SIM_RATE_AT:#x} not patched ({e}); uncapped, it steps at least 1/60 s"
+            "frame rate: the game clock's rate at title+{SIM_RATE_AT:#x} not patched ({e}); frames quicker than the cap run the game fast"
         ),
     }
 }
@@ -340,10 +342,13 @@ mod tests {
         assert_eq!(OWN_SCALE[6..], (2.0f32 / 3.0).to_le_bytes());
         assert_eq!(own_scale_code(0.5)[..6], OWN_SCALE[..6]);
         assert_eq!(own_scale_code(0.5)[6..], 0.5f32.to_le_bytes());
-        // The game clock's rate: the cap's read is kept, and the code ends
-        // where the `vcvtsi2ss` of the read begins.
+        // The game clock's rate: 1000 in eax, where the cap's read ended,
+        // and whole nops to the `vcvtsi2ss` of it.
         assert_eq!(SIM_RATE_CODE.len(), SIM_RATE.len());
-        assert_eq!(SIM_RATE_CODE[..6], SIM_RATE[14..]);
-        assert_eq!(u32::from_le_bytes(SIM_RATE_CODE[9..13].try_into().unwrap()), 1000);
+        assert_eq!(SIM_RATE[14..16], [0x8b, 0x80]);
+        assert_eq!(SIM_RATE_CODE[0], 0xb8);
+        assert_eq!(u32::from_le_bytes(SIM_RATE_CODE[1..5].try_into().unwrap()), 1000);
+        assert_eq!(SIM_RATE_CODE[5..8], [0x0f, 0x1f, 0x84]);
+        assert_eq!(SIM_RATE_CODE[13..16], [0x0f, 0x1f, 0x80]);
     }
 }

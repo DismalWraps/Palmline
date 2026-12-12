@@ -1,13 +1,15 @@
 //! The plane pass and the copy of a texture's twin, recorded by the host itself.
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::{host, transition};
+use super::host_list::HostList;
+use super::{FINISHED, STARTED, host, transition};
 use super::card::root_signature_from_params;
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -42,11 +44,71 @@ float plane(float4 p : SV_Position) : SV_Depth {
 }
 "#;
 
-/// Views of twins the pass reads, in a heap of ours used as a ring.
-/// shortcut: a view must last until its list has run; with a pass for
-/// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
+/// Views of twins the pass reads, in a heap of ours ([`PlaneSlots`]).
 const PLANE_VIEWS: u32 = 256;
+
+/// The pass's view slots. A view must last until its list has run, so a
+/// slot taken for a list ([`PlaneSlotsLease`]) is out of circulation until
+/// the list is reset, and then until every submission started by that
+/// time has finished. Before, the slots were a plain ring (`next % 256`):
+/// with many depth-plane copies over a long session it could come round
+/// and overwrite a view a list still on the card was reading.
+struct PlaneSlots {
+    free: VecDeque<u32>,
+    /// Slots given back, with the submission that must have finished
+    /// before they are written again.
+    pending: VecDeque<(u64, u32)>,
+}
+
+impl PlaneSlots {
+    fn new(capacity: u32) -> Self {
+        Self { free: (0..capacity).collect(), pending: VecDeque::new() }
+    }
+
+    /// Moves the slots whose submission has finished (`finished`) back to
+    /// the free ones.
+    fn reclaim(&mut self, finished: u64) {
+        while let Some(&(fence, slot)) = self.pending.front() {
+            if fence > finished {
+                break;
+            }
+            self.pending.pop_front();
+            self.free.push_back(slot);
+        }
+    }
+
+    /// A free slot, `None` if every one is still in use.
+    fn take(&mut self, finished: u64) -> Option<u32> {
+        self.reclaim(finished);
+        self.free.pop_front()
+    }
+
+    /// `slots` free again once submission `fence` has finished.
+    fn release(&mut self, slots: impl IntoIterator<Item = u32>, fence: u64) {
+        for slot in slots {
+            self.pending.push_back((fence, slot));
+        }
+    }
+}
+
+/// The slots one [`record_plane_pass`] took, held by its list
+/// ([`HostList::hold`]) until the list is reset; they are then given back
+/// fenced at the last submission started.
+struct PlaneSlotsLease {
+    pass: &'static PlanePass,
+    slots: Vec<u32>,
+}
+
+impl Drop for PlaneSlotsLease {
+    fn drop(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let fence = STARTED.load(Ordering::SeqCst);
+        let mut slots = self.pass.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.release(self.slots.drain(..), fence);
+    }
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -56,7 +118,7 @@ struct PlanePass {
     cpu: usize,
     gpu: u64,
     step: u32,
-    next: AtomicU32,
+    slots: Mutex<PlaneSlots>,
     made: Mutex<Vec<(bool, i32, Option<PlanePipeline>)>>,
 }
 
@@ -90,7 +152,7 @@ fn plane_pass() -> Option<&'static PlanePass> {
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
                 step: host.device.GetDescriptorHandleIncrementSize(kind),
                 views,
-                next: AtomicU32::new(0),
+                slots: Mutex::new(PlaneSlots::new(PLANE_VIEWS)),
                 made: Mutex::default(),
             })
         }
@@ -241,13 +303,14 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 pub(super) fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    host_list: &HostList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return;
     };
+    let list = &host_list.list;
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
     // An R16 typeless twin (53) holds steps, read as R16_UINT (57); an R32
@@ -279,9 +342,24 @@ pub(super) fn record_plane_pass(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
-    for slice in 0..slices {
+    let mut lease = PlaneSlotsLease { pass, slots: Vec::new() };
+    'draws: for slice in 0..slices {
         for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let taken = pass.slots.lock().unwrap_or_else(|e| e.into_inner()).take(FINISHED.load(Ordering::Acquire));
+            let Some(slot) = taken else {
+                // Every slot is read by a list not yet run: the rest of the
+                // pass is left out rather than overwrite a view in use.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        slots = PLANE_VIEWS,
+                        "depth planes: every view slot of the plane pass is in use by a list not yet run; \
+                         the pass's draws are left out until one is free (said once)"
+                    );
+                });
+                break 'draws;
+            };
+            lease.slots.push(slot);
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -344,6 +422,9 @@ pub(super) fn record_plane_pass(
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
+    }
+    if !lease.slots.is_empty() {
+        host_list.hold(Box::new(lease));
     }
 }
 
@@ -442,5 +523,34 @@ pub(super) fn record_twin_copy(
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
+    }
+}
+
+#[cfg(test)]
+mod plane_slot_tests {
+    use super::PlaneSlots;
+
+    /// A slot is taken again only once the submission it was given back at
+    /// has finished, and none is taken twice while in use.
+    #[test]
+    fn slots_come_back_only_after_their_submission_finished() {
+        let mut slots = PlaneSlots::new(4);
+        // All four taken; a fifth is refused instead of coming round to 0.
+        assert_eq!(slots.take(10), Some(0));
+        assert_eq!(slots.take(10), Some(1));
+        assert_eq!(slots.take(10), Some(2));
+        assert_eq!(slots.take(10), Some(3));
+        assert_eq!(slots.take(10), None);
+        // 0 and 1 given back at submission 12: not before it has finished.
+        slots.release([0, 1], 12);
+        assert_eq!(slots.take(11), None);
+        assert_eq!(slots.take(12), Some(0));
+        assert_eq!(slots.take(12), Some(1));
+        assert_eq!(slots.take(12), None);
+        slots.release([2, 3], 15);
+        assert_eq!(slots.take(14), None);
+        assert_eq!(slots.take(15), Some(2));
+        assert_eq!(slots.take(15), Some(3));
+        assert_eq!(slots.take(15), None);
     }
 }
