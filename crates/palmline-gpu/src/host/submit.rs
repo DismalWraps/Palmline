@@ -58,8 +58,8 @@ impl Host {
     /// queue after it returns is behind the wait.
     pub(super) fn order(&self, queue: usize, value: u64, why: usize) -> bool {
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        // (A removed device's fence is not reached: the wait goes on the queue.)
+        if value <= waited[queue] || crate::completion::fence_reached(&self.fences[crate::queues::other(queue)], value) {
             return false;
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
@@ -210,8 +210,7 @@ impl Host {
         {
             let other = crate::queues::other(queue);
             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
-            // SAFETY: a plain query.
-            let done = unsafe { self.fences[other].GetCompletedValue() };
+            let done = crate::completion::fence_progress(&self.fences[other]);
             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
         }
         #[cfg(not(feature = "diagnostics"))]
@@ -255,8 +254,8 @@ impl Host {
         if latest <= floor {
             return false;
         }
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        // (A removed device's fence counts as nothing run: the flights stay.)
+        let done = crate::completion::fence_progress(&self.fences[of]);
         latest > floor.max(done)
     }
 
@@ -268,8 +267,8 @@ impl Host {
     pub(super) fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        // (A removed device's fence counts as nothing run: every flight stays.)
+        let done = crate::completion::fence_progress(&self.fences[of]);
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -390,8 +389,7 @@ impl Host {
             return;
         }
         self.tiles_waited.store(value, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+        if crate::completion::fence_reached(&self.tiles_fence, value) {
             return;
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
@@ -570,8 +568,7 @@ impl Host {
             }
         };
         let Some((fence, value)) = mark else { return };
-        // SAFETY: a plain query.
-        if unsafe { fence.GetCompletedValue() } >= value {
+        if crate::completion::fence_reached(&fence, value) {
             return;
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
@@ -1445,6 +1442,26 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        // A removed device ends the run here, before the submission counts
+        // as finished: what it retired is freed and its results handed back
+        // on that count. (Its fence reads u64::MAX then, which the event
+        // wait above took as done.)
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+            || !crate::completion::fence_reached(&self.fences[crate::queues::GRAPHICS], submitted[crate::queues::GRAPHICS])
+        {
+            // Flights sent ahead were settled before this submission was
+            // sent: the card stood in one of these lists.
+            for (n, run) in runs.iter().enumerate() {
+                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
+            }
+            fail(format_args!(
+                "host GPU device removed after a submission of {} lists{}{}",
+                runs.len(),
+                self.removal_data(runs),
+                last_notes(runs)
+            ));
+        }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
@@ -1466,21 +1483,6 @@ impl Host {
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
-        }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            // Flights sent ahead were settled before this submission was
-            // sent: the card stood in one of these lists.
-            for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
-            }
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
         }
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);

@@ -47,6 +47,7 @@ mod mapped;
 mod meter;
 mod moments;
 mod notes;
+mod pace;
 mod plane;
 mod present;
 mod relay;

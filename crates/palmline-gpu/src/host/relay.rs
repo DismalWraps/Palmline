@@ -114,9 +114,16 @@ pub(super) fn relay_worker() {
                         _ => None,
                     })
                     .collect();
-                // SAFETY: plain queries.
-                let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let completed = host.fences.each_ref().map(crate::completion::read);
+                // A removed device reads LOST on every fence, which lands
+                // nothing as run: the whole line goes to `relay_land`, whose
+                // removal branch names its flights and ends the run before
+                // anything is handed back or reused.
+                let n = if completed.contains(&crate::completion::LOST) {
+                    line.line.len()
+                } else {
+                    landable(&fences, completed)
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
@@ -279,6 +286,11 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = palmline_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
+                // A removed device's fence reads u64::MAX and sets the
+                // event: the buffer holds nothing the card wrote.
+                if !crate::completion::fence_reached(fence, sent) {
+                    fail(format_args!("host GPU device removed while a mip level was read back"));
+                }
                 Ok(())
             })()
         };
@@ -436,6 +448,11 @@ impl Host {
                 let waiting = palmline_tracy::zone!("wait: the card (card copies fetched)");
                 wait_card(event, "the relay's fetch");
                 drop(waiting);
+                // A removed device's fence reads u64::MAX and sets the
+                // event: the fetched bytes are not the card's.
+                if !crate::completion::fence_reached(&fence, sent) {
+                    fail(format_args!("host GPU device removed while the relay fetched card copies"));
+                }
                 Ok(after)
             })()
         };
@@ -658,7 +675,9 @@ impl Host {
                 .collect();
             if !flights.is_empty() {
                 // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+                    || self.fences.iter().any(|f| crate::completion::read(f) == crate::completion::LOST)
+                {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished

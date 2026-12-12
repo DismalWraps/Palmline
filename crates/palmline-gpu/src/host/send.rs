@@ -922,8 +922,7 @@ impl Host {
         }
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        if crate::completion::fence_reached(&self.copy_fence, value) {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose

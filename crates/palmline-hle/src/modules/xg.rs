@@ -101,6 +101,35 @@ fn computer<'a>(this: This) -> &'a Computer {
     unsafe { &*this }
 }
 
+/// The title's 1D tiling probe: one texel of format 0 (unknown), no mips,
+/// flags 0x300000, 64 KiB display swizzle. The title calls the computer's
+/// 64 KiB tiling slot right after without checking the HRESULT, so a
+/// refusal leaves it calling through a null computer. This one probe gets a
+/// one-byte element (R8_UNORM) and one mip, keeping its swizzle; every other
+/// description is passed on unchanged.
+fn one_byte_probe(desc: ResourceDesc) -> ResourceDesc {
+    match desc {
+        ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout,
+            flags: 0x30_0000,
+        } if layout == SWIZZLED | Swizzle::SW_64KB_D.0 => ResourceDesc {
+            format: 61, // DXGI_FORMAT_R8_UNORM
+            mips: 1,
+            ..desc
+        },
+        _ => desc,
+    }
+}
+
 pub extern "system" fn XGCreateTextureComputer(
     desc: *const ResourceDesc,
     out: *mut This,
@@ -109,6 +138,7 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    let desc = one_byte_probe(desc);
     let Some(texture) = texture(&desc) else {
         tracing::warn!(?desc, "texture computer: no layout for the description");
         return E_INVALIDARG;
@@ -492,8 +522,8 @@ extern "system" fn tiling(
         _ => 0,
     };
     let block = l.desc.block;
-    // SAFETY: each output is null or room for its value; `out` has room
-    // for `*count` entries.
+    // SAFETY: each output is null or room for its value; `out` is null or
+    // has room for `*count` entries.
     unsafe {
         if let Some(t) = tiles.as_mut() {
             *t = (l.size / TILE) as u32;
@@ -511,7 +541,13 @@ extern "system" fn tiling(
         }
         if let Some(n) = count.as_mut() {
             let slices = if tail { l.slices.min(2) } else { l.slices };
-            let wanted = (standard * slices).saturating_sub(first).min(*n);
+            let available = (standard * slices).saturating_sub(first);
+            if out.is_null() {
+                // Asked how many, with nowhere to write them.
+                *n = available;
+                return S_OK;
+            }
+            let wanted = available.min(*n);
             for i in 0..wanted {
                 let (slice, mip) = ((first + i) / standard, (first + i) % standard);
                 let m = &l.mips[mip as usize];
@@ -605,5 +641,102 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XGCreateTextureComputer),
             hle_export!(XGSuggestSwizzleMode),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The 1D probe of format 0 gets a computer whose 64 KiB tiling answers
+    /// one tile; a description that differs in any field the match names is
+    /// still refused.
+    #[test]
+    fn unknown_format_1d_probe_returns_a_tilable_computer() {
+        let desc = ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_64KB_D.0,
+            flags: 0x30_0000,
+        };
+        assert_eq!(desc.layout, 0x10a);
+        let mut computer = std::ptr::null_mut();
+        assert_eq!(XGCreateTextureComputer(&desc, &mut computer), S_OK);
+        assert!(!computer.is_null());
+        let mut tiles = 0;
+        assert_eq!(
+            tiling(
+                computer,
+                &mut tiles,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert_eq!(tiles, 1);
+        // A count with no room for the entries: nothing is written.
+        let mut count = 4;
+        assert_eq!(
+            tiling(
+                computer,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut count,
+                0,
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        assert!(count <= 4, "{count}");
+        assert_eq!(release(computer), 0);
+
+        let mut out = std::ptr::null_mut();
+        for other in [
+            ResourceDesc { width: 2, ..desc },
+            ResourceDesc { format: u32::MAX, ..desc },
+            ResourceDesc { mips: 1, ..desc },
+        ] {
+            assert_eq!(XGCreateTextureComputer(&other, &mut out), E_INVALIDARG, "{other:?}");
+        }
+    }
+
+    /// Only that one shape is rewritten.
+    #[test]
+    fn other_descriptions_pass_unchanged() {
+        let probe = ResourceDesc {
+            dimension: TEXTURE_1D,
+            alignment: 0,
+            width: 1,
+            height: 1,
+            depth_or_array: 1,
+            mips: 0,
+            format: 0,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | Swizzle::SW_64KB_D.0,
+            flags: 0x30_0000,
+        };
+        let fixed = one_byte_probe(probe);
+        assert_eq!((fixed.format, fixed.mips, fixed.layout), (61, 1, probe.layout));
+        for other in [
+            ResourceDesc { flags: 0, ..probe },
+            ResourceDesc { layout: SWIZZLED | Swizzle::SW_64KB_R_X.0, ..probe },
+            ResourceDesc { dimension: 3, ..probe },
+            ResourceDesc { format: 28, ..probe },
+        ] {
+            let same = one_byte_probe(other);
+            assert_eq!((same.format, same.mips), (other.format, other.mips), "{other:?}");
+        }
     }
 }

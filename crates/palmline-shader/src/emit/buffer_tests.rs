@@ -662,6 +662,85 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    /// The console's integer dot product of four signed bytes: `acc` plus the
+    /// products of the bytes of `a` and `b`, wrapping at 32 bits.
+    fn dot4_i8_reference(a: u32, b: u32, acc: u32) -> u32 {
+        let byte = |x: u32, i: u32| i32::from((x >> (8 * i)) as u8 as i8);
+        (0..4).fold(acc as i32, |s, i| s.wrapping_add(byte(a, i) * byte(b, i))) as u32
+    }
+
+    /// `v_dot4c_i32_i8` (VOP2 opcode 0x0D: `v_mov_b32 v0, v3` first, the
+    /// destination is the accumulator) and `v_dot4_i32_i8` (VOP3P opcode 0x16)
+    /// with op_sel_hi:[1,1,1], with op_sel:[0,1,0] op_sel_hi:[1,0,1] (the
+    /// halves of v2 swapped) and with op_sel_hi:[1,0,1] (the low half of v2
+    /// twice); each with what it does to the second source.
+    fn dot4_bodies() -> [(&'static str, Vec<u32>, fn(u32) -> u32); 4] {
+        [
+            ("v_dot4c_i32_i8", vec![vop1(0x001, 0, vgpr(3)), 0x1A00_0501], |b| b),
+            ("v_dot4_i32_i8", vec![0xCC16_4000, 0x1C0E_0501], |b| b),
+            ("v_dot4_i32_i8 swapped", vec![0xCC16_5000, 0x0C0E_0501], |b| b.rotate_left(16)),
+            ("v_dot4_i32_i8 low twice", vec![0xCC16_4000, 0x0C0E_0501], |b| b & 0xFFFF | b << 16),
+        ]
+    }
+
+    /// The integer dot products translate (no device needed) for a wave32 and a
+    /// wave64 console program, each on a wave32 and a wave64 host: the lowering
+    /// is per lane, so every wave shape takes it.
+    #[test]
+    fn integer_dot4_translates_for_every_wave_shape() {
+        for (label, body, _) in dot4_bodies() {
+            for (threads, wave64) in [(32, false), (64, true)] {
+                for host_wave32 in [true, false] {
+                    let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+                    let shader = std::panic::catch_unwind(|| build_cs_with(&body, false, [threads, 1, 1], wave64, true));
+                    lower::TEST_HOST_WAVE32.set(was);
+                    let shader = shader.unwrap_or_else(|_| {
+                        panic!("{label}: wave64 {wave64}, wave32 host {host_wave32}: not translated")
+                    });
+                    assert!(!shader.dxil.is_empty(), "{label}: wave64 {wave64}, wave32 host {host_wave32}");
+                }
+            }
+        }
+    }
+
+    /// `v_dot4c_i32_i8` and `v_dot4_i32_i8` add the four signed byte products
+    /// of the two sources, wrapping at 32 bits: the float form is exact here
+    /// (the sum reaches 2^16), including the halves `op_sel`/`op_sel_hi` pick.
+    #[test]
+    fn integer_dot4_adds_signed_byte_products_with_wraparound() {
+        let cases: &[[u32; 4]] = &[
+            [0x0102_0304, 0x0506_0708, 10, 0],
+            [0x80FF_7F01, 0x80FF_7F01, 0, 0],
+            [0x7F7F_7F7F, 0x7F7F_7F7F, 0x7FFF_FFFF, 0],
+            [0x8080_8080, 0x7F7F_7F7F, 5, 0],
+            [0x12F3_C47A, 0xE5D6_0B91, 0xFFFF_FF00, 0],
+            // The largest sum, 4 x (-128 x -128) = 2^16, the exactness limit
+            // of the float path.
+            [0x8080_8080, 0x8080_8080, 0, 0],
+            [0x8080_8080, 0x8080_8080, 0x7FFF_FFFF, 0],
+            [0x8000_0080, 0x80FF_8001, 0xFFFF_0000, 0],
+        ];
+        for (label, body, src1) in dot4_bodies() {
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, cases, |backend, [a, b, acc, _], got| {
+                let want = dot4_i8_reference(a, src1(b), acc);
+                assert_eq!(
+                    got, want,
+                    "{backend}: {label}({a:#010x}, {b:#010x}, {acc:#010x}) = {got:#010x}, want {want:#010x}",
+                );
+            });
+        }
+    }
+
+    /// The reference model itself: the wrap at 32 bits and the sign of each byte.
+    #[test]
+    fn integer_dot4_reference_wraps_and_signs_bytes() {
+        assert_eq!(dot4_i8_reference(0x0102_0304, 0x0506_0708, 10), 10 + 5 + 12 + 21 + 32);
+        assert_eq!(dot4_i8_reference(0x8080_8080, 0x8080_8080, 0), 1 << 16);
+        assert_eq!(dot4_i8_reference(0x8080_8080, 0x8080_8080, 0x7FFF_FFFF), 0x8000_FFFF);
+        assert_eq!(dot4_i8_reference(0x0000_00FF, 0x0000_0001, 0), u32::MAX);
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.

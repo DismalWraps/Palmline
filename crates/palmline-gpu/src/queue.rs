@@ -388,11 +388,59 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
-    drain_held_with(all, emit_pix_op);
+/// Which queues a pass lets past their unmet waits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Force {
+    /// None: each queue runs as far as its waits are met.
+    Nothing,
+    /// Every queue (a present, by default).
+    All,
+    /// Only this queue (a present on it, `PALMLINE_PRESENT_OWN_WAITS=1`).
+    Queue(usize),
 }
 
-fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
+impl Force {
+    /// Whether queue `q` passes its unmet waits in this pass.
+    fn applies(self, q: usize) -> bool {
+        match self {
+            Force::Nothing => false,
+            Force::All => true,
+            Force::Queue(only) => only == q,
+        }
+    }
+}
+
+/// `PALMLINE_PRESENT_OWN_WAITS=1`: a present lets only its own queue past
+/// unmet waits; the other queues keep theirs until their fences or values
+/// are reached (larp pull request 6031). Off: every queue is let past, as
+/// before.
+fn present_own_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = own_waits_of(std::env::var("PALMLINE_PRESENT_OWN_WAITS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "queues: a present lets only its own queue past unmet waits; the others keep theirs (PALMLINE_PRESENT_OWN_WAITS=1)"
+            );
+        }
+        on
+    })
+}
+
+fn own_waits_of(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// What a present on queue `presenting` forces.
+fn force_at_present(presenting: usize, own_only: bool) -> Force {
+    if own_only { Force::Queue(presenting) } else { Force::All }
+}
+
+fn drain_held(force: Force) {
+    drain_held_with(force, emit_pix_op);
+}
+
+fn drain_held_with(force: Force, mut on_pix: impl FnMut(&Queue, PixOp)) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -401,6 +449,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
         let queues = std::sync::Arc::clone(&*lock(waiting_queues()));
         let mut moved = false;
         for q in queues.iter().copied() {
+            let all = force.applies(q);
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
             // ([`release`]).
@@ -572,7 +621,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        drain_held(if all { Force::All } else { Force::Nothing });
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -585,10 +634,15 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
 }
 
-/// At a present: runs the normal pass (when `late`) and then the forced pass
-/// under a single `RELEASING` guard so a ready producer is always submitted
-/// before any consumer is forced past an unmet wait.
-fn release_held_at_present(late: bool) {
+/// At a present on queue `presenting`: runs the normal pass (when `late`)
+/// and then the forced pass ([`force_at_present`]) under a single
+/// `RELEASING` guard so a ready producer is always submitted before any
+/// consumer is forced past an unmet wait.
+fn release_held_at_present(presenting: This, late: bool) {
+    release_held_at_present_forcing(force_at_present(presenting as usize, present_own_waits()), late);
+}
+
+fn release_held_at_present_forcing(force: Force, late: bool) {
     if lock(waiting_queues()).is_empty() {
         return;
     }
@@ -596,9 +650,9 @@ fn release_held_at_present(late: bool) {
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
     if late {
-        drain_held(false);
+        drain_held(Force::Nothing);
     }
-    drain_held(true);
+    drain_held(force);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
@@ -1186,7 +1240,7 @@ fn base_plane(planes: &[Plane]) -> usize {
 /// placement its parameters give; the sources expected in the common
 /// state.
 extern "system" fn present(
-    _: This,
+    this: This,
     planes: u32,
     plane_parameters: *const Plane,
     _parameters: *const u8,
@@ -1221,7 +1275,13 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held_at_present(crate::host::late());
+    //
+    // `PALMLINE_PRESENT_OWN_WAITS=1`: only the presenting queue is let past
+    // its waits; the others keep theirs, so a consumer on another queue never
+    // runs before its producer on the strength of a present alone (larp pull
+    // request 6031). A wait that nothing meets then holds its queue, and the
+    // title's thread waiting for that queue's fence, for good.
+    release_held_at_present(this, crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -1763,8 +1823,13 @@ mod tests {
         drop(q);
     }
 
+    /// Serialises the tests that drain every waiting queue: a forced pass
+    /// of one would run another's queues.
+    static DRAINS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
+        let _drains = DRAINS.lock().unwrap_or_else(|e| e.into_inner());
         use crate::pix::{DecodedMarker, EventKind, MarkerColor};
 
         let make_fence = |initial: u64| -> This {
@@ -1829,7 +1894,7 @@ mod tests {
             let _guard = releasing(Releaser::Fence);
 
             // While gate1 is still 0, nothing drains.
-            drain_held_with(false, |_, op| {
+            drain_held_with(Force::Nothing, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
             assert!(drained.is_empty());
@@ -1838,7 +1903,7 @@ mod tests {
             // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
             // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
             crate::fence::set(gate1, 1);
-            drain_held_with(false, |_, op| {
+            drain_held_with(Force::Nothing, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
             assert_eq!(
@@ -1853,7 +1918,7 @@ mod tests {
             // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
             // leaving the queue empty and off WAITING.
             crate::fence::set(gate2, 2);
-            drain_held_with(false, |_, op| {
+            drain_held_with(Force::Nothing, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
         }
@@ -1877,6 +1942,7 @@ mod tests {
 
     #[test]
     fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
+        let _drains = DRAINS.lock().unwrap_or_else(|e| e.into_inner());
         let make_fence = |initial: u64| -> This {
             let mut out: This = std::ptr::null();
             assert_eq!(
@@ -1930,7 +1996,7 @@ mod tests {
         crate::fence::set(gate, 1);
         {
             let _guard = releasing(Releaser::Fence);
-            drain_held_with(false, |_, _| {});
+            drain_held_with(Force::Nothing, |_, _| {});
         }
         assert_eq!(crate::fence::value(signalled), 3);
         assert_eq!(refs(signalled), 1, "drained signal must drop its fence reference");
@@ -1945,6 +2011,79 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn the_switch_and_what_a_present_forces() {
+        assert!(!own_waits_of(None));
+        assert!(!own_waits_of(Some("0")));
+        assert!(own_waits_of(Some("1")));
+        assert_eq!(force_at_present(0x10, false), Force::All);
+        assert_eq!(force_at_present(0x10, true), Force::Queue(0x10));
+        assert!(Force::All.applies(0x20) && !Force::Nothing.applies(0x10));
+        assert!(Force::Queue(0x10).applies(0x10) && !Force::Queue(0x10).applies(0x20));
+    }
+
+    /// A present lets every queue past its unmet fence waits by default,
+    /// and with the presenting queue's only, the others kept until their
+    /// fences are reached, however many presents come (larp #6031).
+    #[test]
+    fn a_present_forces_every_queue_or_only_its_own() {
+        let _drains = DRAINS.lock().unwrap_or_else(|e| e.into_inner());
+        let make_fence = || -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let make_queue = |kind: u32| -> This {
+            let desc = QueueDesc { kind, priority: 0, flags: 0, nodes: 0 };
+            let mut q: This = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        for own_only in [false, true] {
+            for other_kind in [2u32, 0] {
+                let producer = make_fence();
+                let (presenting_done, other_done) = (make_fence(), make_fence());
+                let (presenting, other) = (make_queue(0), make_queue(other_kind));
+                assert_eq!(wait(presenting, producer, 1), S_OK);
+                assert_eq!(signal(presenting, presenting_done, 5), S_OK);
+                assert_eq!(wait(other, producer, 1), S_OK);
+                assert_eq!(signal(other, other_done, 7), S_OK);
+                assert_eq!((crate::fence::value(presenting_done), crate::fence::value(other_done)), (0, 0));
+
+                let force = force_at_present(presenting as usize, own_only);
+                for _ in 0..256 {
+                    release_held_at_present_forcing(force, false);
+                }
+                let after = (crate::fence::value(presenting_done), crate::fence::value(other_done));
+                if own_only {
+                    assert_eq!(after, (5, 0), "kind {other_kind}: the other queue keeps its wait");
+                    assert!(lock(waiting_queues()).contains(&(other as usize)));
+                    // Its producer signals: it runs on.
+                    crate::fence::set(producer, 1);
+                    {
+                        let _guard = releasing(Releaser::Fence);
+                        drain_held_with(Force::Nothing, |_, _| {});
+                    }
+                    assert_eq!(crate::fence::value(other_done), 7);
+                } else {
+                    assert_eq!(after, (5, 7), "kind {other_kind}: every queue is let past");
+                }
+                assert!(!lock(waiting_queues()).contains(&(presenting as usize)));
+                assert!(!lock(waiting_queues()).contains(&(other as usize)));
+                for obj in [presenting, other, presenting_done, other_done, producer] {
+                    release_com(obj);
+                }
+            }
+        }
     }
 
     /// Suspend returns only once what was sent to the card has landed: with

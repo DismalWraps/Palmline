@@ -1085,6 +1085,11 @@ impl Host {
                     wait_card(self.event, "a submission waited for at once");
                     stood(waiting);
                     working(was_working);
+                    // A removed device's fence reads u64::MAX and sets the
+                    // event: the fetched bytes are not the card's.
+                    if !crate::completion::fence_reached(&self.fences[crate::queues::GRAPHICS], value) {
+                        fail(format_args!("host GPU device removed while card copies were fetched"));
+                    }
                     Ok(())
                 })()
             };

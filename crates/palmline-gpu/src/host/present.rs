@@ -16,6 +16,7 @@ use super::host_list::HostList;
 use super::host_window::{WM_APP_BORDERLESS, window};
 use super::landing::{WHY_SYNC, late, settle_now};
 use super::meter::Meter;
+use super::pace;
 use super::mapped::on_wine;
 use super::device::is_uma_if_ready;
 use super::retiring::retire;
@@ -201,6 +202,26 @@ pub(super) struct Presenter {
     /// not when the list is used again, so the input copies come free for
     /// the next frames.
     kept: Vec<(u64, crate::xefg::Keep)>,
+    /// Presents shown at an even pace ([`pace`], `PALMLINE_PRESENT_PACE=1`).
+    pace: pace::Pace,
+}
+
+impl Presenter {
+    /// Shows the present held back for an even pace ([`pace`]): its copy
+    /// was sent in the frame's place among the submissions, and the back
+    /// buffer holds it. Counted by the frame meter now.
+    fn show_held(&mut self, held: pace::Held) {
+        let _zone = palmline_tracy::zone!("swap chain Present (held for the pace)");
+        let called = std::time::Instant::now();
+        // SAFETY: our own live swap chain, under the presenter's lock.
+        let result = unsafe { self.swap_chain.Present(0, present_flags()) };
+        presented(result);
+        if held.flown != 0 {
+            present_ahead(held.flown, held.air, called.elapsed());
+        }
+        self.pace.shown(std::time::Instant::now());
+        self.meter.frame(self.hwnd);
+    }
 }
 
 /// How long a retirement or resize of Intel's swap chain waits for the
@@ -510,6 +531,15 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        // The present held back for an even pace ([`pace`]) is shown first:
+        // this frame's copy goes into the back buffer after it, and nothing
+        // below (a swap chain made again or resized, frame generation) finds
+        // one still held.
+        if let Some(p) = presenter.as_mut()
+            && let Some(held) = p.pace.take(true)
+        {
+            p.show_held(held);
+        }
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
@@ -797,6 +827,35 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            // Ready early, and nothing reads the frame at the call: held back
+            // for an even pace ([`pace`]); shown by the pace's thread when
+            // due, or by the next present first. Never with frame generation
+            // (its frames are not the title's, and its inputs are read at
+            // the call), a swap chain of Streamline's or Intel's, Reflex's
+            // markers around the call, or a frame read back at once.
+            if pace::on() {
+                let now = std::time::Instant::now();
+                let paced = slot.is_some()
+                    && !streamline
+                    && !intel
+                    && !crate::slfg::ready()
+                    && !crate::xefg::active()
+                    && crate::dlssfg::generated_each() == 0
+                    && crate::dlssfg::running().is_none()
+                    && crate::reflex::presenting() == 0;
+                let due = if paced {
+                    p.pace.ready(now)
+                } else {
+                    p.pace.forget();
+                    None
+                };
+                if let Some(due) = due
+                    && pace::wake_at(due)
+                {
+                    p.pace.hold(pace::Held { frame, due, flown, air }, now);
+                    return Some(false);
+                }
+            }
             {
                 let _zone = palmline_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
@@ -817,6 +876,9 @@ impl Host {
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
+            }
+            if pace::on() {
+                p.pace.shown(std::time::Instant::now());
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
@@ -1013,6 +1075,7 @@ impl Host {
                 meter: Meter::new(),
                 intel: is_intel,
                 kept: Vec::new(),
+                pace: pace::Pace::default(),
             })
         }
     }
@@ -1028,6 +1091,22 @@ impl Host {
         if let Some(Some(latest)) = latest {
             self.order(crate::queues::GRAPHICS, latest, crate::queues::WHY_SHARED);
         }
+    }
+
+    /// The present held back for an even pace ([`pace`]) is shown if its
+    /// time has come; when it is due, if that is later. For the pace's
+    /// thread.
+    pub(super) fn show_held(&self) -> Option<std::time::Instant> {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = presenter.as_mut()?;
+        let due = p.pace.due()?;
+        if std::time::Instant::now() < due {
+            return Some(due);
+        }
+        if let Some(held) = p.pace.take(false) {
+            p.show_held(held);
+        }
+        None
     }
 
     /// At the process's end: Intel's swap chain dropped after the card

@@ -124,7 +124,7 @@ pub(super) fn card_clock_held(clock: &'static CardClock, queue: usize) {
     let reached = |fence: &ID3D12Fence, value: u64| {
         // SAFETY: a plain query; the fence and this thread's event.
         unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
+            if !crate::completion::fence_reached(fence, value) && fence.SetEventOnCompletion(value, event).is_ok() {
                 WaitForSingleObject(event, INFINITE);
             }
         }
@@ -142,8 +142,7 @@ pub(super) fn card_clock_held(clock: &'static CardClock, queue: usize) {
             }
         };
         reached(&clock.fences[queue], before);
-        // SAFETY: a plain query.
-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
+        if crate::completion::fence_reached(&clock.host[other], value) {
             continue;
         }
         {

@@ -67,6 +67,8 @@ mod rayquery;
 mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 mod perm;
+/// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
+mod dot;
 
 // What the rest of the crate and of `emit` takes from here.
 pub use switches::{

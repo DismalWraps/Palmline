@@ -11,6 +11,17 @@
 //! - **Authority.** A player's transform comes only from that player; the
 //!   host stamps the sender's id on what it relays. A vehicle's state comes
 //!   from its owner. Clock and weather come only from the host.
+//! - **Vehicles change hands through the host.** A player claims another's
+//!   vehicle (`VehicleClaim`); the host grants the first claim
+//!   (`VehicleTransfer` to everyone: the vehicle's old identity, owner and
+//!   id, becomes the new one) or refuses it (`VehicleDenied`). The old
+//!   identity falls silent: its owner's sends are dropped here, the host
+//!   drops what still arrives under it, and receivers ignore late states
+//!   of it for [`STALE_WINDOW`].
+//! - **Combat.** Shots travel for show only. A hit is the shooter's word:
+//!   the host forwards it to the target alone, only when the rules allow
+//!   PvP and the two are within weapon range of each other as last seen;
+//!   the target's game applies it and reports its vitals and its death.
 //! - **Limits.** Message size per channel (`wire`), a message rate per
 //!   connection ([`MAX_CONTROL_PER_SEC`], [`MAX_STATE_PER_SEC`]), renet's
 //!   channel memory caps. A connection over a limit, or sending a message it
@@ -20,7 +31,7 @@
 //!   per packet) with a key both sides derive from it; a wrong password
 //!   gets no answer. Without one, packets are plain: for a LAN or a VPN.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,8 +42,8 @@ use renet_netcode::{
 
 use crate::discovery::{Announce, LanResponder};
 use crate::wire::{
-    self, Channel, Character, DecodeError, Hello, Message, PlayerId, PlayerInfo, PlayerState, PROTOCOL_VERSION, Reject,
-    RejectReason, SessionRules, VehicleId, VehicleState, Welcome, WorldState,
+    self, BodyPart, Channel, Character, ClaimDenied, DecodeError, Hello, Hit, Message, PlayerId, PlayerInfo, PlayerState, PROTOCOL_VERSION, Reject,
+    RejectReason, SessionRules, Shot, VehicleId, VehicleState, Welcome, WorldState,
 };
 
 /// The default UDP port of a session.
@@ -45,10 +56,16 @@ pub const NETCODE_PROTOCOL_ID: u64 = u64::from_le_bytes(*b"PLMLNET1");
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long joining may take before it is given up.
 pub const JOIN_TIMEOUT: Duration = Duration::from_secs(10);
-/// Control messages a connection may send per second.
-pub const MAX_CONTROL_PER_SEC: u32 = 20;
-/// State messages a connection may send per second (players and vehicles).
+/// Control messages a connection may send per second (hits included).
+pub const MAX_CONTROL_PER_SEC: u32 = 40;
+/// State messages a connection may send per second (players, vehicles, shots).
 pub const MAX_STATE_PER_SEC: u32 = 120;
+/// The most vehicles a player may have at once; states of more are not
+/// relayed and claims beyond it are refused.
+pub const MAX_VEHICLES_PER_PLAYER: usize = 64;
+/// How long a vehicle's old identity stays silenced after it changed hands:
+/// longer than a state message may be late.
+pub const STALE_WINDOW: Duration = Duration::from_secs(2);
 /// How long a rejected connection is kept so the `Reject` gets through.
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
 
@@ -105,7 +122,23 @@ pub enum SessionEvent {
     Player(PlayerState),
     Vehicle(VehicleState),
     VehicleGone { owner: PlayerId, vehicle: VehicleId },
+    /// The host gave a vehicle to another player (everyone hears it, the
+    /// host too): from now on `to` is its identity and its new owner sends
+    /// its state. The old owner stops driving it; its sends under the old
+    /// id are dropped until it lets go of the id with `vehicle_gone`.
+    VehicleTransferred { from: (PlayerId, VehicleId), to: (PlayerId, VehicleId) },
+    /// The host refused our claim (joining side).
+    VehicleClaimDenied { owner: PlayerId, vehicle: VehicleId, reason: ClaimDenied },
     World(WorldState),
+    /// Another player's shot, to show.
+    Shot(Shot),
+    /// Another player hit us: ours to apply (the host checked the rules
+    /// and the range).
+    Hit(Hit),
+    /// Another player's health and armour.
+    Vitals { player: PlayerId, health: u16, armour: u16 },
+    /// A player died, and who killed it.
+    Died { player: PlayerId, killer: Option<PlayerId>, weapon: u32 },
     /// A connection was dropped by the host for breaking a rule (host side).
     Dropped { player: Option<PlayerId>, why: String },
     /// The session ended for us (joining side), and why.
@@ -233,6 +266,16 @@ pub struct Host {
     peers: HashMap<ClientId, Peer>,
     players: BTreeMap<PlayerId, (PlayerInfo, Option<ClientId>)>,
     addr: SocketAddr,
+    /// Every vehicle whose state is relayed now: (owner, id).
+    vehicles: BTreeSet<(PlayerId, VehicleId)>,
+    /// Old identities of vehicles that changed hands, and when.
+    moved: Vec<((PlayerId, VehicleId), Instant)>,
+    /// Ids of the host's own that it gave away and has not let go of.
+    given_away: HashSet<VehicleId>,
+    /// Events of the host's own calls, for the next update.
+    pending: Vec<SessionEvent>,
+    /// Each player's last place, for the range of hits.
+    places: HashMap<PlayerId, [f32; 3]>,
 }
 
 impl Host {
@@ -263,7 +306,20 @@ impl Host {
         let me = PlayerInfo { id: PlayerId(0), nickname: config.identity.nickname.clone(), character: config.identity.character };
         let mut players = BTreeMap::new();
         players.insert(me.id, (me, None));
-        Ok(Host { server: RenetServer::new(connection_config()), transport, discovery, config, peers: HashMap::new(), players, addr })
+        Ok(Host {
+            server: RenetServer::new(connection_config()),
+            transport,
+            discovery,
+            config,
+            peers: HashMap::new(),
+            players,
+            addr,
+            vehicles: BTreeSet::new(),
+            moved: Vec::new(),
+            given_away: HashSet::new(),
+            pending: Vec::new(),
+            places: HashMap::new(),
+        })
     }
 
     /// The address the session listens on.
@@ -302,18 +358,143 @@ impl Host {
     /// The host's own player state.
     pub fn send_player(&mut self, mut state: PlayerState) {
         state.player = PlayerId(0);
+        self.places.insert(state.player, state.position);
         self.broadcast(&Message::Player(state), None);
     }
 
-    /// A vehicle the host drives.
-    pub fn send_vehicle(&mut self, mut state: VehicleState) {
-        state.owner = PlayerId(0);
-        self.broadcast(&Message::Vehicle(state), None);
+    /// A shot of the host's, to show.
+    pub fn send_shot(&mut self, mut shot: Shot) {
+        shot.shooter = PlayerId(0);
+        self.broadcast(&Message::Shot(shot), None);
     }
 
-    /// A vehicle of the host's that is gone.
+    /// The host hit a player: forwarded when the rules and the range allow.
+    pub fn hit(&mut self, target: PlayerId, weapon: u32, damage: u16, part: BodyPart) -> bool {
+        let hit = Hit { shooter: PlayerId(0), target, weapon, damage: damage.clamp(1, wire::MAX_DAMAGE), part };
+        self.forward_hit(hit, &mut Vec::new())
+    }
+
+    /// The host's health and armour, when they change.
+    pub fn send_vitals(&mut self, health: u16, armour: u16) {
+        let (health, armour) = (health.min(wire::MAX_HEALTH), armour.min(wire::MAX_HEALTH));
+        self.broadcast(&Message::Vitals { player: PlayerId(0), health, armour }, None);
+    }
+
+    /// The host died, killed by `killer` if a player did it.
+    pub fn died(&mut self, killer: Option<PlayerId>, weapon: u32) {
+        let killer = killer.filter(|k| *k != PlayerId(0) && self.players.contains_key(k));
+        self.broadcast(&Message::Died { player: PlayerId(0), killer, weapon }, None);
+    }
+
+    /// Forwards a hit to its target alone (an event when the target is the
+    /// host): only with PvP on, a target in the session that is not the
+    /// shooter, and the two within weapon range as last seen.
+    fn forward_hit(&mut self, hit: Hit, events: &mut Vec<SessionEvent>) -> bool {
+        if !self.config.rules.pvp || hit.target == hit.shooter {
+            return false;
+        }
+        let Some(target) = self.players.get(&hit.target).map(|(_, c)| *c) else { return false };
+        if let (Some(a), Some(b)) = (self.places.get(&hit.shooter), self.places.get(&hit.target))
+            && wire::distance(a, b) > wire::MAX_WEAPON_RANGE
+        {
+            return false;
+        }
+        match target {
+            Some(client) => self.send_to(client, &Message::Hit(hit)),
+            None => events.push(SessionEvent::Hit(hit)),
+        }
+        true
+    }
+
+    /// A vehicle the host drives (dropped for an id it gave away).
+    pub fn send_vehicle(&mut self, mut state: VehicleState) {
+        state.owner = PlayerId(0);
+        if !self.given_away.contains(&state.vehicle) && self.track_vehicle((state.owner, state.vehicle), Instant::now()) {
+            self.broadcast(&Message::Vehicle(state), None);
+        }
+    }
+
+    /// A vehicle of the host's that is gone, or one it gave away whose id
+    /// it lets go of (nothing to tell then).
     pub fn vehicle_gone(&mut self, vehicle: VehicleId) {
-        self.broadcast(&Message::VehicleGone { owner: PlayerId(0), vehicle }, None);
+        if self.given_away.remove(&vehicle) {
+            return;
+        }
+        if self.vehicles.remove(&(PlayerId(0), vehicle)) {
+            self.broadcast(&Message::VehicleGone { owner: PlayerId(0), vehicle }, None);
+        }
+    }
+
+    /// Takes another player's vehicle for the host to drive as its own
+    /// `new_id`. Granted at once (the event comes with the next update) or
+    /// refused with the reason.
+    pub fn claim_vehicle(&mut self, owner: PlayerId, vehicle: VehicleId, new_id: VehicleId) -> Result<(), ClaimDenied> {
+        if self.given_away.contains(&new_id) {
+            return Err(ClaimDenied::IdTaken);
+        }
+        let (from, to) = self.grant(PlayerId(0), owner, vehicle, new_id, Instant::now())?;
+        self.pending.push(SessionEvent::VehicleTransferred { from, to });
+        Ok(())
+    }
+
+    fn vehicle_count(&self, owner: PlayerId) -> usize {
+        self.vehicles.range((owner, VehicleId(0))..=(owner, VehicleId(u16::MAX))).count()
+    }
+
+    /// Whether an identity changed hands within [`STALE_WINDOW`].
+    fn just_moved(&mut self, key: (PlayerId, VehicleId), now: Instant) -> bool {
+        self.moved.retain(|(_, at)| now.duration_since(*at) < STALE_WINDOW);
+        self.moved.iter().any(|(k, _)| *k == key)
+    }
+
+    /// Notes a vehicle whose state came in: whether to relay it (not an
+    /// identity that just changed hands, not beyond the per-player count).
+    fn track_vehicle(&mut self, key: (PlayerId, VehicleId), now: Instant) -> bool {
+        if self.just_moved(key, now) {
+            return false;
+        }
+        if self.vehicles.contains(&key) {
+            return true;
+        }
+        if self.vehicle_count(key.0) >= MAX_VEHICLES_PER_PLAYER {
+            return false;
+        }
+        self.vehicles.insert(key);
+        true
+    }
+
+    /// The host's ruling on a claim, first come first served: on a grant
+    /// everyone is told and the old identity falls silent.
+    fn grant(
+        &mut self,
+        claimant: PlayerId,
+        owner: PlayerId,
+        vehicle: VehicleId,
+        new_id: VehicleId,
+        now: Instant,
+    ) -> Result<((PlayerId, VehicleId), (PlayerId, VehicleId)), ClaimDenied> {
+        let (from, to) = ((owner, vehicle), (claimant, new_id));
+        if owner == claimant {
+            return Err(ClaimDenied::Own);
+        }
+        if !self.vehicles.contains(&from) {
+            return Err(ClaimDenied::Unknown);
+        }
+        if self.vehicles.contains(&to) || self.just_moved(to, now) {
+            return Err(ClaimDenied::IdTaken);
+        }
+        if self.vehicle_count(claimant) >= MAX_VEHICLES_PER_PLAYER {
+            return Err(ClaimDenied::TooMany);
+        }
+        self.vehicles.remove(&from);
+        self.vehicles.insert(to);
+        self.moved.push((from, now));
+        if owner == PlayerId(0) {
+            self.given_away.insert(vehicle);
+        }
+        self.broadcast(&Message::VehicleTransfer { from, to }, None);
+        tracing::info!(from_owner = owner.0, from_id = vehicle.0, to_owner = claimant.0, to_id = new_id.0, "multiplayer: a vehicle changed hands");
+        Ok((from, to))
     }
 
     /// The clock and weather, for everyone.
@@ -348,6 +529,8 @@ impl Host {
     fn leave(&mut self, client: ClientId) -> Option<PlayerId> {
         let id = self.players.iter().find(|(_, (_, c))| *c == Some(client)).map(|(id, _)| *id)?;
         self.players.remove(&id);
+        self.places.remove(&id);
+        self.vehicles.retain(|(owner, _)| *owner != id);
         self.broadcast(&Message::PlayerLeft(id), None);
         Some(id)
     }
@@ -385,7 +568,7 @@ impl Host {
     /// the time since the last call.
     pub fn update(&mut self, dt: Duration) -> Vec<SessionEvent> {
         let now = Instant::now();
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.pending);
         self.server.update(dt);
         if let Err(e) = self.transport.update(dt, &mut self.server) {
             tracing::warn!("multiplayer host: {e}");
@@ -475,17 +658,50 @@ impl Host {
             },
             (Some(PeerState::Joined(id)), Message::Player(mut state)) => {
                 state.player = id;
+                self.places.insert(id, state.position);
                 self.broadcast(&Message::Player(state), Some(client));
                 events.push(SessionEvent::Player(state));
             }
             (Some(PeerState::Joined(id)), Message::Vehicle(mut state)) => {
                 state.owner = id;
-                self.broadcast(&Message::Vehicle(state), Some(client));
-                events.push(SessionEvent::Vehicle(state));
+                if self.track_vehicle((id, state.vehicle), now) {
+                    self.broadcast(&Message::Vehicle(state), Some(client));
+                    events.push(SessionEvent::Vehicle(state));
+                }
             }
             (Some(PeerState::Joined(id)), Message::VehicleGone { vehicle, .. }) => {
-                self.broadcast(&Message::VehicleGone { owner: id, vehicle }, Some(client));
-                events.push(SessionEvent::VehicleGone { owner: id, vehicle });
+                // An id given away is only let go of: nobody else knows it.
+                if self.vehicles.remove(&(id, vehicle)) {
+                    self.broadcast(&Message::VehicleGone { owner: id, vehicle }, Some(client));
+                    events.push(SessionEvent::VehicleGone { owner: id, vehicle });
+                }
+            }
+            (Some(PeerState::Joined(id)), Message::VehicleClaim { owner, vehicle, new_id }) => {
+                match self.grant(id, owner, vehicle, new_id, now) {
+                    Ok((from, to)) => events.push(SessionEvent::VehicleTransferred { from, to }),
+                    Err(reason) => self.send_to(client, &Message::VehicleDenied { owner, vehicle, reason }),
+                }
+            }
+            (Some(PeerState::Joined(id)), Message::Shot(mut shot)) => {
+                shot.shooter = id;
+                // A shot from far off the shooter's last place is not shown.
+                if self.places.get(&id).is_none_or(|at| wire::distance(at, &shot.from) <= 50.0) {
+                    self.broadcast(&Message::Shot(shot), Some(client));
+                    events.push(SessionEvent::Shot(shot));
+                }
+            }
+            (Some(PeerState::Joined(id)), Message::Hit(mut hit)) => {
+                hit.shooter = id;
+                self.forward_hit(hit, events);
+            }
+            (Some(PeerState::Joined(id)), Message::Vitals { health, armour, .. }) => {
+                self.broadcast(&Message::Vitals { player: id, health, armour }, Some(client));
+                events.push(SessionEvent::Vitals { player: id, health, armour });
+            }
+            (Some(PeerState::Joined(id)), Message::Died { killer, weapon, .. }) => {
+                let killer = killer.filter(|k| *k != id && self.players.contains_key(k));
+                self.broadcast(&Message::Died { player: id, killer, weapon }, Some(client));
+                events.push(SessionEvent::Died { player: id, killer, weapon });
             }
             (_, other) => {
                 let what = format!("{other:?}");
@@ -511,6 +727,12 @@ pub struct Client {
     identity: Identity,
     state: ClientState,
     started: Instant,
+    /// The session's rules, once joined.
+    rules: SessionRules,
+    /// Our ids the host gave to others, not yet let go of.
+    given_away: HashSet<VehicleId>,
+    /// Others' vehicle identities that changed hands, and when.
+    stale: Vec<((PlayerId, VehicleId), Instant)>,
 }
 
 impl Client {
@@ -540,6 +762,9 @@ impl Client {
             identity: config.identity,
             state: ClientState::Connecting,
             started: Instant::now(),
+            rules: SessionRules::default(),
+            given_away: HashSet::new(),
+            stale: Vec::new(),
         })
     }
 
@@ -569,17 +794,72 @@ impl Client {
         }
     }
 
-    /// A vehicle we drive (only once joined).
+    /// A vehicle we drive (only once joined; dropped for an id the host
+    /// gave to another player).
     pub fn send_vehicle(&mut self, state: VehicleState) {
-        if self.player_id().is_some() {
+        if self.player_id().is_some() && !self.given_away.contains(&state.vehicle) {
             self.send(&Message::Vehicle(state));
         }
     }
 
-    /// A vehicle of ours that is gone.
+    /// A vehicle of ours that is gone, or one the host gave away whose id
+    /// we let go of (nothing to tell then).
     pub fn vehicle_gone(&mut self, vehicle: VehicleId) {
+        if self.given_away.remove(&vehicle) {
+            return;
+        }
         if let Some(owner) = self.player_id() {
             self.send(&Message::VehicleGone { owner, vehicle });
+        }
+    }
+
+    /// A shot of ours, to show (only once joined).
+    pub fn send_shot(&mut self, shot: Shot) {
+        if self.player_id().is_some() {
+            self.send(&Message::Shot(shot));
+        }
+    }
+
+    /// We hit another player. False when it is not sent: not joined, PvP
+    /// off, or ourselves. The host may still drop it (out of range).
+    pub fn hit(&mut self, target: PlayerId, weapon: u32, damage: u16, part: BodyPart) -> bool {
+        match self.player_id() {
+            Some(me) if self.rules.pvp && target != me => {
+                let damage = damage.clamp(1, wire::MAX_DAMAGE);
+                self.send(&Message::Hit(Hit { shooter: me, target, weapon, damage, part }));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Our health and armour, when they change (at most a few times a
+    /// second: control messages count against the rate limit).
+    pub fn send_vitals(&mut self, health: u16, armour: u16) {
+        if let Some(player) = self.player_id() {
+            let (health, armour) = (health.min(wire::MAX_HEALTH), armour.min(wire::MAX_HEALTH));
+            self.send(&Message::Vitals { player, health, armour });
+        }
+    }
+
+    /// We died, killed by `killer` if a player did it.
+    pub fn died(&mut self, killer: Option<PlayerId>, weapon: u32) {
+        if let Some(player) = self.player_id() {
+            self.send(&Message::Died { player, killer: killer.filter(|k| *k != player), weapon });
+        }
+    }
+
+    /// Asks the host for another player's vehicle, to drive it as our
+    /// `new_id`. The answer comes as `VehicleTransferred` (to everyone) or
+    /// `VehicleClaimDenied`. False when it cannot be asked: not joined, our
+    /// own vehicle, or `new_id` one we gave away and have not let go of.
+    pub fn claim_vehicle(&mut self, owner: PlayerId, vehicle: VehicleId, new_id: VehicleId) -> bool {
+        match self.player_id() {
+            Some(me) if me != owner && !self.given_away.contains(&new_id) => {
+                self.send(&Message::VehicleClaim { owner, vehicle, new_id });
+                true
+            }
+            _ => false,
         }
     }
 
@@ -605,6 +885,8 @@ impl Client {
         if self.state == ClientState::Closed {
             return events;
         }
+        let now = Instant::now();
+        self.stale.retain(|(_, at)| now.duration_since(*at) < STALE_WINDOW);
         self.client.update(dt);
         if let Err(e) = self.transport.update(dt, &mut self.client) {
             let why = match self.state {
@@ -643,6 +925,7 @@ impl Client {
                 match (self.state.clone(), message) {
                     (ClientState::AwaitingWelcome, Message::Welcome(w)) => {
                         self.state = ClientState::Joined(w.you);
+                        self.rules = w.rules;
                         events.push(SessionEvent::Joined { you: w.you, rules: w.rules, players: w.players });
                     }
                     (_, Message::Reject(r)) => {
@@ -653,13 +936,35 @@ impl Client {
                     (ClientState::Joined(me), Message::PlayerJoined(p)) if p.id != me => events.push(SessionEvent::PlayerJoined(p)),
                     (ClientState::Joined(me), Message::PlayerLeft(id)) if id != me => events.push(SessionEvent::PlayerLeft(id)),
                     (ClientState::Joined(me), Message::Player(p)) if p.player != me => events.push(SessionEvent::Player(p)),
-                    (ClientState::Joined(me), Message::Vehicle(v)) if v.owner != me => events.push(SessionEvent::Vehicle(v)),
+                    (ClientState::Joined(me), Message::Vehicle(v)) if v.owner != me => {
+                        if !self.stale.iter().any(|(k, _)| *k == (v.owner, v.vehicle)) {
+                            events.push(SessionEvent::Vehicle(v));
+                        }
+                    }
                     (ClientState::Joined(_), Message::VehicleGone { owner, vehicle }) => {
                         events.push(SessionEvent::VehicleGone { owner, vehicle })
                     }
+                    (ClientState::Joined(me), Message::VehicleTransfer { from, to }) => {
+                        if from.0 == me {
+                            self.given_away.insert(from.1);
+                        }
+                        self.stale.push((from, now));
+                        events.push(SessionEvent::VehicleTransferred { from, to });
+                    }
+                    (ClientState::Joined(_), Message::VehicleDenied { owner, vehicle, reason }) => {
+                        events.push(SessionEvent::VehicleClaimDenied { owner, vehicle, reason })
+                    }
+                    (ClientState::Joined(me), Message::Shot(s)) if s.shooter != me => events.push(SessionEvent::Shot(s)),
+                    (ClientState::Joined(me), Message::Hit(h)) if h.target == me && h.shooter != me => events.push(SessionEvent::Hit(h)),
+                    (ClientState::Joined(me), Message::Vitals { player, health, armour }) if player != me => {
+                        events.push(SessionEvent::Vitals { player, health, armour })
+                    }
+                    (ClientState::Joined(_), Message::Died { player, killer, weapon }) => {
+                        events.push(SessionEvent::Died { player, killer, weapon })
+                    }
                     (ClientState::Joined(_), Message::World(w)) => events.push(SessionEvent::World(w)),
                     // Joins before our Welcome, echoes of ourselves: nothing to do.
-                    (_, Message::PlayerJoined(_) | Message::PlayerLeft(_) | Message::Player(_) | Message::Vehicle(_)) => {}
+                    (_, Message::PlayerJoined(_) | Message::PlayerLeft(_) | Message::Player(_) | Message::Vehicle(_) | Message::Shot(_)) => {}
                     (_, other) => {
                         self.close(format!("the host sent {other:?} out of turn"), &mut events);
                         return events;

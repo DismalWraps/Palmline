@@ -289,8 +289,8 @@ impl Presenting {
         if !crate::cardzones::times() {
             return;
         }
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        // (A removed device's fence lands nothing.)
+        let finished = crate::completion::fence_progress(&self.fence);
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -307,8 +307,11 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
-        // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = crate::completion::read(&self.fence);
+        // A removed device: no list of ours counts as run, nothing is reused.
+        if finished == crate::completion::LOST {
+            return false;
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -472,8 +475,9 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     pub(super) fn wait(&self) {
-        // SAFETY: our fence.
-        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
+        let completed = crate::completion::read(&self.fence);
+        // (A removed device's fence: nothing more will run, nothing to wait for.)
+        if crate::completion::reached(completed, self.sent) || completed == crate::completion::LOST {
             return;
         }
         // SAFETY: our fence and event; wait at most 2 seconds.
@@ -484,7 +488,10 @@ impl Presenting {
         }
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        while !crate::completion::fence_reached(&self.fence, self.sent)
+            && crate::completion::read(&self.fence) != crate::completion::LOST
+            && Instant::now() < until
+        {
             std::thread::sleep(Duration::from_micros(200));
         }
     }

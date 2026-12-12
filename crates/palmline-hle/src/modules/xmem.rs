@@ -609,6 +609,20 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+/// The layout a header `[size, align]` at a free must describe, if one
+/// [`layout`] could have written: an alignment it can produce (a power of
+/// two, 16 up to 2^31), a size holding that alignment, and a layout the
+/// allocator accepts. A header failing this is not ours (a mismatched or
+/// foreign free), and its size and alignment are not trusted for the
+/// deallocation (larp #4929; upstream now keeps a locked registry of live
+/// blocks instead, a global lock on every title allocation and free).
+fn header_layout(size: usize, align: usize) -> Option<Layout> {
+    if !align.is_power_of_two() || !(16..=(1usize << 31)).contains(&align) || size < align {
+        return None;
+    }
+    Layout::from_size_align(size, align).ok()
+}
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
@@ -721,11 +735,20 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        // A header no allocation of ours wrote describes no layout to
+        // deallocate with: such a free frees nothing, and the block leaks
+        // rather than being freed with an invented layout.
+        let Some(layout) = header_layout(size, align) else {
+            tracing::warn!(
+                address = format_args!("{address:p}"),
+                size,
+                align,
+                "XMemFreeDefault: block header is not one an allocation wrote, not freed"
+            );
+            return;
+        };
         HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        dealloc(user.sub(align), layout);
     }
 }
 
@@ -740,6 +763,13 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 // mapping is a view of consecutive slices in place of a host placeholder.
 
 const PAGE: usize = 64 << 10;
+
+/// The end of `n` pages from `base`; `None` when `n * PAGE` or the end
+/// overflows the address space (larp #3944). A span ending exactly at its
+/// top still fits.
+fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
+    n.checked_mul(PAGE).and_then(|size| base.checked_add(size))
+}
 
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
@@ -1129,6 +1159,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(end) = physical_mapping_end(base, n) else {
+        tracing::warn!(address = format_args!("{address:p}"), n, "XMemMapPhysicalPages: the span overflows, refused");
+        return std::ptr::null_mut();
+    };
+    let size = end - base;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
@@ -1164,10 +1199,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
+    let (from, to) = reach(&physical, base, size);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let _changing = palmline_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, size);
     if pages.is_null() {
         return address;
     }
@@ -1318,7 +1353,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .filter(|&i| {
+                i == 0
+                    || physical_mapping_end(addresses[i - 1] as usize, 1) != Some(addresses[i] as usize)
+                    || clear(i) != clear(i - 1)
+            })
             .count();
         palmline_gpu::mapping_note(0, 1);
         palmline_gpu::mapping_note(1, n as u64);
@@ -1362,7 +1401,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let mut run = 1;
         while i + run < n
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
@@ -2388,5 +2427,46 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+
+    /// A free whose header no allocation wrote frees nothing (larp #4929).
+    #[test]
+    fn a_free_with_a_foreign_header_is_refused() {
+        assert!(super::header_layout(1016, 16).is_some());
+        assert!(super::header_layout(1 << 31, 1 << 31).is_some());
+        assert!(super::header_layout(1016, 24).is_none(), "not a power of two");
+        assert!(super::header_layout(1016, 8).is_none(), "below the header's alignment");
+        assert!(super::header_layout(1016, 1 << 32).is_none(), "above any alignment ours writes");
+        assert!(super::header_layout(8, 16).is_none(), "smaller than its alignment");
+        assert!(super::header_layout(usize::MAX, 1 << 31).is_none(), "no valid layout");
+        // What an allocation writes passes, for every alignment it makes.
+        for shift in [0u64, 4, 12, 31] {
+            let attributes = shift << ALIGNMENT_SHIFT;
+            let layout = super::layout(1000, attributes).unwrap();
+            assert!(super::header_layout(layout.size(), layout.align()).is_some(), "{shift}");
+        }
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        XMemFreeDefault(block, 0);
+        // A forged header: freeing it must not reach the allocator.
+        let mut fake = [0usize; 4];
+        fake[0] = 24;
+        fake[1] = 24;
+        XMemFreeDefault(fake[2..].as_mut_ptr().cast(), 0);
+    }
+
+    /// A span whose size or end overflows the address space is refused;
+    /// one that ends exactly at its top is not (larp #3944).
+    #[test]
+    fn physical_spans_that_overflow_are_refused() {
+        assert_eq!(physical_mapping_end(0x1000_0000, 2), Some(0x1000_0000 + 2 * PAGE));
+        assert_eq!(physical_mapping_end(0, usize::MAX / PAGE + 1), None);
+        assert_eq!(physical_mapping_end(usize::MAX - PAGE, 1), Some(usize::MAX));
+        assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 1), None);
+        let top = usize::MAX - PAGE + 1;
+        assert_eq!(physical_mapping_end(top - PAGE, 1), Some(top));
+        // Refused before any table is touched.
+        assert!(XMemMapPhysicalPages((usize::MAX - PAGE) as *mut c_void, 2, std::ptr::null()).is_null());
+        assert!(XMemMapPhysicalPages(PAGE as *mut c_void, usize::MAX, std::ptr::null()).is_null());
     }
 }

@@ -334,7 +334,8 @@ Palmline):
 - the BCPack lanes on AVX2 (commit 58b24c9;
   `crates/palmline-formats/src/bcpack/avx2.rs`), which ByBogdy took from
   DropItLikeItsHot (commit e4d8ad75c, GPL-3.0), who took it from
-  readmet3xt-lab/foxhound (Texbirds, commit 2262afb, GPL-3.0).
+  readmet3xt-lab/foxhound (Texbirds, commit 2262afb, GPL-3.0); in use until
+  2026-12-12, when the fast-bcpack crate replaced the in-tree decoder.
 
 The built-in mod menu (`third_party/raxu-menu`, shipped in every package's
 `builtin\raxu-menu\`): Mod menu: Palmline by Raxu,
@@ -435,6 +436,7 @@ The SDK's command names (`crates/palmline-sdk/natives/`, generated into
 the community native database (RAGEngineer & Contributors, MIT; its licence is
 `natives/LICENSE-natives-database` and below) and from the commands sixm named
 itself (traidy2222/sixm, `crates/larp-mod-api/natives/ours.json` at 9407a71,
+and at 13f874f its seven vehicle commands and refined layouts,
 GPL-3.0-or-later; where a comment named an earlier game of the series, it now
 says "the previous game"). Where each command's handler lies in build 1.0.2.1
 (`crates/palmline-game/src/native_catalog.tsv`) is sixm's survey of the
@@ -516,6 +518,40 @@ The multiplayer transport (`crates/palmline-net`) uses renet and
 renet_netcode (Lucas Poffo and contributors, MIT OR Apache-2.0, used under
 MIT).
 
+BCPack streams are decoded by the fast-bcpack crate 0.2.0 (Sergey Aksenov,
+https://github.com/SergeAx/fast-bcpack, MIT OR Apache-2.0, used under MIT;
+`crates/palmline-formats/src/bcpack.rs`), a fork of bcpack-rs by Ahmet
+Dedeler (https://github.com/Ahmet-Dedeler/bcpack-rs, MIT). Its own notices
+(`THIRD_PARTY_NOTICES.md` and the `LICENSE-*` files of the crate) credit
+Microsoft's silicon-rans model tables (MIT), the BC2 reconstruction of
+Xbox2Windows (MIT), a BC6H reconstruction by HolyRoses (MIT) and bcdec's BC6H
+layouts (Sergii Kudlai, MIT or Unlicense). Its switch to the crate follows
+larp 9791c96c (#3784, Sergey Aksenov with vanya890); the test streams with
+GDK output come from Darner's BCPack regressions (TrustNo1, GPL-3.0-or-later).
+The crate's licence:
+
+    MIT License
+
+    Copyright (c) 2026 Sergey Aksenov
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
 The file overrides (`crates/palmline-modhost/src/overrides.rs`,
 `apps/palmline/src/file_overrides.rs`, docs/modding.md section 8) follow VISE
 (keiranross/VISE at commit e4d8087, a fork of letilav0/VISE): its folder
@@ -585,6 +621,44 @@ Larger ports of 2026-12-12 (each fitted to Palmline's code):
   as they are found (`crates/palmline-shader/src/gfx10/`, `ir.rs`), with its
   test programs whose translations must keep their bytes
   (`crates/palmline-shader/tests/translation_parity.rs`).
+
+Last ports of 2026-12-12 (each fitted to Palmline's code):
+- larp (larpcity/larp, GPL-3.0): four shadow replacements count their
+  denoise records on the ballot taken before the first-lane branch
+  (62785bee, #3958, Hoernchen); `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowered
+  as byte extracts and float multiply-adds (9e562c07, #5590, Ueslii with
+  ExzoTikStyle, from the VIctory rdna1 fork); the title's 1D tiling probe of
+  format 0 gets a texture computer (342140d2, #6248, mihalij).
+- VIctory-xmem-RDNA3 (Tim van Oudheusden, GPL-3.0): a removed device's fence
+  value (u64::MAX) counts as lost, not as completed, before results are
+  landed or lists and buffers reused (7b2adf2, Tommie Hansen; written for
+  Palmline's queues in `crates/palmline-gpu/src/completion.rs`).
+- sixm (traidy2222/sixm, GPL-3.0-or-later; `crates/larp-net/src/portmap.rs`
+  and `portmap_tests.rs` at 13f874f): the host's UPnP port forward on its own
+  router (`crates/palmline-net/src/portmap.rs`, `PALMLINE_MP_UPNP`), with a
+  plain-std HTTP client of ours in place of `ureq`.
+
+Title-input and stability ports of 2026-12-12, part g (all GPL-3.0; each
+fitted to Palmline's code; switches off by default unless said):
+- pascalvodka (CheatoOfficial/pascalvodka), taking larp pull requests: a
+  DirectStorage file read's range checked before its size is allocated
+  (7d30c8c, #5914, Yahia Kemari; also vyvd-dev/larp-vyvd 4dec415); a block
+  header checked before XMemFreeDefault frees by it (981f92c, Ausbloke, the
+  form of #4929 without a registry); physical map spans that overflow refused
+  (87f5879, #3944, Assaf112).
+- VIctory-Best (fasolka092/victory-best, after VIctory-NVIDIA 088fc4dc): the
+  blocks a faulting thread's stack lies in are never guarded (d3f1187c;
+  `PALMLINE_GUARD_STACKS`, on by default); the game's package folder
+  read-only to the game (2d1209c2, a port of VIctory 703635cb;
+  `crates/palmline-hle/src/modules/files/readonly.rs`,
+  `PALMLINE_PACKAGE_READONLY`, on by default); presents shown at an even
+  pace (2bb803f7 by thatblend, from VIctory-NVIDIA 0484229c;
+  `crates/palmline-gpu/src/host/pace.rs`, `PALMLINE_PRESENT_PACE`).
+- larp-vyvd (vyvd-dev, taking larp pull request 6031 by vanya890): a present
+  lets only its own queue past unmet waits (3109bdd;
+  `PALMLINE_PRESENT_OWN_WAITS`).
+- ArgenLARP (bashhie/argenlarp): card-memory reservations kept with the
+  figures they were made against, under one lock (d58d51c).
 
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

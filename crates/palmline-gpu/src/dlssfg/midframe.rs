@@ -131,8 +131,8 @@ impl Midframe {
 
     /// Records the presents `fence` has passed.
     pub(super) fn drain(&mut self, fence: &ID3D12Fence) {
-        // SAFETY: our fence.
-        let done = unsafe { fence.GetCompletedValue() };
+        // (A removed device's fence records nothing.)
+        let done = crate::completion::fence_progress(fence);
         let now = Instant::now();
         while let Some(&(value, generated, midframe)) = self.observe.front() {
             if done < value {

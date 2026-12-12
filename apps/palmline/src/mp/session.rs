@@ -36,6 +36,8 @@ pub(crate) struct Plan {
     pub password: Option<String>,
     pub nickname: Option<String>,
     pub blake3: [u8; 32],
+    /// `PALMLINE_MP_UPNP=1`: a host asks its own router for its UDP port.
+    pub upnp: bool,
 }
 
 /// The story models: Lucia's and Jason's.
@@ -149,6 +151,9 @@ pub(crate) struct Session {
     own_model: Option<u64>,
     /// Models asked for (`REQUEST_MODEL`), let go at the end.
     requested: Vec<u64>,
+    /// The router's port for a host with `PALMLINE_MP_UPNP=1`, taken back
+    /// at the end.
+    portmap: Option<palmline_net::portmap::Keeper>,
 }
 
 impl Session {
@@ -171,6 +176,7 @@ impl Session {
             identity: None,
             own_model: None,
             requested: Vec::new(),
+            portmap: None,
         }
     }
 
@@ -230,6 +236,13 @@ impl Session {
                     id.character,
                     if self.plan.password.is_some() { ", with a password" } else { ", WITHOUT a password (LAN or VPN only)" }
                 ));
+                if self.plan.upnp {
+                    // Only this network's router is asked, on a thread of its
+                    // own; no address goes to any player.
+                    let port = h.local_addr().port();
+                    say(format!("UPnP (PALMLINE_MP_UPNP=1): asking this network's router to forward UDP port {port}; its answer follows in the log"));
+                    self.portmap = Some(palmline_net::portmap::Keeper::start(port));
+                }
                 Net::Host(Box::new(h))
             }
             (None, Some(Role::Join(addr))) => {
@@ -352,7 +365,14 @@ impl Session {
                 say(format!("disconnected: {why}"));
                 self.end(game, say);
             }
-            SessionEvent::Vehicle(_) | SessionEvent::VehicleGone { .. } => {}
+            SessionEvent::Vehicle(_)
+            | SessionEvent::VehicleGone { .. }
+            | SessionEvent::VehicleTransferred { .. }
+            | SessionEvent::VehicleClaimDenied { .. }
+            | SessionEvent::Shot(_)
+            | SessionEvent::Hit(_)
+            | SessionEvent::Vitals { .. }
+            | SessionEvent::Died { .. } => {}
         }
     }
 
@@ -485,6 +505,10 @@ impl Session {
         if let Some(n) = &mut self.net {
             n.close();
         }
+        // The router's port taken back (waited for a few seconds at most).
+        if let Some(mut k) = self.portmap.take() {
+            k.stop();
+        }
         if let Some(g) = &mut self.ghost {
             g.close();
         }
@@ -562,7 +586,7 @@ mod tests {
     }
 
     fn plan(ghost: Option<ghost::Mode>) -> Plan {
-        Plan { role: None, ghost, password: None, nickname: None, blake3: [3; 32] }
+        Plan { role: None, ghost, password: None, nickname: None, blake3: [3; 32], upnp: false }
     }
 
     /// The circle ghost end to end through the session, with a stand-in

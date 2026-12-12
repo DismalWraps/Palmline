@@ -448,10 +448,30 @@ struct Look {
     heaps: u64,
     /// The system's budget at the last looks ([`budget_mean_looks`]).
     budgets: BudgetMean,
+    /// The bytes [`may_place`] allowed against exactly these figures: kept
+    /// with them under the one lock, so a reservation can neither be made
+    /// against one look's use and counted against the next's, nor be lost
+    /// to a look made between its reading and its taking.
+    placed: u64,
 }
 
 static LOOK: Mutex<Look> =
-    Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, budgets: BudgetMean::new() });
+    Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, budgets: BudgetMean::new(), placed: 0 });
+
+impl Look {
+    /// Takes `bytes` for a placement against these figures (four fifths of
+    /// the budget less the use); with no figures, it may.
+    fn reserve(&mut self, bytes: u64) -> bool {
+        let Some(f) = self.figures else { return true };
+        match reserve_placement(self.placed, f.used, f.budget / 10 * 8, bytes) {
+            Some(placed) => {
+                self.placed = placed;
+                true
+            }
+            None => false,
+        }
+    }
+}
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -459,15 +479,20 @@ static LOOK: Mutex<Look> =
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
 fn look() -> (Option<Figures>, u64) {
+    locked_look().map_or((None, 0), |l| (l.figures, l.heaps))
+}
+
+/// [`look`], its lock held: what it gave and what was placed against it.
+/// `None` before a host is made.
+fn locked_look() -> Option<std::sync::MutexGuard<'static, Look>> {
     // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
-    };
+    let host = crate::host::host_if_initialized()?;
     let frame = crate::frame::current();
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+    let mut guard = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.at.is_some_and(|at| guard.frame == frame && at.elapsed() < HELD) {
+        return Some(guard);
     }
+    let l = &mut *guard;
     let asked = match ASKED.load(Relaxed) {
         0 => wine_budget(|| host.adapter_memory()),
         a => a,
@@ -475,7 +500,6 @@ fn look() -> (Option<Figures>, u64) {
     let commit_room = commit_room();
     let physical = *PHYSICAL.get_or_init(|| host.adapter_memory());
     let uma = host.is_uma();
-    let l = &mut *l;
     let budgets = &mut l.budgets;
     l.figures = host.video_memory().map(|[system, used, ..]| {
         let smoothed = budgets.smoothed(system, budget_mean_looks());
@@ -485,13 +509,13 @@ fn look() -> (Option<Figures>, u64) {
     });
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    Some(guard)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -786,7 +810,7 @@ pub fn texture_drop_status() -> String {
 pub(crate) fn may_grow(bytes: u64) -> bool {
     let (Some(f), at_look) = look() else { return true };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    f.used.saturating_add(grown).saturating_add(bytes) <= f.target()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -796,20 +820,17 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+    locked_look().is_none_or(|mut look| look.reserve(bytes))
 }
 
-/// Takes `bytes` of `limit` less `used` into `placed` in one step, so two
-/// racing callers cannot both take the last bytes (TibixDev, larp-amd pull
-/// request 727, iceboerg00/larp-amd b53f699).
-fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
-    placed
-        .fetch_update(Relaxed, Relaxed, |current| {
-            let next = current.checked_add(bytes)?;
-            (next <= limit.checked_sub(used)?).then_some(next)
-        })
-        .is_ok()
+/// What is `placed` after taking `bytes` of `limit` less `used`; `None` if
+/// they do not fit (or the sums overflow). Taken under [`LOOK`]'s lock, so
+/// two racing callers cannot both take the last bytes (TibixDev, larp-amd
+/// pull request 727, iceboerg00/larp-amd b53f699), nor take them against
+/// figures a look has replaced meanwhile (bashhie/argenlarp d58d51c).
+fn reserve_placement(placed: u64, used: u64, limit: u64, bytes: u64) -> Option<u64> {
+    let next = placed.checked_add(bytes)?;
+    (next <= limit.checked_sub(used)?).then_some(next)
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -844,9 +865,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -953,26 +971,56 @@ mod tests {
         assert_eq!(wine_default(true, 2 * GB), None);
     }
 
+    fn a_look(budget: u64, used: u64) -> Look {
+        Look {
+            frame: 0,
+            at: None,
+            figures: Some(Figures { budget, system: budget, used, commit_room: u64::MAX, small: false }),
+            heaps: 0,
+            budgets: BudgetMean::new(),
+            placed: 0,
+        }
+    }
+
     #[test]
     fn only_one_racing_request_can_take_the_last_bytes() {
-        let placed = AtomicU64::new(0);
+        // Four fifths of 30 is 24; 16 in use: one of the eight takes 8.
+        let look = Mutex::new(a_look(30, 16));
         let barrier = std::sync::Barrier::new(8);
         let winners = std::thread::scope(|s| {
             let workers: Vec<_> = (0..8)
                 .map(|_| {
                     s.spawn(|| {
                         barrier.wait();
-                        reserve_placement(&placed, 16, 24, 8)
+                        look.lock().unwrap().reserve(8)
                     })
                 })
                 .collect();
             workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
         });
         assert_eq!(winners, 1);
-        assert_eq!(placed.load(Relaxed), 8);
-        assert!(!reserve_placement(&placed, 25, 24, 0));
-        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
-        assert_eq!(placed.load(Relaxed), 8);
+        assert_eq!(look.lock().unwrap().placed, 8);
+        assert_eq!(reserve_placement(0, 25, 24, 0), None);
+        assert_eq!(reserve_placement(8, 0, u64::MAX, u64::MAX), None);
+        assert_eq!(reserve_placement(8, 16, 24, 0), Some(8));
+    }
+
+    /// Reservations against one look's figures: refused or overflowing ones
+    /// change nothing; with no figures every one may.
+    #[test]
+    fn reservations_are_kept_with_their_figures() {
+        let mut look = a_look(100, 40);
+        assert!(look.reserve(40));
+        assert!(!look.reserve(1));
+        assert!(!look.reserve(u64::MAX));
+        assert_eq!(look.placed, 40);
+        look.figures = Some(Figures { budget: u64::MAX, system: u64::MAX, used: u64::MAX, commit_room: u64::MAX, small: false });
+        look.placed = 0;
+        assert!(!look.reserve(1));
+        assert_eq!(look.placed, 0);
+        look.figures = None;
+        assert!(look.reserve(7));
+        assert_eq!(look.placed, 0);
     }
 
     #[test]

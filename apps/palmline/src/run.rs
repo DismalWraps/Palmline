@@ -78,7 +78,25 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    // With a multiplayer session the title's saves and storage are a
+    // sandbox made anew from the story's (`mp::sandbox`): a session never
+    // writes the story's saves.
+    let storage = if crate::mp::sandbox::asked(std::env::var("PALMLINE_MP").ok().as_deref()) {
+        let story = cfg.data_subdir(&format!("{:08X}", title.id))?;
+        let (sandbox, problems) = crate::mp::sandbox::make(&story);
+        if problems.is_empty() {
+            tracing::info!("multiplayer: saves and storage in the session's sandbox {}, made anew from the story's", sandbox.display());
+        } else {
+            tracing::warn!(
+                "multiplayer: the session's sandbox {} is not a whole copy of the story's ({}); the session goes on in it, the story's saves are not used",
+                sandbox.display(),
+                problems.join("; ")
+            );
+        }
+        cfg.data_subdir(&format!("{:08X}/{}/storage", title.id, crate::mp::sandbox::FOLDER))?
+    } else {
+        cfg.data_subdir(&format!("{:08X}/storage", title.id))?
+    };
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -87,6 +105,9 @@ pub fn run(
     );
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
     palmline_hle::modules::files::mount_at('G', title_dir);
+    // The console's package is read-only; here it is the player's own copy
+    // (`PALMLINE_PACKAGE_READONLY=0` lets the title write there).
+    palmline_hle::modules::files::protect(title_dir);
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     palmline_hle::modules::files::mount_at('T', &temp);
     palmline_hle::runtime::set_title(palmline_hle::runtime::Title { storage, ..title });

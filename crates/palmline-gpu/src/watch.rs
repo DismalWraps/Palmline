@@ -563,6 +563,54 @@ struct Guards {
     guarded_at: BTreeMap<usize, std::time::Instant>,
     /// Hot blocks → until when they rest unguarded ([`hot`]).
     hot: BTreeMap<usize, std::time::Instant>,
+    /// Blocks a thread's stack pointer was in (and the ones beside them)
+    /// when it faulted: never guarded from then on ([`stacks_noted`]). The
+    /// title runs tasks on stacks of its own in its memory, and a window of
+    /// title memory a copy guards can take one in: once a block is made
+    /// read-only under a task running on it, the task's next push faults,
+    /// and the system cannot even write the exception's record on that
+    /// stack: the process goes with nothing in the log (an access violation
+    /// 8 bytes under the stack pointer, in KERNELBASE). A task that wrote
+    /// guarded memory before (most do) has its stack noted here first.
+    stacks: BTreeSet<usize>,
+}
+
+/// Whether the faulting threads' stacks are noted and left unguarded
+/// ([`Guards::stacks`]); `PALMLINE_GUARD_STACKS=0`: guarded as any other
+/// block.
+fn stacks_noted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("PALMLINE_GUARD_STACKS").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("guards: blocks holding a faulting thread's stack are guarded as any other");
+        }
+        on
+    })
+}
+
+/// The blocks noted for a thread whose stack pointer is `sp`: its own and
+/// the ones beside it (a push can cross into the block below, and the
+/// frames above can lie in the next).
+fn stack_blocks(sp: usize) -> std::ops::RangeInclusive<usize> {
+    let block = sp / BLOCK;
+    block.saturating_sub(1)..=block.saturating_add(1)
+}
+
+/// Blocks a guarding passed over for holding a thread's stack.
+static STACK_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts a block passed over for holding a thread's stack; logged at each
+/// power of two of them.
+fn stack_skipped(block: usize) {
+    let n = STACK_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            n,
+            block = format_args!("{:#x}", block * BLOCK),
+            "guards: blocks left unguarded as a thread's stack lies in them, so far"
+        );
+    }
 }
 
 /// Smoothed frame interval in microseconds (`note_frame_us`), used for adaptive `PALMLINE_GUARD_HOT`.
@@ -642,6 +690,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     views: BTreeSet::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
+    stacks: BTreeSet::new(),
 });
 
 // The other addresses of a guarded block's bytes. The title shows some
@@ -904,6 +953,10 @@ fn guard_view_locked(g: &mut Guards, first: usize, last: usize) -> Vec<usize> {
                 } else if !g.hot.is_empty() && still_hot(g, block) {
                     // Resting unguarded ([`hot`]): reported written above, not
                     // made read-only.
+                } else if !g.stacks.is_empty() && g.stacks.contains(&block) {
+                    // A thread's stack lies in it ([`Guards::stacks`]):
+                    // reported written above, never made read-only.
+                    stack_skipped(block);
                 } else {
                     run.get_or_insert(block);
                     continue;
@@ -1237,6 +1290,11 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
         }
         for alias in aliases {
             let a = alias / BLOCK;
+            if !g.stacks.is_empty() && g.stacks.contains(&a) {
+                // A thread's stack lies in it ([`Guards::stacks`]).
+                stack_skipped(a);
+                continue;
+            }
             // Read-only already: guarded itself, or an alias of another.
             let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
             if !read_only && !set_block(a, PAGE_READONLY) {
@@ -1993,6 +2051,18 @@ fn install() {
         let observed = unobserve(at, at + 1);
         if open(&mut g, at, at + 1) {
             faulted(&mut g, at / BLOCK);
+            // The faulting thread's stack: never guarded from here on
+            // ([`Guards::stacks`]). Noted only at a fault of the guards'
+            // own (a thread writing title memory, not inside the host's
+            // heap), and a lookup alone once it is noted: the set grows
+            // only the first time a stack is seen.
+            if stacks_noted() {
+                // SAFETY: the context the system passes.
+                let sp = unsafe { (*(*info).ContextRecord).Rsp } as usize;
+                if !g.stacks.contains(&(sp / BLOCK)) {
+                    g.stacks.extend(stack_blocks(sp));
+                }
+            }
             // The writer log takes the locks of the title's events: not
             // under the guards'.
             drop(g);
@@ -2253,6 +2323,7 @@ mod tests {
             views: BTreeSet::new(),
             guarded_at: BTreeMap::new(),
             hot: BTreeMap::new(),
+            stacks: BTreeSet::new(),
         }
     }
 
@@ -2542,6 +2613,64 @@ mod tests {
             CloseHandle(mapping);
         }
     }
+    /// The blocks noted for a stack pointer: its own and the ones beside,
+    /// without wrapping at either end of the address space.
+    #[test]
+    fn a_stack_pointer_notes_its_block_and_the_ones_beside() {
+        assert_eq!(stack_blocks(5 * BLOCK + 0x1238), 4..=6);
+        assert_eq!(stack_blocks(5 * BLOCK), 4..=6);
+        assert_eq!(stack_blocks(0x100), 0..=1);
+        let top = usize::MAX / BLOCK;
+        assert_eq!(stack_blocks(usize::MAX), top - 1..=top + 1);
+    }
+
+    /// Against real memory: a guarding of a view leaves a block noted as a
+    /// thread's stack writable and reports it written, and guards the rest.
+    #[test]
+    fn a_block_holding_a_threads_stack_is_never_guarded() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_READONLY,
+            PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
+        };
+        let size = 4 * BLOCK;
+        let protection = |at: usize| {
+            // SAFETY: plain data filled in by the query.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            info.Protect
+        };
+        // SAFETY: memory of this test's own, given back below.
+        unsafe {
+            let mapping =
+                CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null());
+            assert!(!mapping.is_null());
+            let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size);
+            assert!(!view.Value.is_null());
+            let base = view.Value as usize;
+            let first = base / BLOCK;
+
+            let mut g = empty_guards();
+            g.stacks.insert(first + 1);
+            let written = guard_view_locked(&mut g, first, first + 4);
+            assert_eq!(written.len(), size / PAGE, "every block is new: all reported written");
+            assert_eq!(g.protected.iter().copied().collect::<Vec<_>>(), vec![first, first + 2, first + 3]);
+            assert_eq!(protection(base), PAGE_READONLY);
+            assert_eq!(protection(base + BLOCK), PAGE_READWRITE);
+            assert_eq!(protection(base + 2 * BLOCK), PAGE_READONLY);
+            // The stack's block takes a push as before.
+            ((base + BLOCK + 8) as *mut u64).write_volatile(1);
+            // Asked again: the stack's block is reported written again, the
+            // guarded ones are clean.
+            let again = guard_view_locked(&mut g, first, first + 4);
+            assert_eq!(again, ((first + 1) * BLOCK / PAGE..(first + 2) * BLOCK / PAGE).collect::<Vec<_>>());
+
+            UnmapViewOfFile(view);
+            CloseHandle(mapping);
+        }
+    }
+
     #[test]
     fn first_missing_and_missing_runs_match_reference() {
         let full: BTreeSet<usize> = (100..200).collect();

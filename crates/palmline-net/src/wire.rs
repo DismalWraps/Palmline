@@ -17,7 +17,7 @@ use std::fmt;
 
 /// The protocol version. Two sides of another version do not play
 /// together; the host says so with [`RejectReason::ProtocolMismatch`].
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// The bytes after `Hello`'s tag.
 pub const HELLO_MAGIC: [u8; 4] = *b"PLMP";
 
@@ -40,6 +40,12 @@ pub const MAX_Z: f32 = 5_000.0;
 pub const MAX_PED_SPEED: f32 = 100.0;
 /// The fastest a vehicle may move (m/s).
 pub const MAX_VEHICLE_SPEED: f32 = 300.0;
+/// The farthest a shot may reach (m).
+pub const MAX_WEAPON_RANGE: f32 = 2_000.0;
+/// The most damage one hit may do.
+pub const MAX_DAMAGE: u16 = 1_000;
+/// The most health or armour a player may report.
+pub const MAX_HEALTH: u16 = 10_000;
 
 /// A player's number in a session: 0 is the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -100,6 +106,19 @@ pub struct PlayerInfo {
 pub struct SessionRules {
     /// Whether trainer actions are allowed.
     pub trainer_allowed: bool,
+    /// Whether players may hurt each other (the host forwards no hit
+    /// otherwise).
+    pub pvp: bool,
+}
+
+impl SessionRules {
+    fn flags(self) -> u8 {
+        u8::from(self.trainer_allowed) | u8::from(self.pvp) << 1
+    }
+
+    fn from_flags(flags: u8) -> Option<SessionRules> {
+        (flags & !0b11 == 0).then_some(SessionRules { trainer_allowed: flags & 1 != 0, pvp: flags & 2 != 0 })
+    }
 }
 
 /// The host's answer to a good `Hello`.
@@ -269,6 +288,61 @@ pub struct VehicleState {
     pub colours: [u8; 2],
 }
 
+/// Where a hit landed, roughly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyPart {
+    Body,
+    Head,
+    Limb,
+}
+
+impl BodyPart {
+    fn code(self) -> u8 {
+        match self {
+            BodyPart::Body => 0,
+            BodyPart::Head => 1,
+            BodyPart::Limb => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<BodyPart> {
+        Some(match code {
+            0 => BodyPart::Body,
+            1 => BodyPart::Head,
+            2 => BodyPart::Limb,
+            _ => return None,
+        })
+    }
+}
+
+/// A shot, for the others to see and hear (no damage): sent by the
+/// shooter, unreliable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shot {
+    /// Set by the host when it relays.
+    pub shooter: PlayerId,
+    pub seq: u32,
+    pub time_ms: u32,
+    /// The weapon, by the game's hash.
+    pub weapon: u32,
+    /// The muzzle and where the shot ended, at most [`MAX_WEAPON_RANGE`] apart.
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+}
+
+/// A shooter's hit on another player: sent by the shooter, forwarded by
+/// the host to the target only; the target's game applies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hit {
+    /// Set by the host when it forwards.
+    pub shooter: PlayerId,
+    pub target: PlayerId,
+    pub weapon: u32,
+    /// 1 to [`MAX_DAMAGE`]; the pellets of one shot summed.
+    pub damage: u16,
+    pub part: BodyPart,
+}
+
 /// The clock and weather: sent by the host only.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WorldState {
@@ -284,6 +358,52 @@ pub struct WorldState {
     pub transition: f32,
 }
 
+/// Why the host refuses a vehicle claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimDenied {
+    /// The host knows no such vehicle now: never sent, gone, or another
+    /// player's claim came first.
+    Unknown,
+    /// The claimant owns it already.
+    Own,
+    /// The claimant already uses the new id.
+    IdTaken,
+    /// The claimant has as many vehicles as a player may have.
+    TooMany,
+}
+
+impl ClaimDenied {
+    fn code(self) -> u8 {
+        match self {
+            ClaimDenied::Unknown => 1,
+            ClaimDenied::Own => 2,
+            ClaimDenied::IdTaken => 3,
+            ClaimDenied::TooMany => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<ClaimDenied> {
+        Some(match code {
+            1 => ClaimDenied::Unknown,
+            2 => ClaimDenied::Own,
+            3 => ClaimDenied::IdTaken,
+            4 => ClaimDenied::TooMany,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for ClaimDenied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ClaimDenied::Unknown => "the host knows no such vehicle (gone, or someone else took it first)",
+            ClaimDenied::Own => "the vehicle is yours already",
+            ClaimDenied::IdTaken => "you use that vehicle id already",
+            ClaimDenied::TooMany => "you have as many vehicles as a player may have",
+        })
+    }
+}
+
 /// Every message of the protocol.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
@@ -294,10 +414,24 @@ pub enum Message {
     PlayerJoined(PlayerInfo),
     PlayerLeft(PlayerId),
     VehicleGone { owner: PlayerId, vehicle: VehicleId },
+    /// A player asks the host for another's vehicle, to drive it as its
+    /// own `new_id` (player to host).
+    VehicleClaim { owner: PlayerId, vehicle: VehicleId, new_id: VehicleId },
+    /// The host gave a vehicle to another player: `from` is its old
+    /// identity, `to` its new one (host to everyone).
+    VehicleTransfer { from: (PlayerId, VehicleId), to: (PlayerId, VehicleId) },
+    /// The host refused a claim (host to the claimant).
+    VehicleDenied { owner: PlayerId, vehicle: VehicleId, reason: ClaimDenied },
+    Hit(Hit),
+    /// A player's health and armour, sent by the player when they change.
+    Vitals { player: PlayerId, health: u16, armour: u16 },
+    /// A player died: sent by that player; who killed it, if a player did.
+    Died { player: PlayerId, killer: Option<PlayerId>, weapon: u32 },
     // State: unreliable.
     Player(PlayerState),
     Vehicle(VehicleState),
     World(WorldState),
+    Shot(Shot),
 }
 
 const TAG_HELLO: u8 = 1;
@@ -306,9 +440,16 @@ const TAG_REJECT: u8 = 3;
 const TAG_JOINED: u8 = 4;
 const TAG_LEFT: u8 = 5;
 const TAG_VEHICLE_GONE: u8 = 6;
+const TAG_VEHICLE_CLAIM: u8 = 7;
+const TAG_VEHICLE_TRANSFER: u8 = 8;
+const TAG_VEHICLE_DENIED: u8 = 9;
 const TAG_PLAYER: u8 = 10;
 const TAG_VEHICLE: u8 = 11;
 const TAG_WORLD: u8 = 12;
+const TAG_SHOT: u8 = 13;
+const TAG_HIT: u8 = 20;
+const TAG_VITALS: u8 = 21;
+const TAG_DIED: u8 = 22;
 
 /// The channel a message travels on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -338,7 +479,7 @@ impl Channel {
 impl Message {
     pub fn channel(&self) -> Channel {
         match self {
-            Message::Player(_) | Message::Vehicle(_) | Message::World(_) => Channel::State,
+            Message::Player(_) | Message::Vehicle(_) | Message::World(_) | Message::Shot(_) => Channel::State,
             _ => Channel::Control,
         }
     }
@@ -485,10 +626,24 @@ fn speed(v: &[f32; 3]) -> f32 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
+/// The distance between two places.
+pub fn distance(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+    speed(&[a[0] - b[0], a[1] - b[1], a[2] - b[2]])
+}
+
 fn player_info(w: &mut Writer, p: &PlayerInfo) {
     w.u8(p.id.0);
     w.str(&p.nickname);
     w.u8(p.character.code());
+}
+
+/// A player id within the session's range.
+fn read_player(r: &mut Reader<'_>, field: &'static str) -> Result<PlayerId, DecodeError> {
+    let id = r.u8()?;
+    if id as usize >= MAX_PLAYERS {
+        return Err(DecodeError::Field(field));
+    }
+    Ok(PlayerId(id))
 }
 
 fn read_player_info(r: &mut Reader<'_>) -> Result<PlayerInfo, DecodeError> {
@@ -524,7 +679,7 @@ pub fn encode(message: &Message) -> Vec<u8> {
         Message::Welcome(welcome) => {
             w.u8(TAG_WELCOME);
             w.u8(welcome.you.0);
-            w.bool(welcome.rules.trainer_allowed);
+            w.u8(welcome.rules.flags());
             w.u8(welcome.players.len().min(MAX_PLAYERS) as u8);
             for p in welcome.players.iter().take(MAX_PLAYERS) {
                 player_info(&mut w, p);
@@ -547,6 +702,45 @@ pub fn encode(message: &Message) -> Vec<u8> {
             w.u8(TAG_VEHICLE_GONE);
             w.u8(owner.0);
             w.u16(vehicle.0);
+        }
+        Message::VehicleClaim { owner, vehicle, new_id } => {
+            w.u8(TAG_VEHICLE_CLAIM);
+            w.u8(owner.0);
+            w.u16(vehicle.0);
+            w.u16(new_id.0);
+        }
+        Message::VehicleTransfer { from, to } => {
+            w.u8(TAG_VEHICLE_TRANSFER);
+            w.u8(from.0.0);
+            w.u16(from.1.0);
+            w.u8(to.0.0);
+            w.u16(to.1.0);
+        }
+        Message::VehicleDenied { owner, vehicle, reason } => {
+            w.u8(TAG_VEHICLE_DENIED);
+            w.u8(owner.0);
+            w.u16(vehicle.0);
+            w.u8(reason.code());
+        }
+        Message::Hit(h) => {
+            w.u8(TAG_HIT);
+            w.u8(h.shooter.0);
+            w.u8(h.target.0);
+            w.u32(h.weapon);
+            w.u16(h.damage);
+            w.u8(h.part.code());
+        }
+        Message::Vitals { player, health, armour } => {
+            w.u8(TAG_VITALS);
+            w.u8(player.0);
+            w.u16(*health);
+            w.u16(*armour);
+        }
+        Message::Died { player, killer, weapon } => {
+            w.u8(TAG_DIED);
+            w.u8(player.0);
+            w.u8(killer.map_or(u8::MAX, |k| k.0));
+            w.u32(*weapon);
         }
         Message::Player(p) => {
             w.u8(TAG_PLAYER);
@@ -599,6 +793,15 @@ pub fn encode(message: &Message) -> Vec<u8> {
             w.u32(world.next_weather);
             w.f32(world.transition);
         }
+        Message::Shot(s) => {
+            w.u8(TAG_SHOT);
+            w.u8(s.shooter.0);
+            w.u32(s.seq);
+            w.u32(s.time_ms);
+            w.u32(s.weapon);
+            w.f32s(&s.from);
+            w.f32s(&s.to);
+        }
     }
     w.0
 }
@@ -638,7 +841,7 @@ pub fn decode(channel: Channel, data: &[u8]) -> Result<Message, DecodeError> {
         }
         TAG_WELCOME => {
             let you = PlayerId(r.u8()?);
-            let trainer_allowed = r.bool("trainer_allowed")?;
+            let rules = SessionRules::from_flags(r.u8()?).ok_or(DecodeError::Field("rules"))?;
             let count = r.u8()? as usize;
             if count == 0 || count > MAX_PLAYERS || you.0 as usize >= MAX_PLAYERS {
                 return Err(DecodeError::Field("players"));
@@ -647,7 +850,7 @@ pub fn decode(channel: Channel, data: &[u8]) -> Result<Message, DecodeError> {
             for _ in 0..count {
                 players.push(read_player_info(&mut r)?);
             }
-            Message::Welcome(Welcome { you, rules: SessionRules { trainer_allowed }, players })
+            Message::Welcome(Welcome { you, rules, players })
         }
         TAG_REJECT => {
             let reason = RejectReason::from_code(r.u8()?).ok_or(DecodeError::Field("reason"))?;
@@ -667,6 +870,52 @@ pub fn decode(channel: Channel, data: &[u8]) -> Result<Message, DecodeError> {
                 return Err(DecodeError::Field("owner"));
             }
             Message::VehicleGone { owner, vehicle: VehicleId(r.u16()?) }
+        }
+        TAG_VEHICLE_CLAIM => {
+            let owner = read_player(&mut r, "owner")?;
+            Message::VehicleClaim { owner, vehicle: VehicleId(r.u16()?), new_id: VehicleId(r.u16()?) }
+        }
+        TAG_VEHICLE_TRANSFER => {
+            let from = (read_player(&mut r, "from")?, VehicleId(r.u16()?));
+            let to = (read_player(&mut r, "to")?, VehicleId(r.u16()?));
+            if from.0 == to.0 {
+                return Err(DecodeError::Field("to"));
+            }
+            Message::VehicleTransfer { from, to }
+        }
+        TAG_VEHICLE_DENIED => {
+            let owner = read_player(&mut r, "owner")?;
+            let vehicle = VehicleId(r.u16()?);
+            let reason = ClaimDenied::from_code(r.u8()?).ok_or(DecodeError::Field("reason"))?;
+            Message::VehicleDenied { owner, vehicle, reason }
+        }
+        TAG_HIT => {
+            let shooter = read_player(&mut r, "shooter")?;
+            let target = read_player(&mut r, "target")?;
+            let weapon = r.u32()?;
+            let damage = r.u16()?;
+            if !(1..=MAX_DAMAGE).contains(&damage) {
+                return Err(DecodeError::Field("damage"));
+            }
+            let part = BodyPart::from_code(r.u8()?).ok_or(DecodeError::Field("part"))?;
+            Message::Hit(Hit { shooter, target, weapon, damage, part })
+        }
+        TAG_VITALS => {
+            let player = read_player(&mut r, "player")?;
+            let (health, armour) = (r.u16()?, r.u16()?);
+            if health > MAX_HEALTH || armour > MAX_HEALTH {
+                return Err(DecodeError::Field("health"));
+            }
+            Message::Vitals { player, health, armour }
+        }
+        TAG_DIED => {
+            let player = read_player(&mut r, "player")?;
+            let killer = match r.u8()? {
+                u8::MAX => None,
+                k if (k as usize) < MAX_PLAYERS => Some(PlayerId(k)),
+                _ => return Err(DecodeError::Field("killer")),
+            };
+            Message::Died { player, killer, weapon: r.u32()? }
         }
         TAG_PLAYER => {
             let player = PlayerId(r.u8()?);
@@ -767,6 +1016,19 @@ pub fn decode(channel: Channel, data: &[u8]) -> Result<Message, DecodeError> {
             let transition = r.range("transition", 0.0, 1.0)?;
             Message::World(WorldState { seq, time_ms, hour, minute, second, clock_paused, weather, next_weather, transition })
         }
+        TAG_SHOT => {
+            let shooter = read_player(&mut r, "shooter")?;
+            let (seq, time_ms, weapon) = (r.u32()?, r.u32()?, r.u32()?);
+            let from = r.f32s::<3>("from")?;
+            if !position_ok(&from) {
+                return Err(DecodeError::Field("from"));
+            }
+            let to = r.f32s::<3>("to")?;
+            if !position_ok(&to) || distance(&from, &to) > MAX_WEAPON_RANGE {
+                return Err(DecodeError::Field("to"));
+            }
+            Message::Shot(Shot { shooter, seq, time_ms, weapon, from, to })
+        }
         tag => return Err(DecodeError::UnknownTag(tag)),
     };
     if r.at != data.len() {
@@ -837,7 +1099,7 @@ mod tests {
             Message::Hello(hello()),
             Message::Welcome(Welcome {
                 you: PlayerId(1),
-                rules: SessionRules { trainer_allowed: true },
+                rules: SessionRules { trainer_allowed: true, pvp: true },
                 players: vec![
                     PlayerInfo { id: PlayerId(0), nickname: "Host".into(), character: Character::Jason },
                     PlayerInfo { id: PlayerId(1), nickname: "Möwe".into(), character: Character::Lucia },
@@ -847,11 +1109,23 @@ mod tests {
             Message::PlayerJoined(PlayerInfo { id: PlayerId(3), nickname: "Gast".into(), character: Character::Jason }),
             Message::PlayerLeft(PlayerId(3)),
             Message::VehicleGone { owner: PlayerId(1), vehicle: VehicleId(9) },
+            Message::VehicleClaim { owner: PlayerId(1), vehicle: VehicleId(9), new_id: VehicleId(3) },
+            Message::VehicleTransfer { from: (PlayerId(1), VehicleId(9)), to: (PlayerId(2), VehicleId(3)) },
+            Message::VehicleDenied { owner: PlayerId(1), vehicle: VehicleId(9), reason: ClaimDenied::Unknown },
             Message::Player(player()),
             Message::Player(PlayerState { vehicle: None, ..player() }),
             Message::Vehicle(vehicle()),
             Message::World(world()),
+            Message::Shot(shot()),
+            Message::Hit(Hit { shooter: PlayerId(1), target: PlayerId(2), weapon: 0xABCD, damage: 35, part: BodyPart::Head }),
+            Message::Vitals { player: PlayerId(2), health: 165, armour: 50 },
+            Message::Died { player: PlayerId(2), killer: Some(PlayerId(1)), weapon: 0xABCD },
+            Message::Died { player: PlayerId(2), killer: None, weapon: 0 },
         ]
+    }
+
+    pub(crate) fn shot() -> Shot {
+        Shot { shooter: PlayerId(1), seq: 3, time_ms: 77, weapon: 0xABCD, from: [1.0, 2.0, 3.0], to: [40.0, 2.0, 3.5] }
     }
 
     #[test]
@@ -867,6 +1141,7 @@ mod tests {
     fn state_messages_are_small() {
         assert!(encode(&Message::Player(player())).len() <= 64);
         assert!(encode(&Message::Vehicle(vehicle())).len() <= 96);
+        assert!(encode(&Message::Shot(shot())).len() <= 40);
     }
 
     #[test]
@@ -893,8 +1168,9 @@ mod tests {
     #[test]
     fn a_hello_of_another_version_says_its_version() {
         let mut bytes = encode(&Message::Hello(hello()));
-        bytes[5..7].copy_from_slice(&2u16.to_le_bytes());
-        assert_eq!(decode(Channel::Control, &bytes), Err(DecodeError::Version(2)));
+        let other = PROTOCOL_VERSION + 1;
+        bytes[5..7].copy_from_slice(&other.to_le_bytes());
+        assert_eq!(decode(Channel::Control, &bytes), Err(DecodeError::Version(other)));
     }
 
     #[test]
@@ -913,6 +1189,16 @@ mod tests {
             (Message::Hello(Hello { nickname: "".into(), ..hello() }), "nickname"),
             (Message::Hello(Hello { nickname: "a\nb".into(), ..hello() }), "nickname"),
             (Message::Hello(Hello { nickname: "x".repeat(25), ..hello() }), "nickname"),
+            (Message::VehicleClaim { owner: PlayerId(16), vehicle: VehicleId(1), new_id: VehicleId(2) }, "owner"),
+            (Message::VehicleTransfer { from: (PlayerId(1), VehicleId(2)), to: (PlayerId(16), VehicleId(3)) }, "to"),
+            (Message::VehicleTransfer { from: (PlayerId(1), VehicleId(2)), to: (PlayerId(1), VehicleId(3)) }, "to"),
+            (Message::Shot(Shot { to: [2500.0, 2.0, 3.0], ..shot() }), "to"),
+            (Message::Shot(Shot { from: [0.0, 0.0, f32::INFINITY], ..shot() }), "from"),
+            (Message::Hit(Hit { shooter: PlayerId(1), target: PlayerId(2), weapon: 1, damage: 0, part: BodyPart::Body }), "damage"),
+            (Message::Hit(Hit { shooter: PlayerId(1), target: PlayerId(2), weapon: 1, damage: 1001, part: BodyPart::Body }), "damage"),
+            (Message::Hit(Hit { shooter: PlayerId(1), target: PlayerId(20), weapon: 1, damage: 10, part: BodyPart::Body }), "target"),
+            (Message::Vitals { player: PlayerId(1), health: 10_001, armour: 0 }, "health"),
+            (Message::Died { player: PlayerId(1), killer: Some(PlayerId(30)), weapon: 0 }, "killer"),
         ];
         for (m, field) in cases {
             assert_eq!(decode(m.channel(), &encode(&m)), Err(DecodeError::Field(field)), "{m:?}");

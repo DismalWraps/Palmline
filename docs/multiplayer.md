@@ -8,8 +8,8 @@ buffers it for smooth display. The game side (`apps/palmline/src/mp`, see
 applies the host's clock and weather, and logs the other players; **it shows
 no puppet yet**, because no ped-creation command of the game is confirmed.
 Its probe (`PALMLINE_MP_PROBE`) and one-PC test (`PALMLINE_MP_GHOST`) are
-there to confirm one. Open in phase 1: the confirmed puppet, the MP save
-sandbox, the F2 and launcher MP pages.
+there to confirm one. Open in phase 1: the confirmed puppet, the F2 and
+launcher MP pages.
 
 ## Where this stands on the roadmap
 
@@ -17,9 +17,9 @@ sandbox, the F2 and launcher MP pages.
 |---|---|---|---|
 | 0 Research | what the game allows | none | open (in-game probes) |
 | **1 Groundwork** | two players see each other walk | sessions, handshake, player state, clock/weather, interpolation | **transport done**; game side done but the puppet (ped creation unconfirmed) |
-| 2 Driving | ... and drive | vehicle state, owner transfer | vehicle messages done; ownership transfer open |
-| 3 Interaction | weapons, damage | events on the reliable channel | open |
-| 4 Shared world | one world for all | host-owned population, NAT help (UPnP, rendezvous) | open |
+| 2 Driving | ... and drive | vehicle state, owner transfer | **network side done** (vehicle messages, ownership transfer); game side open |
+| 3 Interaction | weapons, damage | shots, hits, vitals, deaths | **network side done**; game side open |
+| 4 Shared world | one world for all | host-owned population, NAT help (UPnP, rendezvous) | UPnP done (opt-in, `PALMLINE_MP_UPNP`); the rest open |
 | 5 Online-like | modes, persistence | lobby, more players | open |
 
 ## Model
@@ -31,7 +31,10 @@ sandbox, the F2 and launcher MP pages.
 - **Authority:** your ped and the vehicle you drive are yours: only you send
   their state, and the host stamps your player id on what it relays (a value
   you put there yourself is ignored). Clock and weather come only from the
-  host.
+  host. A vehicle changes hands only through the host (see
+  [vehicle ownership](#vehicle-ownership)). Your health is yours too: a hit
+  on you is the shooter's word, checked by the host and applied by your game
+  (see [combat](#combat)).
 
 ## Transport
 
@@ -39,8 +42,8 @@ sandbox, the F2 and launcher MP pages.
   **renet_netcode** (connections, timeouts, encryption). Both are
   "MIT OR Apache-2.0", taken under MIT. No QUIC.
 - Two channels:
-  - `0` **control**, reliable and ordered: handshake, joins, leaves, vehicle removal;
-  - `1` **state**, unreliable: transforms, vehicles, clock and weather.
+  - `0` **control**, reliable and ordered: handshake, joins, leaves, vehicle removal and ownership, hits, vitals, deaths;
+  - `1` **state**, unreliable: transforms, vehicles, clock and weather, shots.
 - Default port **27650** (session) and **27651** (LAN discovery); both are
   settings of the caller. Not 3074, the Xbox port.
 - **Password:** with one, every packet is encrypted and authenticated
@@ -49,18 +52,19 @@ sandbox, the F2 and launcher MP pages.
   answer. Without a password packets are plain: use that only on a LAN or a
   VPN. Prefer a long password.
 - **NAT:** phase 1 needs a forwarded port on the host, or a VPN both players
-  already use (Tailscale, ZeroTier, Radmin VPN). UPnP and hole punching come
-  later. Windows asks for the firewall on the first listen; the launcher only
-  says so.
+  already use (Tailscale, ZeroTier, Radmin VPN). A host can let its router do
+  the forward: `PALMLINE_MP_UPNP=1` with `PALMLINE_MP=host` asks the router
+  by UPnP (see "NAT help" below). Hole punching comes later. Windows asks for
+  the firewall on the first listen; the launcher only says so.
 
-## Handshake (protocol version 1)
+## Handshake (protocol version 2)
 
 1. netcode connects.
 2. The joining side sends **`Hello`**: `PLMP`, protocol version, Palmline
    version, game BLAKE3, nickname (1 to 24 characters), character (Jason or
    Lucia), the ids of its mods (shown, not enforced).
-3. The host answers **`Welcome`** (your player id, the session rules, everyone
-   in the session) or **`Reject`** with a reason: protocol, Palmline version
+3. The host answers **`Welcome`** (your player id, the session rules: trainer
+   allowed, PvP; everyone in the session) or **`Reject`** with a reason: protocol, Palmline version
    or game build differ, session full, nickname taken, bad request,
    misbehaviour, host closing.
 4. Everyone else gets **`PlayerJoined`**; on leaving, **`PlayerLeft`**.
@@ -77,9 +81,61 @@ versions can always tell each other that they differ.
 | `VehicleState` | state | owner (driver) | vehicle id, sequence, sender time, model hash, position, rotation (quaternion), velocity, angular velocity, steer, throttle, brake, engine/lights/siren/horn, two colours |
 | `WorldState` | state | host | sequence, time, hour/minute/second, clock paused, weather, next weather, transition 0 to 1 |
 | `VehicleGone` | control | owner | a vehicle of the owner's is gone |
+| `VehicleClaim` | control | a player | owner and id of another's vehicle, the id to drive it as |
+| `VehicleTransfer` | control | host | a vehicle's old identity (owner, id) and its new one |
+| `VehicleDenied` | control | host, to the claimant | owner and id claimed, why not: unknown (gone, or someone was first), own, new id in use, too many vehicles |
+| `Shot` | state | shooter | sequence, sender time, weapon hash, muzzle and end point (at most 2 km apart): to show, no damage |
+| `Hit` | control | shooter, forwarded to the target only | target, weapon hash, damage 1 to 1000 (pellets of one shot summed), body part (body, head, limb) |
+| `Vitals` | control | owner | health and armour (0 to 10 000), when they change |
+| `Died` | control | owner | the killer (a player or none), weapon hash |
 
 Every message is a tag and little-endian fields (`wire.rs`); player state is
 about 60 bytes, vehicle state about 90.
+
+## Vehicle ownership
+
+A vehicle's state comes from one player, its owner; its identity is the
+owner and the owner's id for it. Getting into another player's car needs the
+car first:
+
+1. The player claims it: `Client::claim_vehicle(owner, id, new_id)` (the
+   host: `Host::claim_vehicle`, ruled at once).
+2. The host rules, **first come, first served**: it grants a claim for a
+   vehicle it relays now, not the claimant's own, with a new id the claimant
+   does not use, up to 64 vehicles a player. Anything else gets
+   `VehicleDenied` with the reason.
+3. On a grant everyone gets `VehicleTransfer` (event `VehicleTransferred`):
+   the old identity becomes the new one. The new owner sends the state from
+   then on under its new id; receivers move the puppet over to the new
+   identity instead of making a second one.
+4. The old identity falls silent: the old owner's `send_vehicle` under that
+   id is dropped by its own side, the host drops what still arrives under it
+   for 2 s (`STALE_WINDOW`), and receivers ignore late states of it as long.
+   The old owner stops driving the car and lets go of the id with
+   `vehicle_gone(id)`; nobody else is told, the id is free again.
+
+A second claim for the same vehicle finds it gone (`Unknown`): no two
+owners ever. This is the grant/revoke of other co-op layers as a rename of
+the vehicle's identity, so nothing else in the protocol changes. Vehicles of
+a player who leaves are forgotten with the player; the host adopting them
+belongs to the shared world (phase 4).
+
+## Combat
+
+Victim-applied, as in co-op layers of other open-world games:
+
+- **Shots** (`send_shot`) travel unreliable and only for show: muzzle flash,
+  tracer, sound. The host drops a shot whose muzzle is more than 50 m from
+  the shooter's last place.
+- **Hits** (`hit(target, weapon, damage, part)`) are the shooter's word. The
+  host forwards one only when the session's rules allow PvP, the target is
+  in the session and not the shooter, and the two are at most 2 km apart as
+  last seen; it goes to the target alone (nobody else learns of it). The
+  target's game applies the damage with its own rules (armour, death) and
+  then reports `Vitals` and, on dying, `Died` with the killer, which the
+  host passes on to everyone (a killer not in the session is dropped).
+- No PvP (the default): the client does not send hits and the host forwards
+  none. There is no anti-cheat: the host only checks what it can see.
 
 ## Rates and interpolation
 
@@ -104,8 +160,9 @@ about 60 bytes, vehicle state about 90.
   a message on the wrong channel, an unknown tag: refused.
 - **Size limits:** 8 KiB for control messages, 128 bytes for state messages;
   renet's channel memory is capped (64 KiB per channel from a player).
-- **Rate limits:** at most 20 control and 120 state messages per second per
-  connection.
+- **Rate limits:** at most 40 control (hits included) and 120 state
+  messages per second per connection; at most 64 vehicles per player (states of more are not
+  relayed).
 - A connection that breaks a rule is **dropped** (`Reject: misbehaved`); one
   that sends no valid `Hello` within 5 s too.
 - **LAN discovery** answers only senders on the local network (private,
@@ -116,6 +173,35 @@ about 60 bytes, vehicle state about 90.
   the Palmline version, the game build's hash and the mod ids. Hosting shows
   your IP address to those who join.
 - The decoder is fuzzed in its tests (200 000 random and mutated inputs).
+
+### NAT help: UPnP (`portmap`)
+
+`PALMLINE_MP_UPNP=1` beside `PALMLINE_MP=host` (off by default; ignored for a
+joining player) asks the host's own router to forward the session's UDP port
+to this PC (UPnP IGD, as game consoles do), on a thread of its own:
+
+- **Who is asked:** only a router that answers the search on this PC's home
+  network, at a private, link-local or loopback address, and only that same
+  address afterwards (its description and control address must name it).
+  Every request goes to such an address or is not sent; replies are read up
+  to 256 KiB within 4 s; no redirect is followed. Plain std, no HTTP library.
+- **What it is told:** this PC's address on the home network, the port, the
+  protocol (UDP) and the name "Palmline session". Nothing else; no address
+  is sent to any player, and nothing reaches a server on the internet.
+- **Lease:** one hour, asked again every 20 minutes while the session runs
+  (a router that would not is asked again after a minute); a router that
+  only forwards for good (error 725) is asked for that, and the forward is
+  removed at the end all the same.
+- **Never someone else's:** a port the router forwards to another PC is
+  skipped (the next of up to ten is tried); a forward to this PC that was
+  there before (by hand, or another program) is used and never removed.
+- **At the end** of the session the forward is removed (waited for a few
+  seconds at most).
+- **The log** says which port is open and whether the router has a real
+  internet address: one behind another router or the provider's shared
+  address (100.64.0.0/10) lets no one in this way. No address is logged.
+  Joining players still need the host's outside address, which the host
+  gives them itself, as without UPnP.
 
 ## Using the crate
 
@@ -153,11 +239,19 @@ Joining: `Client::join(JoinConfig { host, identity, password })`, then
   out-of-range fields; wrong channel; another version's `Hello`; fuzzing;
 - interpolation and send rates;
 - discovery on loopback;
+- UPnP against a router on 127.0.0.1 (`portmap_tests.rs`): a port opened,
+  renewed and taken back; ports of other PCs and hand-made forwards left
+  alone; a router that only forwards for good; chunked replies; nothing
+  outside this network asked; the keeper's stop;
 - **loopback sessions** (`tests/loopback.rs`), a host and two players in one
   process over real UDP on 127.0.0.1: joining, relaying with the sender's id,
   no echo, vehicles, clock and weather, leaving; password right and wrong;
   rejection for another game build and a taken nickname; a full session; a
-  player over the message rate dropped.
+  player over the message rate dropped; a vehicle changing hands once (the
+  host's claim before a player's, the refused second claim, the old
+  identity silent, the id free again after letting go); hits reaching their
+  target alone, shots, vitals and deaths heard by all, hits out of range,
+  at oneself or at nobody refused, no hits without PvP.
 
 ## The game side (phase 1)
 
@@ -249,6 +343,17 @@ command yet.
   puppets (made after 0.7 s once a queued ped is taken the tick it comes,
   placed with 0.000 m error, read back in every tick).
 
+**The save sandbox (2026-12-12).** With `PALMLINE_MP` naming a session
+(`host...` or `join...`), the title's saves, its persistent local storage,
+`settings.ini` and `achievements.txt` live in `<data>/<title id>/mp/`
+instead of beside the story's (`apps/palmline/src/mp/sandbox.rs`). At each
+start with a session that folder is made anew from the story's: the player
+comes in with the story's progress, and whatever the session saves is gone
+at the next one. The story's folder is only read. Where a copy fails, the
+log says what, and the session goes on in the sandbox as far as it came
+(an empty one at worst); it never falls back to the story's saves. The
+ghost test and the probe (no `PALMLINE_MP`) keep using the story's folder.
+
 **The puppets' walk (2026-12-11).** `TASK_GO_TO_PLACE` (`0xE2890029CD45BC3A`,
 own reading: a task of kind 0xAC that follows the game's path finding to a
 place at a move blend ratio) works on a queue puppet: the probe's m8 sent it
@@ -316,6 +421,9 @@ Whether it changes the legs' animation is not known.
   since 2026-12-11; watch for it).
 - Puppets walking outdoors in view: the animation in a picture, then
   `PALMLINE_MP_WALK` on by default for queue puppets.
-- MP save sandbox and the HLE write guard; cutscene skip; character lock.
+- Cutscene skip; character lock.
 - The launchers' Multiplayer sub-tab in place of the switches.
-- Vehicle ownership transfer (phase 2).
+- Vehicles on the game side (phase 2): read and send the car the player
+  drives, vehicle puppets, a claim when a player gets into another's car.
+- Combat on the game side (phase 3): the local player's shots, hits on
+  puppets, applying hits, vitals and death.

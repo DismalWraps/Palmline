@@ -253,8 +253,37 @@ pub(super) fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
+/// A removed device's fence value (`crate::completion::LOST`) lands nothing.
 pub(super) fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
+    let completed = completed.map(crate::completion::progress);
     line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+}
+
+#[cfg(test)]
+mod landable_tests {
+    use super::landable;
+    use crate::completion::LOST;
+
+    #[test]
+    fn flights_land_in_order_up_to_the_first_not_run() {
+        let line = [Some((0, 3)), None, Some((1, 5)), None, Some((0, 9))];
+        assert_eq!(landable(&line, [2, 9]), 0);
+        assert_eq!(landable(&line, [3, 4]), 2);
+        assert_eq!(landable(&line, [3, 5]), 4);
+        assert_eq!(landable(&line, [9, 5]), 5);
+        assert_eq!(landable(&[None, None], [0, 0]), 2);
+    }
+
+    /// A removed device reads u64::MAX on every fence: no flight counts as run.
+    #[test]
+    fn a_removed_device_lands_no_flight() {
+        let line = [Some((0, 3)), None, Some((1, 5))];
+        assert_eq!(landable(&line, [LOST, LOST]), 0);
+        assert_eq!(landable(&line, [LOST, 9]), 0);
+        assert_eq!(landable(&line, [3, LOST]), 2);
+        // What no flight is ahead of still lands.
+        assert_eq!(landable(&[None, Some((1, 1))], [LOST, LOST]), 1);
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`

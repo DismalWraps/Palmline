@@ -37,6 +37,8 @@ macro_rules! eprintln {
 }
 
 mod submitzones;
+/// A host fence's completed value with a removed device's `u64::MAX` told apart.
+mod completion;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;

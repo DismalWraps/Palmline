@@ -80,6 +80,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower/constants.rs"),
         include_str!("emit/lower/control.rs"),
         include_str!("emit/lower/descriptors.rs"),
+        include_str!("emit/lower/dot.rs"),
         include_str!("emit/lower/double.rs"),
         include_str!("emit/lower/export.rs"),
         include_str!("emit/lower/flow.rs"),

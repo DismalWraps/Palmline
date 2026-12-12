@@ -4,7 +4,8 @@
 //!
 //! - `PALMLINE_MP=host[:<port>]` hosts a session (peer to peer, one player
 //!   hosts; port 27650), `PALMLINE_MP=join:<address>[:<port>]` joins one;
-//!   `PALMLINE_MP_PASSWORD`, `PALMLINE_MP_NAME` (the nickname).
+//!   `PALMLINE_MP_PASSWORD`, `PALMLINE_MP_NAME` (the nickname);
+//!   `PALMLINE_MP_UPNP=1`: a host asks its own router for its UDP port.
 //! - Each in-game tick (`hooks::mod_tick::after_tick`, on the update
 //!   thread): the local player read and sent 20 times a second
 //!   (`local`); the host's clock and weather sent once a second, a joined
@@ -23,6 +24,9 @@
 //!   PASS or FAIL line.
 //! - `PALMLINE_MP_PROBE=<steps>`: the probe that tells the candidates apart
 //!   in the game (`probe`).
+//! - With a session the title's saves, storage, settings and achievements
+//!   live in a sandbox made anew from the story's at each start
+//!   (`sandbox`, chosen in `run`), so a session never writes the story's.
 //!
 //! What is called is checked first ([`start`], `game::arm`): the script
 //! commands by their bytes, the title code by its bytes (through the
@@ -39,6 +43,7 @@ pub(crate) mod local;
 mod probe;
 mod puppets;
 pub(crate) mod queue;
+pub(crate) mod sandbox;
 mod session;
 mod world;
 
@@ -171,7 +176,11 @@ pub fn start(blake3_hex: &str, base: usize, size: usize) {
         password: var("PALMLINE_MP_PASSWORD"),
         nickname: var("PALMLINE_MP_NAME").filter(|n| palmline_net::wire::valid_nickname(n)),
         blake3: blake3_bytes(blake3_hex),
+        upnp: var("PALMLINE_MP_UPNP").as_deref() == Some("1"),
     };
+    if var("PALMLINE_MP_UPNP").as_deref() == Some("1") && !matches!(role, Some(session::Role::Host { .. })) {
+        tracing::warn!("multiplayer: PALMLINE_MP_UPNP=1 asks the router only for a host (PALMLINE_MP=host): left out");
+    }
     if ghost.is_some() && role.is_some() {
         tracing::warn!("multiplayer: PALMLINE_MP_GHOST runs its own loopback session: PALMLINE_MP is left out");
     }

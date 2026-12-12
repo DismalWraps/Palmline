@@ -244,15 +244,17 @@ pub(super) fn pacer() {
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
-            // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let completed = crate::completion::read(&p.fence);
+            let made = crate::completion::reached(completed, value);
+            // A removed device's fence: not made, and nothing to wait for.
+            let lost = completed == crate::completion::LOST;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             // Armed (`PALMLINE_FG_MIDFRAME`), the anchor waits until the
             // picture is made: the cap does not end it.
             let mid_armed = midframe_on() && MIDFRAME_TARGET.load(std::sync::atomic::Ordering::Acquire) != 0;
-            if made || (!mid_armed && took >= most) {
+            if made || lost || (!mid_armed && took >= most) {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
                 if mid_armed {
@@ -310,7 +312,9 @@ pub(super) fn pacer() {
                 drop(presenting);
                 while Instant::now() < deadline {
                     // SAFETY: our fence and live wake event handle; 0 ms timeout never blocks.
-                    if unsafe { fence.GetCompletedValue() } >= value
+                    let completed = crate::completion::read(&fence);
+                    if crate::completion::reached(completed, value)
+                        || completed == crate::completion::LOST
                         || unsafe { WaitForSingleObject(we, 0) } == WAIT_OBJECT_0
                     {
                         break;
