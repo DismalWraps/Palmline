@@ -20,11 +20,12 @@ header.top {
   border-bottom: 1px solid rgba(253, 138, 180, 0.35);
 }
 header.top .wrap { display: flex; align-items: center; gap: 28px; height: 58px; }
-.brand { font-weight: 700; font-size: 22px; letter-spacing: 0.06em; text-transform: uppercase; }
-nav { display: flex; gap: 6px; flex-wrap: wrap; }
+.brand { flex: none; font-weight: 700; font-size: 22px; letter-spacing: 0.06em; text-transform: uppercase; }
+nav { display: flex; gap: 2px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; min-width: 0; }
+nav::-webkit-scrollbar { display: none; }
 nav a {
   color: var(--dim); text-decoration: none; text-transform: uppercase; letter-spacing: 0.08em;
-  font-size: 14px; padding: 6px 12px; border: 1px solid transparent; transform: skewX(-12deg);
+  font-size: 14px; padding: 6px 11px; border: 1px solid transparent; transform: skewX(-12deg); white-space: nowrap; flex: none;
 }
 nav a span { display: inline-block; transform: skewX(12deg); }
 nav a:hover { color: var(--ink); background: var(--white); }
