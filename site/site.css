@@ -89,3 +89,6 @@ figure.shot figcaption { margin-top: 8px; font-size: 14px; color: var(--dim); }
 .feature p { margin: 0 0 10px; color: var(--lilac); }
 @media (max-width: 860px) { .feature, .feature:nth-of-type(even) { grid-template-columns: 1fr; } .feature:nth-of-type(even) .text { order: 0; } .shots { grid-template-columns: 1fr; } }
 @media (max-width: 640px) { nav { display: none; } .row { flex-direction: column; gap: 6px; } }
+.shots.f2 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); align-items: start; }
+.shots.f2 figure.shot a { border-color: transparent; }
+@media (max-width: 860px) { .shots.f2 { grid-template-columns: repeat(2, 1fr); } }
