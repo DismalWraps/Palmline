@@ -701,5 +701,53 @@ fitted to Palmline's code; switches as said):
   (`shaders/replace/191ecaed66eea3b1.compute.hlsl`), taken at `-O3` on
   Blackwell with the 616 to 620 drivers too, by a first-line marker.
 
+Ports of 2026-12-13, part k (AMD first; all GPL-3.0 or GPL-3.0-or-later;
+each fitted to Palmline's code; switches as said):
+- larp-amd-rdna2 (trinityforever15/larp-amd-rdna2, GPL-3.0; 8d0b95e2, a
+  cherry-pick of a8ce2083, TrinityForever15; the hang it fixes also seen in
+  Hdpjiax/VICE-CORE 0b4b21a7 and 76b3da13): the empty top level holds one
+  instance of a one-triangle bottom level far past any ray's reach, not none
+  (`crates/palmline-gpu/src/rt/setup.rs`, `PALMLINE_RT_EMPTY_TOP`, on by
+  default on every card).
+- ReVictory-RDNA (VGLALALA/ReVictory-RDNA, GPL-3.0; 5f4ccf7e, VGLALALA),
+  larp-amd (iceboerg00/larp-amd, GPL-3.0; 7fdb03ca), larp-amd-9070xt
+  (fredericogasparini/larp-amd-9070xt, GPL-3.0; 305f68a3, Fred) and
+  VIctory-MA (MahanYTT/VIctory-MA, GPL-3.0; 3a7ddad3, MahanYTT): FSR 3.1 by
+  default on AMD cards; Palmline keeps the newest on RDNA 4, told by the
+  card's PCI device id (`crates/palmline-gpu/src/ffx.rs`,
+  `PALMLINE_FSR_VERSION`, `PALMLINE_FSR_FG_VERSION`; `newest` restores the
+  runtime's pick).
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0; aa1e59c, VGLALALA, after
+  port-gellhorn gellhorn-050 387dc775): the dispatches that trace are held
+  back for the first frames that trace and again after a stretch without
+  (`crates/palmline-gpu/src/rt/hold.rs`, `PALMLINE_RT_HOLD_FRAMES`, 60 on AMD
+  cards, 0 on others).
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0; 18c5722, a cherry-pick of
+  4af7e5d4, slashkeyvalue): a ray query's committed-hit getters read only
+  behind a hit, now on by default on AMD cards as well as Intel's
+  (`PALMLINE_RT_HIT_GUARD`; Palmline's guard itself from YXC0915/larp-arc
+  1200e97).
+- larp-amd-integration (pharos-off/larp-amd-integration, GPL-3.0; 6a388b94,
+  LeagueRaINi; the same fix in VGLALALA/vodka-rdna 1d86ea3, VictoryX
+  07d698e and larp pull request 1026): a test made again behind a join of
+  "not found" constants folded on AMD hosts, around an RDNA 3 compiler
+  miscompile (`crates/palmline-shader/src/emit/bitcode/opt.rs`
+  `Module::thread`, `PALMLINE_REPEATED_TESTS`, with its three tests).
+- larp-amd-integration (pharos-off/larp-amd-integration, GPL-3.0; ce81c4a4,
+  shadowdev): every candidate loop of 20 ray-query replacement shaders also
+  ends after 4095 candidates, as a finished walk (`shaders/replace/`; their
+  heap, Intel and opaque-ray builds are made from the same sources).
+- larp (gamingwithhomie/larp, GPL-3.0; 90b83a4a, DixonEurAnoos): every
+  structure build into the title's memory bounded by the range the title
+  gave it, not only by a reserved block's span
+  (`crates/palmline-gpu/src/rt/record.rs`).
+- larp-amd-mix (unluckiestly/larp-amd-mix, GPL-3.0; 64eb86eb, unluckiestly):
+  the compiler guard also catches an indirect call to null from
+  `amdxc64.dll` (`crates/palmline-gpu/src/pipeline/make/guard.rs`,
+  `PALMLINE_COMPILER_GUARD`).
+- larp (larpcity/larp, GPL-3.0; 45ed524c, #6294, Yahia Kemari): `v_permlane`
+  counted among the instructions that need the console's wave size and lane
+  order, with its two tests (`crates/palmline-shader/src/emit/lower/setup.rs`).
+
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

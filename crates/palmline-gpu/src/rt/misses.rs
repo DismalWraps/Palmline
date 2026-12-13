@@ -7,7 +7,7 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{COUNTS_DWORDS, made};
-use super::setup::{buffer, make_empty};
+use super::setup::{Empty, buffer, make_empty};
 
 /// Where ray tracing is off by `PALMLINE_BVH_BUILDER=0` on a card that has tier 1.1: what the
 /// programs that trace are bound so that they run and every ray misses, as the title's rays
@@ -17,8 +17,8 @@ use super::setup::{buffer, make_empty};
 /// dropped here too ([`SHADOW_TRACES`]).
 pub(super) struct Misses {
     /// The empty top level, bound to every structure view and shown in every heap slot that
-    /// holds one.
-    pub(super) empty: ID3D12Resource,
+    /// holds one, with the bottom level its one instance names.
+    pub(super) empty: Empty,
     /// Stands for the positions' pool and every instance array (read only at a committed hit:
     /// never).
     pub(super) pool: ID3D12Resource,
@@ -102,7 +102,7 @@ pub(super) fn misses_for(hash: &str) -> Option<&'static Misses> {
 /// The top level a structure view is bound to where no host one is built there: [`Ready`]'s
 /// empty one, else [`Misses`]'.
 pub(super) fn empty_top() -> Option<&'static ID3D12Resource> {
-    made().map(|r| &r.empty).or_else(|| misses().map(|m| &m.empty))
+    made().map(|r| &r.empty.top).or_else(|| misses().map(|m| &m.empty.top))
 }
 
 /// [`Misses`] on this card (called with ray tracing switched off, tier 1.1 or above).

@@ -268,6 +268,21 @@ fn the_b_series_switches_default_by_card() {
     super::with_arc_b_forms(false, true, || assert!(!super::size_uniform() && super::intel_barrier_group()));
 }
 
+/// Unset, the ray-query hit guard is on for Intel's and AMD's cards, off for NVIDIA's and
+/// while the adapter is not known; a card reporting AMD's vendor id under DXVK is not AMD's
+/// (`amd` false), and a variable decides over that.
+#[test]
+fn the_hit_guard_defaults_on_intel_and_amd() {
+    use super::hit_guard_state;
+    assert_eq!(hit_guard_state(None, 0x8086, false), (true, SwitchFrom::Vendor));
+    assert_eq!(hit_guard_state(None, 0x1002, true), (true, SwitchFrom::Vendor));
+    assert_eq!(hit_guard_state(None, 0x1002, false), (false, SwitchFrom::Vendor));
+    assert_eq!(hit_guard_state(None, 0x10de, false), (false, SwitchFrom::Vendor));
+    assert_eq!(hit_guard_state(None, 0, false), (false, SwitchFrom::Vendor));
+    assert_eq!(hit_guard_state(Some(false), 0x1002, true), (false, SwitchFrom::Variable));
+    assert_eq!(hit_guard_state(Some(true), 0x10de, false), (true, SwitchFrom::Variable));
+}
+
 /// Unset, both switches follow the card maker: on for Intel's (0x8086), off for NVIDIA's,
 /// AMD's and while the adapter is not known; a variable decides over that.
 #[test]

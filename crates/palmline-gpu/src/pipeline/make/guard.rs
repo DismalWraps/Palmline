@@ -306,8 +306,32 @@ fn amdxc_range() -> Option<(u64, u64)> {
     }
 }
 
-/// The handler: a worker inside a compile read or wrote one of the first
-/// pages, at an instruction of `amdxc64.dll`. See [`guard_start`].
+/// Where in `amdxc64.dll`, mapped at `[base, end)`, an access violation of
+/// `kind` (`ExceptionInformation[0]`: 0 read, 1 write, 8 execute) at `rip`
+/// lies: `rip` itself where it is inside; for an execute at one of the first
+/// pages (an indirect call to null, `call rax` with `rax` 0, seen as
+/// `amdxc64.dll+0x63028f -> 0x0`), the return address the call left at the
+/// top of the stack `rsp` (read by `return_address`, only then) where that
+/// is inside. `None`: the fault is not the compiler's.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(super) fn compiler_fault_at(rip: u64, kind: usize, rsp: u64, base: u64, end: u64, return_address: impl FnOnce() -> u64) -> Option<u64> {
+    let inside = |at: u64| at >= base && at < end;
+    if inside(rip) {
+        return Some(rip);
+    }
+    // (a stack pointer that can be read: above the first pages and aligned)
+    if rip < 0x10000 && kind == 8 && rsp >= 0x10000 && rsp & 7 == 0 {
+        let caller = return_address();
+        if inside(caller) {
+            return Some(caller);
+        }
+    }
+    None
+}
+
+/// The handler: a worker inside a compile read, wrote or executed one of the
+/// first pages, at an instruction of `amdxc64.dll` (or, executing it, called
+/// there from one: [`compiler_fault_at`]). See [`guard_start`].
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
@@ -327,23 +351,36 @@ unsafe extern "system" fn compiler_crashed(
             return EXCEPTION_CONTINUE_SEARCH;
         }
         // Only a fault of AMD's compiler itself: any other code's access
-        // violation is left to its own handlers (or to end the run).
+        // violation is left to its own handlers (or to end the run). An
+        // indirect call to null from the compiler faults at address 0 with
+        // `Rip` there, outside it: its return address names the compiler.
         #[cfg(target_arch = "x86_64")]
-        {
-            let rip = (*(*info).ContextRecord).Rip;
-            if rip < AMDXC_BASE.load(Ordering::Relaxed) || rip >= AMDXC_END.load(Ordering::Acquire) {
-                return EXCEPTION_CONTINUE_SEARCH;
+        let fault_rip = {
+            let ctx = &*(*info).ContextRecord;
+            let at = compiler_fault_at(
+                ctx.Rip,
+                record.ExceptionInformation[0],
+                ctx.Rsp,
+                AMDXC_BASE.load(Ordering::Relaxed),
+                AMDXC_END.load(Ordering::Acquire),
+                // SAFETY: the faulting worker's live, aligned stack pointer right after
+                // the call, holding its return address.
+                || *(ctx.Rsp as *const u64),
+            );
+            match at {
+                Some(at) => at,
+                None => return EXCEPTION_CONTINUE_SEARCH,
             }
-        }
+        };
         let slot = WORKER_SLOT.try_with(|s| s.get()).unwrap_or(usize::MAX);
         if slot >= MAX_SLOTS {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
+        // (for a call to null, the compiler's instruction after the call)
         #[cfg(target_arch = "x86_64")]
-        // SAFETY: the system passes a live context.
-        FAULT_RIP[slot].store((*(*info).ContextRecord).Rip, Ordering::Relaxed);
+        FAULT_RIP[slot].store(fault_rip, Ordering::Relaxed);
         CRASHED[slot].store(true, Ordering::Release);
         let event = CRASH_EVENT.load(Ordering::Acquire);
         if event != 0 {

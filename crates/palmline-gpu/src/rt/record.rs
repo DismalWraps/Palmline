@@ -18,6 +18,7 @@ use super::{
     C_REHYDRATES, C_SCRATCH_SHORT, C_TOPS, C_UPDATES, C_UPDATE_RESIZED, C_UPDATE_WITHOUT, Ready,
     SCRATCH_MOST, made,
 };
+use super::blocks::range_at;
 use super::calls::{Job, place_transforms};
 #[cfg(feature = "diagnostics")]
 use super::hits::{Geometry, KEPT_BUILDS, MADE, Made, TOPS, with};
@@ -314,6 +315,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 map().as_mut().and_then(|m| gone(m, job.dest));
                 continue;
             }
+            // The range the title gave the structure at its address (its arena entry, or its
+            // block) for a build into the title's memory, taken before the map is locked (the
+            // arena's entries take a lock of the title's).
+            let title_range = job.block.as_ref().map(|_| range_at(job.dest).map_or(0, |r| r.1));
             // The structure mapped there now (its level, whether it takes updates, its size,
             // buffer and address, its range of a slab, the flags and geometries of its full
             // build): the map is not locked over the host's calls below.
@@ -357,15 +362,33 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
+            // The bytes the build writes (an update: the standing structure's; else the full
+            // build's) must fit the range the title gave it, and in a reserved block the span
+            // taken at the call ([`built`]). An update the structure there no longer takes
+            // (other flags, other geometries) is a full build here, larger than a compacted
+            // structure's range: it is refused as a structure larger than its range. The check
+            // was made for spans alone; where structure memory is a whole buffer there is no
+            // span, and such a full build wrote over the compacted structures packed after it,
+            // which the next top-level build then read as garbage (NVIDIA Xid 13 at an address
+            // no allocation had, or Xid 109).
+            {
                 let full = info.ResultDataMaxSizeInBytes;
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
+                let room = build_room(job.span.as_ref().map(|(_, spanned)| *spanned), title_range);
+                if writes > room {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            at = format_args!("{:#x}", job.dest),
+                            writes,
+                            room,
+                            update_asked = job.flags & 0x20 != 0,
+                            updating,
+                            "host ray tracing: a build larger than the range the title gave the structure; refused \
+                             (an update made a full build; the first 16 are said)"
+                        );
+                    }
                     gone(m, job.dest);
                     continue;
                 }
@@ -652,6 +675,13 @@ pub(super) const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUI
 /// copies finish first avoids that hang. Native Windows records none, and other vendors none
 /// until such a hang is shown there. It is gated on Wine because vkd3d-proton is the D3D12
 /// there, and no vkd3d-proton or driver release is known to fix the hang.
+/// The most bytes a build into the title's memory may write: the span taken for it in a
+/// reserved block (`spanned`), and the range the title gave the structure (`title`: its arena
+/// entry or its block, [`range_at`]; 0 where none is left), the smaller of those there are.
+fn build_room(spanned: Option<u64>, title: Option<u64>) -> u64 {
+    spanned.unwrap_or(u64::MAX).min(title.unwrap_or(u64::MAX))
+}
+
 fn barrier_after_copies(copied: bool, wine: bool, nvidia: bool) -> bool {
     copied && wine && nvidia
 }
@@ -1088,5 +1118,26 @@ mod kept_whole_tests {
         assert!(!barrier_after_copies(true, false, true));
         assert!(!barrier_after_copies(true, false, false));
         assert!(!barrier_after_copies(true, true, false));
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::build_room;
+
+    #[test]
+    fn a_build_is_bounded_by_the_title_range_without_a_span_too() {
+        // A whole buffer (no span): the title's range bounds it, as a compacted structure's
+        // range of 42 112 bytes refuses a full build of 64 896.
+        assert_eq!(build_room(None, Some(42_112)), 42_112);
+        assert!(64_896 > build_room(None, Some(42_112)));
+        // A reserved block: the smaller of its span and the range.
+        assert_eq!(build_room(Some(65_536), Some(42_112)), 42_112);
+        assert_eq!(build_room(Some(4_096), Some(42_112)), 4_096);
+        // The range gone since the call: nothing fits.
+        assert_eq!(build_room(None, Some(0)), 0);
+        // Not the title's memory (a rehydrate's own range): unbounded here, as before.
+        assert_eq!(build_room(None, None), u64::MAX);
+        assert_eq!(build_room(Some(8_192), None), 8_192);
     }
 }

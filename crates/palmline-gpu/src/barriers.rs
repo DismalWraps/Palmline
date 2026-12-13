@@ -267,23 +267,31 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
 /// the call used it. With `all` (`PALMLINE_BARRIERS_TITLE_SYNC_ALL=1`) both
 /// become ALL: a wait, nothing more. Not the SyncBefore of a depth texture
 /// with unordered access (`depth_unordered`): the debug layer then loses the
-/// entry's layout change (error 1334). Off by default until a run in the
-/// game has shown what the waits cost.
+/// entry's layout change (error 1334). On by default since 2026-12-13: house
+/// runs on an RTX 5090 cost no frame rate with it (39.8 against 40.0 fps
+/// with ray tracing, 40.4 against 39.8 without), the debug layer's errors
+/// 1417 and 1334 went from thousands a run to none, and the longest frames
+/// were shorter. A driver may skip a wait the later list needs where the
+/// sync says NONE; AMD's are the least forgiving of that.
 fn title_sync(before: u32, after: u32, depth_unordered: bool, all: bool) -> [u32; 2] {
     let widen = |sync: u32, may: bool| if all && may && sync == SYNC_NONE { SYNC_ALL } else { sync };
     [widen(before, !depth_unordered), widen(after, true)]
 }
 
-/// `PALMLINE_BARRIERS_TITLE_SYNC_ALL=1`: the title's texture barriers' sync NONE
-/// is sent as ALL ([`title_sync`]); read once.
+/// `PALMLINE_BARRIERS_TITLE_SYNC_ALL`: the title's texture barriers' sync NONE
+/// is sent as ALL ([`title_sync`]); on when unset, `0` turns it off; read once.
 fn title_sync_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = palmline_core::switch::on("PALMLINE_BARRIERS_TITLE_SYNC_ALL");
+        const NAME: &str = "PALMLINE_BARRIERS_TITLE_SYNC_ALL";
+        let on = std::env::var_os(NAME).is_none() || palmline_core::switch::on(NAME);
         if on {
             tracing::info!(
-                "PALMLINE_BARRIERS_TITLE_SYNC_ALL: the title's texture barriers' SyncBefore / SyncAfter NONE are sent as ALL"
+                "PALMLINE_BARRIERS_TITLE_SYNC_ALL: the title's texture barriers' SyncBefore / SyncAfter NONE are sent as ALL \
+                 (the default; 0 sends them as the title gave them)"
             );
+        } else {
+            tracing::info!("PALMLINE_BARRIERS_TITLE_SYNC_ALL=0: the title's texture barriers' sync NONE is sent as it is");
         }
         on
     })

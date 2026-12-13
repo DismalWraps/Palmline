@@ -521,7 +521,7 @@ fn log() {
         say(by(palmline_shader::emit::size_uniform_from()), "an Arc B-series card"),
         say(by(palmline_shader::emit::intel_barrier_group_from()), "an Arc B-series card"),
         say(by(palmline_shader::emit::perm_ubfe_from()), "an Intel card"),
-        say(by(palmline_shader::emit::rt_hit_guard_from()), "an Intel card"),
+        say(by(palmline_shader::emit::rt_hit_guard_from()), "an Intel or AMD card"),
         say(intel_replacements_from(), "an Intel card"),
         say(by(palmline_shader::emit::intel_wave32_from()), "an Intel card"),
         if palmline_shader::emit::lds_wave_fence_coalesced() { "on (its variable)" } else { "off (unset)" },

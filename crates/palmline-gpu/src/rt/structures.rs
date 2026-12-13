@@ -18,6 +18,7 @@ use super::{
 #[cfg(feature = "diagnostics")]
 use super::hits::{BOUND_TOPS, ENDED, MADE, TOPS, with};
 use super::live::{BOTTOMS, Holds, bottom, keep_holds, keep_span};
+use super::hold::held;
 use super::misses::misses_for;
 use super::pool::Range;
 use super::slabs::Lease;
@@ -302,8 +303,8 @@ pub(crate) fn released(at: usize, len: usize) {
 
 /// The host GPU address of the top level a structure view names, for a translated query
 /// (`draw.rs`): the host structure mapped at `title`, else our empty one; kept alive with
-/// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
-/// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
+/// what it holds until `list` is reset. `None` before [`Ready`] is made, and while the
+/// frames that trace are held back ([`held`]): the dispatch is dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
 /// declaration gives otherwise) this is.
 ///
@@ -320,12 +321,16 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     let ready = made();
     let Some(ready) = ready else {
         if let Some(m) = misses_for(hash) {
+            if held() {
+                count(hash, P_DROPPED);
+                return None;
+            }
             // (switched off: nothing is built, so every view gets the empty one)
-            list.keep(&m.empty);
+            list.keep(&m.empty.top);
             list.keep(&m.pool);
             count(hash, P_BOUND_EMPTY);
             // SAFETY: live buffers.
-            return Some(unsafe { (m.empty.GetGPUVirtualAddress(), m.pool.GetGPUVirtualAddress()) });
+            return Some(unsafe { (m.empty.top.GetGPUVirtualAddress(), m.pool.GetGPUVirtualAddress()) });
         }
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -337,6 +342,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    if held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
@@ -377,7 +386,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         dropped_unbuilt(hash, t, "a top level in the title's structure memory not built yet");
         return None;
     }
-    list.keep(&ready.empty);
+    list.keep(&ready.empty.top);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
 }

@@ -96,6 +96,8 @@ use creation::quad_key;
 use creation::{parse_quad_prewarm, queue_skips_warmed};
 use guard::{SKIPPED_BAD, is_bad_key};
 #[cfg(test)]
+use guard::compiler_fault_at;
+#[cfg(test)]
 use guard::{format_bad_entry, has_strike, is_hex, parse_bad_keys, strike_line, warm_fingerprint};
 #[cfg(test)]
 use hold::{PRELOAD_FLUSH_S, flush_limit_s, flushed, group_digits, preload_asked};

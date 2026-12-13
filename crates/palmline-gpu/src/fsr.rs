@@ -135,6 +135,64 @@ fn pre_exposure_override() -> Option<f32> {
         .get_or_init(|| parse_pre_exposure(std::env::var("PALMLINE_FSR_PRE_EXPOSURE").ok().as_deref()))
 }
 
+/// Each runtime's upscaler version pin ([`picked_version`]), at its first context.
+static PICKED: [OnceLock<Option<u64>>; 2] = [const { OnceLock::new() }; 2];
+
+/// The upscaler version id the context is made with (`ffxOverrideVersion`); `None`: the
+/// runtime's own pick, its newest. `PALMLINE_FSR_VERSION` names one (`3.1`, `4.0`, `3.1.7`:
+/// the first offered that is it or one of its parts), or `default` / `newest` for the
+/// runtime's pick. Unset, AMD's runtime on an AMD card before RDNA 4 takes the newest 3.1
+/// it offers ([`ffx::default_version`]), every other card the runtime's pick. Decided and
+/// logged once per runtime.
+fn picked_version(library: ffx::Library) -> Option<u64> {
+    *PICKED[library as usize].get_or_init(|| {
+        let asked = std::env::var("PALMLINE_FSR_VERSION").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
+        let names = || offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>();
+        match asked {
+            Some(want) if want.eq_ignore_ascii_case("default") || want.eq_ignore_ascii_case("newest") => {
+                tracing::info!(offered = ?names(), "FSR: the upscaler version is the runtime's pick (PALMLINE_FSR_VERSION={want})");
+                None
+            }
+            Some(want) => {
+                let found = offered.iter().find(|(_, name)| ffx::version_is(name, &want));
+                match found {
+                    Some((id, name)) => tracing::info!(
+                        requested = %want,
+                        selected = %name,
+                        id = format_args!("{id:#x}"),
+                        "FSR: overriding upscaler version (PALMLINE_FSR_VERSION)"
+                    ),
+                    None => tracing::warn!(
+                        requested = %want,
+                        offered = ?names(),
+                        "FSR: PALMLINE_FSR_VERSION names no upscaler version the runtime offers; the runtime's pick is taken"
+                    ),
+                }
+                found.map(|(id, _)| *id)
+            }
+            None => {
+                let default = if library == ffx::Library::Amd { ffx::host_default_version() } else { None };
+                let found = default.and_then(|d| ffx::newest_of(&offered, d));
+                match (default, &found) {
+                    (Some(d), Some((id, name))) => tracing::info!(
+                        selected = %name,
+                        id = format_args!("{id:#x}"),
+                        offered = ?names(),
+                        "FSR: the upscaler takes {d} by default on this AMD card (before RDNA 4); PALMLINE_FSR_VERSION=newest takes the runtime's pick"
+                    ),
+                    (Some(d), None) => tracing::info!(
+                        offered = ?names(),
+                        "FSR: the runtime offers no upscaler {d} on this AMD card; the runtime's pick is taken"
+                    ),
+                    (None, _) => tracing::info!(offered = ?names(), "FSR: the upscaler version is the runtime's pick"),
+                }
+                found.map(|(id, _)| id)
+            }
+        }
+    })
+}
+
 /// Each runtime's answer ([`ffx::Library`]), at the first ask.
 static PREPARED: [OnceLock<Result<String, String>>; 2] = [const { OnceLock::new() }; 2];
 
@@ -275,22 +333,10 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = std::env::var("PALMLINE_FSR_VERSION")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .and_then(|want| {
-            ffx::versions(library, ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (PALMLINE_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
-                })
-        });
+    let mut override_desc = picked_version(library).map(|id| ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version_id: id,
+    });
     if version.is_some() {
         if let Some(ref mut ov) = override_desc {
             version_desc.header.next = &mut ov.header;

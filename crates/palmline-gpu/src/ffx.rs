@@ -345,6 +345,53 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
+/// The PCI device ids of AMD's RDNA 4 cards (vendor 0x1002), from the PCI id list
+/// (pci-ids, checked 2026-12-13) and the ids other forks match on (0x7550, 0x7590). A card
+/// is told by its id, not by its name: a name string changes with the driver and the board
+/// maker, and DXVK hides it.
+const RDNA4_DEVICE_IDS: &[(u32, &str)] = &[
+    (0x7550, "Navi 48: RX 9070, 9070 XT, 9070 GRE"),
+    (0x7551, "Navi 48: Radeon AI PRO R9700"),
+    (0x7590, "Navi 44: RX 9060 XT, 9050"),
+];
+
+/// Whether an AMD card's PCI device id is one of [`RDNA4_DEVICE_IDS`].
+pub(crate) fn amd_rdna4(device_id: u32) -> bool {
+    RDNA4_DEVICE_IDS.iter().any(|(id, _)| *id == device_id)
+}
+
+/// The FSR version (upscaler and frame generation) taken when the user names none, on a card
+/// that is `amd` with PCI `device_id`: `3.1` on an AMD card before RDNA 4, else none (the
+/// runtime's newest, as before). On an RX 7900 XT (RDNA 3) the FSR 4.1 upscaler the runtime
+/// picked crashed inside AMD's shader compiler (`amdxc64.dll`, called from
+/// `amd_fidelityfx_upscaler_dx12.dll`), and FSR 4 cost about 11 % of the frames on an RX 7900
+/// XTX against 3.1 (44.8 fps against 39.9); an RX 9070 XT lost its device as the 4.0 frame
+/// generation context was made under AMD's swap chain. RDNA 4 has FSR 4's hardware and keeps
+/// the newest; an RDNA 4 id not in the list is taken for an older card and gets 3.1, which
+/// every AMD card runs. NVIDIA and Intel cards keep the runtime's pick.
+pub(crate) fn default_version(amd: bool, device_id: u32) -> Option<&'static str> {
+    (amd && !amd_rdna4(device_id)).then_some("3.1")
+}
+
+/// [`default_version`] for the host card.
+pub(crate) fn host_default_version() -> Option<&'static str> {
+    let host = crate::host::host()?;
+    let device_id = host.adapter_ids().map_or(0, |(_, device)| device);
+    default_version(host.is_amd(), device_id)
+}
+
+/// Whether the version `name` the runtime offers is `want` or one of its parts
+/// (`3.1` takes `3.1`, `3.1.7`; not `3.10`).
+pub(crate) fn version_is(name: &str, want: &str) -> bool {
+    name == want || name.strip_prefix(want).is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// The newest version of `offered` that [`version_is`] `want`, by its numbers.
+pub(crate) fn newest_of(offered: &[(u64, String)], want: &str) -> Option<(u64, String)> {
+    let numbers = |name: &str| name.split('.').map(|p| p.trim().parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    offered.iter().filter(|(_, name)| version_is(name, want)).max_by_key(|(_, name)| numbers(name)).cloned()
+}
+
 /// The version a made context runs, as the runtime names it.
 pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     let api = api(library)?;
@@ -445,5 +492,52 @@ fn load(library: Library) -> Result<String, String> {
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rdna4_by_device_id() {
+        assert!(amd_rdna4(0x7550)); // RX 9070, 9070 XT, 9070 GRE (Navi 48)
+        assert!(amd_rdna4(0x7551)); // Radeon AI PRO R9700 (Navi 48)
+        assert!(amd_rdna4(0x7590)); // RX 9060 XT (Navi 44)
+        assert!(!amd_rdna4(0x744c)); // RX 7900 XT, XTX, GRE (Navi 31)
+        assert!(!amd_rdna4(0x747e)); // RX 7800 XT (Navi 32)
+        assert!(!amd_rdna4(0x7480)); // RX 7600 (Navi 33)
+        assert!(!amd_rdna4(0x73ef)); // RX 6650 XT (Navi 23)
+        assert!(!amd_rdna4(0x73bf)); // RX 6800 XT (Navi 21)
+    }
+
+    #[test]
+    fn fsr_3_1_by_default_on_amd_before_rdna4_only() {
+        assert_eq!(default_version(true, 0x744c), Some("3.1"));
+        assert_eq!(default_version(true, 0x73ef), Some("3.1"));
+        assert_eq!(default_version(true, 0x7550), None);
+        assert_eq!(default_version(true, 0x7590), None);
+        // NVIDIA and Intel (not AMD): the runtime's pick, whatever the id.
+        assert_eq!(default_version(false, 0x2684), None);
+        assert_eq!(default_version(false, 0x744c), None);
+        assert_eq!(default_version(false, 0xe20b), None);
+    }
+
+    #[test]
+    fn the_newest_of_a_version() {
+        let offered = vec![
+            (40, "4.1.2".to_owned()),
+            (31, "3.1.6".to_owned()),
+            (37, "3.1.7".to_owned()),
+            (30, "3.10.0".to_owned()),
+            (21, "3.0.4".to_owned()),
+        ];
+        assert_eq!(newest_of(&offered, "3.1"), Some((37, "3.1.7".to_owned())));
+        assert_eq!(newest_of(&offered, "4"), Some((40, "4.1.2".to_owned())));
+        assert_eq!(newest_of(&offered, "3.1.6"), Some((31, "3.1.6".to_owned())));
+        assert_eq!(newest_of(&offered[..1], "3.1"), None);
+        assert_eq!(newest_of(&[], "3.1"), None);
+        assert!(version_is("3.1", "3.1"));
+        assert!(!version_is("3.10.0", "3.1"));
     }
 }

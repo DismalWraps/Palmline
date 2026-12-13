@@ -150,7 +150,8 @@ fn build() -> &'static [u8; 32] {
 /// `PALMLINE_RT_HIT_GUARD`,
 /// `PALMLINE_INTEL_WAVE32`,
 /// `PALMLINE_LDS_WAVE_FENCE=coalesced`,
-/// `PALMLINE_TYPED_TABLE_ATOMICS`), each only while it is on: not in
+/// `PALMLINE_TYPED_TABLE_ATOMICS`, and `PALMLINE_REPEATED_TESTS`, on for an
+/// AMD host), each only while it is on: not in
 /// `palmline_shader::SWITCHES`, whose variables are keyed set or not, as
 /// these are on by default for an Intel adapter.
 fn translation_switches_on() -> Vec<u8> {
@@ -175,6 +176,8 @@ fn translation_switches_on() -> Vec<u8> {
         (palmline_shader::emit::intel_wave32(), "PALMLINE_INTEL_WAVE32=1"),
         (palmline_shader::emit::lds_wave_fence_coalesced(), "PALMLINE_LDS_WAVE_FENCE=coalesced"),
         (palmline_shader::emit::typed_table_atomics(), "PALMLINE_TYPED_TABLE_ATOMICS=1"),
+        // (AMD hosts only: the fold of a test made again, `bitcode::opt` `Module::thread`.)
+        (palmline_shader::emit::repeated_tests(), "PALMLINE_REPEATED_TESTS=1"),
     ] {
         if on {
             bytes.extend_from_slice(name.as_bytes());

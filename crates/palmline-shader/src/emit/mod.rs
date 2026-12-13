@@ -601,18 +601,42 @@ thread_local! {
 /// [`rt_hit_guard`]'s state, and whether its variable or the card maker set it.
 pub fn rt_hit_guard_from() -> (bool, SwitchFrom) {
     static VARIABLE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    by_vendor("PALMLINE_RT_HIT_GUARD", &VARIABLE)
+    let set = || std::env::var_os("PALMLINE_RT_HIT_GUARD").filter(|v| !v.is_empty()).map(|v| v != "0");
+    hit_guard_state(
+        *VARIABLE.get_or_init(set),
+        HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed),
+        lower::host_is_amd(),
+    )
 }
 
-/// `PALMLINE_RT_HIT_GUARD` (`1` on, `0` off; unset: on for an Intel adapter, off on any other):
+/// [`rt_hit_guard`]'s state from its variable's reading `set` (`None`: unset), the host's PCI
+/// `vendor` and whether the host is an AMD card (`amd`, as `set_host_amd` was told: not a card
+/// that only reports AMD's vendor id under DXVK): the variable where it says, else on for an
+/// Intel or an AMD card and off for any other (NVIDIA, or while the adapter is not known).
+/// Pure, for testing.
+pub(crate) fn hit_guard_state(set: Option<bool>, vendor: u32, amd: bool) -> (bool, SwitchFrom) {
+    match set {
+        Some(on) => (on, SwitchFrom::Variable),
+        None => (vendor == INTEL || amd, SwitchFrom::Vendor),
+    }
+}
+
+/// `PALMLINE_RT_HIT_GUARD` (`1` on, `0` off; unset: on for an Intel or an AMD card, off on any
+/// other, [`hit_guard_state`]):
 /// a translated ray query reads its committed hit's getters (`CommittedRayT`, front face,
 /// barycentrics, instance, geometry and primitive indices) only in a block a hit branches to,
 /// and takes 0 for them where the ray missed (`lower/rayquery.rs` `ray_committed`). The DXR
 /// specification leaves those getters undefined after a miss; the outputs already took the
 /// values at the trace where it missed, so nothing a program sees changes. On Intel's Xe2
 /// compiler a getter read after a miss follows the hit's pointers and hangs the card
-/// (`DXGI_ERROR_DEVICE_HUNG`). From YXC0915/larp-arc 1200e97 (GPL-3.0). Part of the
-/// translation: the shader cache keys on it while it is on.
+/// (`DXGI_ERROR_DEVICE_HUNG`). From YXC0915/larp-arc 1200e97 (GPL-3.0). On by default on AMD
+/// cards too (VGLALALA/vodka-rdna 18c5722, GPL-3.0, which guards on every card): with ray
+/// tracing off every ray misses the empty top level, so every getter read is one after a miss
+/// (an RX 7900 XT lost its device with ray tracing off, cause not known; this rules one
+/// out); NVIDIA keeps its translations as they were. Only
+/// this guard: Intel's other translator switches and its replacement builds
+/// (`PALMLINE_INTEL_REPLACEMENTS`) stay Intel's. Part of the translation: the shader cache
+/// keys on it while it is on, so translations made without it are not taken with it.
 pub fn rt_hit_guard() -> bool {
     #[cfg(test)]
     if let Some(on) = RT_HIT_GUARD_TEST.get() {
@@ -625,6 +649,50 @@ pub fn rt_hit_guard() -> bool {
 thread_local! {
     /// The tests' choice for [`rt_hit_guard`] on this thread.
     pub(crate) static RT_HIT_GUARD_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `PALMLINE_REPEATED_TESTS` turns the fold off: `0`, `off`, `false` or `no`.
+fn repeated_tests_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `PALMLINE_REPEATED_TESTS` (`0` off; unset or anything else: on for an AMD host, off on any
+/// other, whatever it says): a test made again behind a join of "not found" constants is
+/// folded to the side the join's constant takes (`bitcode::opt` `Module::thread`). AMD's
+/// D3D12 compiler on RDNA 3 and 3.5 (an RX 7900 XTX on driver 32.0.32029.2010; gfx1100-1103
+/// and gfx1150-1153 by Radeon GPU Analyzer, gfx1200/1201 correct) decides such a second
+/// branch statically and keeps the wrong side: the ray-traced skinning program
+/// CSComputeSkinningPedVelocity (dd24ff46af3ae6ee) stored no vertices, and the traced
+/// reflections and shadows of people and animals took bogus shapes. The fold is exact, but
+/// on other hosts it lets the clean-up's reuse (`REUSE`) hand code after a divergent loop a handle made
+/// in the loop's header, which WARP loses for lanes that left early, so they keep their
+/// translations. From LeagueRaINi's pharos-off/larp-amd-integration 6a388b94 (GPL-3.0). Part
+/// of the translation: the shader cache keys on it while it is on.
+pub fn repeated_tests() -> bool {
+    #[cfg(test)]
+    if let Some(on) = REPEATED_TESTS_TEST.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| repeated_tests_off(std::env::var("PALMLINE_REPEATED_TESTS").ok().as_deref()));
+    !off && lower::host_is_amd()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' choice for [`repeated_tests`] on this thread.
+    pub(crate) static REPEATED_TESTS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[test]
+fn the_repeated_tests_switch() {
+    for off in [Some("0"), Some(" off "), Some("FALSE"), Some("no")] {
+        assert!(repeated_tests_off(off), "{off:?}");
+    }
+    for on in [None, Some(""), Some("1"), Some("on")] {
+        assert!(!repeated_tests_off(on), "{on:?}");
+    }
 }
 
 /// [`typed_table_atomics`]' state, and whether its variable or the card maker set it.

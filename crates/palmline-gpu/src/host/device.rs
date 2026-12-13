@@ -929,6 +929,8 @@ pub(super) fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 bvh_fences = palmline_shader::emit::bvh_fences_enabled(),
                 heap_first_lane = palmline_shader::emit::heap_first_lane_enabled(),
+                rt_hit_guard = palmline_shader::emit::rt_hit_guard(),
+                repeated_tests = palmline_shader::emit::repeated_tests(),
                 rdna2,
                 heap_nonuniform = ?palmline_shader::emit::heap_nonuniform_programs()
                     .iter()

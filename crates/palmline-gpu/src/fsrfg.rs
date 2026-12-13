@@ -85,23 +85,45 @@ struct OverrideVersion {
 }
 
 /// The version id `PALMLINE_FSR_FG_VERSION` asks for (`3.1`, `4.0`, `3.1.6`: the first version
-/// the runtime offers whose name holds it), if it names one the card has. `None`: the
-/// runtime picks the newest, as without the switch.
+/// the runtime offers whose name holds it), if it names one the card has. Unset, on an AMD
+/// card before RDNA 4 the newest 3.1 the runtime offers ([`ffx::default_version`]: an RX 9070
+/// XT lost its device as the 4.0 frame generation context was made). `None`: the runtime
+/// picks the newest, as on every other card, with `default` / `newest`, or where it offers
+/// no 3.1.
 fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
     static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
     PINNED
         .get_or_init(|| {
-            let asked = std::env::var("PALMLINE_FSR_FG_VERSION").ok()?.trim().to_owned();
-            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
+            let asked = std::env::var("PALMLINE_FSR_FG_VERSION").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
+            let names = || offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>();
+            let Some(asked) = asked else {
+                let default = ffx::host_default_version();
+                let found = default.and_then(|d| ffx::newest_of(&offered, d));
+                match (default, &found) {
+                    (Some(d), Some((_, name))) => tracing::info!(
+                        version = %name,
+                        offered = ?names(),
+                        "FSR frame generation: {d} by default on this AMD card (before RDNA 4); PALMLINE_FSR_FG_VERSION=newest takes the newest"
+                    ),
+                    (Some(d), None) => tracing::info!(
+                        offered = ?names(),
+                        "FSR frame generation: the runtime offers no {d} on this AMD card; the newest is taken"
+                    ),
+                    (None, _) => tracing::info!(offered = ?names(), "FSR frame generation: the runtime picks the newest version"),
+                }
+                return found;
+            };
+            if asked.eq_ignore_ascii_case("default") || asked.eq_ignore_ascii_case("newest") {
+                tracing::info!(asked, offered = ?names(), "FSR frame generation: the runtime picks the newest version (PALMLINE_FSR_FG_VERSION)");
                 return None;
             }
-            let offered = ffx::versions(library, ffx::CREATE_FRAMEGENERATION);
             let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
             match &found {
                 Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by PALMLINE_FSR_FG_VERSION"),
                 None => tracing::warn!(
                     asked,
-                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                    offered = ?names(),
                     "FSR frame generation: PALMLINE_FSR_FG_VERSION names no version the card offers; the newest is taken"
                 ),
             }

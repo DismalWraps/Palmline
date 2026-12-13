@@ -1124,3 +1124,22 @@ fn workers_past_two_pause_while_memory_is_short() {
     assert_eq!(lower_known(Some(7), None), Some(7));
     assert_eq!(lower_known(None, None), None);
 }
+
+/// unluckiestly/larp-amd-mix 64eb86eb: the compiler guard's faults.
+#[test]
+fn a_compiler_fault_is_one_inside_amdxc64_or_a_call_to_null_from_it() {
+    let (base, end) = (0x7ff8_0000_0000u64, 0x7ff8_0100_0000u64);
+    let unread = || -> u64 { panic!("the stack is read only for an execute at the first pages") };
+    // A read or write at an instruction of the compiler.
+    assert_eq!(compiler_fault_at(base + 0x1234, 0, 0x5000_0000, base, end, unread), Some(base + 0x1234));
+    // Another module's access violation.
+    assert_eq!(compiler_fault_at(0x1_4000_0000, 1, 0x5000_0000, base, end, unread), None);
+    // `call rax` with rax 0 from the compiler: the return address is inside.
+    assert_eq!(compiler_fault_at(0, 8, 0x5000_0000, base, end, || base + 0x63_0291), Some(base + 0x63_0291));
+    // A call to null from elsewhere.
+    assert_eq!(compiler_fault_at(0, 8, 0x5000_0000, base, end, || 0x1_4000_0000), None);
+    // A read at the first pages from outside, or an unreadable stack pointer: not looked at.
+    assert_eq!(compiler_fault_at(0x10, 0, 0x5000_0000, base, end, unread), None);
+    assert_eq!(compiler_fault_at(0, 8, 0x5000_0004, base, end, unread), None);
+    assert_eq!(compiler_fault_at(0, 8, 0x8000, base, end, unread), None);
+}

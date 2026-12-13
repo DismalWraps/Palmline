@@ -13,6 +13,7 @@ use crate::host::{HostList, host};
 use crate::sparse::Span;
 
 use super::{P_DROPPED, P_WALKS_BOUND, count, made};
+use super::hold::held;
 use super::live::{Holds, keep_holds, keep_span};
 use super::misses::{empty_top, misses, misses_for};
 use super::structures::map_read;
@@ -201,7 +202,8 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] or [`Misses`]
 /// are made: the dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() && misses_for(hash).is_none() {
+    // (held back: dropped as before the host side is ready, [`held`])
+    if (made().is_none() && misses_for(hash).is_none()) || held() {
         count(hash, P_DROPPED);
         return false;
     }

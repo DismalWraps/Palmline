@@ -90,7 +90,7 @@ pub(super) fn make_ready() -> Result<Ready, Off> {
     unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device).ok_or(Off::SetUp)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
-    let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
+    let empty_gpu = unsafe { empty.top.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     Ok(Ready {
         device,
@@ -135,28 +135,159 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     Some(Copies { pool, gpu, triangles, copy, instances })
 }
 
-/// The empty top level, built on a list of ours and run now.
-pub(super) fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+/// The empty top level ([`make_empty`]): the structure every unbuilt view is bound to, and the
+/// bottom level its one instance names (`None` with `PALMLINE_RT_EMPTY_TOP=0`). Both are held
+/// for the process's life by their owner ([`Ready`], [`super::misses::Misses`]): a top level
+/// only names its bottom level's address, so that must live as long as it is bound.
+pub(super) struct Empty {
+    pub(super) top: ID3D12Resource,
+    /// Held, not read: the top level's instance names it by address.
+    #[allow(dead_code)]
+    pub(super) bottom: Option<ID3D12Resource>,
+}
+
+/// Whether the empty top level holds one instance that no ray reaches ([`make_empty`]):
+/// `PALMLINE_RT_EMPTY_TOP` unset or anything but `0`, `off`, `false`, `no`.
+pub(super) fn far_instance_wanted(set: Option<&str>) -> bool {
+    !set.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// How far from the origin the empty top level's one triangle lies, in the title's units
+/// (metres): 10 000 km, a thousand times past the longest ray the title traces (10 km), and
+/// still below 2^24, where a 32-bit float stops holding whole numbers, so the triangle's
+/// corners one unit apart stay apart and it is not degenerate.
+const FAR: f32 = 1.0e7;
+
+/// The corners of the empty top level's one triangle (x, y, z each), 1 m wide, [`FAR`] out.
+fn far_triangle() -> [f32; 9] {
+    [FAR, -FAR, FAR, FAR + 1.0, -FAR, FAR, FAR, -FAR, FAR + 1.0]
+}
+
+/// The empty top level's one instance of the bottom level at `bottom_gpu`: the identity
+/// transform (the triangle stays [`FAR`] out), instance id 0, mask 0xFF (any ray's mask
+/// takes it in, so the card walks it as any other and still finds nothing), hit group 0, no
+/// flags.
+fn far_instance(bottom_gpu: u64) -> D3D12_RAYTRACING_INSTANCE_DESC {
+    D3D12_RAYTRACING_INSTANCE_DESC {
+        Transform: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        // InstanceID in bits 0-23, InstanceMask in 24-31.
+        _bitfield1: 0xFF << 24,
+        // InstanceContributionToHitGroupIndex in bits 0-23, Flags in 24-31.
+        _bitfield2: 0,
+        AccelerationStructure: bottom_gpu,
+    }
+}
+
+/// The empty top level, built on a list of ours and run now; and the bottom level it names.
+///
+/// "Empty" for the title, not for the card: it holds one instance (mask 0xFF) of a bottom
+/// level of one triangle [`FAR`] from the origin, past any ray's reach, so every ray the
+/// title traces still misses. A top level of no instances is legal D3D12, but RDNA cards
+/// hung walking one: an RX 6650 XT lost its device (`DXGI_ERROR_DEVICE_HUNG`, no page fault)
+/// about 2.6 s into the world with ray tracing off, where every query traces it, and an
+/// RX 7900 XT the same way one second after the first world frames. One far instance costs
+/// the walk of a single box on every card, so it is made on every card maker.
+/// `PALMLINE_RT_EMPTY_TOP=0` builds the top level of no instances, as before.
+pub(super) fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<Empty> {
+    let far = far_instance_wanted(std::env::var("PALMLINE_RT_EMPTY_TOP").ok().as_deref());
+    // The inputs, in a buffer the card reads: the 3 corners (36 bytes), then at 64 the
+    // instance (64 bytes; an instance array must be 16-byte aligned).
+    let shared = if far {
+        Some(host.shared_buffer(crate::hostmem::Pool::RayTracing, 128)?)
+    } else {
+        None
+    };
+    // SAFETY: a live buffer.
+    let inputs_gpu = shared.as_ref().map_or(0, |(b, _)| unsafe { b.GetGPUVirtualAddress() });
+    // Read by the bottom level's prebuild and build only (through `bottom_inputs`), within this
+    // function.
+    let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: inputs_gpu, StrideInBytes: 12 },
+            },
+        },
+    };
+    let bottom_inputs = shared.as_ref().map(|(_, data)| {
+        let corners = far_triangle();
+        // SAFETY: the mapping of a buffer of 128 bytes; 36 bytes at its start.
+        unsafe { std::ptr::copy_nonoverlapping(corners.as_ptr().cast::<u8>(), *data, 36) };
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+            ..Default::default()
+        }
+    });
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+        NumDescs: u32::from(far),
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            InstanceDescs: if far { inputs_gpu + 64 } else { 0 },
+        },
         ..Default::default()
     };
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-    // SAFETY: plain inputs, no descriptions.
+    // SAFETY: plain inputs; the instances' address is read by the build only.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    let mut scratch_size = info.ScratchDataSizeInBytes;
+    let bottom = match &bottom_inputs {
+        Some(b) => {
+            let mut binfo = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs naming one geometry description that lives through the call.
+            unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(b, &mut binfo) };
+            // One scratch for both builds, one after the other.
+            scratch_size = scratch_size.max(binfo.ScratchDataSizeInBytes);
+            let made = buffer(
+                binfo.ResultDataMaxSizeInBytes,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+                "ray tracing structure",
+            )?;
+            crate::host::name(&made, || "host ray tracing: the empty top level's bottom level".into());
+            Some(made)
+        }
+        None => None,
+    };
     let structure = buffer(
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    let scratch = buffer(scratch_size.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
+    if let (Some(b), Some((_, data))) = (&bottom, &shared) {
+        // SAFETY: a live buffer.
+        let instance = far_instance(unsafe { b.GetGPUVirtualAddress() });
+        const _: () = assert!(size_of::<D3D12_RAYTRACING_INSTANCE_DESC>() == 64);
+        // SAFETY: the mapping of a buffer of 128 bytes; 64 bytes at 64.
+        unsafe { std::ptr::write_unaligned(data.add(64).cast::<D3D12_RAYTRACING_INSTANCE_DESC>(), instance) };
+    }
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
     // SAFETY: an open list of ours and live buffers.
     unsafe {
+        if let (Some(b), Some(bi)) = (&bottom, &bottom_inputs) {
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: b.GetGPUVirtualAddress(),
+                Inputs: *bi,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            l4.BuildRaytracingAccelerationStructure(&desc, None);
+            // The top level's build reads the bottom level and takes the same scratch: the
+            // bottom level's build must have ended.
+            l4.ResourceBarrier(&[super::passes::uav_barrier()]);
+        }
         let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
             Inputs: inputs,
@@ -164,11 +295,22 @@ pub(super) fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        // Whatever binds it next is on a later list, behind this submission's end: no barrier
+        // more is needed.
     }
     list.keep(&scratch);
+    if let Some((b, _)) = &shared {
+        // The corners and the instance are read by the builds only.
+        list.keep(b);
+    }
     list.close();
     host.execute(&[&list]);
-    Some(structure)
+    if far {
+        tracing::info!("host ray tracing: the empty top level holds one instance that no ray reaches");
+    } else {
+        tracing::info!("host ray tracing: the empty top level has no instances (PALMLINE_RT_EMPTY_TOP=0)");
+    }
+    Some(Empty { top: structure, bottom })
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
@@ -220,5 +362,46 @@ pub(super) fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str
             tracing::warn!(error = %e, size, "host ray tracing: no buffer");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_empty_top_switch() {
+        for on in [None, Some(""), Some("1"), Some("on")] {
+            assert!(far_instance_wanted(on), "{on:?}");
+        }
+        for off in [Some("0"), Some(" 0 "), Some("off"), Some("FALSE"), Some("no")] {
+            assert!(!far_instance_wanted(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_far_instance_is_seen_by_every_mask_and_not_moved() {
+        let d = far_instance(0x1234_5600);
+        assert_eq!(d._bitfield1 >> 24, 0xFF, "mask");
+        assert_eq!(d._bitfield1 & 0x00FF_FFFF, 0, "instance id");
+        assert_eq!(d._bitfield2, 0, "hit group and flags");
+        assert_eq!(d.AccelerationStructure, 0x1234_5600);
+        assert_eq!(d.Transform, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn the_far_triangle_is_out_of_reach_and_not_degenerate() {
+        let c = far_triangle();
+        let corners = [[c[0], c[1], c[2]], [c[3], c[4], c[5]], [c[6], c[7], c[8]]];
+        for p in corners {
+            // Every corner (and so the whole triangle) lies over 1000 km along some axis from
+            // the origin: past any ray the title traces (10 km), from anywhere in its world.
+            assert!(p.iter().all(|v| v.abs() >= 1.0e6), "{p:?}");
+        }
+        // Two edges of 1 m that are not parallel: a triangle with an area.
+        let e1 = [corners[1][0] - corners[0][0], corners[1][1] - corners[0][1], corners[1][2] - corners[0][2]];
+        let e2 = [corners[2][0] - corners[0][0], corners[2][1] - corners[0][1], corners[2][2] - corners[0][2]];
+        assert_eq!(e1, [1.0, 0.0, 0.0]);
+        assert_eq!(e2, [0.0, 0.0, 1.0]);
     }
 }

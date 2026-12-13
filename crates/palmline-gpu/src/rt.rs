@@ -127,6 +127,7 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 mod blocks;
 mod calls;
 mod hits;
+mod hold;
 mod inputs;
 mod leaves;
 mod live;
@@ -173,9 +174,9 @@ struct Ready {
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
-    /// The empty top level (built and run before anything could bind it),
-    /// and its cached GPU virtual address.
-    empty: ID3D12Resource,
+    /// The empty top level (built and run before anything could bind it) with the bottom
+    /// level its one instance names, and the top level's cached GPU virtual address.
+    empty: setup::Empty,
     empty_gpu: u64,
     /// The sites' counters (`palmline_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here, plus its cached GPU address.
