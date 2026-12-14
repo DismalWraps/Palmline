@@ -85,8 +85,9 @@ enum Notices {
     Off,
     /// Our card at the top right.
     Card,
-    /// The game's own notice, as a message on the phone (`crate::phone`); the card when the game's
-    /// notice cannot take it.
+    /// In a multiplayer session the game's own notice, as a message on the phone (`crate::phone`);
+    /// in the story, and when the game's notice cannot take it, the card: Social belongs to
+    /// multiplayer, the story's phone stays the story's.
     Phone,
 }
 
@@ -653,11 +654,12 @@ fn show(toast: Toast, always: bool, phone: Option<(String, String)>) {
     }
 }
 
-/// The notices' thread: on the phone as the game's own notice when so chosen (the game's feed
-/// queues them itself), else as our card, one at a time, never while an achievement's shows.
+/// The notices' thread: on the phone as the game's own notice when so chosen and in a
+/// multiplayer session (the game's feed queues them itself), else as our card, one at a time,
+/// never while an achievement's shows.
 fn notices(rx: Receiver<Shown>) {
     while let Ok((toast, phone)) = rx.recv() {
-        if wanted().is_some_and(|w| w.notices == Notices::Phone) {
+        if in_mp() && wanted().is_some_and(|w| w.notices == Notices::Phone) {
             let (from, text) = phone.unwrap_or_else(|| (toast.kicker.clone(), toast.name.clone()));
             if crate::phone::phone_message(&from, &text, None).is_ok() {
                 tracing::info!("social: notice \"{}\" on the phone", toast.kicker);

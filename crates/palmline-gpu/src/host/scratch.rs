@@ -82,6 +82,114 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
+const SCRATCH_MIDDLE: u64 = 1 << 20;
+
+/// A list can grow through one intermediate chunk before taking full-sized
+/// chunks. The caller handles requests larger than SCRATCH_CHUNK separately.
+fn scratch_chunk_size(previous: Option<u64>, len: u64) -> u64 {
+    if previous.is_none() && len <= SCRATCH_FIRST {
+        SCRATCH_FIRST
+    } else if previous.unwrap_or(0) < SCRATCH_MIDDLE && len <= SCRATCH_MIDDLE {
+        SCRATCH_MIDDLE
+    } else {
+        SCRATCH_CHUNK
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_chunks_grow_without_undersizing_a_request() {
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST), SCRATCH_FIRST);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST + 256), SCRATCH_MIDDLE);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE),
+        SCRATCH_MIDDLE,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_MIDDLE), 256), SCRATCH_CHUNK);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_MIDDLE + 256), SCRATCH_CHUNK);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE + 1),
+        SCRATCH_CHUNK,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_CHUNK), 256), SCRATCH_CHUNK);
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_middle_tier_tradeoff_is_visible_for_escalating_lists() {
+    // One 256 KiB request, then two 1 MiB requests. The second 1 MiB
+    // request forces a 4 MiB chunk after the intermediate chunk fills.
+    let first = scratch_chunk_size(None, SCRATCH_FIRST);
+    let middle = scratch_chunk_size(Some(first), SCRATCH_MIDDLE);
+    let last = scratch_chunk_size(Some(middle), SCRATCH_MIDDLE);
+    assert_eq!(
+        [first, middle, last],
+        [SCRATCH_FIRST, SCRATCH_MIDDLE, SCRATCH_CHUNK],
+    );
+
+    // If the list stops after this growth, the 1 MiB tier retains 3 MiB
+    // less than the previous 4 MiB allocation.
+    let one_growth_with_middle = first + middle;
+    let one_growth_without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(one_growth_with_middle, 5 * (1 << 18));
+    assert_eq!(
+        one_growth_without_middle - one_growth_with_middle,
+        3 * (1 << 20),
+    );
+
+    let with_middle = first + middle + last;
+    // Before the intermediate tier, both 1 MiB requests shared one 4 MiB
+    // chunk. This documents the 1 MiB worst-case increase for this pattern.
+    let without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(with_middle, 5 * (1 << 20) + (1 << 18));
+    assert_eq!(without_middle, 4 * (1 << 20) + (1 << 18));
+    assert_eq!(with_middle - without_middle, SCRATCH_MIDDLE);
+}
+
+#[inline]
+fn scratch_span<const ALIGN: u64>(used: u64, len: u64) -> std::ops::Range<u64> {
+    let start = used.next_multiple_of(ALIGN);
+    start..start + len
+}
+
+#[test]
+fn packed_words_do_not_overlap_an_aligned_cbv_or_run_past_the_chunk() {
+    let first = scratch_span::<4>(0, 4);
+    let second = scratch_span::<4>(first.end, 12);
+    let cbv = scratch_span::<256>(second.end, 256);
+    assert_eq!((first, second, cbv.clone()), (0..4, 4..16, 256..512));
+    assert_eq!(scratch_span::<4>(cbv.end, 4), 512..516);
+    assert_eq!(scratch_span::<4>(SCRATCH_FIRST - 4, 4).end, SCRATCH_FIRST);
+    assert!(scratch_span::<256>(SCRATCH_FIRST - 4, 256).end > SCRATCH_FIRST);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 device and mapped scratch buffers"]
+fn table_words_pack_between_aligned_scratch_views() {
+    let list = host().expect("a D3D12 device").new_list().unwrap();
+    let (first, offset, _) = list.scratch_words(1).unwrap();
+    assert_eq!(offset, 0);
+    assert!(list.scratch_words(0).is_none());
+    assert!(list.scratch_words(usize::MAX).is_none());
+    let (second, offset, _) = list.scratch_words(3).unwrap();
+    assert_eq!(first.as_raw(), second.as_raw());
+    assert_eq!(offset, 4);
+
+    let (cbv, offset, gpu, _) = list.scratch_view(64).unwrap();
+    assert_eq!(cbv.as_raw(), first.as_raw());
+    assert_eq!((offset, gpu % 256), (256, 0));
+    // Keep the full CBV reservation. Leave one dword at the chunk's end.
+    let words = (SCRATCH_FIRST - 512 - 4) / 4;
+    assert_eq!(list.scratch_words(words as usize).unwrap().1, 512);
+    let (last, offset, _) = list.scratch_words(1).unwrap();
+    assert_eq!(last.as_raw(), first.as_raw());
+    assert_eq!(offset, SCRATCH_FIRST - 4);
+    let (next, offset, gpu, _) = list.scratch_view(1).unwrap();
+    assert_ne!(next.as_raw(), first.as_raw());
+    assert_eq!((offset, gpu % 256), (0, 0));
+}
+
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
 
@@ -226,7 +334,7 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        self.scratch_at(len, false).map(|(_, gpu, data)| (gpu, data))
+        self.scratch_at::<256>(len, false).map(|(_, gpu, data)| (gpu, data))
     }
 
     /// As [`Self::scratch`], for a view of the bytes: the buffer they are
@@ -242,15 +350,26 @@ impl HostList {
     /// takes a count of its own (`InterfaceRef::to_owned`).
     #[allow(clippy::type_complexity)]
     pub(crate) fn scratch_view(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, *mut u8)> {
-        let (place, gpu, data) = self.scratch_at(len, true)?;
+        let (place, gpu, data) = self.scratch_at::<256>(len, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
     }
 
-    /// [`Self::scratch`]; with `place`, also the buffer, lent as
-    /// [`Self::scratch_view`] says, and the offset in it.
+    /// Descriptor list words in the chunk's raw SRV. The SRV starts at byte
+    /// zero; the shader reads a dword at the list's byte offset.
+    pub(crate) fn scratch_words(&self, words: usize) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u32)> {
+        if words == 0 {
+            return None;
+        }
+        let (place, _, data) = self.scratch_at::<4>((words as u64).checked_mul(4)?, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, data.cast()))
+    }
+
+    /// Reserves aligned bytes; with `place`, also returns the buffer lent
+    /// as [`Self::scratch_view`] says and the offset in it.
     #[allow(clippy::type_complexity)]
-    fn scratch_at(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    fn scratch_at<const ALIGN: u64>(&self, len: u64, place: bool) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
         // SAFETY: a buffer the list holds until its reset or release, which
         // a recording call that borrows the list does not see happen
         // ([`Self::scratch_view`]).
@@ -259,7 +378,7 @@ impl HostList {
         };
         let host = host()?;
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let len = len.max(1).next_multiple_of(256);
+        let len = len.max(1).checked_next_multiple_of(ALIGN)?;
         if len > SCRATCH_CHUNK {
             let (buffer, data, _) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
@@ -271,22 +390,21 @@ impl HostList {
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
-        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+        let mut span = scratch_span::<ALIGN>(s.used, len);
+        while s.current < s.chunks.len() && span.end > s.chunks[s.current].1 {
             (s.current, s.used) = (s.current + 1, 0);
+            span = 0..len;
         }
         if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
+            let size = scratch_chunk_size(s.chunks.last().map(|(_, size)| *size), len);
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
+            span = 0..len;
         }
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
-        let at = s.used;
-        s.used += len;
+        let at = span.start;
+        s.used = span.end;
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
         Some((place, gpu + at, (data + at as usize) as *mut u8))
     }
@@ -355,12 +473,11 @@ impl HostList {
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
     }
 
-    /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
+    /// The budget's words in the card's own memory, zeroed by the list itself
+    /// (`list7.WriteBufferImmediate`). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -370,24 +487,22 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList2); the
+        // buffer is the list's own and in the common state at the start of
+        // every recording.
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,

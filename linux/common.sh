@@ -41,23 +41,49 @@ palmline_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
-# Sources linux.env (variables already set in the environment keep their
-# values), then sets PALMLINE_LINUX_DATA and PALMLINE_LINUX_CACHE where they are still
-# unset. One function, so that a `declare` in linux.env reaches the defaults.
+# An existing directory behind an absolute Wine drive path, for the archive mount.
+palmline_wine_dir_on_host() {
+  local path="$1" prefix="$2" drive devices root tail
+  # The runtime trims outer whitespace and double quotes on configured paths.
+  while [[ "$path" == [[:space:]\"]* ]]; do path="${path:1}"; done
+  while [[ "$path" == *[[:space:]\"] ]]; do path="${path%?}"; done
+  [[ "$path" == [a-zA-Z]:[\\/]* ]] || return 0
+  drive="${path:0:1}"
+  devices="$prefix/pfx/dosdevices"
+  [[ -d "$devices" ]] || devices="$prefix/dosdevices"
+  root="$devices/${drive,,}:"
+  # Before Proton creates the prefix, palmline_to_wine_path assumes its default Z: mapping.
+  if [[ ! -d "$devices" && "${drive,,}" == z ]]; then
+    root=/
+  fi
+  [[ -d "$root" ]] || return 0
+  tail="${path:2}"
+  # Resolve parent components within the drive before following its mapping.
+  tail="$(realpath -ms -- "${tail//\\//}")" || return 0
+  if [[ -d "$root$tail" ]]; then
+    palmline_abspath "$root$tail"
+  fi
+}
+
+# Sources linux.env (caller-provided values are kept, except that a configured
+# PROTONPATH takes precedence), then sets PALMLINE_LINUX_DATA and PALMLINE_LINUX_CACHE
+# where they are still unset. One function, so that a `declare` in linux.env
+# reaches the defaults.
 palmline_load_dirs() {
   local cfg="${PALMLINE_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/palmline/linux.env}"
   local -a saved_names=()
   local -A saved_vals=()
   local var
 
-  # Preserve caller-provided environment overrides when sourcing linux.env defaults.
+  # Preserve caller-provided overrides for these variables. PROTONPATH is
+  # deliberately omitted: linux.env must override a stale shell-wide export.
   while IFS= read -r var; do
     [[ -n "$var" ]] || continue
     if [[ -n "${!var+x}" ]]; then
       saved_names+=("$var")
       saved_vals["$var"]="${!var}"
     fi
-  done < <(compgen -e PALMLINE_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES)
+  done < <(compgen -e PALMLINE_ || true; printf '%s\n' WINEPREFIX GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL AMD_VULKAN_ICD VK_DRIVER_FILES VK_ICD_FILENAMES)
 
   if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
     local allexport_was=0
@@ -235,27 +261,47 @@ palmline_using_radv() {
   return 0
 }
 
+# "<major> <minor>" of the GE-Proton build at $1 (its directory, or a bare
+# folder name): the build's version file ("<timestamp> GE-Proton11-3") when
+# it has one, so a renamed folder still names its build there, else the
+# folder name. Status 1 when neither names a GE-Proton build.
+palmline_ge_proton_build() {
+  local cand="$1" ver
+  if [[ "$cand" == */* && -f "$cand/version" ]]; then
+    ver="$(<"$cand/version")"
+    if [[ "$ver" =~ GE-Proton([0-9]+)-([0-9]+) ]]; then
+      printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+      return 0
+    fi
+  fi
+  if [[ "${cand##*/}" =~ ^GE-Proton([0-9]+)-([0-9]+)(-|$) ]]; then
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    return 0
+  fi
+  return 1
+}
+
 # Whether the Proton directory at $1 is known to crash/abort on AMD RADV during
 # auto-selection (explicit PROTONPATH still overrides).
 palmline_proton_radv_skip() {
   local cand="$1"
   local name="${cand##*/}"
-  local minor ver cachy_date
+  local ver cachy_date ge_major ge_minor
 
   # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
-  # (11-3 seen). Match both GE-Proton11-3 and official tarball names like
-  # GE-Proton11-3-x86_64.
-  if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
-    minor="${BASH_REMATCH[1]}"
-    if ((10#$minor < 16)); then
-      return 0
-    fi
+  # (11-3 seen). Match official names like GE-Proton11-3-x86_64 and renamed
+  # copies alike, by the build palmline_ge_proton_build names.
+  if read -r ge_major ge_minor < <(palmline_ge_proton_build "$cand") \
+    && ((10#$ge_major == 11 && 10#$ge_minor < 16)); then
+    return 0
   fi
 
   # Older proton-cachyos 11.0 builds (e.g. 20261015) bundle pre-fix
   # vkd3d-proton and abort on RADV frame 1; 20261120 is a conservative cutoff
-  # ahead of late-Nov/Dec builds with updated vkd3d-proton.
-  if [[ "$name" == proton-cachyos* ]] && [[ -f "$cand/version" ]]; then
+  # ahead of late-Nov/Dec builds with updated vkd3d-proton. The version file
+  # says what the build is, whatever its folder is called (umu names its copy
+  # "Proton-CachyOS Latest").
+  if [[ -f "$cand/version" ]]; then
     ver="$(<"$cand/version")"
     if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})(-|$) ]]; then
       cachy_date="${BASH_REMATCH[1]}"
@@ -268,42 +314,92 @@ palmline_proton_radv_skip() {
   return 1
 }
 
-# Whether a GE-Proton folder name is a build whose vkd3d-proton has the
-# dxil-spirv structurizer fix (GE-Proton11-16 and later, GE-Proton12+): older
-# ones translate some of the title's shaders into SPIR-V a driver can crash on.
+# Whether a GE-Proton build ($1: its directory, or a folder name) is a build
+# whose vkd3d-proton has the dxil-spirv structurizer fix (GE-Proton11-16 and
+# later, GE-Proton12+): older ones translate some of the title's shaders into
+# SPIR-V a driver can crash on. The build is the one palmline_ge_proton_build
+# names (version file when present, else folder name).
 palmline_ge_proton_fixed() {
-  local name="${1##*/}"
-  if [[ "$name" =~ ^GE-Proton([0-9]+)-([0-9]+)(-|$) ]]; then
-    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
-    if ((10#$major > 11)) || { ((10#$major == 11)) && ((10#$minor >= 16)); }; then
-      return 0
-    fi
+  local major minor
+  read -r major minor < <(palmline_ge_proton_build "$1") || return 1
+  if ((10#$major > 11)) || { ((10#$major == 11)) && ((10#$minor >= 16)); }; then
+    return 0
   fi
   return 1
 }
 
+# vkd3d-proton 5706 is the first build with the rewritten dxil-spirv
+# structurizer. Older builds can write invalid SPIR-V for some title shaders,
+# making a driver's compiler crash or recurse until the pipeline worker's
+# stack ends. Proton records the build in files/lib*/wine/vkd3d-proton/version
+# as git-describe text, for example vkd3d-1.1-5799-g16ff748bd.
+# Print old, fixed or unknown; missing or unrecognised metadata is not proof
+# that the translator is old.
+palmline_proton_translator_state() {
+  local lib ver
+  for lib in files/lib files/lib64 dist/lib dist/lib64; do
+    [[ -r "$1/$lib/wine/vkd3d-proton/version" ]] || continue
+    ver="$(<"$1/$lib/wine/vkd3d-proton/version")"
+    if [[ "$ver" =~ \(vkd3d-1\.1-([0-9]+)-g[0-9a-f]+\) ]]; then
+      if ((10#${BASH_REMATCH[1]} < 5706)); then
+        printf 'old\n'
+      else
+        printf 'fixed\n'
+      fi
+      return 0
+    fi
+  done
+  printf 'unknown\n'
+  return 0
+}
+
+# Whether the Proton directory at $1 is known to have the old translation.
+palmline_proton_old_translator() {
+  [[ "$(palmline_proton_translator_state "$1")" == old ]]
+}
+
+# A sort key for a Proton directory: its GE-Proton build version in canonical
+# GE-Proton<major>-<minor> form when it is a GE build (by version file or
+# folder name, palmline_ge_proton_build), else its folder name. Version sort on
+# this key ranks builds alike however their folders are named.
+palmline_ge_proton_sort_key() {
+  local cand="$1" major minor
+  if read -r major minor < <(palmline_ge_proton_build "$cand"); then
+    printf 'GE-Proton%02d-%02d\n' "$((10#$major))" "$((10#$minor))"
+  else
+    printf '%s\n' "${cand##*/}"
+  fi
+}
+
 # The newest Proton under the given Steam roots' compatibilitytools.d, or the
 # system-wide one ($PALMLINE_SYSTEM_COMPAT_TOOLS, /usr/share/steam/compatibilitytools.d),
-# that can run FSR 4; nothing when there is none. Newest by the folder's name
-# (GE-Proton11-16 before GE-Proton11-3), whichever root it is under.
+# that can run FSR 4; nothing when there is none. Newest by build version
+# (GE-Proton11-16 before GE-Proton11-3, however their folders are named),
+# whichever root it is under.
 palmline_find_fsr4_proton() {
   local root cand
   local system="${PALMLINE_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
-  local tier name
+  local tier ge_major ge_minor
   local use_radv=0
   if palmline_using_radv amd; then
     use_radv=1
   fi
-  while IFS=$'\t' read -r tier name cand; do
+  while IFS=$'\t' read -r tier _ cand; do
     # GE-Proton 11 before 11-16 is never picked for FSR 4 on AMD (as in
     # v1.2.3-linux.1): besides the RADV ray-tracing crash, its vkd3d-proton's
     # dxil-spirv mistranslates some of the title's shaders on any driver.
-    # The proton-cachyos date guard stays RADV-only.
-    if [[ "$name" =~ ^GE-Proton ]] && ! palmline_ge_proton_fixed "$name" \
-      && [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+    # The proton-cachyos date guard stays RADV-only. A renamed copy is named
+    # by its version file (palmline_ge_proton_build).
+    if read -r ge_major ge_minor < <(palmline_ge_proton_build "$cand") \
+      && ((10#$ge_major == 11 && 10#$ge_minor < 16)); then
       continue
     fi
     if [[ "$use_radv" -eq 1 ]] && palmline_proton_radv_skip "$cand"; then
+      continue
+    fi
+    # FSR4-capable Proton-EM and CachyOS builds can carry the same broken
+    # translator as old GE-Proton; do not select them ahead of a fixed Proton.
+    if [[ "$(palmline_proton_translator_state "$cand")" == old ]]; then
       continue
     fi
     if palmline_proton_has_fsr4 "$cand"; then
@@ -317,21 +413,38 @@ palmline_find_fsr4_proton() {
       done
       [[ -d "$system" ]] && compgen -G "$system/*" 2>/dev/null
     } | while IFS= read -r cand; do
-      name="${cand##*/}"
       # Prefer GE-Proton over lowercase system compatibility tools (e.g.
       # proton-cachyos-slr), which would otherwise outrank uppercase "GE-*"
       # under reverse ASCII version sort regardless of build recency.
       # (Only a GE-Proton with the shader translation fix; older ones go
-      # with the rest.)
-      if [[ "$name" == GE-Proton* ]] && palmline_ge_proton_fixed "$name"; then
+      # with the rest.) Within a tier, candidates sort by build version
+      # (palmline_ge_proton_sort_key), so a renamed folder does not outrank a
+      # newer canonical name.
+      if palmline_ge_proton_fixed "$cand"; then
         tier=2
       else
         tier=1
       fi
-      printf '%s\t%s\t%s\n' "$tier" "$name" "$cand"
+      printf '%s\t%s\t%s\n' "$tier" "$(palmline_ge_proton_sort_key "$cand")" "$cand"
     done | sort -t$'\t' -k1,1nr -k2,2Vr
   )
   return 1
+}
+
+# Whether the Proton directory $1 is skipped on RADV ($2 = 1 when RADV is in
+# use): when it is, its folder name is recorded in the caller's seen_skipped
+# and skipped_radv for the closing note. Only called from palmline_find_proton,
+# whose locals those are (bash dynamic scope).
+palmline_radv_skip_note() {
+  local cand="$1" skip_name
+  [[ "$2" -eq 1 ]] || return 1
+  palmline_proton_radv_skip "$cand" || return 1
+  skip_name="${cand##*/}"
+  if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
+    seen_skipped["$skip_name"]=1
+    skipped_radv+=("$skip_name")
+  fi
+  return 0
 }
 
 palmline_find_proton() {
@@ -356,7 +469,7 @@ palmline_find_proton() {
   local -A seen_roots=()
   local -a skipped_radv=()
   local -A seen_skipped=()
-  local root vdf lib cand gpu skip_name use_radv=0
+  local root vdf lib cand gpu use_radv=0 old_experimental=""
   gpu="$(palmline_detect_gpu)"
   if palmline_using_radv "$gpu"; then
     use_radv=1
@@ -394,26 +507,35 @@ palmline_find_proton() {
   for root in "${library_roots[@]}"; do
     cand="$root/steamapps/common/Proton - Experimental"
     if [[ -f "$cand/proton" ]]; then
+      # One that mistranslates shaders waits for the GE-Protons below.
+      if palmline_proton_old_translator "$cand"; then
+        old_experimental="${old_experimental:-$cand}"
+        continue
+      fi
       printf '%s\n' "$cand"
       return 0
     fi
   done
 
-  # Next a GE-Proton with the shader translation fix, in any library: stable
-  # Proton 11.0 and older GE-Proton builds ship a vkd3d-proton whose
-  # dxil-spirv cannot structure some of the title's shaders.
-  for root in "${library_roots[@]}"; do
-    while IFS= read -r cand; do
-      if [[ -f "$cand/proton" ]] && palmline_ge_proton_fixed "$cand"; then
-        printf '%s\n' "$cand"
-        return 0
-      fi
-    done < <((compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr)
-  done
+  # Prefer a shader-fixed GE-Proton from every discovered library or the
+  # system-wide tools folder before falling back to an old Experimental.
+  cand="$(palmline_find_fixed_ge_proton "${library_roots[@]}" || true)"
+  if [[ -n "$cand" ]]; then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+
+  if [[ -n "$old_experimental" ]]; then
+    printf '%s\n' "$old_experimental"
+    return 0
+  fi
 
   for root in "${library_roots[@]}"; do
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
+        if palmline_radv_skip_note "$cand" "$use_radv"; then
+          continue
+        fi
         printf '%s\n' "$cand"
         return 0
       fi
@@ -421,12 +543,7 @@ palmline_find_proton() {
 
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
-        if [[ "$use_radv" -eq 1 ]] && palmline_proton_radv_skip "$cand"; then
-          skip_name="${cand##*/}"
-          if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
-            seen_skipped["$skip_name"]=1
-            skipped_radv+=("$skip_name")
-          fi
+        if palmline_radv_skip_note "$cand" "$use_radv"; then
           continue
         fi
         printf '%s\n' "$cand"
@@ -435,18 +552,14 @@ palmline_find_proton() {
     done < <(
       (compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr
       (compgen -G "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$root/compatibilitytools.d/Proton-CachyOS*" 2>/dev/null || true) | sort -Vr
     )
   done
 
   if [[ -d "$system" ]]; then
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
-        if [[ "$use_radv" -eq 1 ]] && palmline_proton_radv_skip "$cand"; then
-          skip_name="${cand##*/}"
-          if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
-            seen_skipped["$skip_name"]=1
-            skipped_radv+=("$skip_name")
-          fi
+        if palmline_radv_skip_note "$cand" "$use_radv"; then
           continue
         fi
         printf '%s\n' "$cand"
@@ -455,6 +568,7 @@ palmline_find_proton() {
     done < <(
       (compgen -G "$system/GE-Proton*" 2>/dev/null || true) | sort -Vr
       (compgen -G "$system/proton-*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$system/Proton-CachyOS*" 2>/dev/null || true) | sort -Vr
     )
   fi
 
@@ -464,6 +578,132 @@ palmline_find_proton() {
   fi
 
   return 1
+}
+
+# Whether play.log $1 shows a run that ended before its first frame (#4000):
+# palmline's stall watch said no frame was begun in frame 1, and no swap chain
+# was ever made. One grep each, never a pipe into `grep -q` (under pipefail
+# the first grep's SIGPIPE would read as "not found"); -a because the log has
+# colour escapes and CRLF line ends.
+palmline_log_no_first_frame() {
+  local log="$1"
+  [[ -r "$log" ]] || return 1
+  if ! grep -aqE 'stall: no frame begun for [0-9]+ s \(frame 1\)' "$log"; then
+    return 1
+  fi
+  if grep -aqF 'swap chain: presenting' "$log"; then
+    return 1
+  fi
+  return 0
+}
+
+# The newest shader-fixed GE-Proton, sorted by its embedded build version.
+# When Steam library roots are supplied, search each root's
+# compatibilitytools.d plus the system-wide folder. With no arguments, search
+# the usual Steam roots plus the system-wide folder. Renamed folders work too.
+palmline_find_fixed_ge_proton() {
+  local root cand
+  local system="${PALMLINE_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
+  local -a roots=()
+  if (($#)); then
+    for root in "$@"; do
+      roots+=("$root/compatibilitytools.d")
+    done
+  else
+    roots=(
+      "$HOME/.local/share/Steam/compatibilitytools.d"
+      "$HOME/.steam/root/compatibilitytools.d"
+      "$HOME/.steam/steam/compatibilitytools.d"
+      "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"
+    )
+  fi
+  roots+=("$system")
+  while IFS=$'\t' read -r _ cand; do
+    if [[ -f "$cand/proton" ]] && palmline_ge_proton_fixed "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <(
+    for root in "${roots[@]}"; do
+      [[ -d "$root" ]] || continue
+      compgen -G "$root/*" 2>/dev/null || true
+    done | while IFS= read -r cand; do
+      printf '%s\t%s\n' "$(palmline_ge_proton_sort_key "$cand")" "$cand"
+    done | sort -t$'\t' -k1,1Vr
+  )
+  return 1
+}
+
+# After a run: when play.log $1 shows that the run under the Proton at $2
+# ended before its first frame (palmline_log_no_first_frame), says so on stderr
+# with what is known (#4000): on one NVIDIA machine Proton Experimental
+# experimental-11.0-20261123b never began frame 1 (title's watchdog at
+# +0x2215c35) where GE-Proton 11-17 presents with the same prefix and caches;
+# why is not known yet. Names a shader-fixed GE-Proton to try when one is
+# installed. Says nothing after any other run; always status 0.
+palmline_no_first_frame_hint() {
+  local log="$1" proton="$2" name ver="" ge
+  palmline_log_no_first_frame "$log" || return 0
+  name="${proton##*/}"
+  if [[ -r "$proton/version" ]]; then
+    ver="$(head -n 1 "$proton/version" 2>/dev/null || true)"
+  fi
+  {
+    printf 'note: palmline ended before its first frame under %s%s\n' "$name" "${ver:+ ($ver)}"
+    printf '      (play.log: "stall: no frame begun ... (frame 1)", and no swap chain was made).\n'
+    if palmline_ge_proton_fixed "$proton"; then
+      printf '      Please report it with the logs (palmline.exe zip-logs) and a PROTON_LOG=1 run.\n'
+    else
+      printf '      Seen with Proton Experimental experimental-11.0-20261123b, where GE-Proton 11-17\n'
+      printf '      presents on the same machine (#4000). The cause is not known yet.\n'
+      ge="$(palmline_find_fixed_ge_proton || true)"
+      if [[ -n "$ge" ]]; then
+        printf '      Try this GE-Proton: PROTONPATH=%q linux/run.sh ...\n' "$ge"
+      else
+        printf '      Try GE-Proton 11-16 or newer: unpack it into ~/.local/share/Steam/compatibilitytools.d\n'
+        printf '      and set PROTONPATH to its folder.\n'
+      fi
+    fi
+  } >&2
+  return 0
+}
+
+# After a run: when play.log $1 shows that palmline aborted (exit code 3) under a
+# Proton at $2 that mistranslates shaders (palmline_proton_old_translator), or
+# that a pipeline worker ran out of stack under one not known to be fixed,
+# says so on stderr and names a Proton to use. A host driver that crashes
+# while it compiles leaves nothing else in the log. Says nothing after any
+# other run; always status 0. The greps are plain, as in
+# palmline_log_no_first_frame.
+palmline_old_translator_hint() {
+  local log="$1" proton="$2" name ver="" ge
+  [[ -r "$log" ]] || return 0
+  grep -aqF '[palmline exited with code 3]' "$log" || return 0
+  local state
+  state="$(palmline_proton_translator_state "$proton")"
+  if [[ "$state" != old ]]; then
+    [[ "$state" == fixed ]] && return 0
+    palmline_ge_proton_fixed "$proton" && return 0
+    grep -aqE "thread 'palmline-pipelines-[0-9]+'.* has overflowed its stack" "$log" || return 0
+  fi
+  name="${proton##*/}"
+  if [[ -r "$proton/version" ]]; then
+    ver="$(head -n 1 "$proton/version" 2>/dev/null || true)"
+  fi
+  {
+    printf 'note: palmline was aborted under %s%s.\n' "$name" "${ver:+ ($ver)}"
+    printf '      Protons with a vkd3d-proton from before November 2026 translate some of the\n'
+    printf '      shaders wrongly, and the graphics driver crashes on them. This looks like that;\n'
+    printf '      PALMLINE_WORKER_STACK_MB does not help.\n'
+    ge="$(palmline_find_fixed_ge_proton || true)"
+    if [[ -n "$ge" ]]; then
+      printf '      Try this GE-Proton: PROTONPATH=%q linux/run.sh ...\n' "$ge"
+    else
+      printf '      Try GE-Proton 11-16 or newer: unpack it into ~/.local/share/Steam/compatibilitytools.d\n'
+      printf '      and set PROTONPATH to its folder.\n'
+    fi
+  } >&2
+  return 0
 }
 
 palmline_detect_gpu() {
@@ -505,12 +745,25 @@ palmline_has_native_d3dcompiler() {
   local dll size
   dll="$(palmline_wine_system32_dir)/d3dcompiler_47.dll"
   [[ -f "$dll" ]] || return 1
+  if head -c 128 "$dll" 2>/dev/null | grep -aq 'Wine builtin DLL'; then
+    return 1
+  fi
   if command -v stat >/dev/null 2>&1; then
-    size="$(stat -c '%s' "$dll" 2>/dev/null || echo 0)"
+    size="$(stat -Lc '%s' "$dll" 2>/dev/null || echo 0)"
   else
     size="$(wc -c < "$dll" 2>/dev/null || echo 0)"
   fi
   [[ "$size" -ge 1000000 ]]
+}
+# Whether the prefix's user.reg (arg 1) reports Windows 11 to palmline.exe (Wine's per-program
+# AppDefaults "Version"), as linux/run.sh sets it on AMD for FSR frame generation.
+palmline_has_win11_appdefault() {
+  [[ -f "$1" ]] || return 1
+  awk '
+    /^\[/ { inside = (tolower($0) ~ /^\[software\\+wine\\+appdefaults\\+palmline\.exe\]/) ; next }
+    inside && tolower($0) ~ /^"version"="win11"/ { found = 1 }
+    END { exit found ? 0 : 1 }
+  ' "$1"
 }
 palmline_has_old_d3dcompiler() {
   local dll
@@ -691,11 +944,13 @@ palmline_reexec_in_nix() {
 # screen mid-game. PALMLINE_LINUX_INHIBIT_IDLE=0 turns this off.
 #
 # Two mechanisms, each one a no-op where it does not apply:
-#   * GNOME and KDE sessions (Wayland or X11): a session-bus inhibitor, held
-#     by gnome-session-inhibit / kde-inhibit. Such an inhibitor lasts only as
-#     long as the D-Bus connection that asked for it, so a one-shot `gdbus
-#     call` would release it at once; the tool stays up around a watchdog
-#     command that ends when this script does.
+#   * GNOME, KDE and COSMIC sessions (Wayland or X11): a session-bus
+#     inhibitor, held by gnome-session-inhibit / kde-inhibit, and on COSMIC
+#     (whose cosmic-idle reads only org.freedesktop.ScreenSaver, not logind's
+#     idle inhibitors) by linux/screensaver-inhibit.py. Such an inhibitor lasts
+#     only as long as the D-Bus connection that asked for it, so a one-shot
+#     `gdbus call` would release it at once; the tool stays up around a
+#     watchdog command that ends when this script does.
 #   * X11 sessions without a running session inhibitor: the X server's own
 #     screensaver and DPMS are switched off and put back to what `xset q`
 #     reported, for desktops without an inhibitor service (tiling window
@@ -837,7 +1092,7 @@ palmline_inhibit_idle_start() {
   fi
   palmline_inhibit_idle_enabled || return 0
 
-  local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool=""
+  local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool="" missing=""
   desktop="${desktop^^}"
   local -a inhibitor=()
   case "$desktop" in
@@ -849,8 +1104,19 @@ palmline_inhibit_idle_start() {
       tool="kde-inhibit"
       inhibitor=(kde-inhibit --power --screenSaver)
       ;;
+    *:COSMIC:*)
+      # No common tool holds an org.freedesktop.ScreenSaver inhibitor, the
+      # only kind cosmic-idle reads; a small PyGObject helper does.
+      tool="screensaver-inhibit.py"
+      inhibitor=(python3 "$(palmline_repo_root)/linux/screensaver-inhibit.py" "palmline is running")
+      ;;
   esac
-  if [[ -n "$tool" ]] && command -v "$tool" >/dev/null 2>&1; then
+  if [[ "$tool" == "screensaver-inhibit.py" ]]; then
+    python3 -c 'from gi.repository import Gio' >/dev/null 2>&1 || missing="python3 with PyGObject (gi)"
+  elif [[ -n "$tool" ]]; then
+    command -v "$tool" >/dev/null 2>&1 || missing="$tool"
+  fi
+  if [[ -n "$tool" && -z "$missing" ]]; then
     # shellcheck disable=SC2016 # expanded by the inner bash
     "${inhibitor[@]}" bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$$" \
       >/dev/null 2>&1 &
@@ -864,7 +1130,7 @@ palmline_inhibit_idle_start() {
       printf 'info: %s exited at once, so it is not keeping the screen awake.\n' "$tool" >&2
     fi
   elif [[ -n "$tool" ]]; then
-    printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$tool" >&2
+    printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$missing" >&2
   fi
 
   # A desktop that holds an inhibitor manages the X server's settings itself;

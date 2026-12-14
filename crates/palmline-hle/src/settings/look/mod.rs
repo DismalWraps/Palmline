@@ -106,6 +106,9 @@ pub(super) enum Item {
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
     Import,
+    /// The recommended settings for this PC, reviewed before anything changes
+    /// (`super::recommend`).
+    Recommend,
 }
 
 /// The buttons under the list.
@@ -168,6 +171,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["PALMLINE_RENDER_SCALE", "PALMLINE_TITLE_UPSCALER", "scaling_mode", "taa", "texture_detail", "+graphics_preset"],
             ),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("look.section.weather", &["weather_fix"]),
         ],
@@ -209,7 +215,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["PALMLINE_PERF_OVERLAY", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"],
             ),
             ("look.section.language", &["language"]),
-            ("look.section.menu", &["*style", "PALMLINE_MENU_LOOK", "PALMLINE_MENU_PAUSE", "*see", "*text", "*export", "*import"]),
+            ("look.section.menu", &["*style", "PALMLINE_MENU_LOOK", "PALMLINE_MENU_PAUSE", "*see", "*text", "*export", "*import", "*recommend"]),
             ("look.section.content", &["PALMLINE_NO_NUDITY"]),
         ],
     ),
@@ -260,6 +266,7 @@ fn special(name: &str) -> Vec<Item> {
         "heap" => one(Item::Heap),
         "export" => one(Item::Export),
         "import" => one(Item::Import),
+        "recommend" => one(Item::Recommend),
         "profile" => one(Item::Control(ControlRow::Profile)),
         "enabled" => one(Item::Control(ControlRow::Enabled)),
         "sensitivity" => one(Item::Control(ControlRow::Sensitivity)),
@@ -435,7 +442,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if extra::current(s, i) != to {
+            if !extra::selection(s, i).selected(to) {
                 extra::set(s, i, to);
             }
         }
@@ -458,7 +465,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
-        Item::Export | Item::Import => {}
+        Item::Export | Item::Import | Item::Recommend => {}
     }
 }
 
@@ -867,6 +874,12 @@ fn act_now(s: &mut State, act: u32) {
             }
             return;
         }
+        Item::Recommend => {
+            if act & CONFIRM != 0 {
+                super::recommend::open(s, false);
+            }
+            return;
+        }
         Item::Control(ControlRow::Bind(i)) => {
             if act & CONFIRM != 0 {
                 menu::start_rebind(s, i);
@@ -952,7 +965,7 @@ fn press(s: &mut State, button: Button, armed: Option<Button>) {
 
 /// Shows the menu as it stands in Palmline's look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
-pub(super) fn show(s: &State) -> bool {
+pub(super) fn show(s: &mut State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
@@ -972,8 +985,53 @@ fn present(v: view::View) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::settings) mod tests {
     use super::*;
+
+    /// The input store initializes once per process: runs the calling test
+    /// again in a child with its own controls file (`ini`) and known
+    /// environment defaults, and `check` there.
+    pub(in crate::settings) fn with_controls(ini: &[u8], check: impl FnOnce(&mut State, &std::path::Path)) {
+        const CHILD: &str = "PALMLINE_TEST_MENU_CONTROLS_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().expect("named test");
+        let name = test.rsplit("::").next().unwrap();
+        let scratch = |pid| std::env::temp_dir().join(format!("palmline-{name}-{pid}"));
+        if std::env::var_os(CHILD).is_none() {
+            let dir = scratch(std::process::id());
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("controls.ini");
+            std::fs::write(&path, ini).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, std::process::id().to_string())
+                .env("PALMLINE_CONTROLS_INI", &path)
+                .env("PALMLINE_MOUSE_SENS", "0.75")
+                .env("PALMLINE_MOUSE_INVERT_Y", "1")
+                .env("PALMLINE_WHEEL_SCROLL_INVERT", "1")
+                .env("PALMLINE_VEHICLE_AUTO_CENTER", "0")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let parent: u32 = std::env::var(CHILD).unwrap().parse().unwrap();
+        let path = scratch(parent).join("controls.ini");
+        assert_eq!(mouse::controls_path(), path);
+        let mut s = State {
+            path: path.with_extension("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+            start: Default::default(),
+        };
+        check(&mut s, &path);
+    }
 
     #[test]
     fn untested_sections() {

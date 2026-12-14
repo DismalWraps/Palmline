@@ -67,7 +67,7 @@ pub fn connected() -> bool {
 pub fn wait_for_profiler() {
     #[cfg(feature = "tracy")]
     {
-        let Some(seconds) = std::env::var("PALMLINE_TRACY_WAIT").ok().and_then(|v| v.parse::<f64>().ok()) else {
+        let Some(seconds) = parse_tracy_wait(std::env::var("PALMLINE_TRACY_WAIT").ok().as_deref()) else {
             return;
         };
         let started = std::time::Instant::now();
@@ -83,6 +83,42 @@ pub fn wait_for_profiler() {
     }
 }
 
+/// `PALMLINE_TRACY_WAIT`'s value in seconds; `None` when unset or not a finite,
+/// non-negative number (then nothing waits): Rust parses `inf` and `NaN` as
+/// numbers, but an infinite wait would hang the start until a profiler
+/// connects. Trimmed like the other env numbers: `set PALMLINE_TRACY_WAIT=30 `
+/// in cmd keeps the space, and a padded number must still be read.
+#[cfg(any(feature = "tracy", test))]
+fn parse_tracy_wait(value: Option<&str>) -> Option<f64> {
+    value
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_tracy_wait;
+
+    #[test]
+    fn parse_tracy_wait_reads_a_padded_number_and_defaults_to_none() {
+        assert_eq!(parse_tracy_wait(None), None);
+        assert_eq!(parse_tracy_wait(Some("30")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some(" 30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("30 ")), Some(30.0));
+        assert_eq!(parse_tracy_wait(Some("0")), Some(0.0));
+        assert_eq!(parse_tracy_wait(Some("1.5")), Some(1.5));
+        assert_eq!(parse_tracy_wait(Some("soon")), None);
+        assert_eq!(parse_tracy_wait(Some("")), None);
+    }
+
+    #[test]
+    fn parse_tracy_wait_rejects_infinite_nan_and_negative_values() {
+        assert_eq!(parse_tracy_wait(Some("inf")), None);
+        assert_eq!(parse_tracy_wait(Some("NaN")), None);
+        assert_eq!(parse_tracy_wait(Some("-1")), None);
+    }
+}
+
 /// Whether the zones in the hottest paths are recorded
 /// (`PALMLINE_TRACY_FINE=1`, read once).
 #[inline(always)]
@@ -94,7 +130,7 @@ pub fn fine() -> bool {
         static FINE: AtomicU8 = AtomicU8::new(0);
         match FINE.load(Relaxed) {
             0 => {
-                let on = std::env::var_os("PALMLINE_TRACY_FINE").is_some_and(|v| v == "1");
+                let on = std::env::var_os("PALMLINE_TRACY_FINE").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"));
                 FINE.store(if on { 2 } else { 1 }, Relaxed);
                 on
             }

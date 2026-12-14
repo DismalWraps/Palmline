@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use crate::host::HostList;
 
 use super::{NOT_WATCHED, Shadow};
-use super::card::joined;
+use super::card::{WATCH_SCRATCH, joined};
 use super::merge::{outside, outside_sorted};
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -179,7 +179,9 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
-            if let Some((now, written)) = crate::watch::writes(from, to) {
+            let copied_opt = WATCH_SCRATCH.with(|cell| {
+                let mut written = cell.borrow_mut();
+                let now = crate::watch::writes_into(from, to, &mut written)?;
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -188,7 +190,9 @@ impl Shadow {
                     crate::regions::asked(from, us);
                     crate::askwhy::asked(from, to, us);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                Some(self.copy_stale(from, to, now, &written))
+            });
+            if let Some(copied) = copied_opt {
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};

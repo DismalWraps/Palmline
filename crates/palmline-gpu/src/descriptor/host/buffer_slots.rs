@@ -101,6 +101,23 @@ pub(in crate::descriptor) fn write_table_stride(strides: Option<&TableStrides>, 
     unsafe { strides.card.add(index as usize).write_volatile(word) };
 }
 
+
+/// With [`table_atomics`]: `SLOT_SHIFTS == 0` for any 4-byte typed integer buffer view
+/// (`VIEW_INTEGER | 4`), whose element index for `buffer_atomic_*` is `off >> 2`
+/// relative to the start of the typed view. Elsewhere `shift` as it is.
+pub(crate) fn shift_for_stride(shift: u32, stride_word: u32) -> u32 {
+    use palmline_shader::emit::{VIEW_INTEGER, VIEW_STRIDE_BITS};
+    if !table_atomics() {
+        return shift;
+    }
+    if (stride_word & (VIEW_INTEGER | VIEW_STRIDE_BITS)) == (VIEW_INTEGER | 4) {
+        debug_assert_eq!(shift, 0, "typed 4-byte integer buffer view must have SLOT_SHIFTS == 0");
+        0
+    } else {
+        shift
+    }
+}
+
 /// A buffer view's structure stride, whether it is raw, and its format;
 /// `None` if `view` is not a buffer view.
 pub(super) fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
@@ -234,16 +251,92 @@ impl HostHeap {
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
     }
 
+    /// Lock-free read of `index`'s bit in `is_buffer` (updated under `buffers`).
+    fn is_buffer_bit(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        self.is_buffer
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
     /// The title gave title slot `index` back to its view pool
     /// (`crate::descriptor::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
-    /// there. Counted.
+    /// there; a slot held back from the pool ([`HostHeap::buffer_slot_freeing`])
+    /// is given when its hold ends instead. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         FREED_SLOTS[0].fetch_add(1, Relaxed);
+        if !self.is_buffer_bit(index) {
+            return;
+        }
         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
+            if !self.buffer_slot_held(index) {
+                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+            }
+        }
+    }
+
+    /// Whether title slot `index` is a buffer view slot the title freed that
+    /// is held back from its pool ([`HostHeap::buffer_slot_freeing`]).
+    pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        // `make_from` and `buffer_slot_freeing` both hold `made_locks` for
+        // `index`'s stripe, so a making that runs after `buffer_slot_freeing`
+        // (and after `defer` clears the tag) sees the bit under that mutex.
+        // Acquire pairs with `set_buffer_held`'s Release for the heap pass's
+        // unlocked pre-check (`crate::draw`, which also rechecks after `mirror`
+        // takes the stripe lock).
+        self.buffer_held
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    /// Sets or clears the hold of title slot `index`; whether it was set.
+    fn set_buffer_held(&self, index: u32, held: bool) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let bit = 1u64 << (index & 63);
+        let Some(w) = self.buffer_held.get((index as usize) >> 6) else {
+            return false;
+        };
+        // AcqRel: Release pairs with `buffer_slot_held`'s Acquire; Acquire on
+        // return pairs with the Release of the free that set the bit.
+        let was = if held { w.fetch_or(bit, AcqRel) } else { w.fetch_and(!bit, AcqRel) };
+        was & bit != 0
+    }
+
+    /// The title is about to free title slot `index`, and the free is held
+    /// back from its pool until no list in flight can pick the slot
+    /// (`crate::slotfree`; told by `super::view_slot_freeing`): a slot that
+    /// holds a buffer view keeps its host slot, its stride and its place
+    /// among the buffer slots until [`HostHeap::buffer_slot_returning`],
+    /// as a slot that showed a texture keeps it (`crate::texevents::freed_held`).
+    pub(crate) fn buffer_slot_freeing(&self, index: u32) {
+        if index >= self.count {
+            return;
+        }
+        // Acquire the slot's stripe lock so any in-progress making updates
+        // `is_buffer` before we check it, and every later making observes the
+        // hold bit through the same mutex rather than relying on fence
+        // ordering. (`note_buffer` updates `is_buffer` only under this lock.)
+        let _stripe = self.made_locks[self.stripes.at(index)]
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_buffer_bit(index) {
+            self.set_buffer_held(index, true);
+        }
+    }
+
+    /// `crate::slotfree` is about to give title slot `index` back to the
+    /// title's pool: a hold of [`HostHeap::buffer_slot_freeing`] ends, and a
+    /// buffer view slot is given by the next [`HostHeap::buffer_changes`],
+    /// whose look at it finds no view there and makes it null.
+    pub(crate) fn buffer_slot_returning(&self, index: u32) {
+        let was_held = self.set_buffer_held(index, false);
+        if was_held || self.is_buffer_bit(index) {
             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
         }
     }
@@ -343,13 +436,13 @@ impl HostHeap {
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
             }
             buffers.insert(index);
             true
         } else {
             if let Some(w) = self.is_buffer.get(word) {
-                w.fetch_and(!bit, std::sync::atomic::Ordering::Relaxed);
+                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
             }
             buffers.remove(&index)
         };
@@ -375,6 +468,16 @@ fn store_fence() {
     }
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the table of strides is kept for every slot a table's view can be in, not only
+/// where a view is written into a title slot: the translator's typed atomics through
+/// tables' views are on (`palmline_shader::emit::table_atomics`: an Intel card under Windows,
+/// or as `PALMLINE_TABLE_ATOMICS` asks). Asked once, at the first view heap, which is made
+/// after the host device. On every other host the table is written where and as it was.
+pub(crate) fn table_atomics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(palmline_shader::emit::table_atomics)
 }
 
 /// A view heap's table of raw view shifts ([`HostHeap::set_shift`]): the
@@ -421,6 +524,11 @@ impl<B> Shifts<B> {
     /// The buffer the table is mapped from.
     pub(super) fn buffer(&self) -> &B {
         &self.buffer
+    }
+
+    /// The shift slot `slot` holds now (0 past the table).
+    pub(super) fn held_shift(&self, slot: u32) -> u32 {
+        self.held.get(slot as usize).map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Acquire)))
     }
 }
 

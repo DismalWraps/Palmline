@@ -14,6 +14,7 @@
 mod classic;
 mod controls;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use palmline_game::settings::{Target, When};
@@ -25,8 +26,9 @@ use super::{Pick, QUEUED, State, save, share, state};
 
 pub(super) use controls::{
     ControlRow, apply_control_edit, control_choice_count, control_current_edit_idx, control_edit_choice_text,
-    control_row_info,
+    bind_label, control_row_info,
 };
+pub(super) use classic::wrap;
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -44,6 +46,15 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+
+/// An open asked from outside the input poll (the title's pause menu, `super::pause`): the poll
+/// opens the menu, so the press that asked is taken there and not given to the title.
+static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Schedules an open on the input poll so the activating press is consumed.
+pub(super) fn request_open() {
+    OPEN_REQUESTED.store(true, Ordering::Release);
+}
 /// Save and restart the game, on a second press (R; the left stick pressed on a pad).
 pub const RESTART: u32 = 0x1000;
 /// Save and end the game, on a second press (X; the right stick pressed on a pad).
@@ -146,7 +157,9 @@ impl Swallow {
     }
 
     fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
-        (held & self.actions) != 0
+        // Directions also come from the analog stick. Physical D-pad buttons
+        // and arrow keys are already tracked by their own bits and key codes.
+        (held & self.actions & !DIRECTIONS) != 0
             || (pad_buttons & self.pad_buttons) != 0
             || self.vks.iter().any(|vk| raw_vks.contains(vk))
     }
@@ -169,6 +182,7 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    playtime: Option<crate::playtime::Minutes>,
     page: usize,
     /// Per page of the classic panel: the option the cursor is on and the first one shown.
     cursor: [usize; classic::PAGE_COUNT],
@@ -204,6 +218,11 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in Palmline's look.
     pub(super) look: super::look::Place,
+    /// The recommended settings for this PC, asked about (`super::recommend`):
+    /// while it is there the menu shows it and it takes every press.
+    pub(super) review: Option<super::recommend::Review>,
+    /// The first start's question waits for the title's first poll of its input.
+    pub(super) prompt_due: bool,
 }
 
 /// A rebinding of control `control_idx` (an index into `mouse::CONTROLS`)
@@ -265,6 +284,19 @@ pub(super) fn chosen_console(s: &State) -> Option<bool> {
         .and_then(|i| super::switches::chosen(s, i))
         .and_then(|v| super::console_word(&v))
         .or_else(|| value(s, "console").and_then(|v| super::console_word(&v)))
+}
+
+/// Whether the next start runs as a Series S: the console chosen for it
+/// ([`chosen_console`]), else the one running now.
+pub(super) fn series_s(s: &State) -> bool {
+    chosen_console(s).unwrap_or_else(|| palmline_gpu::console::current() == palmline_gpu::console::Console::SeriesS)
+}
+
+/// The other console at the next start ([`set_console`]).
+pub(super) fn switch_console(s: &mut State) {
+    let to = !series_s(s);
+    let note = set_console(s, to);
+    println!("settings       menu: console at the next start -> {} {note}", if to { "Series S" } else { "Series X" });
 }
 
 /// The console for the next start chosen, through its start switch. Returns
@@ -438,18 +470,20 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
+                s.menu.note = Some(palmline_core::i18n::text("controls.note.rebind_cancelled").to_owned());
             } else if vk == 0x2E {
+                let label = bind_label(meta.key, meta.label);
                 match mouse::clear_control(meta.key) {
                     Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        s.menu.note =
+                            Some(palmline_core::i18n::format("controls.note.cleared", &[&label, &file]));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+                        s.menu.note = Some(palmline_core::i18n::format(
+                            "controls.note.cleared_failed",
+                            &[&label, &e],
+                        ));
                     }
                 }
             } else {
@@ -461,16 +495,18 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             name,
                             path.display()
                         );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
+                        let label = bind_label(meta.key, meta.label);
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        s.menu.note = Some(palmline_core::i18n::format(
+                            "controls.note.bound",
+                            &[&label, &mouse::shown_key(&name), &file],
                         ));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
+                        let label = bind_label(meta.key, meta.label);
+                        s.menu.note = Some(palmline_core::i18n::format(
+                            "controls.note.bound_failed",
+                            &[&label, &e],
                         ));
                     }
                 }
@@ -506,6 +542,34 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
         return true;
     }
+
+    if let Some(live_fp) = crate::firstperson::take_native_sync()
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
+    {
+        // Keep the live menu row and F7 toggle aligned with the title's native 1P/3P prompt
+        // without rewriting the startup preference in `settings.ini`.
+        let pick = Some(usize::from(live_fp));
+        s.opts[o].wanted = pick;
+        s.opts[o].running = pick;
+        if s.menu.open {
+            show(s);
+        }
+    }
+
+    // The first start's question (`super::recommend::offer`): shown once the
+    // title polls its input, what is held now not taken as a press.
+    if s.menu.prompt_due && !s.menu.open {
+        s.menu.prompt_due = false;
+        if super::recommend::open(s, true) {
+            s.menu.open = true;
+            super::set_menu_open(true);
+            s.menu.swallow = None;
+            s.menu.held = held;
+            show(s);
+            return true;
+        }
+    }
+
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -517,12 +581,13 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             show(s);
         }
     }
-    if pressed & TOGGLE != 0 {
-        if s.menu.open {
-            close(s);
-        } else {
+    let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
+    if open_requested || pressed & TOGGLE != 0 {
+        if !s.menu.open {
             s.menu.open = true;
             super::set_menu_open(true);
+            #[cfg(windows)]
+            mouse::on_settings_opened();
             s.menu.swallow = None;
             super::look::pages::opened();
             show(s);
@@ -557,9 +622,13 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
     if act != 0 {
         act_on(s, act);
-        if s.menu.open {
-            show(s);
+        if !s.menu.open && !open_requested {
+            close(s);
         }
+    }
+    // The play time it shows goes on while it is open.
+    if s.menu.open && (act != 0 || s.menu.playtime != crate::playtime::minutes(now)) {
+        show(s);
     }
     true
 }
@@ -569,6 +638,7 @@ pub(super) fn close(s: &mut State) {
         super::look::pages::closed();
     }
     s.menu.open = false;
+    s.menu.review = None;
     s.menu.pages_capture = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
@@ -655,14 +725,19 @@ pub(super) fn setting_about(def: &palmline_game::settings::Setting) -> &str {
 /// Another part's pages (`super::look::pages`) changed on their own (a key bound): the menu
 /// shows them as they are now, if it is open. Not to be called from within a call of the pages.
 pub fn pages_changed() {
-    if let Some(s) = state().as_ref().filter(|s| s.menu.open) {
+    if let Some(s) = state().as_mut().filter(|s| s.menu.open) {
         show(s);
     }
 }
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
+fn show(s: &mut State) {
+    s.menu.playtime = crate::playtime::minutes(Instant::now());
+    if s.menu.review.is_some() {
+        super::recommend::show(s);
+        return;
+    }
     if !classic(s) && super::look::show(s) {
         return;
     }
@@ -671,6 +746,10 @@ fn show(s: &State) {
 
 /// The actions pressed at this poll, done in the look shown.
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.review.is_some() {
+        super::recommend::act_on(s, act);
+        return;
+    }
     if classic(s) {
         classic::act_on(s, act);
     } else {
@@ -681,6 +760,41 @@ fn act_on(s: &mut State, act: u32) {
 #[cfg(test)]
 mod release_tests {
     use super::*;
+    use super::classic::{control_default_hint, fit_control_text};
+
+    #[test]
+    fn controls_text_fits_columns_with_wide_characters() {
+        assert_eq!(fit_control_text("控制", 4), "控制");
+        assert_eq!(fit_control_text("飞机：降落", 8), "飞机...");
+        assert_eq!(fit_control_text("Aircraft: throttle down / descend", 12), "Aircraft:...");
+        assert_eq!(fit_control_text("超出", 2), "..");
+    }
+
+    #[test]
+    fn every_control_has_a_localized_label_and_description() {
+        for control in mouse::CONTROLS {
+            for field in ["label", "about"] {
+                let key = format!("controls.bind.{}.{field}", control.key);
+                assert!(palmline_core::i18n::lookup(&key).is_some_and(|s| !s.is_empty()), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn localized_default_hint_uses_the_profile_before_translating_unbound() {
+        use mouse::Profile::{Classic, Custom, Modern};
+
+        let hint = |profile, key: &str| {
+            let control = mouse::CONTROLS.iter().find(|m| m.key == key).expect("known control");
+            control_default_hint(profile, *control)
+        };
+        let unbound = palmline_core::i18n::text("controls.unbound");
+        assert!(hint(Classic, "sprint").contains("Space"));
+        assert!(hint(Modern, "sprint").contains("Shift"));
+        assert!(hint(Classic, "enter_vehicle").contains("F, E"));
+        assert!(hint(Classic, "interact").contains(unbound));
+        assert!(hint(Custom, "walk").contains(unbound));
+    }
 
     #[test]
     fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {
@@ -783,6 +897,46 @@ mod swallow_tests {
 }
 
 #[cfg(test)]
+mod style_default_tests {
+    use super::*;
+
+    fn with_style(style: Option<&str>) -> State {
+        let mut values = std::collections::BTreeMap::new();
+        if let Some(v) = style {
+            values.insert("style".to_owned(), v.to_owned());
+        }
+        let menu = Menu {
+            values: Some(values),
+            ..Menu::default()
+        };
+        super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu,
+            manager: None,
+            live: false,
+            applied: false,
+            start: Default::default(),
+        }
+    }
+
+    /// No `style` in the menu file, or one palmline does not know: the new look.
+    #[test]
+    fn the_new_look_is_the_default() {
+        assert!(!classic(&with_style(None)));
+        assert!(!classic(&with_style(Some("sideways"))));
+        assert!(!classic(&with_style(Some("new"))));
+    }
+
+    /// A player who chose the classic panel keeps it.
+    #[test]
+    fn a_chosen_classic_panel_stays() {
+        assert!(classic(&with_style(Some("classic"))));
+    }
+}
+
+#[cfg(test)]
 mod dialog_cap_tests {
     use super::*;
 
@@ -810,6 +964,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _held = super::super::test_globals();
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();

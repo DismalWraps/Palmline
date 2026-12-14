@@ -88,6 +88,19 @@ pub(super) extern "system" fn end_query(this: This, heap: This, kind: u32, index
 /// run on the host GPU; their results are plausible values, not measured
 /// ones (time spans come out as the submission's length). The title
 /// resolves none of them.
+/// Checked alignment and bounds test for `ResolveQueryData`:
+/// `AlignedDestinationBufferOffset` must be 8-byte aligned and
+/// `offset + count * elem_bytes <= size`.
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    if !offset.is_multiple_of(8) {
+        return false;
+    }
+    count
+        .checked_mul(elem_bytes)
+        .and_then(|total| offset.checked_add(total))
+        .is_some_and(|end| end <= size)
+}
+
 pub(super) extern "system" fn resolve_queries(
     this: This,
     heap: This,
@@ -103,7 +116,7 @@ pub(super) extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list_work(this) {
@@ -123,7 +136,7 @@ pub(super) extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -227,6 +240,34 @@ pub(super) fn count_draw() {
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
+/// The byte range read by the supported single-argument host signatures.
+/// Padded records are allowed, but each record must contain its argument and
+/// stay 4-byte aligned.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16,             // draw
+        1 => 20,             // indexed draw
+        2 | 10 | 105 => 12,  // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// Validates an indirect arguments or count buffer offset and byte extent
+/// against the buffer's own size without integer overflow.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -246,18 +287,26 @@ pub(super) extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = palmline_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    });
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
+    let mut outcome = crate::draw::Prepare::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
+        const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             // A mesh dispatch's units for indirect mesh executions; its pipeline is bound.
@@ -268,9 +317,11 @@ pub(super) extern "system" fn execute_indirect(
             } else {
                 list.arc.count(4);
             }
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
-                s.queried(list, ran);
+            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
+            // Match direct draws: zero-pixel quad-masked indirect draws are
+            // neither recorded nor dropped, so they do not update occlusion queries.
+            if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut {
+                s.queried(list, outcome == crate::draw::Prepare::Ready);
             }
         });
     } else {
@@ -281,7 +332,7 @@ pub(super) extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if outcome != crate::draw::Prepare::Dropped {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -13,6 +13,8 @@ use crate::resource::{Site, Source};
 
 use super::{Lower, Stop, Val, Why, computed_with_readers};
 use super::interp::interp_mode;
+use super::switches::EMULATED_BARYCENTRICS;
+use super::switches::barycentrics_emulated;
 
 impl<'a> Lower<'a> {
     pub(super) fn exported_out(&self, b: usize) -> bool {
@@ -58,6 +60,7 @@ impl<'a> Lower<'a> {
                     // refuses reads of undef).
                     None => Val::I32(self.s.m.i32(0)),
                 },
+                Reg::ModeIeee => Val::Missing("initial HW_REG_MODE.IEEE"),
             };
             self.vals.insert(v, val);
         }
@@ -301,6 +304,34 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
+        if barycentrics_emulated() {
+            // An ordinary input of ours, interpolated in the same mode: the geometry stage
+            // writes each corner's weight 1, the others 0.
+            let ours = |e: &SigElement| e.kind == 0 && e.name == EMULATED_BARYCENTRICS;
+            let id = match self.s.inputs.iter().position(|e| ours(e) && e.interp == mode) {
+                Some(id) => id,
+                None => {
+                    let index = self.s.inputs.iter().filter(|e| ours(e)).count() as u32;
+                    let Some(row) = self.emulated_row() else {
+                        return Val::Missing("no input row left for emulated barycentrics");
+                    };
+                    self.s.inputs.push(SigElement {
+                        name: EMULATED_BARYCENTRICS.into(),
+                        index,
+                        kind: 0,
+                        comp: 9,
+                        interp: mode,
+                        row: Some(row),
+                        col: 0,
+                        cols: 3,
+                        usage: 0,
+                        half: false,
+                    });
+                    self.s.inputs.len() - 1
+                }
+            };
+            return self.load_any_input(id, index + 1);
+        }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
         let bary = |e: &SigElement| e.kind == 28;
@@ -341,6 +372,12 @@ impl<'a> Lower<'a> {
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
+    }
+
+    /// A row past every input's, for an input of ours, if the pixel program has one left.
+    pub(super) fn emulated_row(&self) -> Option<u32> {
+        let free = self.s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        (free < 32).then_some(free)
     }
 
     pub(super) fn i32_of(&mut self, v: Value) -> Result<V, Why> {

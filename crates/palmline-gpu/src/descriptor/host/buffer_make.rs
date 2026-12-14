@@ -1,6 +1,7 @@
 //! Buffer views made on host copies: shader views (from the fed heap's
 //! bytes or a copy on the element grid) and unordered access views.
 
+use crate::descriptor::host::buffer_views::with_slack;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -181,6 +182,9 @@ fn buffer_srv_on(
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        buffer.NumElements = with_slack(buffer.NumElements, unit);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
@@ -308,6 +312,9 @@ pub(super) fn buffer_uav(
     buffer.CounterOffsetInBytes = 0;
     let width = shadow.host_shape().0;
     let unit = if window.is_some() { 4 } else { element };
+    if window.is_none() {
+        buffer.NumElements = with_slack(buffer.NumElements, unit);
+    }
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;

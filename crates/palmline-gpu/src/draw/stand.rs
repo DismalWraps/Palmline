@@ -1,6 +1,7 @@
 //! A table's list kept across binds: made where it does not stand, walked
 //! again where it does, and the diagnostics checks of what it carries.
 
+use crate::draw::built::table_word_slot;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -175,8 +176,7 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
-            for i in 0..built.entries.len() {
-                let e = built.entries[i];
+            built.rebuild_entries(|built, i, e| {
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
@@ -198,7 +198,7 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        let carried_entry = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
@@ -207,12 +207,14 @@ impl State {
                             built.bytes.push(slot);
                         }
                         carried += 1;
-                        continue;
+                        return Some(carried_entry);
                     }
                     // A single slot of the list's own with a view of the
                     // record: taken again for the same record, as at a walk
                     // again. (A constant view's bytes are taken anew.)
-                    Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
+                    Some(old) if Own::of(old) != Own::Place => {
+                        Some((Own::of(old), table_word_slot(built.words[k as usize])))
+                    }
                     _ => None,
                 };
                 if from_before {
@@ -231,9 +233,8 @@ impl State {
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
-            }
-            built.owe();
+                Some(walked(e, &entry))
+            })?;
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -268,7 +269,8 @@ impl State {
                 let word = &mut built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
-                    own => Some((own, *word)),
+                    Own::Place => Some((Own::Place, *word)),
+                    own => Some((own, table_word_slot(*word))),
                 };
                 let entry =
                     self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
@@ -394,7 +396,7 @@ impl State {
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
         let record = crate::descriptor::staged_record(handle);
-        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
+        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(table_word_slot(word)) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
         }
@@ -435,10 +437,16 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
+        let slot = if word & palmline_shader::emit::BYTES_IN_HEAP == 0 {
+            Some(table_word_slot(word))
+        } else {
+            None
+        };
+        if let Some(slot) = slot
+            && let Some(r) = crate::descriptor::staged_record(handle)
             && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
+            && q.index == slot
+            && let Some(n) = stage::numbered(slot)
         {
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
@@ -449,7 +457,7 @@ impl State {
                 return Some(lasts);
             }
             if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
+                && taken.index() == slot
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
                     Some(steady) if self.seen.named.test(n) => {

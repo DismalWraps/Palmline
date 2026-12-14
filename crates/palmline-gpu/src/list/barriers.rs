@@ -104,6 +104,7 @@ pub(super) extern "system" fn barrier(this: This, count: u32, barriers: *const B
     if let Some(list) = host_list_work(this)
         && !barriers.is_null()
     {
+        crate::mesh_rest::leave(list);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
@@ -166,6 +167,7 @@ pub(super) extern "system" fn barrier_groups(this: This, count: u32, groups: *co
     if count > 0
         && let Some(list) = host_list_work(this)
     {
+        crate::mesh_rest::leave(list);
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

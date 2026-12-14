@@ -32,6 +32,7 @@ use super::super::sites::{self, Kind, Meaning, RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_
 use super::{Attr, Bin, Cast, Inst, Lower, Reg, Term, V, Why, pred};
 use crate::emit::shader::Shader;
 use crate::native::RootType;
+use super::switches::committed_guard;
 
 /// The most `rayQuery_Proceed` steps of a query without a candidate body before it is
 /// aborted (`rayQuery_Abort` keeps a hit already committed). Every such site is opaque and
@@ -169,20 +170,33 @@ impl<'a> Lower<'a> {
         let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
         // (COMMITTED_TRIANGLE_HIT)
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+        // (CommittedRayT) With `switches::committed_guard` (an Intel card under
+        // Windows): read in a block of its own that only a committed triangle hit enters,
+        // so a lane that missed never calls a `Committed*` getter.
+        let (hit_in, t_in) = if site.needs_t() && super::switches::committed_guard() {
+            let tru = self.s.m.bool(true);
+            let on_hit = self.s.m.new_block();
+            self.s.m.terminate(done, Term::CondBr(hit, on_hit, join));
+            let t = self.s.op(on_hit, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            self.s.m.terminate(on_hit, Term::Br(join));
+            (vec![(tru, on_hit), (fls, done), (fls, c)], Some(vec![(t, on_hit), (no_t, done), (no_t, c)]))
+        } else {
+            let t =
+                site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+            self.s.m.terminate(done, Term::Br(join));
+            (vec![(hit, done), (fls, c)], t.map(|t| vec![(t, done), (no_t, c)]))
+        };
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        self.s.m.set_phi(phi, hit_in);
         let mut values = vec![(phi, fls)];
-        if let Some(t) = t {
+        if let Some(t_in) = t_in {
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            self.s.m.set_phi(phi_t, t_in);
             values.push((phi_t, no_t));
         }
         let out = self.end_guarded(gate, &values);
-        Ok(Traced { hit: out[0], t: t.map(|_| out[1]) })
+        Ok(Traced { hit: out[0], t: site.needs_t().then(|| out[1]) })
     }
 
     /// The structure site `s` traces against and its ray, as `inst` (at E) reads them.
@@ -485,7 +499,11 @@ impl<'a> Lower<'a> {
         let j = self.cur;
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
         let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let fields: Vec<V> = if guarded {
+            out[4 + 2 * usize::from(needs_bary)..].to_vec()
+        } else {
+            out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect()
+        };
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {

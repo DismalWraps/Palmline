@@ -59,7 +59,7 @@ static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("PALMLINE_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        let on = palmline_core::switch::on("PALMLINE_EVEN_PACING");
         if on {
             tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
         }
@@ -354,7 +354,7 @@ pub(crate) extern "system" fn wait(
     hr
 }
 
-/// Device method: no statistics are kept, so none are returned.
+/// Device method: no statistics are kept. The GDK reports unavailable records with S_FALSE.
 pub(crate) extern "system" fn statistics(
     _: This,
     _token: u64,
@@ -366,11 +366,27 @@ pub(crate) extern "system" fn statistics(
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
     }
-    S_OK
+    S_FALSE
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_frame_statistics_are_unavailable_and_leave_output_untouched() {
+        let mut count = 1;
+        let mut out = [0xa5; 64];
+        let status = statistics(std::ptr::null(), 1, 0x11100, &mut count, out.as_mut_ptr());
+        assert_eq!(status, S_FALSE);
+        assert_eq!(count, 0);
+        assert_eq!(out, [0xa5; 64]);
+    }
+
+}
+
+#[cfg(test)]
+mod cap_tests {
     use super::*;
 
     /// The title's table has 30, 40 and 60 (40 and its "no limit" as 60);

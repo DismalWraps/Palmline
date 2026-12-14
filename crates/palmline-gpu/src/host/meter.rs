@@ -1,5 +1,7 @@
 //! The meter: frame times, card times and the figures the performance card shows.
 
+use crate::host::card_clock::pipelines_line;
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::HWND;
@@ -86,7 +88,7 @@ impl Plots {
         palmline_tracy::plot!("submissions", d[3]);
         palmline_tracy::plot!("submissions: preparing ms", d[4] / 1e3);
         palmline_tracy::plot!("submissions: waiting for the card ms", d[5] / 1e3);
-        palmline_tracy::plot!("copies ms", d[6] / 1e3);
+        palmline_tracy::plot!("copies ms", d[6] / 1e6);
         palmline_tracy::plot!("copies MB", d[7] / 1e6);
         palmline_tracy::plot!("copying back ms", d[8] / 1e3);
         palmline_tracy::plot!("copying back MB", d[9] / 1e6);
@@ -174,6 +176,9 @@ pub(super) struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// The drains' totals the last logged line printed from ([`drain_line`]).
+    #[cfg(feature = "diagnostics")]
+    drains_at_line: crate::texevents::DrainStats,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -191,6 +196,8 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            drains_at_line: crate::texevents::drain_totals(),
             caption: None,
             plots: Plots::new(),
         }
@@ -220,7 +227,7 @@ impl Meter {
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
                  waits for pipelines in play {waits}, {waited_ms} ms; pipelines made in play since the start \
-                 {made_from_blob} from their blob, {made_compiled} compiled",
+                 {made_from_blob} from their blob, {made_compiled} compiled; total interval {} us",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -230,6 +237,7 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
+                times.iter().map(|&us| u64::from(us)).sum::<u64>(),
             );
         }
         times.clear();
@@ -237,13 +245,18 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    pub(super) fn frame(&mut self, hwnd: HWND) {
-        self.frame_at(hwnd, std::time::Instant::now());
+    pub(crate) fn frame(&mut self, hwnd: HWND, proxy_chain: Option<&IDXGISwapChain3>) {
+        self.frame_at_with(hwnd, std::time::Instant::now(), proxy_chain);
     }
 
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+        self.frame_at_with(hwnd, now, None);
+    }
+
+    fn frame_at_with(&mut self, hwnd: HWND, now: std::time::Instant, proxy_chain: Option<&IDXGISwapChain3>) {
         if let Some(before) = self.presented.replace(now) {
             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
@@ -256,7 +269,7 @@ impl Meter {
         self.frames += 1;
         self.line_frames += 1;
         self.plots.frame();
-        crate::overlay::perf::frame();
+        crate::overlay::perf::frame(proxy_chain);
         crate::cardzones::frame();
         let elapsed = now.saturating_duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
@@ -272,10 +285,7 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
+        let [copy_ms, copy_mb] = [0, 1].map(|i| PREPARING[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
@@ -374,6 +384,8 @@ impl Meter {
         crate::overlay::perf::rate_counted(fps);
         crate::overlay::perf::more(cpu, gpu, draws, dropped);
         crate::hostmem::second();
+        crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::placedrt::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -411,6 +423,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -564,8 +577,19 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
+                tracing::info!("{line}");
+            }
+            #[cfg(feature = "diagnostics")]
+            let drains = crate::texevents::drain_totals();
+            #[cfg(feature = "diagnostics")]
+            if let Some(line) = drain_line(drains.since(std::mem::replace(&mut self.drains_at_line, drains))) {
+                tracing::info!("{line}");
+            }
+            crate::list::record_priority_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::shadow::owned_copy_stats_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
@@ -635,8 +659,100 @@ mod headline_tests {
 }
 
 #[cfg(test)]
+mod preparing_tests {
+    use crate::host::count_wide_wall;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    /// Two wide flushes overlap, and the frame line swaps the counter to
+    /// 0 between their jobs finishing and their wall times being counted.
+    /// Each flush's jobs sum above or below its wall time (900 ns over
+    /// 250 ns; 40 ns under 120 ns) and that sum goes nowhere: only the
+    /// wall time is added, once, and neither flush loses or rewrites the
+    /// other's. This test pins `count_wide_wall`'s half of that: the
+    /// interleaving a snapshot-and-replace of the global counter got
+    /// wrong, where both flushes read the same `before`, so the second
+    /// replaced the first's wall time instead of adding to it.
+    #[test]
+    fn overlapping_wide_flushes_each_add_only_their_wall_time() {
+        let counter = Arc::new(AtomicU64::new(1_000));
+        // Two barriers: `jobs_done` releases the swap once both flushes
+        // have summed their jobs, `swapped` releases the wall times once
+        // the frame line has taken its snapshot.
+        let jobs_done = Arc::new(Barrier::new(3));
+        let swapped = Arc::new(Barrier::new(3));
+        let flush = |summed_ns: u64, wall: u64| {
+            let counter = counter.clone();
+            let jobs_done = jobs_done.clone();
+            let swapped = swapped.clone();
+            std::thread::spawn(move || {
+                let summed = AtomicU64::new(0);
+                summed.fetch_add(summed_ns, Ordering::Relaxed);
+                assert_eq!(summed.load(Ordering::Relaxed), summed_ns);
+                jobs_done.wait();
+                swapped.wait();
+                count_wide_wall(&counter, wall);
+            })
+        };
+        let a = flush(900, 250);
+        let b = flush(40, 120);
+        jobs_done.wait();
+        // The frame line: takes the pre-swap interval (1,000) in full.
+        assert_eq!(counter.swap(0, Ordering::Relaxed), 1_000);
+        swapped.wait();
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 250 + 120);
+    }
+}
+
+/// One test run alone in a process of its own: the test binary started again
+/// for that test, for tests that read or change process-wide state other tests
+/// of the binary also touch.
+#[cfg(test)]
+pub(crate) mod alone_in_process {
+    /// Set, to the test's name, in the process [`start`] starts.
+    const MARKER: &str = "TEST_ALONE_OF";
+
+    /// Where the process is the one [`start`] made for the test `name` of
+    /// `module` (a `module_path!()`), runs `body`; where there is no marker,
+    /// starts that process with `envs` set; a process with the marker set for
+    /// another test (or by the caller) fails, so that isolation is never
+    /// skipped.
+    pub(crate) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+        match std::env::var(MARKER) {
+            Ok(of) if of == name => body(),
+            Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
+            Err(_) => start(module, name, envs),
+        }
+    }
+
+    /// Starts the test binary for the test `name` of `module` alone, with
+    /// `envs` set, and checks it passed.
+    pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
+        let path = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1", "--include-ignored", "--nocapture"])
+            .env(MARKER, name)
+            .envs(envs.iter().copied())
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if said.contains("skipped: no host GPU here") {
+            eprintln!("skipped: no host GPU here");
+        }
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+    }
+}
+
+#[cfg(test)]
 mod meter_tests {
-    use super::super::card_clock::{CARD_CLOCK_US, CARD_CLOCK_WATCHED};
+    use super::super::card_clock::{CARD_CLOCK_US, CARD_CLOCK_WATCHED, card_clock_text};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -877,7 +993,9 @@ mod meter_tests {
     /// Held by a test for as long as it drives a Meter or changes what one
     /// reads: a Meter takes process-wide counters, so two driven at once
     /// under the parallel runner take each other's counts. No test outside
-    /// this module may drive one or bump the counters these tests read.
+    /// this module may drive one or bump the counters these tests read; the
+    /// pipeline waits' counters are bumped by tests in `pipeline::make` too,
+    /// so the tests that read those take `make_testing::counted_waits` as well.
     ///
     /// The host is made before it returns (`host()`, once per process): a
     /// Meter's report asks for it, and the first ask logs on the asking
@@ -1130,6 +1248,314 @@ mod meter_tests {
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
         );
+    }
+
+    #[test]
+    fn the_pipelines_line_says_makes_and_waits_only_while_there_are_any() {
+        use crate::pipeline::SinceReport;
+        assert_eq!(pipelines_line(SinceReport::default()), None);
+        let ended = SinceReport {
+            made: 99,
+            waits: 107,
+            waited_us: 19_267_000,
+            longest_us: 2_437_000,
+            ..SinceReport::default()
+        };
+        assert_eq!(
+            pipelines_line(ended).as_deref(),
+            Some(
+                "  pipelines since the last line: 99 made, 107 waits for one ended, 19267.0 ms waited, \
+                 the longest 2437.0 ms; under way now: 0 title threads waiting, \
+                 0 of them making it, 0 workers making one, 0 queued"
+            )
+        );
+    }
+
+    #[test]
+    fn a_report_between_any_two_steps_of_two_waits_takes_each_wait_whole() {
+        use crate::pipeline::make_testing::{wait_begins, wait_ends};
+        let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
+        // Two title threads' waits: both begin, then one ends after 6 s and
+        // the other after 5.5 s. Each step is one under the waits' lock, so
+        // a report falls between two steps; at each place it can fall, the
+        // first report has each wait under way or ended with its whole time,
+        // and the next report has the rest: (waiting now, waits ended, us
+        // waited, the longest).
+        let steps = [None, None, Some(6_000_000), Some(5_500_000)];
+        let both = (0, 2, 11_500_000, 6_000_000);
+        let expected = [
+            ((0, 0, 0, 0), both),
+            ((1, 0, 0, 0), both),
+            ((2, 0, 0, 0), both),
+            ((1, 1, 6_000_000, 6_000_000), (0, 1, 5_500_000, 5_500_000)),
+            (both, (0, 0, 0, 0)),
+        ];
+        let step = |s: &Option<u64>| match *s {
+            None => wait_begins(),
+            Some(us) => wait_ends(us),
+        };
+        let said =
+            |r: crate::pipeline::SinceReport| (r.waiting_now, r.waits, r.waited_us, r.longest_us);
+        for (at, (first, next)) in expected.into_iter().enumerate() {
+            crate::pipeline::since_report();
+            steps[..at].iter().for_each(step);
+            let first_said = said(crate::pipeline::since_report());
+            steps[at..].iter().for_each(step);
+            let next_said = said(crate::pipeline::since_report());
+            assert_eq!((first_said, next_said), (first, next), "a report after {at} steps");
+        }
+    }
+
+    #[test]
+    fn two_title_threads_waiting_for_one_pipeline_are_two_waits() {
+        use crate::pipeline::make_testing::threads_wait_for_one_pipeline;
+        use crate::pipeline::since_report;
+        let _serial = serial();
+        let _waits = crate::pipeline::make_testing::counted_waits();
+        since_report();
+        let meanwhile = threads_wait_for_one_pipeline(2, since_report);
+        assert_eq!((meanwhile.waiting_now, meanwhile.waits, meanwhile.waited_us), (2, 0, 0));
+        let after = since_report();
+        assert_eq!((after.waiting_now, after.waits), (0, 2), "{after:?}");
+        assert!(
+            after.longest_us <= after.waited_us && after.waited_us <= 2 * after.longest_us,
+            "{after:?}"
+        );
+    }
+
+    #[test]
+    fn a_wait_within_a_frames_budget_is_a_wait_too() {
+        alone("a_wait_within_a_frames_budget_is_a_wait_too", || {
+            use crate::pipeline::make_testing::budgeted_wait_for_one_never_made;
+            use crate::pipeline::since_report;
+            let _serial = serial();
+            let _waits = crate::pipeline::make_testing::counted_waits();
+            since_report();
+            budgeted_wait_for_one_never_made(std::time::Duration::from_millis(3));
+            let r = since_report();
+            assert_eq!((r.waiting_now, r.making_now, r.waits), (0, 0, 1), "{r:?}");
+            assert!(r.waited_us >= 3_000 && r.longest_us == r.waited_us, "{r:?}");
+        });
+    }
+
+    #[test]
+    fn reports_beside_waits_ending_on_other_threads_take_each_wait_whole() {
+        alone(
+            "reports_beside_waits_ending_on_other_threads_take_each_wait_whole",
+            || {
+                use crate::pipeline::make_testing::{wait_begins, wait_ends};
+                use std::sync::atomic::{AtomicU64, Ordering};
+                const THREADS: u64 = 4;
+                const EACH: u64 = 20_000;
+                const US: u64 = 1_000;
+                let _serial = serial();
+                let _waits = crate::pipeline::make_testing::counted_waits();
+                crate::pipeline::since_report();
+                let finished = AtomicU64::new(0);
+                let (mut reports, mut ended) = (0u64, 0u64);
+                let mut check = |r: crate::pipeline::SinceReport| {
+                    assert_eq!(r.waited_us, r.waits * US, "{r:?}");
+                    assert_eq!(r.longest_us, if r.waits == 0 { 0 } else { US }, "{r:?}");
+                    assert!(r.waiting_now <= THREADS, "{r:?}");
+                    reports += 1;
+                    ended += r.waits;
+                    r
+                };
+                std::thread::scope(|s| {
+                    for _ in 0..THREADS {
+                        s.spawn(|| {
+                            for _ in 0..EACH {
+                                wait_begins();
+                                wait_ends(US);
+                            }
+                            finished.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                    while finished.load(Ordering::Relaxed) < THREADS {
+                        check(crate::pipeline::since_report());
+                    }
+                });
+                let last = check(crate::pipeline::since_report());
+                assert_eq!(last.waiting_now, 0);
+                assert_eq!(ended, THREADS * EACH, "over {reports} reports");
+            },
+        );
+    }
+
+    #[test]
+    fn the_pipelines_line_says_a_wait_under_way_before_any_ends() {
+        use crate::pipeline::SinceReport;
+        // A compile longer than the stretch between two lines: nothing made
+        // and no wait ended yet, one title thread waiting for it and one
+        // making it, three more queued.
+        let under_way = SinceReport {
+            waiting_now: 1,
+            making_now: 1,
+            queued: 3,
+            ..SinceReport::default()
+        };
+        assert_eq!(
+            pipelines_line(under_way).as_deref(),
+            Some(
+                "  pipelines since the last line: 0 made, 0 waits for one ended, 0.0 ms waited, \
+                 the longest 0.0 ms; under way now: 1 title threads waiting, 1 of them making it, \
+                 0 workers making one, 3 queued"
+            )
+        );
+        // Only the workers busy with the queued ones, no title thread
+        // waiting: said too, the compiling apart from the waiting.
+        let queued = SinceReport { workers_making: 8, queued: 40, ..SinceReport::default() };
+        assert!(pipelines_line(queued).is_some_and(|l| l.ends_with(
+            "under way now: 0 title threads waiting, 0 of them making it, \
+             8 workers making one, 40 queued"
+        )));
+    }
+
+    #[test]
+    fn the_pipelines_line_splits_in_play_creations_by_blob_and_compile() {
+        use crate::pipeline::SinceReport;
+        // Two waited for from their blob (3 ms in the driver's call in all),
+        // one compiled (250 ms): each figure in its own place.
+        let in_play = SinceReport {
+            made: 3,
+            waits: 3,
+            in_play_from_blob: 2,
+            in_play_from_blob_us: 3_000,
+            in_play_compiled: 1,
+            in_play_compiled_us: 250_000,
+            ..SinceReport::default()
+        };
+        assert_eq!(
+            pipelines_line(in_play).as_deref(),
+            Some(
+                "  pipelines since the last line: 3 made, 3 waits for one ended, 0.0 ms waited, \
+                 the longest 0.0 ms; under way now: 0 title threads waiting, 0 of them making it, \
+                 0 workers making one, 0 queued; in play: 2 from their blob (3.0 ms), \
+                 1 compiled (250.0 ms)"
+            )
+        );
+        // Only compiled ones: the blob side still said, as 0.
+        let compiled = SinceReport { in_play_compiled: 4, in_play_compiled_us: 1_500, ..SinceReport::default() };
+        assert!(pipelines_line(compiled)
+            .is_some_and(|l| l.ends_with("; in play: 0 from their blob (0.0 ms), 4 compiled (1.5 ms)")));
+        // The relaxed count and duration atomics are read separately. If a
+        // creation completes between those reads, keep its duration visible
+        // even when this stretch has no count delta.
+        let blob_time_only = SinceReport { in_play_from_blob_us: 2_500, ..SinceReport::default() };
+        assert!(pipelines_line(blob_time_only)
+            .is_some_and(|l| l.ends_with("; in play: 0 from their blob (2.5 ms), 0 compiled (0.0 ms)")));
+        let compiled_time_only = SinceReport { in_play_compiled_us: 1_500, ..SinceReport::default() };
+        assert!(pipelines_line(compiled_time_only)
+            .is_some_and(|l| l.ends_with("; in play: 0 from their blob (0.0 ms), 0 compiled (1.5 ms)")));
+        // None in play: the line ends at the queue.
+        let none = SinceReport { made: 5, ..SinceReport::default() };
+        assert!(pipelines_line(none).is_some_and(|l| l.ends_with("0 queued")));
+    }
+
+    #[test]
+    #[cfg(feature = "diagnostics")]
+    fn the_drain_line_says_what_the_drains_did_and_nothing_while_idle() {
+        use crate::texevents::DrainStats;
+        // A diagnostics build's line: 12 drains, 45.6 ms; 2 made by the
+        // texture-event drains and none for mip handles.
+        let busy = DrainStats { drains: 12, drain_ns: 45_600_000, made: 2, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(busy).as_deref(),
+            Some("  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 2 host textures made by them")
+        );
+        // Made by both: the total, then the mip handles' share of it.
+        let both = DrainStats { made: 2, made_handles: 5, ..busy };
+        assert!(
+            drain_line(both).is_some_and(|l| l.ends_with("; 7 host textures made by them (5 of them for mip handles)")),
+            "{:?}",
+            drain_line(both)
+        );
+        // Quiet: nothing ran, or what ran took no counted time and made nothing.
+        assert_eq!(drain_line(DrainStats::default()), None, "no drain");
+        assert_eq!(drain_line(DrainStats { drains: 40, ..DrainStats::default() }), None, "idle drains");
+        // A drain with no counted time that made a texture, by either, still says so.
+        let made_only = DrainStats { drains: 1, made: 1, ..DrainStats::default() };
+        assert!(drain_line(made_only).is_some_and(|l| l.ends_with("; 1 host textures made by them")));
+        let handles_only = DrainStats { drains: 1, made_handles: 1, ..DrainStats::default() };
+        assert!(
+            drain_line(handles_only)
+                .is_some_and(|l| l.ends_with("; 1 host textures made by them (1 of them for mip handles)")),
+            "{:?}",
+            drain_line(handles_only)
+        );
+        // Made ahead of the drains: said after what the drains made; those
+        // left to the drains only when there were any, each reason by its count.
+        let ahead = DrainStats { made_handles: 5, made_ahead: 300, ..busy };
+        assert_eq!(
+            drain_line(ahead).as_deref(),
+            Some(
+                "  texture drains since the last line: 12 ahead of submissions, 45.6 ms; 7 host textures made by them \
+                 (5 of them for mip handles); 300 made ahead for mip handles"
+            )
+        );
+        let left = DrainStats { ahead_no_place: 3, ahead_no_memory: 1, ..ahead };
+        assert!(
+            drain_line(left).is_some_and(|l| l.ends_with(
+                "; 300 made ahead for mip handles, 4 left to the drains (3 with no place in the queue, 1 the host had \
+                 no memory for)"
+            )),
+            "{:?}",
+            drain_line(left)
+        );
+        let none_ahead = DrainStats { made_handles: 5, ahead_no_place: 2, ..busy };
+        assert!(
+            drain_line(none_ahead).is_some_and(|l| l.ends_with(
+                "; 0 made ahead for mip handles, 2 left to the drains (2 with no place in the queue, 0 the host had \
+                 no memory for)"
+            )),
+            "{:?}",
+            drain_line(none_ahead)
+        );
+        // A build that does not time the drains (no drain counted, no
+        // time): the textures alone, and nothing while none was made.
+        let untimed = DrainStats { made: 2, made_handles: 5, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(untimed).as_deref(),
+            Some("  texture drains since the last line: 7 host textures made by them (5 of them for mip handles)")
+        );
+        assert_eq!(drain_line(DrainStats { drain_ns: 9_000, ..DrainStats::default() }), None, "time, no drain");
+        // Such a build with textures made ahead and none by the drains: said.
+        let ahead_only = DrainStats { made_ahead: 9, ..DrainStats::default() };
+        assert_eq!(
+            drain_line(ahead_only).as_deref(),
+            Some("  texture drains since the last line: 0 host textures made by them; 9 made ahead for mip handles")
+        );
+    }
+
+    #[test]
+    fn the_card_clock_line_says_each_figure_in_its_place() {
+        let text = card_clock_text([2.5, 1.3, 30.0, 4.0, 0.5, 0.0], 95.4);
+        assert_eq!(
+            text,
+            "the card's clock per frame: nothing of ours queued 2.5 ms (the card about 95% busy by this count), \
+             1.3 ms of that while the submitting thread was working (the card idle behind us), the rest while the \
+             title had not submitted; the submitting thread stood waiting for the card 30.0 ms; both host queues had \
+             something of ours to run, neither standing at a wait for the other, 4.0 ms; standing at a wait for the \
+             other queue: the graphics queue 0.5 ms, the compute queue 0.0 ms"
+        );
+    }
+
+    #[test]
+    fn the_memory_line_ends_with_the_process_commit_then_the_system_commit() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(
+            commit_fields(mb(6_144), Some((mb(21_500), mb(26_169)))),
+            "; process commit 6144 MB; system commit 21500 of 26169 MB"
+        );
+        assert_eq!(commit_fields(mb(6_144), None), "; process commit 6144 MB; system commit unknown");
+    }
+
+    #[test]
+    fn the_process_and_system_commit_are_read() {
+        assert!(private_bytes() > 0);
+        let (used, limit) = system_commit().expect("the system's commit");
+        assert!(used > 0 && used <= limit, "{used} of {limit}");
     }
 
     #[test]

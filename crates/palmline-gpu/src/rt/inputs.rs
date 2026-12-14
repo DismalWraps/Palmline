@@ -36,6 +36,7 @@ pub(super) fn job(dest: u64, inputs: u64) -> Option<Job> {
         count,
         geometries: Vec::new(),
         decodes: Vec::new(),
+        kept: None,
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
@@ -43,6 +44,7 @@ pub(super) fn job(dest: u64, inputs: u64) -> Option<Job> {
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         block: None,
         span: None,
+        range: 0,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]

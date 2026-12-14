@@ -1,6 +1,7 @@
 //! Copies between buffers: title memory a copy reads or writes, copies of
 //! memory the GPU owns, whole resources and memory.
 
+use windows::core::Interface;
 use crate::object::This;
 
 use super::host_list_work;
@@ -129,10 +130,13 @@ pub(super) extern "system" fn copy_buffer_region(
     if let Some(list) = host_list_work(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
-        && !crate::rt::size_copied(list, to as usize, from as usize, len)
-        && !copy_owned(list, to as u64, from as u64, len)
     {
-        list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        crate::mesh_rest::leave(list);
+        if !crate::rt::size_copied(list, to as usize, from as usize, len)
+            && !copy_owned(list, to as u64, from as u64, len)
+        {
+            list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
+        }
     }
 }
 
@@ -155,11 +159,12 @@ pub(super) extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let Some(list) = host_list_work(this) else {
         return;
     };
+    crate::mesh_rest::leave(list);
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -195,16 +200,18 @@ pub(super) extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u
     if let Some(list) = host_list_work(this)
         && dst != 0
         && src != 0
-        && !copy_owned(list, dst, src, len)
     {
-        let len = len as usize;
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        crate::mesh_rest::leave(list);
+        if !copy_owned(list, dst, src, len) {
+            let len = len as usize;
+            list.defer(move || {
+                if crate::texture::committed(src as *const u8, len)
+                    && crate::texture::committed(dst as *const u8, len)
+                {
+                    // SAFETY: both ranges are committed title memory.
+                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                }
+            });
+        }
     }
 }

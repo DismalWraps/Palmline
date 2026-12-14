@@ -1,6 +1,9 @@
 //! The pacer: the thread that shows the pictures that wait, each at its
 //! time, the steps between them, and what it showed ([`ShownMeter`]).
 
+use crate::dlssfg::presenting::anchor_deadlines;
+use std::sync::atomic::Ordering::Release;
+use windows::Win32::Foundation::HANDLE;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
@@ -13,13 +16,32 @@ use super::DROPPED;
 use super::asking::{generated_each, held};
 use super::midframe::{TARGET as MIDFRAME_TARGET, disarm, midframe_on};
 use super::presenting::{PRESENTING, Shown, WAITING, pacer_wake_event, take_due};
+use std::ffi::c_void;
 
 /// Whether the steps between shown pictures start when the card has made
-/// the first generated one (`PALMLINE_FG_PACE_MADE`, on unless `0`) or at the
-/// title's present, as before.
+/// the first generated one (`PALMLINE_FG_PACE_MADE`, on unless an off word turns
+/// it off) or at the title's present, as before.
 pub(super) fn pace_from_made() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PALMLINE_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| pace_from_made_value(std::env::var_os("PALMLINE_FG_PACE_MADE").as_deref()))
+}
+
+/// [`pace_from_made`] of a value already read.
+fn pace_from_made_value(value: Option<&std::ffi::OsStr>) -> bool {
+    palmline_core::switch::asked_in("PALMLINE_FG_PACE_MADE", value).unwrap_or(true)
+}
+
+#[cfg(test)]
+#[test]
+fn pacing_from_the_made_picture_is_on_until_an_off_word_turns_it_off() {
+    let on = |value: Option<&str>| pace_from_made_value(value.map(std::ffi::OsStr::new));
+    assert!(on(None), "unset");
+    assert!(on(Some("")), "empty keeps the default");
+    assert!(on(Some("sometimes")), "no switch word keeps the default");
+    assert!(on(Some("1")));
+    for off in ["0", "0 ", "off", "False", "no", "\"0\""] {
+        assert!(!on(Some(off)), "{off:?} turns it off");
+    }
 }
 
 /// Whole-millisecond timeout for the event-driven pacer wait, capped at 250 ms.
@@ -34,6 +56,65 @@ fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
     }
 }
 
+/// [`Presenting::let_go_of_anchor`] on its parts: the picture an `anchor`
+/// waits for is counted once, as shown `now`; none without an anchor.
+pub(crate) fn let_go_of(anchor: &mut Option<(u64, Instant)>, meter: &mut ShownMeter, now: Instant) {
+    if anchor.take().is_some() {
+        meter.shown(Shown::Generated(0), 0, now);
+    }
+}
+
+/// How [`pacer`] waits, `took` into a wait for the first generated picture
+/// capped at `most`.
+#[derive(Debug, PartialEq, Eq)]
+enum AnchorWait {
+    /// On the fence's event `fence` and the wake event `wake`, at most `ms`
+    /// milliseconds (on the condvar if the fence cannot be armed).
+    Event {
+        ms: u32,
+        fence: HANDLE,
+        wake: HANDLE,
+    },
+    /// On the fence by polling, until `most` (under a millisecond is left),
+    /// and on the wake event `wake`.
+    Spin { wake: HANDLE },
+    /// On the condvar ([`anchor_poll`]; Windows rounds its timeout up to a
+    /// whole millisecond).
+    Poll,
+}
+
+/// [`AnchorWait`] for a wait `took` into its cap `most`: on the `events`
+/// (the fence's and the wake event, where both were made) while the cap is
+/// ahead and the midframe pacer times no completions (`observing`), polling
+/// the fence for a last fraction of a millisecond, and on the condvar
+/// otherwise.
+fn anchor_wait(
+    took: Duration,
+    most: Duration,
+    observing: bool,
+    events: Option<(HANDLE, HANDLE)>,
+) -> AnchorWait {
+    let Some((fence, wake)) = events.filter(|_| took < most && !observing) else {
+        return AnchorWait::Poll;
+    };
+    match pacer_wait_ms(most - took) {
+        Some(ms) => AnchorWait::Event { ms, fence, wake },
+        None => AnchorWait::Spin { wake },
+    }
+}
+
+/// How long [`pacer`] sleeps before it looks at the first generated picture
+/// again when no fence event can wake it: the time left under `most`, at
+/// most half a millisecond, and half a millisecond once `most` has passed
+/// (a wait armed for the midframe pacer goes on past it).
+fn anchor_poll(most: Duration, took: Duration) -> Duration {
+    let half_ms = Duration::from_micros(500);
+    match most.checked_sub(took) {
+        Some(left) if !left.is_zero() => left.min(half_ms),
+        _ => half_ms,
+    }
+}
+
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 pub(super) fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
@@ -45,10 +126,21 @@ pub(super) fn clamp_step(step: Duration) -> Duration {
 /// title's present, and `pacer()` adds the anchor shift to every waiting entry.
 /// Capping the shift at `interval / (each + 1)` minus a small margin keeps
 /// `Kept` strictly ahead of the next title present at 2x, 3x, and 4x.
-fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+pub(crate) fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     let slot = interval / (each.max(1) + 1);
     let margin = Duration::from_millis(1).min(slot / 4);
     slot.saturating_sub(margin)
+}
+
+/// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
+/// on the GPU at `since + took` (`took >= step / 2`).
+///
+/// While GPU-bound, `graphics_submitted()` normally injects `Kept(N)` earlier at
+/// the 50% command-list mark of frame N+1. If the CPU stalls before reaching that
+/// mark, holding `Kept(N)` past `Gen_completed + step` (`since + took + step`)
+/// cannot improve pacing and only leaves the GPU idle until the stall clears.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
 }
 
 /// What frame generation showed ([`Presenting::show`]), for a line every 5 s (release builds
@@ -68,6 +160,13 @@ pub(super) struct ShownMeter {
     /// picture ([`pacer`]'s anchor), and how many waits for it ended at the cap instead.
     made_after: Vec<u32>,
     capped: u32,
+    /// With the card's time summed (`PALMLINE_CARD_TIMES`): where each picture
+    /// put into the window ended on the card's clock, and whether it was a
+    /// generated one ([`Presenting::land`]). The steps between them are how
+    /// evenly the pictures reached the window on the card, which the times
+    /// on our side above guess at only (a wait at the cap counts its
+    /// picture as shown at the cap).
+    on_card: Vec<(u64, bool)>,
 }
 
 impl ShownMeter {
@@ -82,7 +181,46 @@ impl ShownMeter {
             skipped: 0,
             made_after: Vec::new(),
             capped: 0,
+            on_card: Vec::new(),
         }
+    }
+
+    /// The list that put `shown` into the window ended at `end` on the
+    /// card's clock (the graphics queue's).
+    pub(crate) fn on_card(&mut self, shown: Shown, end: u64) {
+        self.on_card.push((end, matches!(shown, Shown::Generated(_))));
+    }
+
+    /// The steps between the pictures put into the window, on the card's
+    /// clock at `hz`: their median, 95th percentile, median into a generated
+    /// one and into the title's, and how many were under a quarter of the
+    /// average step (two pictures reaching the window almost together; the
+    /// median would hide them when every other step is one). None with fewer
+    /// than two.
+    fn on_card_summary(&mut self, hz: u64) -> Option<String> {
+        if self.on_card.len() < 2 || hz == 0 {
+            return None;
+        }
+        let us = |ticks: u64| (u128::from(ticks) * 1_000_000 / u128::from(hz)).min(u128::from(u32::MAX)) as u32;
+        let (mut all, mut into_gen, mut into_kept) = (Vec::new(), Vec::new(), Vec::new());
+        for pair in self.on_card.windows(2) {
+            let ((before, _), (end, generated)) = (pair[0], pair[1]);
+            let step = us(end.saturating_sub(before));
+            all.push(step);
+            if generated { into_gen.push(step) } else { into_kept.push(step) }
+        }
+        let average = all.iter().map(|&u| f64::from(u)).sum::<f64>() / all.len() as f64;
+        let short = all.iter().filter(|&&u| f64::from(u) < average / 4.0).count();
+        let median = percentile(&mut all, 0.5);
+        Some(format!(
+            "; on the card's clock, {} pictures into the window: between them median {median:.1} ms, 95th percentile {:.1}, \
+             median into a generated one {:.1} ms, into the title's {:.1} ms, {short} of {} steps under a quarter of the average",
+            self.on_card.len(),
+            percentile(&mut all, 0.95),
+            percentile(&mut into_gen, 0.5),
+            percentile(&mut into_kept, 0.5),
+            all.len()
+        ))
     }
 
     /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
@@ -121,6 +259,10 @@ impl ShownMeter {
             self.skipped = 0;
             self.made_after.clear();
             self.capped = 0;
+            // The last one is the first step's start in the next line.
+            let last = self.on_card.last().copied();
+            self.on_card.clear();
+            self.on_card.extend(last);
         }
     }
 
@@ -139,18 +281,32 @@ impl ShownMeter {
         let waits = self.made_after.len() as u32 + self.capped;
         let made = if waits == 0 {
             String::new()
+        } else if self.made_after.is_empty() {
+            // No wait completed within the cap, so there is no completion to
+            // median: reporting the empty percentile's 0 would read as the
+            // fastest window instead of the most capped one.
+            format!(
+                "; no first generated picture was made within the cap: {} of {waits} waits for it ended at the cap, \
+                 so there is no completion median",
+                self.capped
+            )
         } else {
             format!(
-                "; the first generated picture made {:.1} ms after the title's present (median), {} of {waits} waits for it \
+                "; the first generated picture made {:.1} ms after the title's present (median of {} completed waits), {} of {waits} waits for it \
                  ended at the cap",
                 percentile(&mut self.made_after, 0.5),
+                self.made_after.len(),
                 self.capped
             )
         };
+        let hz = crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(crate::queues::GRAPHICS))
+            .map_or(0, |(_, hz)| hz);
+        let card = self.on_card_summary(hz).unwrap_or_default();
         Some(format!(
             "frame generation shown: {shown:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
              between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
-             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}",
+             median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms{made}{card}",
             self.skipped
         ))
     }
@@ -164,6 +320,89 @@ fn percentile(v: &mut [u32], share: f64) -> f64 {
     }
     let at = ((v.len() - 1) as f64 * share.clamp(0.0, 1.0)).round() as usize;
     f64::from(*v.select_nth_unstable(at).1) / 1e3
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_clock_steps_tell_even_pictures_from_pairs() {
+    // 1 MHz card clock: ticks are microseconds.
+    let even = |meter: &mut ShownMeter| {
+        for i in 0..8u64 {
+            meter.on_card(if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept }, i * 16_000);
+        }
+    };
+    let mut meter = ShownMeter::new();
+    even(&mut meter);
+    let line = meter.on_card_summary(1_000_000).unwrap();
+    assert!(line.contains("median 16.0 ms"), "{line}");
+    assert!(line.contains("0 of 7 steps under a quarter of the average"), "{line}");
+
+    // The title's picture 2 ms after the generated one, then 30 ms to the next.
+    let mut meter = ShownMeter::new();
+    let mut t = 0;
+    for i in 0..8u64 {
+        let (shown, step) = if i % 2 == 0 { (Shown::Generated(0), 2_000) } else { (Shown::Kept, 30_000) };
+        meter.on_card(shown, t);
+        t += step;
+    }
+    let line = meter.on_card_summary(1_000_000).unwrap();
+    assert!(line.contains("median into a generated one 30.0 ms, into the title's 2.0 ms"), "{line}");
+    assert!(line.contains("4 of 7 steps under a quarter of the average"), "{line}");
+
+    // Fewer than two pictures, or no clock: nothing to say.
+    let mut meter = ShownMeter::new();
+    meter.on_card(Shown::Kept, 5);
+    assert!(meter.on_card_summary(1_000_000).is_none());
+    assert!(meter.on_card_summary(0).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_let_go_of_is_counted_once() {
+    let t = Instant::now();
+    let mut meter = ShownMeter::new();
+    meter.shown(Shown::Kept, 0, t);
+    let mut anchor = Some((1, t));
+    let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(5));
+    assert_eq!((anchor, meter.into_generated.len()), (None, 1));
+    // No anchor: nothing to count.
+    let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(9));
+    assert_eq!(meter.into_generated.len(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn the_anchor_wait_is_on_the_events_only_while_the_cap_is_ahead_and_nothing_is_timed() {
+    let ms = Duration::from_millis;
+    let us = Duration::from_micros;
+    let (fence, wake) = (HANDLE(1 as *mut c_void), HANDLE(2 as *mut c_void));
+    let events = Some((fence, wake));
+    assert_eq!(
+        anchor_wait(ms(1), ms(10), false, events),
+        AnchorWait::Event { ms: 9, fence, wake }
+    );
+    assert_eq!(
+        anchor_wait(us(9_500), ms(10), false, events),
+        AnchorWait::Spin { wake }
+    );
+    // Past the cap (a midframe-armed wait), while the midframe pacer times
+    // completions, or without events: the condvar.
+    assert_eq!(anchor_wait(ms(10), ms(10), false, events), AnchorWait::Poll);
+    assert_eq!(anchor_wait(ms(12), ms(10), false, events), AnchorWait::Poll);
+    assert_eq!(anchor_wait(ms(1), ms(10), true, events), AnchorWait::Poll);
+    assert_eq!(anchor_wait(ms(1), ms(10), false, None), AnchorWait::Poll);
+}
+
+#[cfg(test)]
+#[test]
+fn the_anchor_poll_never_underflows_or_spins() {
+    let ms = Duration::from_millis;
+    let us = Duration::from_micros;
+    assert_eq!(anchor_poll(ms(10), ms(1)), us(500));
+    assert_eq!(anchor_poll(ms(10), us(9_800)), us(200));
+    // At and past the cap (a midframe-armed wait): a real sleep, no panic.
+    assert_eq!(anchor_poll(ms(10), ms(10)), us(500));
+    assert_eq!(anchor_poll(ms(10), ms(12)), us(500));
 }
 
 #[cfg(test)]
@@ -206,7 +445,31 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     }
     let line = made.summary(ms(600)).unwrap();
     assert!(line.contains("median into a generated one 15.0 ms, into the title's 15.0 ms"), "{line}");
-    assert!(line.contains("made 14.0 ms after the title's present (median), 0 of 20 waits"), "{line}");
+    assert!(line.contains("made 14.0 ms after the title's present (median of 20 completed waits), 0 of 20 waits"), "{line}");
+    // Every wait ended at the cap: no completed wait behind a median, so the
+    // line says there is none instead of reporting 0.0 ms for it.
+    let mut all_capped = ShownMeter::new();
+    all_capped.since = t;
+    let mut at = t;
+    all_capped.shown(Shown::Kept, 0, at);
+    for _ in 0..2 {
+        all_capped.anchored(false, at, ms(24));
+        at += ms(50);
+        all_capped.shown(Shown::Kept, 0, at);
+    }
+    let line = all_capped.summary(ms(100)).unwrap();
+    assert!(line.contains("no completion median"), "{line}");
+    assert!(line.contains("2 of 2 waits for it ended at the cap"), "{line}");
+    assert!(!line.contains("made 0.0 ms"), "{line}");
+    // One completion behind the median, one wait at the cap: the line names both counts.
+    let mut mixed = ShownMeter::new();
+    mixed.since = t;
+    mixed.shown(Shown::Kept, 0, t);
+    mixed.anchored(true, t, ms(14));
+    mixed.anchored(false, t + ms(50), ms(24));
+    mixed.shown(Shown::Kept, 0, t + ms(100));
+    let line = mixed.summary(ms(100)).unwrap();
+    assert!(line.contains("made 14.0 ms after the title's present (median of 1 completed waits), 1 of 2 waits"), "{line}");
     // Nothing generated: no line.
     let mut off = ShownMeter::new();
     off.shown(Shown::Kept, 0, t + ms(16));
@@ -240,7 +503,10 @@ pub(super) fn pacer() {
         // completion event (falling back to 500 us wait only if unavailable);
         // waited for and shifted by at most `anchor_wait_cap`
         // (`interval / (each + 1) - margin`), so the title's own picture
-        // stays strictly ahead of its next present across 2x, 3x, and 4x.
+        // (`Kept`, queued at `interval * each / (each + 1)`) always stays
+        // strictly ahead of its next present across 2x, 3x, and 4x.
+        // From 4x up, `anchor_deadlines` keeps `Kept` at its own time
+        // and fits the generated pictures before it.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -276,10 +542,7 @@ pub(super) fn pacer() {
                         }
                     }
                 } else {
-                    let shift = took.min(most);
-                    for (at, _) in p.waiting.iter_mut() {
-                        *at += shift;
-                    }
+                    anchor_deadlines(&mut p.waiting, since, took.min(most));
                 }
             } else if let (Some(fe), Some(we)) = (fence_event, wake_event) {
                 // Past the cap only while armed: in steps of a millisecond.
@@ -384,7 +647,7 @@ mod pacer_wait_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {

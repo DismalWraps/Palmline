@@ -11,6 +11,9 @@ use crate::resource::Site;
 
 use super::{Eval, Lower, Val, Why};
 use super::io_layout::{input_packs, packed_half};
+use crate::emit::container::SigElement;
+use super::switches::EMULATED_CORNER;
+use super::switches::barycentrics_emulated;
 
 /// The DXIL interpolation mode of a kind of barycentrics (none for the
 /// pull model).
@@ -469,12 +472,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -487,7 +490,43 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if barycentrics_emulated() {
+            // Every corner, 0 included, is a constant copy of ours that the geometry stage
+            // fills with that corner's value, so no corner depends on how the element itself
+            // is interpolated or on which vertex is the provoking one.
+            let e = &self.s.inputs[id];
+            let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
+            let index = e.index;
+            let same = |o: &SigElement| o.kind == 0 && o.name == name && o.index == index;
+            let at = match self.s.inputs.iter().position(same) {
+                Some(at) => at,
+                None => {
+                    let row = self
+                        .emulated_row()
+                        .ok_or("no input row left for an emulated corner")?;
+                    let copy = SigElement {
+                        name,
+                        interp: 1,
+                        row: Some(row),
+                        usage: 0,
+                        ..self.s.inputs[id].clone()
+                    };
+                    self.s.inputs.push(copy);
+                    self.s.inputs.len() - 1
+                }
+            };
+            // `load_any_input` gives every component type as an i32: a float's bits, an
+            // integer, or a bit widened. As a float, as the native path reads them.
+            return match self.load_any_input(at, col) {
+                Val::I32(x) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32)),
+                Val::Bit(x) => {
+                    let z = self.s.m.cast(self.s.entry, Cast::ZExt, x, self.s.t.i32);
+                    Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, z, self.s.t.f32))
+                }
+                Val::Missing(why) => Err(why),
+            };
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -512,11 +551,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit

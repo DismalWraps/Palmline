@@ -125,20 +125,53 @@ pub(super) struct Structure {
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     pub(super) compactable: bool,
-    /// Where the card writes the compacted size of the full build it stands on (a [`PostBuild`]
-    /// and its qword), kept through its updates: the size the title is given (only a full build
-    /// asks) and sizes a compaction copy's destination from.
+    /// Where the card (the CPU for one kept whole, [`kept_whole`]) writes the compacted size of
+    /// the full build it stands on (a [`PostBuild`] and its qword), kept through its updates:
+    /// the size the title is given (only a full build asks) and sizes a compaction copy's
+    /// destination from.
     pub(super) compacted: Option<(Arc<PostBuild>, u32)>,
-    /// An updated structure: where the card writes its newest update's compacted size.
+    /// An updated structure: where the card (or the CPU) writes its newest update's compacted
+    /// size.
     pub(super) updated: Option<(Arc<PostBuild>, u32)>,
+    /// A bottom level built with `ALLOW_UPDATE`: its packed index buffers as its full build
+    /// decoded them, which its updates take ([`Kept`]). A copy keeps its source's.
+    pub(super) indices: Option<Arc<Kept>>,
+}
+
+/// A bottom level's packed index buffers decoded at its full build, kept for its updates: an
+/// update's indices are its build's (D3D12 lets an update change positions, transforms and
+/// instances only; Vulkan, which vkd3d builds through, requires the same index values), so an
+/// update reads these instead of decoding the same indices again every time.
+pub(super) struct Kept {
+    pub(super) resource: ID3D12Resource,
+    /// Each decoded geometry: (geometry, card address of its indices, triangles, corner swap).
+    pub(super) at: Vec<(usize, u64, u32, bool)>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Kept {}
+// SAFETY: as above.
+unsafe impl Sync for Kept {}
+
+impl Kept {
+    /// Whether these are the indices `decodes` would make: the same geometries, triangle
+    /// counts and corner swaps (the indices themselves are the title's promise for an update).
+    pub(super) fn takes(&self, decodes: &[(usize, (u64, u64), u32, bool, u32)]) -> bool {
+        same_decodes(&self.at, decodes)
+    }
+}
+
+/// [`Kept::takes`] of kept indices `at`.
+pub(crate) fn same_decodes(at: &[(usize, u64, u32, bool)], decodes: &[(usize, (u64, u64), u32, bool, u32)]) -> bool {
+    at.len() == decodes.len() && at.iter().zip(decodes).all(|(k, d)| k.0 == d.0 && k.2 == d.2 && k.3 == d.3)
 }
 
 impl Structure {
-    /// The qword of `slot` as the card wrote it; 0 until then (volatile: written behind the
-    /// CPU's back).
+    /// The qword of `slot` as the card wrote it (the CPU, for one kept whole: [`kept_whole`]);
+    /// 0 until then (volatile: the card writes it behind the CPU's back).
     fn qword(slot: &(Arc<PostBuild>, u32)) -> u64 {
         // SAFETY: the mapping of a buffer of at least `slot + 1` qwords, alive while `post` is;
-        // the card writes it whole.
+        // the card, or the CPU before the structure is put, writes it whole.
         unsafe { std::ptr::read_volatile(slot.0.data.cast::<u64>().add(slot.1 as usize)) }
     }
 
@@ -154,7 +187,8 @@ impl Structure {
     /// takes it to, sizing the copy's destination from the build's. An update's size, written,
     /// that is larger than that range refuses the copy, counted ([`placed`]); one the card
     /// writes after the copy's recording is not seen here, and the card's copy takes that size:
-    /// whether updates change it at all is counted ([`Structure::resized`]).
+    /// whether updates change it at all is counted ([`Structure::resized`]). Not read for one
+    /// kept whole ([`kept_whole`]): its compaction copy is a clone.
     pub(super) fn compacted_size(&self) -> Option<u64> {
         let n = [&self.updated, &self.compacted].into_iter().flatten().map(Self::qword).find(|&n| n != 0)?;
         (n <= self.size).then_some(n)
@@ -169,14 +203,17 @@ impl Structure {
 
 /// A layer buffer the host builds of one call write their compacted sizes into
 /// (D3D12 post-build information), a qword a structure built with `ALLOW_COMPACTION`: mapped,
-/// zero until the card has written it. Held by the structures whose sizes it has (read at a
-/// compaction copy) and by the list that writes it.
+/// zero until the card has written it (or the CPU, for one kept whole: [`kept_whole`]). Held
+/// by the structures whose sizes it has (read at a compaction copy) and by the list that
+/// writes it.
 pub(super) struct PostBuild {
     pub(super) resource: ID3D12Resource,
     pub(super) data: *mut u8,
 }
 
-// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
+// SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping, read volatile: the
+// CPU zeroes it before it is shared ([`post_build`]), the card writes the qwords it is asked
+// for, and the CPU a qword under the map's lock before its structure is put ([`record_jobs`]).
 unsafe impl Send for PostBuild {}
 
 // SAFETY: as above.

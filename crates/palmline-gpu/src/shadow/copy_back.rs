@@ -1,6 +1,7 @@
 //! After a submission: the bytes its shaders wrote found on the CPU and
 //! copied back into title memory, on the submitting thread or the relay.
 
+use crate::shadow::merge::take_stored;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -264,8 +265,10 @@ impl Shadow {
                 let Some(first) = back_piece(host, old, &mut title, &mut runs, read) else {
                     continue;
                 };
-                // Only the runs the GPU changed ([`merge_piece`]).
-                written += store_runs(start + at + first, &title, &runs);
+                // Only the runs the GPU changed ([`merge_piece`]). The last
+                // landing of the range: a run not stored stays in the copy
+                // alone, as where title memory is not there to read.
+                written += store_runs(start + at + first, &title, &runs, &mut Vec::new());
             }
             // Our write shows as a title write at the copy's next refresh,
             // which copies those pages once more (some dozens of MB a
@@ -358,8 +361,12 @@ impl Shadow {
         }
         let mut runs = Vec::new();
         merge_piece(now, held, title, 0, &mut runs);
-        held.copy_from_slice(now);
-        store_runs(start + at, title, &runs)
+        // The snapshot takes the card's bytes only where they reached title
+        // memory ([`take_stored`]), as it does not where it could not be read.
+        let mut failed = Vec::new();
+        let stored = store_runs(start + at, title, &runs, &mut failed);
+        take_stored(held, now, 0, &failed);
+        stored
     }
 
     /// After [`Shadow::copy_back_with`] of a submission's ranges: every submitted

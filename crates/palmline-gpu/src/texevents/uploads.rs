@@ -1,6 +1,7 @@
 //! Queued uploads: their bytes read and detiled late ([`Late`]) by the
 //! texture thread or a drain, and the upload memory they are cut from.
 
+use crate::texevents::hosted::view_age;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -135,6 +136,13 @@ pub(super) fn read_late(late: &Late, by_drain: bool) {
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
+    // Its event's view is made with it, long before a slot shows it
+    // ([`view_age`]).
+    if view_age()
+        && let Some(words) = late.hosted.first_view.get()
+    {
+        crate::descriptor::host::preview(&late.hosted, words, if by_drain { Maker::Drain } else { Maker::Thread });
+    }
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
             add(REFUSED, 1);

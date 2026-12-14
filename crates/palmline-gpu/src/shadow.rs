@@ -60,6 +60,7 @@
 //!   threads that copy and compare)
 //! - [`memory`]: the memory line and the copies alive
 
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -85,6 +86,8 @@ mod wide;
 mod wide_small;
 
 // What the rest of the crate takes from here (`crate::shadow::...`).
+pub(crate) use memory::owned_copy_stats_line;
+pub(crate) use lookup::{heap_table_zeros, keep_mirror, kept_once};
 pub(crate) use card::{
     CARD_STATS, CardSpan, MAPPED, MAPPED_READ, SMALL, card_dirty, card_hash_bytes, card_stats,
     joined,
@@ -104,7 +107,7 @@ pub(crate) use merge::{merged_stats, outside};
 #[cfg(feature = "diagnostics")]
 pub(crate) use refresh::gaps_stats;
 pub(crate) use register::{
-    Registered, let_go_object, let_go_taken, meets_registered, object_written, readback_written,
+    Registered, copies, let_go_object, let_go_taken, meets_registered, object_written, readback_written,
     register, register_object, taken_written, unregister,
 };
 pub(crate) use snapshots::take_snapshots;
@@ -207,6 +210,16 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy: its buffer is a piece of a card heap
+    /// ([`uploaded_buffer`]), which was not made zeroed: it holds what a
+    /// former buffer left there until the object's bytes go up to it. A
+    /// committed buffer and a packed one (`crate::copyheaps`) start as
+    /// zeros.
+    unzeroed: bool,
+    /// Of an `unzeroed` copy: zeros for its bytes past the object's (from
+    /// `len` to the buffer's 64 KiB) have gone out with an upload
+    /// ([`OwnedSend::tail`]), the first one.
+    tail_zeroed: AtomicBool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -253,10 +266,14 @@ struct Card {
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
+    /// Lock-free hint: true whenever `dirty` may be non-empty.
+    has_dirty: AtomicBool,
     /// The offsets that went from `dirty` to the card's side, each with the number of the send that took it
     /// ([`card_dirty`]), kept until a fetch sent after it has been merged.
     /// Locked inside `dirty`'s lock.
     sent: Mutex<Vec<(usize, usize, u64)>>,
+    /// Lock-free hint: true whenever `sent` is non-empty (tracked in [`CARD_ACTIVE_SENT`]).
+    has_sent: AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }

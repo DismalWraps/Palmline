@@ -306,6 +306,26 @@ pub(crate) fn format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one (and the slot was left null: every read of it zero). A
 /// view with no element inside keeps its count (and is refused).
+/// Bytes a typed buffer view reaches past the last element the title gave
+/// it, within its host copy ([`elements_inside`] still bounds it there; owned
+/// copies are whole 64 KiB). The console does not stop a typed access at the
+/// view's last element: `CS_GenerateRayCoords` (022eb4531da1421b) appends
+/// 80 x 46 ray-tile blocks to a two-class list of 80 x 45 entries a class, and
+/// the classified reconstructions (d9978c76c746d809, 982f3cccd5c04294) read
+/// them back by group. When every block is one class (open sky), 80 entries
+/// land past the view. Dropped on the host (and read back as zeros), their
+/// blocks were never rebuilt and kept the fog and clouds of two frames before:
+/// squares in the sky while the camera turns.
+const VIEW_SLACK: u64 = 4096;
+
+/// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
+pub(crate) fn with_slack(count: u32, element: u64) -> u32 {
+    if element == 0 || count == 0 {
+        return count;
+    }
+    count.saturating_add(u32::try_from(VIEW_SLACK / element).unwrap_or(0))
+}
+
 pub(super) fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let room = (width / element.max(1)).saturating_sub(first);
     match u32::try_from(room) {
@@ -459,6 +479,14 @@ pub(super) fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 /// host's device, so each is skipped without one.
 #[cfg(test)]
 mod tests {
+    use crate::descriptor::host::By;
+    use crate::descriptor::host::HostHeap;
+    use crate::descriptor::host::SAMPLERS;
+    use crate::descriptor::host::buffer_slots::Shifts;
+    use crate::descriptor::host::buffer_slots::write_shift;
+    use crate::descriptor::host::mirror::Again;
+    use crate::descriptor::host::new_heap::null_fill_block_size;
+    use crate::descriptor::host::new_heap::null_fill_count;
     use super::*;
     use crate::host::host;
 
@@ -476,6 +504,38 @@ mod tests {
         }
         .unwrap();
         support.Support1
+    }
+
+    #[test]
+    fn null_fill_bounds_preserve_sampler_fallbacks_and_cap_block() {
+        assert_eq!(null_fill_count(true, 128, 2048), 128);
+        assert_eq!(null_fill_count(true, 0, 2048), 0);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(2048), 2048);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+
+    /// Sampler heaps of fewer title slots than the host's size (the linear
+    /// fallbacks after them), of exactly that size, and with no title slot,
+    /// made with the debug layer on: the null fill of the title slots says
+    /// nothing to the layer. Run alone: the host is made with the layer on.
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
+    fn sampler_heaps_null_fill_their_title_slots_without_validation_messages() {
+        // SAFETY: set before the host is made, on the one test thread that uses it.
+        unsafe { std::env::set_var("PALMLINE_D3D12_DEBUG", "1") };
+        let host = host().expect("a D3D12 host");
+        let _ = host.log_messages();
+        for count in [128, SAMPLERS, 0] {
+            let heap = HostHeap::new(true, count).expect("a host sampler heap");
+            assert_eq!(host.log_messages(), None, "sampler heap of {count} title slots");
+            drop(heap);
+        }
+        // SAFETY: the device made above.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     #[test]
@@ -530,6 +590,103 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    #[test]
+    fn shifts_keeps_backing_buffer_alive_after_heap_handle_drops() {
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Backing {
+            dropped: Arc<AtomicBool>,
+            _mem: Box<[u32]>,
+        }
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut mem = vec![0u32; palmline_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice();
+        let ptr = mem.as_mut_ptr();
+        let backing = Backing { dropped: dropped.clone(), _mem: mem };
+
+        let heap_side = Rc::new(Shifts::new(backing, ptr));
+        // Simulates `stage::REGION` cloning its shared `Shifts` handle from `HostHeap::new`.
+        let stage_side = Rc::clone(&heap_side);
+
+        // Dropping the `HostHeap`-side owner must NOT drop the backing buffer
+        // while `stage::REGION` still holds its clone.
+        drop(heap_side);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        // Writes through the surviving clone land in the still-live buffer,
+        // skip unchanged shifts, and ignore out-of-bounds indices.
+        write_shift(Some(&stage_side), 7, 12);
+        // SAFETY: `stage_side` still owns `backing._mem` (`ptr` is live).
+        assert_eq!(unsafe { ptr.add(7).read_volatile() }, 12);
+
+        // Unchanged shift (12) skips the write (verified by overwriting the
+        // backing slot with a sentinel and observing `write_shift` leaves it).
+        // SAFETY: `ptr` is live and exclusively accessed by this test.
+        unsafe { ptr.add(7).write_volatile(0xDEAD_BEEF) };
+        write_shift(Some(&stage_side), 7, 12);
+        assert_eq!(unsafe { ptr.add(7).read_volatile() }, 0xDEAD_BEEF);
+
+        // Changing back to 4 updates the backing slot.
+        write_shift(Some(&stage_side), 7, 4);
+        assert_eq!(unsafe { ptr.add(7).read_volatile() }, 4);
+
+        // Out-of-bounds index is a no-op.
+        write_shift(Some(&stage_side), palmline_shader::emit::SLOT_STRIDES_COUNT, 8);
+
+        // Only dropping the final handle releases the backing buffer.
+        drop(stage_side);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+}
+
+/// The free-run search of [`super::HostHeap::dynamic`], on its own.
+#[cfg(test)]
+mod free_run_tests {
+    use crate::descriptor::host::slots::free_run;
+    use crate::descriptor::host::slots::search_order;
+
+    fn ring(taken: &str) -> Vec<bool> {
+        taken.bytes().map(|b| b == b'x').collect()
+    }
+
+    /// A run that begins before `next` and runs past it is found: the first
+    /// part of the search (from `next` to the end) cannot see it.
+    #[test]
+    fn a_run_that_lies_across_next_is_found() {
+        let t = ring("xx....xx");
+        assert_eq!(free_run(&t, 2, 4), Some(2));
+        // The same ring with `next` past the run's end: found from the start.
+        assert_eq!(free_run(&t, 6, 4), Some(2));
+        // One free slot short of a run: none.
+        assert_eq!(free_run(&t, 2, 5), None);
+        // A run never wraps past the end of the ring: the free slots 6, 7, 0 and 1
+        // are four, but not in a row on the ring.
+        assert_eq!(free_run(&ring("..xxxx.."), 6, 4), None);
+        // From the start the first fit is the run at 0, not the wrap.
+        assert_eq!(free_run(&ring("..xxxx.."), 0, 2), Some(0));
+    }
+
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod drawstat_tests {
+    use super::drawstat::{BUFFER_NONE, OTHER, READABLE_EMPTY, readable_bucket};
+
+    #[test]
+    fn readable_empty_views_do_not_fall_into_other() {
+        assert_eq!(readable_bucket(OTHER, true), READABLE_EMPTY);
+        assert_eq!(readable_bucket(OTHER, false), OTHER);
+        assert_eq!(readable_bucket(BUFFER_NONE, false), BUFFER_NONE);
     }
 
     /// The table answers as the device does, and a format past it is supported by nothing.

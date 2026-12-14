@@ -1,13 +1,16 @@
 //! The title held at its menu until the queue is empty, the progress
 //! panel across the top of the picture, and preload runs.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::claims::{BUSY, HERE_NOW, WORKERS};
 use super::creation::{LISTED_QUEUED, QUAD_AT_CREATION, quad_prewarm};
 use super::priority::BOOSTS;
+use super::guard::PRELOAD_EXIT;
 use super::residency::{
+    DRAWN_COMMIT_LOW, GUARD_REFRESH, apply_drawn_commit_guard, commit_sample_wanted,
     COMMIT_SAMPLE_INTERVAL, KEPT_FOR_DRAWS, KEPT_PLAYED, LOW_COMMIT_HEADROOM_BYTES, SystemCommit,
     drawn_commit_headroom_low, keep_drawn_pipelines_enabled, keep_graphics_pipelines,
     refresh_drawn_commit_guard,
@@ -15,9 +18,9 @@ use super::residency::{
 use super::waits::WAITING;
 use super::watchdog::feeder;
 use super::workers::{HOLD_PEAK, QUEUE, WORKER_NS, say_drained};
-use super::world_load::{WORLD_LOAD_KEPT, WORLD_LOAD_MARKED, keep_world_load, note_hold_ended};
+use super::world_load::{WORLD_LOAD_CAP, WORLD_LOAD_KEPT, WORLD_LOAD_MARKED, keep_world_load, note_hold_ended};
 
-/// Whether the title is kept at its menu ([`holding_input`]).
+/// Startup worker burst, independent of whether the menu takes input.
 pub(super) static HOLD: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title gets no input yet: from its first creation of a
@@ -46,6 +49,17 @@ pub(super) fn warming_up() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
+/// The script clock starts at the first input release, once per process.
+pub(super) struct MenuInput(OnceLock<Instant>);
+
+impl MenuInput {
+    fn release(&self) -> bool {
+        self.0.set(Instant::now()).is_ok()
+    }
+}
+
+pub(super) static INPUT: MenuInput = MenuInput(OnceLock::new());
+
 /// The menu got its input before the warm-up ended ([`give_input_early`]).
 static INPUT_EARLY: AtomicBool = AtomicBool::new(false);
 
@@ -65,6 +79,7 @@ pub(super) fn give_input_early(hooked: bool) {
     let preload = preload_asked(std::env::var("PALMLINE_PRELOAD").ok().as_deref());
     if input_early_allowed(asked, hooked, preload) && !INPUT_EARLY.swap(true, Ordering::Relaxed) {
         note_hold_ended();
+        INPUT.release();
         tracing::info!(
             waiting = WAITING.load(Ordering::Relaxed),
             "pipelines (PALMLINE_MENU_INPUT_EARLY): the menu takes input during the warm-up; the render phases still wait for every queued pipeline"
@@ -73,6 +88,11 @@ pub(super) fn give_input_early(hooked: bool) {
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// Once `Some`, [`holding_input`] reads `false` even during the worker burst.
+pub fn input_given_at() -> Option<Instant> {
+    INPUT.0.get().copied()
+}
 
 /// [`HOLD_EMPTY`] with the background on (`super::background`): what the
 /// title creates at its menu goes there, not to the queue the hold waits
@@ -201,7 +221,8 @@ pub fn wait_until_all_made() {
         tracing::info!(
             world_load_kept = WORLD_LOAD_KEPT.load(Ordering::Relaxed),
             world_load_marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed),
-            "pipelines (PALMLINE_KEEP_WORLD_LOAD): the world's load is over"
+            world_load_cap = WORLD_LOAD_CAP.load(Ordering::Relaxed),
+            "pipelines: the world's load is over, no more of its pipelines are marked to keep (PALMLINE_KEEP_WORLD_LOAD=0 to disable)"
         );
     }
 }
@@ -291,10 +312,12 @@ pub(super) fn progress() {
             if STUCK.load(Ordering::Relaxed) {
                 continue;
             }
-            if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
+            let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+            if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
+                let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(commit) = SystemCommit::sample() {
                     if keep_graphics_pipelines() {
                         let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
@@ -303,8 +326,12 @@ pub(super) fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
-                        refresh_drawn_commit_guard();
+                    // Every sample, not only a low one: a pause ends once
+                    // the headroom is back (#2446). A paused guard is
+                    // looked at whatever the settings: a quad mask variant's
+                    // worker pauses it with drawn-pipeline retention off.
+                    if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                        apply_drawn_commit_guard(&commit);
                     }
                 }
             }
@@ -352,6 +379,8 @@ pub(super) fn progress() {
                     note_hold_end_parts();
                     super::background::decide_cold();
                     HOLD.store(false, Ordering::Relaxed);
+                    // False when the menu got its input early.
+                    let released = INPUT.release();
                     super::background::start();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
@@ -382,7 +411,8 @@ pub(super) fn progress() {
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
-                        "pipelines: every queued one is made, the title gets its input"
+                        "pipelines: every queued one is made, {}",
+                        if released { "the title gets its input" } else { "startup warmup complete" }
                     );
                     // Where the workers' time went (`crate::pipeline::spent`), as `palmline warm` says it.
                     tracing::info!(
@@ -427,6 +457,7 @@ pub(super) fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
         HOLD.store(false, Ordering::Relaxed);
+        INPUT.release();
         super::background::start();
     }
 }
@@ -568,7 +599,7 @@ fn progress_panel(b: Batch) -> crate::overlay::Panel {
 /// list and the blobs are on disk; the next start finds them all and its
 /// hold at the menu is short. `PALMLINE_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
-fn preload_done(made: u64) {
+pub fn preload_done(made: u64) -> ! {
     crate::pipeline::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
     let limit = Duration::from_secs(flush_limit_s(std::env::var("PALMLINE_PRELOAD_FLUSH_S").ok().as_deref()));
@@ -578,6 +609,10 @@ fn preload_done(made: u64) {
     }
     let not_written = crate::pipeline::blobs::queued_writes();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    // This exit skips the runner's cleanup after run() returns.
+    if let Some(hook) = PRELOAD_EXIT.get() {
+        hook();
+    }
     std::process::exit(0);
 }
 

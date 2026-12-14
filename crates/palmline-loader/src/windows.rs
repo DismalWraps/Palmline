@@ -105,7 +105,8 @@ pub fn load_title_dlls(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = canonical_title_dir(title_dir);
+    let dirs = (title_dir.as_path(), cache_dir);
     map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -121,7 +122,8 @@ pub fn load_title_dll(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = canonical_title_dir(title_dir);
+    let dirs = (title_dir.as_path(), cache_dir);
     map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -139,6 +141,65 @@ fn map_imports(
     Ok(())
 }
 
+/// The canonical title folder, resolved once per entry point so that
+/// [`map_dll`] can check each file against it without re-resolving.
+fn canonical_title_dir(title_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(title_dir).unwrap_or_else(|_| title_dir.to_path_buf())
+}
+
+/// The flat file name in the title folder that `name` refers to,
+/// lowercased, or `None` if `name` is a path rather than a file name.
+///
+/// Title DLLs sit beside the executable: PE import names are bare file
+/// names, and `LoadLibrary` names reach us already stripped to theirs.
+/// Anything with a separator, a drive prefix, a trailing dot or space,
+/// or a `.`/`..` component other than a leading `./` is not a title DLL,
+/// so a crafted import
+/// cannot escape the folder or defeat the `seen` guard in [`map_dll`]
+/// with spellings like `./a.dll` beside `a.dll`.
+fn normalize_title_dll_name(name: &str) -> Option<String> {
+    let mut name = name;
+    while let Some(rest) = name.strip_prefix("./").or_else(|| name.strip_prefix(".\\")) {
+        name = rest;
+    }
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(['.', ' ']) {
+        return None;
+    }
+    if name.bytes().any(|b| matches!(b, b'/' | b'\\' | b':')) {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+/// The file that `name` (from [`normalize_title_dll_name`]) names in the
+/// canonical title folder `title_dir`, or `None` if there is none.
+///
+/// `title_dir` was canonicalized once by the entry points. A file that
+/// resolves outside it (a symlink) is not a title DLL: it is skipped like
+/// a missing one instead of failing the whole load, so a staged or shared
+/// DLL library cannot keep the title from starting. A file deleted since
+/// the `is_file` check is missing the same way.
+fn title_dll_file(title_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let path = title_dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let canonical = match std::fs::canonicalize(&path) {
+        Ok(canonical) => canonical,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    if !canonical.starts_with(title_dir) {
+        tracing::warn!(
+            path = %path.display(),
+            title_dir = %title_dir.display(),
+            "title DLL resolves outside the title folder, skipped"
+        );
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -146,11 +207,15 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    let Some(name) = normalize_title_dll_name(name) else {
+        return Ok(());
+    };
+    if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
+    let Some(path) = title_dll_file(dirs.0, &name)? else {
+        return Ok(());
+    };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     // The read buffer is patched in place and let go before the imports are
     // mapped (vanya890, larpcity/larp b201220).
@@ -391,6 +456,14 @@ impl LoadedImage {
                 rva >= section.rva && section_end.is_some_and(|section_end| end <= section_end)
             })
             .map(|section| section.characteristics & SCN_MEM_EXECUTE != 0)
+    }
+
+    /// Whether the `len` bytes at the address `at` lie in one of the image's
+    /// code sections.
+    pub(crate) fn holds_code(&self, at: usize, len: u32) -> bool {
+        at.checked_sub(self.base())
+            .and_then(|rva| u32::try_from(rva).ok())
+            .is_some_and(|rva| self.in_code(rva, len) == Some(true))
     }
 
     fn pointer_slot(&self, rva: u32) -> Result<*mut usize, SlotError> {

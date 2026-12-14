@@ -259,7 +259,7 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// The processor's name as it gives it (CPUID's brand string).
 #[cfg(target_arch = "x86_64")]
-fn cpu_name() -> Option<String> {
+pub(super) fn cpu_name() -> Option<String> {
     use std::arch::x86_64::__cpuid;
     if __cpuid(0x8000_0000).eax < 0x8000_0004 {
         return None;
@@ -278,7 +278,7 @@ fn cpu_name() -> Option<String> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn cpu_name() -> Option<String> {
+pub(super) fn cpu_name() -> Option<String> {
     None
 }
 
@@ -314,7 +314,9 @@ fn system() -> System {
         let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
         let text = |p: *const c_char| (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned());
         let lookup = |name: &CStr| if ntdll.is_null() { None } else { GetProcAddress(ntdll, name.as_ptr().cast()) };
-        lookup(c"wine_get_version").map(|f| {
+        if !palmline_core::wine::on_wine() {
+            None
+        } else if let Some(f) = lookup(c"wine_get_version") {
             type Get = unsafe extern "C" fn() -> *const c_char;
             type GetHost = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
             type Proc = unsafe extern "system" fn() -> isize;
@@ -325,8 +327,16 @@ fn system() -> System {
                 std::mem::transmute::<Proc, GetHost>(f)(&mut system, &mut release);
                 Some((text(system)?, text(release)?))
             });
-            Wine { version, build_id, host }
-        })
+            Some(Wine {
+                version,
+                build_id,
+                host,
+            })
+        } else {
+            // The version exports were hidden, but the independent kernel32
+            // Wine marker is still present.
+            Some(Wine { version: "unknown (Wine version export hidden)".to_owned(), build_id: None, host: None })
+        }
     };
 
     // SAFETY: fills the structure, whose size it is told.

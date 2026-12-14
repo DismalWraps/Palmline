@@ -2,6 +2,9 @@
 //! preparation, the vertex and index buffers, and the bind of heaps, root
 //! signature, pipeline, user data, root views and tables.
 
+use crate::draw::roots::backed_view_size;
+use crate::draw::roots::index_view_size;
+use crate::draw::roots::root_at;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -15,11 +18,11 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
-use super::{CAST_USE, Root, STORES, State};
+use super::{CAST_USE, Prepare, Root, STORES, State};
 use super::fixed::RECTANGLES;
 use super::memo::Asker;
 use super::readable::CastUse;
-use super::roots::{Arg, root_cbv_zeros, root_srv_at, root_view, view_bias};
+use super::roots::{Arg, root_cbv_zeros, root_view, view_bias};
 
 /// Draws that recorded their vertex buffers or index buffer on the host
 /// list, and draws that found both as recorded ([`State::input_buffers`]).
@@ -39,23 +42,35 @@ pub(crate) fn input_report(frames: f64) {
 }
 
 impl State {
-    /// Brings the host list up to date for a draw; false if the draw cannot
-    /// run on the host.
-    pub(super) fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    /// Brings the host list up to date for a draw.
+    pub(crate) fn prepare(&mut self, list: &HostList, indexed: bool) -> Prepare {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    pub(super) fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    pub(crate) fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return Prepare::Dropped;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+            return Prepare::Dropped;
         };
+        // Re-check quad mask immediately after cold resolution to preserve exact
+        // warm/cold parity with the pre-check in `draw`/`draw_indexed`/`dispatch_mesh`
+        // (mesh pipelines normally carry no quad mask).
+        if self.is_masked_out(p) {
+            return Prepare::MaskedOut;
+        }
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return Prepare::Dropped;
+        }
+        if indexed && !mesh && self.topology == RECTANGLES && !p.rects {
+            // Indexed rectangles are drawn by the rectangle geometry stage
+            // alone (nothing expands them on the CPU); reject before binding
+            // or marking targets written.
+            once!("rectangles: indexed ones not drawn");
+            return Prepare::Dropped;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
@@ -63,10 +78,10 @@ impl State {
         }
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
-            return false;
+            return Prepare::Dropped;
         }
         if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return Prepare::Dropped;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -76,7 +91,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        Prepare::Ready
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -123,13 +138,32 @@ impl State {
                     whole = false;
                     continue;
                 };
-                shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
+                let size = backed_view_size(v.size, shadow.left(v.address));
+                if size == 0 {
+                    // No bytes of the copy at the address: left unbound, asked again by the next
+                    // draw.
+                    once!(
+                        "vertex buffer view: left unbound, its host copy has no bytes at the view's address"
+                    );
+                    whole = false;
+                    continue;
+                }
+                if size < v.size {
+                    once!("vertex buffer view: cut to the bytes its host copy has");
+                }
+                shadow.refresh(
+                    list,
+                    v.address,
+                    u64::from(size),
+                    Ask::sized(Who::Vertex, u64::from(size)),
+                );
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
+                    SizeInBytes: size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
+                self.input_copies
+                    .push((false, shadow, v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -148,19 +182,37 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
+            // An indexed draw needs its index buffer, so a copy with no bytes there drops the draw
+            // (a vertex slot, above, is left unbound).
+            let Some(size) = index_view_size(v.size, shadow.left(v.address)) else {
+                once!(
+                    "index buffer view: dropped the draw, its host copy has no bytes at the view's address"
+                );
+                return false;
+            };
+            if size < v.size {
+                once!("index buffer view: cut to the bytes its host copy has");
+            }
+            shadow.refresh(
+                list,
+                v.address,
+                u64::from(size),
+                Ask::sized(Who::Index, u64::from(size)),
+            );
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
+                SizeInBytes: size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
+            self.input_copies
+                .push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
     }
+
 
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
@@ -227,10 +279,14 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            // `keep_pipeline` keeps `pso` and `root` under one lock and
+            // reports whether `pso` is bound on this list for the first time
+            // since reset (tracked separately from `kept_ids` so an earlier
+            // `keep` cannot hide a pipeline from hang/TDR reports).
+            if list.keep_pipeline(&p.pso, &p.root) {
+                list.used_pipeline(&p.name);
+            }
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -383,7 +439,13 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader picks buffers from one that is not set"),
+                            None => {
+                                once!("view heap: a shader picks buffers from one that is not set");
+                                // A root view left unset is undefined: zeros.
+                                if !self.bind_heap_table_zeros(list, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -394,7 +456,15 @@ impl State {
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
-                            None => once!("view heap: a shader reads buffers through one that is not set"),
+                            None => {
+                                once!(
+                                    "view heap: a shader reads buffers through one that is not set"
+                                );
+                                // A root view left unset is undefined: zeros.
+                                if !self.bind_heap_table_zeros(list, param, compute) {
+                                    return false;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -405,7 +475,7 @@ impl State {
                         // buffer left so would keep no address, and its loads read at
                         // address 0, a page fault of the card (nocx a1a6b5b, GPL-3.0).
                         if srv {
-                            if !root_srv_at(&mut self.sent, list, None, param, compute) {
+                            if !root_at(&mut self.sent, list, Arg::Srv, None, param, compute) {
                                 return false;
                             }
                         } else if !root_cbv_zeros(&mut self.sent, list, param, compute) {
@@ -418,7 +488,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]

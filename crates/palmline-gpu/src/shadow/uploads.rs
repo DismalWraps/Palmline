@@ -31,6 +31,10 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Bytes of `copy` past `len` the caller fills with zeros in the same
+    /// submission (`Host::zeros`): the tail of a copy that was not made
+    /// zeroed, with its first upload. 0 otherwise.
+    pub(crate) tail: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -159,6 +163,60 @@ pub(super) fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// What stands for an uploaded copy whose first upload cannot be made
+/// ([`lookup`]). A copy that is not `unzeroed` (a committed or a packed
+/// buffer: zeros) stands for itself, as it always did: nothing is let go
+/// and nothing is made. For an `unzeroed` one (a piece of a card heap) it
+/// is the copy `zeroed` makes (a committed buffer, zeros), or none when it
+/// makes none: the piece is let go either way and is never the answer, as
+/// it holds a former buffer's bytes. It is let go first, so that it is back
+/// in its heap before the committed buffer is asked for (memory is short on
+/// this path).
+pub(crate) fn in_place_of_unfilled<T>(
+    copy: T,
+    unzeroed: bool,
+    zeroed: impl FnOnce() -> Option<T>,
+    let_go: impl FnOnce(T),
+) -> Option<T> {
+    if !unzeroed {
+        return Some(copy);
+    }
+    let_go(copy);
+    zeroed()
+}
+
+/// The buffer of an uploaded copy of `size` bytes
+/// ([`Shadow::uploaded_copy`]): a piece of one of the layer's card heaps,
+/// and `committed`'s when it has to be `zeroed` or no piece is to be had
+/// (a copy past the largest piece, or a device that refuses to place it).
+/// With it, whether it was made zeroed: `committed`'s is, a piece is not.
+pub(crate) fn uploaded_buffer(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    size: u64,
+    zeroed: bool,
+    committed: impl FnOnce() -> Option<ID3D12Resource>,
+) -> Option<(ID3D12Resource, bool)> {
+    if zeroed {
+        return committed().map(|buffer| (buffer, true));
+    }
+    let placed = crate::heaps::buffer(
+        device,
+        crate::heaps::Kind::Card,
+        crate::hostmem::Pool::Copies,
+        size,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    match placed {
+        Some(buffer) => {
+            // As `Host::uav_buffer` notes the committed ones.
+            crate::host::note_buffer("unordered access, placed", &buffer, size);
+            Some((buffer, false))
+        }
+        None => committed().map(|buffer| (buffer, true)),
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
@@ -218,8 +276,18 @@ pub(super) fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    // Once: under `OWNED_SENDS`, with the upload that is ahead of the
+    // copy's first use.
+    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+    let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The bytes of a buffer of `width` bytes that an upload of `len` bytes to
+/// its start leaves as they were.
+pub(crate) fn unfilled_tail(width: u64, len: u64) -> u64 {
+    width.saturating_sub(len)
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a

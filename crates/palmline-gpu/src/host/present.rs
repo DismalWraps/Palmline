@@ -35,31 +35,98 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: `PALMLINE_SWAP_BUFFERS` (`2..=4`), Streamline's
-/// count when active, `3` by default on Wine UMA hosts when frame generation is
-/// active/asked (avoiding backbuffer acquisition stalls), else `2`.
+/// The swap chain's back buffers: Streamline's count when it owns the swap
+/// chain, else [`swap_buffers`] of `PALMLINE_SWAP_BUFFERS` and of frame
+/// generation as the settings ask for it (`settings.ini`, the menu or
+/// `PALMLINE_FRAME_GENERATION`) or run it.
 fn buffers() -> u32 {
     if crate::slfg::ready() {
         return crate::slfg::buffers();
     }
     static ASKED: OnceLock<Option<u32>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
-        std::env::var("PALMLINE_SWAP_BUFFERS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|n| n.clamp(2, 4))
+        let asked = asked_buffers(std::env::var("PALMLINE_SWAP_BUFFERS").ok().as_deref());
+        let (least, most) = (SWAP_BUFFERS.start(), SWAP_BUFFERS.end());
+        match &asked {
+            AskedBuffers::OutOfRange(n) => tracing::warn!(
+                "PALMLINE_SWAP_BUFFERS: {n} is outside {least} to {most}, {} back buffers are used",
+                asked.count().unwrap_or(BUFFERS)
+            ),
+            AskedBuffers::NotANumber(text) => tracing::warn!(
+                "PALMLINE_SWAP_BUFFERS: {text:?} is not a number of back buffers from {least} to {most}, \
+                 ignored"
+            ),
+            AskedBuffers::Unset | AskedBuffers::Count(_) => {}
+        }
+        asked.count()
     });
-    if let Some(n) = asked {
-        return n;
+    swap_buffers(
+        asked,
+        on_wine() && is_uma_if_ready(),
+        frame_generation_wanted(),
+    )
+}
+
+/// Whether frame generation runs or the settings ask for it.
+pub(crate) fn frame_generation_wanted() -> bool {
+    generation_wanted(
+        crate::dlssfg::generated_each(),
+        crate::dlssfg::asked_count(),
+    )
+}
+
+/// Whether frame generation counts for the back buffers: `running` frames
+/// generated to each of the title's now, `asked` asked for by the settings.
+pub(crate) fn generation_wanted(running: u32, asked: u32) -> bool {
+    running > 0 || asked > 0
+}
+
+/// The back buffers for a swap chain palmline owns: the count `PALMLINE_SWAP_BUFFERS`
+/// asked for, else 3 on a Wine UMA host with frame generation
+/// ([`frame_generation_wanted`]), which avoids waits to acquire a back buffer
+/// there, else 2.
+pub(crate) fn swap_buffers(asked: Option<u32>, wine_uma: bool, generating: bool) -> u32 {
+    asked.unwrap_or(if wine_uma && generating { 3 } else { BUFFERS })
+}
+
+/// The back buffers `PALMLINE_SWAP_BUFFERS` can ask for.
+const SWAP_BUFFERS: std::ops::RangeInclusive<u32> = 2..=4;
+
+/// What `PALMLINE_SWAP_BUFFERS` says ([`asked_buffers`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum AskedBuffers {
+    /// Unset or empty.
+    Unset,
+    /// A count in [`SWAP_BUFFERS`].
+    Count(u32),
+    /// A number outside [`SWAP_BUFFERS`]: the nearest count in it is used.
+    OutOfRange(u32),
+    /// Text that is no number: ignored.
+    NotANumber(String),
+}
+
+impl AskedBuffers {
+    /// The back buffers to make, if the variable gives a count.
+    pub(crate) fn count(&self) -> Option<u32> {
+        match *self {
+            AskedBuffers::Count(n) => Some(n),
+            AskedBuffers::OutOfRange(n) => {
+                Some(n.clamp(*SWAP_BUFFERS.start(), *SWAP_BUFFERS.end()))
+            }
+            AskedBuffers::Unset | AskedBuffers::NotANumber(_) => None,
+        }
     }
-    if on_wine()
-        && is_uma_if_ready()
-        && (crate::dlssfg::generated_each() > 0
-            || std::env::var("PALMLINE_FRAME_GENERATION").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "off"))
-    {
-        3
-    } else {
-        BUFFERS
+}
+
+/// What the `PALMLINE_SWAP_BUFFERS` value `text` says.
+pub(crate) fn asked_buffers(text: Option<&str>) -> AskedBuffers {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
+        return AskedBuffers::Unset;
+    };
+    match text.parse::<u32>() {
+        Ok(n) if SWAP_BUFFERS.contains(&n) => AskedBuffers::Count(n),
+        Ok(n) => AskedBuffers::OutOfRange(n),
+        Err(_) => AskedBuffers::NotANumber(text.to_owned()),
     }
 }
 
@@ -99,12 +166,31 @@ pub(super) fn downscaled(output: (u32, u32), client: (u32, u32)) -> Option<(f64,
     Some((kw, kh, 1.0 - kw * kh))
 }
 
+/// The largest of the `offered` output sizes (by pixels) that a `client`-sized
+/// window shows whole, if one does.
+pub(crate) fn fitting_size(offered: &[(u32, u32)], client: (u32, u32)) -> Option<(u32, u32)> {
+    offered
+        .iter()
+        .copied()
+        .filter(|&(w, h)| w > 0 && h > 0 && w <= client.0 && h <= client.1)
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+}
+
 /// The warning for frame generation making `output`-sized frames shown in a
-/// `client`-sized window, if it scales them down (#2445).
-pub(super) fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Option<String> {
+/// `client`-sized window, if it scales them down (#2445). Its advice names
+/// a size the resolution setting takes (`offered`, its choices): the
+/// largest the window shows whole, or that none does. A window's client
+/// area is seldom one of them (a framed window is the screen less its
+/// title bar), and `PALMLINE_RESOLUTION` refuses other sizes.
+pub(crate) fn oversized_generation_warning(output: (u32, u32), client: (u32, u32), offered: &[(u32, u32)]) -> Option<String> {
     let (kw, kh, surplus) = downscaled(output, client)?;
+    let advice = match fitting_size(offered, client) {
+        Some((w, h)) => format!("Set the output to a size the window shows whole: PALMLINE_RESOLUTION={w}x{h} or the F1 Resolution row"),
+        None if offered.is_empty() => "Set the output to a size no larger than the window: PALMLINE_RESOLUTION or the F1 Resolution row".to_owned(),
+        None => "No output size the title offers fits in this window: make the window larger, or use borderless or fullscreen".to_owned(),
+    };
     Some(format!(
-        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. Set the output to the window's size: PALMLINE_RESOLUTION={}x{} or the F1 Resolution row (#2445)",
+        "frame generation is making {}x{} frames shown in a {}x{} window, which scales them down (to {:.0}% of their width and {:.0}% of their height): {:.0}% of each generated frame's pixels are made beyond what the window shows, and generating them can lower the frame rate instead of raising it. {advice} (#2445)",
         output.0,
         output.1,
         client.0,
@@ -112,8 +198,6 @@ pub(super) fn oversized_generation_warning(output: (u32, u32), client: (u32, u32
         kw * 100.0,
         kh * 100.0,
         surplus * 100.0,
-        client.0,
-        client.1
     ))
 }
 
@@ -146,9 +230,31 @@ fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     })
 }
 
+/// The decision [`frames_generated`] acts on, with every input explicit so
+/// it can be tested without the statics or a window: `hwnd` is
+/// `PRESENT_WINDOW` (0 before the swap chain is made), `size` is
+/// `OUTPUT_SIZE` (`w << 32 | h`, 0 before the swap chain has a size),
+/// `client` is that window's client area as read by [`client_size`]
+/// (`None` when it cannot be read), and `offered` is the resolution
+/// setting's choices. No window, no size, or no client: nothing to say.
+/// Otherwise [`oversized_generation_warning`] decides, and it too says
+/// nothing when the window shows the output whole (the supported case).
+pub(crate) fn generation_warning(
+    hwnd: isize,
+    size: u64,
+    client: Option<(u32, u32)>,
+    offered: &[(u32, u32)],
+) -> Option<String> {
+    if hwnd == 0 || size == 0 {
+        return None;
+    }
+    let output = ((size >> 32) as u32, size as u32);
+    client.and_then(|client| oversized_generation_warning(output, client, offered))
+}
+
 /// Called when frame generation made a frame: once a run, warns if the
 /// swap chain is larger than the window it is shown in
-/// ([`oversized_generation_warning`]), the window read every 256th frame
+/// ([`generation_warning`]), the window read every 256th frame
 /// (it may be resized, or made the whole screen, while frames are made).
 pub(crate) fn frames_generated() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -160,12 +266,8 @@ pub(crate) fn frames_generated() {
         PRESENT_WINDOW.load(Ordering::Relaxed),
         OUTPUT_SIZE.load(Ordering::Relaxed),
     );
-    if hwnd == 0 || size == 0 {
-        return;
-    }
-    let output = ((size >> 32) as u32, size as u32);
-    if let Some(warning) =
-        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client))
+    let client = (hwnd != 0 && size != 0).then(|| client_size(hwnd)).flatten();
+    if let Some(warning) = generation_warning(hwnd, size, client, crate::output_mode::output_sizes())
         && !SAID.swap(true, Ordering::Relaxed)
     {
         tracing::warn!("{warning}");
@@ -184,6 +286,9 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
 }
 
 pub(super) struct Presenter {
+    /// Declared before `swap_chain` so AMD's proxy context disables and drains
+    /// before the underlying swap-chain COM reference is released.
+    fsr_proxy: Option<crate::fsrfg::Proxy>,
     swap_chain: IDXGISwapChain3,
     width: u32,
     height: u32,
@@ -220,7 +325,7 @@ impl Presenter {
             present_ahead(held.flown, held.air, called.elapsed());
         }
         self.pace.shown(std::time::Instant::now());
-        self.meter.frame(self.hwnd);
+        self.meter.frame(self.hwnd, None);
     }
 }
 
@@ -231,7 +336,7 @@ const XEFG_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
 /// Whether `hwnd` still names a window (`IsWindow`).
-fn window_alive(hwnd: HWND) -> bool {
+pub(crate) fn window_alive(hwnd: HWND) -> bool {
     // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
@@ -259,6 +364,91 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 pub(super) static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The window the swap chain presents into, or null before there is one.
+pub fn presentation_hwnd() -> *mut std::ffi::c_void {
+    SHOWN_IN.load(Ordering::Acquire) as *mut _
+}
+
+/// Retire a presentation window on `WM_NCDESTROY`, before the next Present.
+/// A helper's destruction or a late notification for the previous window
+/// must leave the current presentation window alone.
+pub fn window_destroyed(hwnd: *mut std::ffi::c_void) {
+    clear_if_shown(&SHOWN_IN, HWND(hwnd));
+}
+
+fn clear_if_shown(shown: &std::sync::atomic::AtomicUsize, hwnd: HWND) {
+    let _ = shown.compare_exchange(hwnd.0 as usize, 0, Ordering::Release, Ordering::Relaxed);
+}
+
+/// Whether a close request targets the swap chain's window. During startup
+/// or replacement, use the same visible window the presenter would pick.
+pub fn is_title_window(hwnd: *mut std::ffi::c_void) -> bool {
+    matches_title_window(HWND(hwnd), &SHOWN_IN, title_window)
+}
+
+fn matches_title_window(
+    hwnd: HWND,
+    shown: &std::sync::atomic::AtomicUsize,
+    startup_window: impl FnOnce() -> Option<HWND>,
+) -> bool {
+    let recorded = || {
+        let raw = shown.load(Ordering::Acquire);
+        (raw != 0).then_some(HWND(raw as *mut _))
+    };
+    let target = recorded().or_else(|| {
+        let candidate = startup_window();
+        // The renderer can publish a swap chain while EnumWindows runs.
+        recorded().or(candidate)
+    });
+    target == Some(hwnd)
+}
+
+#[test]
+fn a_replacement_can_close_before_the_next_present() {
+    use std::sync::atomic::AtomicUsize;
+
+    let old = HWND(std::ptr::without_provenance_mut(1));
+    let new = HWND(std::ptr::without_provenance_mut(2));
+    let shown = AtomicUsize::new(old.0 as usize);
+
+    // A close can arrive after destruction and before Present records the replacement.
+    clear_if_shown(&shown, old);
+    assert!(matches_title_window(new, &shown, || Some(new)));
+    assert!(!matches_title_window(old, &shown, || Some(new)));
+
+    // A late cleanup of the old window cannot erase a newer publication.
+    shown.store(new.0 as usize, Ordering::Release);
+    clear_if_shown(&shown, old);
+    assert!(matches_title_window(new, &shown, || None));
+}
+
+#[test]
+fn close_follows_the_presenter_during_startup_and_window_changes() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Opaque handle values. No window hierarchy or global presenter is needed.
+    let title = HWND(std::ptr::without_provenance_mut(1));
+    let other = HWND(std::ptr::without_provenance_mut(2));
+    let shown = AtomicUsize::new(0);
+    assert!(!matches_title_window(title, &shown, || None));
+    assert!(matches_title_window(title, &shown, || Some(title)));
+    assert!(!matches_title_window(other, &shown, || Some(title)));
+
+    // A newly recorded window takes priority over the startup candidate.
+    assert!(!matches_title_window(other, &shown, || {
+        shown.store(title.0 as usize, Ordering::Release);
+        Some(other)
+    }));
+    let unexpected = || panic!("a recorded HWND should skip enumeration");
+    assert!(matches_title_window(title, &shown, unexpected));
+    assert!(!matches_title_window(other, &shown, unexpected));
+    shown.store(other.0 as usize, Ordering::Release);
+    assert!(!matches_title_window(title, &shown, unexpected));
+    assert!(matches_title_window(other, &shown, unexpected));
+    shown.store(0, Ordering::Release);
+    assert!(matches_title_window(title, &shown, || Some(title)));
+}
 
 /// What ends the run when the window the picture is shown in is gone and no
 /// other window of the process takes its place ([`on_window_gone`]): the
@@ -398,13 +588,20 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
-    if result.0 == 0 {
-        return;
+/// The result of a swap chain's Present, and whether it took the picture:
+/// only `S_OK` does. Every other result is not a shown picture, the other
+/// success codes too (`DXGI_STATUS_OCCLUDED`,
+/// `DXGI_STATUS_MODE_CHANGE_IN_PROGRESS` and the like are positive and show
+/// nothing). Only a present that took the picture is counted as one: the
+/// overlay's presents here, frame generation's by what this returns. The
+/// meter's frames and `crate::queue`'s frame index are counts of the
+/// title's frames and do not follow it. A result other than `S_OK` is said
+/// once for each result, since a swap chain that shows nothing says why
+/// only there.
+pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
+    if took(result) {
+        crate::overlay::perf::presented();
+        return true;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -415,6 +612,34 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
+    }
+    false
+}
+
+/// Whether a Present with this result took the picture ([`presented`]).
+fn took(result: windows::core::HRESULT) -> bool {
+    result.0 == 0
+}
+
+#[cfg(test)]
+mod present_count_tests {
+    use super::{presented, took};
+    use windows::core::HRESULT;
+
+    #[test]
+    fn only_a_present_the_swap_chain_took_is_counted() {
+        // DXGI_STATUS_OCCLUDED and DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        // (success codes that showed nothing) and DXGI_ERROR_DEVICE_REMOVED.
+        // The count itself is the process's, which another test may raise:
+        // it is read only where it has to have grown.
+        for refused in [HRESULT(0x087A_0001), HRESULT(0x087A_0008), HRESULT(0x887A_0005_u32 as i32)] {
+            assert!(!took(refused));
+            assert!(!presented(refused));
+        }
+        assert!(took(HRESULT(0)));
+        let before = crate::overlay::perf::presents();
+        assert!(presented(HRESULT(0)));
+        assert!(crate::overlay::perf::presents() > before);
     }
 }
 
@@ -582,7 +807,6 @@ mod present_back_transitions_tests {
     }
 }
 
-
 impl Host {
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
@@ -647,21 +871,13 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        // The present held back for an even pace ([`pace`]) is shown first:
-        // this frame's copy goes into the back buffer after it, and nothing
-        // below (a swap chain made again or resized, frame generation) finds
-        // one still held.
-        if let Some(p) = presenter.as_mut()
-            && let Some(held) = p.pace.take(true)
-        {
-            p.show_held(held);
-        }
         // The window the swap chain was made for can be destroyed after it
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
         if let Some(p) = presenter.as_ref()
-            && !window_alive(p.hwnd)
+            // IsWindow alone can succeed for a recycled handle.
+            && (SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd))
         {
             tracing::warn!(
                 hwnd = format_args!("{:p}", p.hwnd.0),
@@ -672,9 +888,13 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
-            // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
-            SHOWN_IN.store(0, Ordering::Release);
+            // Also retire windows whose destruction we did not observe.
+            window_destroyed(p.hwnd.0);
+            if let Some(p) = presenter.as_mut()
+                && let Some(proxy) = p.fsr_proxy.as_mut()
+            {
+                proxy.disable(p.swap_chain.as_raw());
+            }
             let idle = !crate::xefg::active() || self.graphics_idle(XEFG_IDLE);
             *presenter = None;
             // Every proxy reference is gone with it; the card has settled.
@@ -750,10 +970,14 @@ impl Host {
                 p.kept.clear();
                 crate::xefg::resizing();
             }
+            if let Some(proxy) = p.fsr_proxy.as_mut() {
+                proxy.disable(p.swap_chain.as_raw());
+            }
+            let count = buffers();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(count, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -767,6 +991,7 @@ impl Host {
                         width,
                         height,
                         format = format.0,
+                        buffers = count,
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
@@ -793,10 +1018,24 @@ impl Host {
         let hudless = if intel { crate::hudless::presented(&shown.texture) } else { None };
         if !streamline
             && !intel
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+                p.fsr_proxy.as_mut(),
+            )
         {
-            p.meter.frame(p.hwnd);
+            let fsr_chain = p.fsr_proxy.as_ref().filter(|proxy| proxy.is_armed()).map(|_| &p.swap_chain);
+            p.meter.frame(p.hwnd, fsr_chain);
             return Some(false);
+        }
+        if let Some(proxy) = p.fsr_proxy.as_mut() {
+            proxy.disable(p.swap_chain.as_raw());
         }
         // A frame read back at once is shown as it is.
         let tag_now = intel && !read_now;
@@ -1049,7 +1288,12 @@ impl Host {
             if pace::on() {
                 p.pace.shown(std::time::Instant::now());
             }
-            p.meter.frame(p.hwnd);
+            // The meter counts the title's frames, whatever the swap chain
+            // said of this one: its per-second sums are of the work done
+            // for them, and under frame generation a frame is counted
+            // before its present is made at all. What follows the swap
+            // chain is the count of presents ([`presented`]).
+            p.meter.frame(p.hwnd, None);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -1081,9 +1325,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("PALMLINE_NO_TEARING")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+            let no_tearing = palmline_core::switch::on("PALMLINE_NO_TEARING");
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
@@ -1172,21 +1414,31 @@ impl Host {
                 _ => None,
             };
             let is_intel = intel.is_some();
-            let swap_chain = match (intel, proxied) {
-                (Some(chain), _) => chain,
+            let queue = &self.queues[crate::queues::GRAPHICS];
+            let (swap_chain, fsr_proxy) = match (intel, proxied) {
+                (Some(chain), _) => (chain, None),
                 (None, Some(Ok(swap_chain))) => {
                     crate::slfg::swap_chain_made(true, None);
-                    swap_chain
+                    (swap_chain, None)
                 }
                 (None, Some(Err(e))) => {
                     crate::slfg::swap_chain_made(false, Some(&e));
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?
+                    (
+                        factory
+                            .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?,
+                        None,
+                    )
                 }
-                (None, None) => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                (None, None) => match crate::fsrfg::Proxy::create(self.is_amd(), &factory, queue, hwnd, &desc) {
+                    Some((chain, proxy)) => (chain, Some(proxy)),
+                    None => (
+                        factory
+                            .CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?,
+                        None,
+                    ),
+                },
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -1197,6 +1449,7 @@ impl Host {
             // parent, which is the one whose association counts.
             let associated = swap_chain
                 .GetParent::<IDXGIFactory1>()
+                .or_else(|_| factory.cast::<IDXGIFactory1>())
                 .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
@@ -1229,11 +1482,13 @@ impl Host {
                 width,
                 height,
                 format = format.0,
+                buffers = desc.BufferCount,
                 tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
+                fsr_proxy,
                 swap_chain,
                 width,
                 height,

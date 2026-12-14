@@ -44,7 +44,7 @@ const fn action(
 }
 
 /// Every action, by group, in the order an editor shows them.
-pub(super) const ACTIONS: [Action; 44] = [
+pub(super) const ACTIONS: [Action; 49] = [
     action("move_up", "movement", "W", None, None, &["moveup"]),
     action("move_down", "movement", "S", None, None, &["movedown"]),
     action("move_left", "movement", "A", None, None, &["moveleft"]),
@@ -56,7 +56,12 @@ pub(super) const ACTIONS: [Action; 44] = [
     action("view", "movement", "V", None, Some("view"), &["back", "select"]),
     action("look_behind", "movement", "C", Some("Mouse3"), Some("rs"), &["rs"]),
     action("right_stick_mouse", "movement", "Alt", None, None, &["rightstickmouse"]),
+    action("right_stick_up", "movement", "I", None, None, &["rightstickup"]),
+    action("right_stick_down", "movement", "K", None, None, &["rightstickdown"]),
+    action("right_stick_left", "movement", "J", None, None, &["rightstickleft"]),
+    action("right_stick_right", "movement", "L", None, None, &["rightstickright"]),
     action("walk", "movement", "-", None, None, &[]),
+    action("soft_trigger", "movement", "-", None, None, &["softtrigger"]),
     action("left_stick_drag", "movement", "-", Some("Mouse4"), None, &[]),
     action("right_stick_drag", "movement", "T", Some("Mouse5"), None, &[]),
     action("aim_key", "combat", "Z", Some("Mouse2"), Some("lt"), &["lt"]),

@@ -168,6 +168,7 @@ fn pixel(wave64: bool) -> (NativeProgram, Vec<u8>) {
             inputs: Vec::new(),
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0xf,
             patches: Vec::new(),
         },
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -287,15 +288,15 @@ fn fixtures() -> Vec<(&'static str, u32, NativeProgram, Vec<u8>)> {
 
 /// Name, length and BLAKE3 of each fixture's DXIL.
 const EXPECTED: &[(&str, usize, &str)] = &[
-    ("cs_w32_loop", 2604, "50180124e889c2397001f9fe5cf7dbd3f0dc71185cd445ba9e8e18173d16defa"),
-    ("cs_w32_skip_join", 2900, "118116d315cb09f712d5950ad462f9ae6dc90d5dd5cfe98e6b1c9e02f2d2e396"),
-    ("cs_w64_skip_join_h32", 3020, "76dfb60a5215c114860acd84ca7076a29de414efc78ceb99bef15d773496c9c8"),
-    ("cs_w64_skip_join_h64", 3036, "0450ee84510caabd7ca1146d7555188dda7d124e79289c21cb47ea70908ea2c7"),
-    ("cs_w64_early_out_h32", 2980, "00e2052fe71c33bbaa6fbe16a2afa9a3679eb24f2f5db3b6da36e74b10f56a35"),
-    ("cs_w32_large", 5744, "f723447bdc109585849f27658c54279aec64759e1e41ebf530cdc85937946c43"),
-    ("cs_w64_large_h32", 4188, "8b347d9548a4bac65a909bc68081d907d99b83d1e98491af03a8f837cf19901c"),
-    ("ps_w32_lane", 1454, "8d061416b3185949681b9fc3a4e8864e68da39bbfe6bf9b0869c95bbf80130ff"),
-    ("ps_w64_lane", 1454, "ec132fb0bcd1e63c7efc79f2573b299bc3d7d5c9ea509fdc01f63ddb584fbc04"),
+    ("cs_w32_loop", 2608, "cbfe74d558dc327bd4741ee6f91d80d5b6c4ef48e1deb6c0661fbfc0a70f3786"),
+    ("cs_w32_skip_join", 2892, "8265415e8fff082b685a277b176c26ea7b23fabfc84c8e6cf41644154941a396"),
+    ("cs_w64_skip_join_h32", 2868, "aad13a7837844adc312b7beb754a0bd1636d441bf1da1971283950bb6634c096"),
+    ("cs_w64_skip_join_h64", 2884, "4f20a8ebfa80a58b85a64c1d01ce97d695b6ab5b4a28e1a4f4c298270ed3b9ac"),
+    ("cs_w64_early_out_h32", 2844, "7390714cee4056768e6f6ed11af0c83d7da61ad90a3403c9307c96023e879828"),
+    ("cs_w32_large", 5300, "3973e97b70d6e127919a0e5394c6a36e1c1beb3c434bfde56d6aeb6eb9145d47"),
+    ("cs_w64_large_h32", 3920, "5c1bcfe406a4ea8b1c47a5e7deb6a321c10b7d2a35d77eac17fe79d249a9253d"),
+    ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
+    ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
 ];
 
 #[test]

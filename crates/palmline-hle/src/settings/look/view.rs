@@ -287,11 +287,13 @@ fn row_of(s: &State, item: &Item) -> Row {
             r.label = t(&format!("look.start.{}.label", o.key)).to_owned();
             r.about = t(&format!("look.start.{}.about", o.key)).to_owned();
             r.values = o.values.iter().map(|v| extra::name(v.1).to_owned()).collect();
-            r.at = extra::current(s, i);
-            let live = matches!(o.key, "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
-                || o.key.starts_with("panel_")
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live());
-            r.takes = if live { Takes::Now } else { Takes::NextStart };
+            let at = extra::selection(s, i);
+            r.at = at.index;
+            // A value between the presets (the mouse's sensitivity set by its keys) is shown as it is.
+            if let Some(custom) = at.custom {
+                r.now = Some(custom.to_string());
+            }
+            r.takes = if extra::live_now(o) { Takes::Now } else { Takes::NextStart };
             if extra::fixed(i) {
                 r.takes = Takes::Fixed;
                 r.dim = true;
@@ -362,6 +364,11 @@ fn row_of(s: &State, item: &Item) -> Row {
             r.now = Some(read.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name));
             r.dim = read.is_none();
             r.notes.push(t("look.heap.admin").to_owned());
+        }
+        Item::Recommend => {
+            r.label = t("recommend.row.label").to_owned();
+            r.about = t("recommend.row.about").to_owned();
+            r.values = vec![t("recommend.row.value").to_owned()];
         }
         Item::Export | Item::Import => {
             let export = *item == Item::Export;

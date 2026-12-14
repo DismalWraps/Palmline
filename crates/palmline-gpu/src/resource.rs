@@ -37,6 +37,8 @@ mod placed;
 mod twins;
 
 // What the rest of the crate takes from here (`crate::resource::...`).
+pub(crate) use placed::written_is;
+pub(crate) use formats::{depth16_as_32, depth_format, depth_view_cast_for};
 pub(crate) use at_address::{AtAddress, ObjectAt, object_at, textures_at};
 #[cfg(feature = "diagnostics")]
 pub(crate) use at_address::describe_at;

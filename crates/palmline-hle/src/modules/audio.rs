@@ -231,36 +231,6 @@ fn heap_free(ptr: *mut u8) {
 }
 
 
-/// An opt-in `PALMLINE_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
-/// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
-}
-
-/// Whether a `PALMLINE_*` switch, given as the environment would return it, is on.
-#[cfg(test)]
-fn env_switch_on_value(var: Option<&str>) -> bool {
-    match var {
-        Some(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        None => false,
-    }
-}
-
 /// Whether APU heap blocks stay in the process's working set
 /// (`PALMLINE_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
 /// heap; when a long session has paged most of palmline's committed memory out,
@@ -269,7 +239,7 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 /// those pages resident. Off until asked; at most 1 GiB is locked.
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("PALMLINE_AUDIO_LOCK"))
+    *ON.get_or_init(|| palmline_core::switch::on("PALMLINE_AUDIO_LOCK"))
 }
 
 /// Locked APU heap bytes so far (`PALMLINE_AUDIO_LOCK`).
@@ -617,7 +587,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // goes on from it, so the seam is not decoded from a cold state.
 //
 // The title sizes the buffer for the hardware's own state, which need not
-// hold our decoder's carry (half a frame per channel, about 1 KiB stereo):
+// hold our decoder's carry (half a frame per channel, 2 KiB stereo):
 // writing it all could run past the buffer into the title's memory, or not
 // fit the buffer's heap block and be lost. So the carry itself stays with
 // us, and the buffer holds only a small marker naming it
@@ -1313,14 +1283,15 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `PALMLINE_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`PALMLINE_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
+/// `PALMLINE_XMA_PRIORITY=<-2..2>` (not given: above normal), above the GPU's
+/// helper and submission threads, which run below normal
+/// (`PALMLINE_PIPELINE_HOLD_PRIORITY=normal` raises the compilation workers to
+/// normal only while the game is held at its menu). On a CPU of 8 cores
+/// their ten-odd threads once starved the decoder: a voice's output ring
+/// ran dry under a submission's load and the audio lagged and stuttered
+/// (#1970). A user of many cores who rather keeps the decoder out of the
+/// way of everything sets 0. If the thread does not start, the log says so
+/// and there is nothing to wake.
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
@@ -1691,18 +1662,6 @@ mod tests {
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
-    }
-
-    #[test]
-    fn audio_lock_is_off_until_asked() {
-        assert!(!env_switch_on_value(None));
-        assert!(!env_switch_on_value(Some("")));
-        assert!(!env_switch_on_value(Some("0")));
-        assert!(!env_switch_on_value(Some(" off ")));
-        assert!(!env_switch_on_value(Some("False")));
-        assert!(env_switch_on_value(Some("1")));
-        assert!(env_switch_on_value(Some("on")));
-        assert!(env_switch_on_value(Some("TRUE")));
     }
 
     #[test]

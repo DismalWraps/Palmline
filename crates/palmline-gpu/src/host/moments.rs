@@ -15,7 +15,7 @@ pub(crate) fn now_ms() -> u64 {
 /// (`crate::stall`). 0: not moved yet. A host object is noted as used at
 /// every bind that names it (a run's profile: the clock was 4% of the
 /// recording threads' samples), for an idle time of seconds.
-static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static COARSE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Moves [`COARSE_MS`] to the clock (never back, whichever thread moves it
 /// last).

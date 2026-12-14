@@ -69,7 +69,7 @@ pub use streaming::video_planes;
 pub use streaming::mip_counts;
 pub use tables::{descriptor_tables, global_tables, view_pool_free};
 pub use title_guards::{fw_pool_worker, ground_check, pool_bounds, stall_break, world_unload};
-pub use upscaler::{camera_source, frame_reset_for_hud, upscaler_mode, upscaler_mode_pick_only};
+pub use upscaler::{camera_source, frame_reset_for_hud, own_upscaler_sizes, upscaler_mode, upscaler_mode_pick_only};
 pub(crate) use upscaler::title_tls_block;
 pub use wcheap::wcheap_final;
 pub(crate) use wcheap::{lock_at, resource_at};

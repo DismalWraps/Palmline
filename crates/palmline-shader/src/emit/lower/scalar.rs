@@ -11,6 +11,9 @@ use crate::resource::{CODE, MEMORY, Site, Source};
 
 use super::{Lower, Val, Why};
 use super::lane_analysis::LANE_MASK;
+use crate::gfx10::MODE_IEEE;
+use crate::gfx10::mode_bits;
+use super::inline64;
 
 impl<'a> Lower<'a> {
     pub(super) fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
@@ -27,14 +30,41 @@ impl<'a> Lower<'a> {
         if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
             return Err(LANE_MASK);
         }
-        if matches!(
-            name,
-            "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version"
-        ) || name.starts_with("s_waitcnt")
+        if matches!(name, "s_setreg_imm32_b32" | "s_setreg_b32") {
+            let Some(mode) = inst.write(Reg::ModeIeee) else { return Ok(()) };
+            if !self.ieee.runtime.contains(&mode) {
+                return Ok(());
+            }
+            let bits = imm.and_then(mode_bits).ok_or("a MODE operand")?;
+            let shift = MODE_IEEE - bits.start;
+            let src = src.first().ok_or("a missing MODE operand")?;
+            let bit = if let Operand::Literal(value) = src {
+                self.s.m.i32(value >> shift & 1)
+            } else {
+                let value = self.operand(inst, src)?;
+                let shifted = if shift == 0 {
+                    value
+                } else {
+                    let shift = self.s.m.i32(u32::from(shift));
+                    self.s.m.bin(self.cur, Bin::LShr, value, shift)
+                };
+                let one = self.s.m.i32(1);
+                self.s.m.bin(self.cur, Bin::And, shifted, one)
+            };
+            self.set(Some(mode), Val::I32(bit));
+            return Ok(());
+        }
+        if name == "s_getreg_b32" && inst.read(Reg::ModeIeee).is_some() {
+            if lo.is_none_or(|value| !self.readers.has_read(value)) {
+                return Ok(());
+            }
+            let mode = self.ieee_mode_value(inst)?;
+            self.set(lo, Val::I32(mode));
+            return Ok(());
+        }
+        if matches!(name, "s_swappc_b64" | "s_version") || name.starts_with("s_waitcnt")
         {
-            // shortcut: of the float MODE register only the round mode of 16-bit results
-            // is followed ([`round16`]); s_swappc_b64 is the vertex fetch call, whose
-            // results arrive as inputs.
+            // s_swappc_b64 is the vertex fetch call, whose results arrive as inputs.
             return Err("a register the emitter does not model");
         }
         if name == "s_getpc_b64" {
@@ -61,18 +91,19 @@ impl<'a> Lower<'a> {
             l.operand(inst, op)
         };
         let sext16 = |l: &mut Self| l.s.m.i32(i32::from(imm.unwrap_or(0) as i16) as u32);
-        // Dword `h` of 64-bit source `k` (inline constants sign-extend).
+        // Dword `h` of 64-bit source `k` (inline integers sign-extend, inline
+        // floats are doubles: [`inline64`]).
         let half = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
             match src.get(k) {
                 Some(&Operand::Scalar { code, .. }) if code != NULL => {
                     let v = inst.read(Reg::S(code + h)).ok_or("an unread operand")?;
                     l.i32_of(v)
                 }
-                Some(op) if h == 0 => l.operand(inst, op),
-                Some(Operand::Const(k)) => {
-                    let x = crate::resource::inline(*k).ok_or("a special operand")?;
-                    Ok(l.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 }))
+                Some(&Operand::Const(k)) if inline64(k).is_some() => {
+                    let x = inline64(k).expect("checked");
+                    Ok(l.s.m.i32((x >> (32 * u32::from(h))) as u32))
                 }
+                Some(op) if h == 0 => l.operand(inst, op),
                 _ => Ok(l.s.m.i32(0)),
             }
         };
@@ -321,17 +352,28 @@ impl<'a> Lower<'a> {
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                    self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    None
+                    // Signed overflow: both operands' signs differ from the result's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, r);
+                    let y = self.s.m.bin(c, Bin::Xor, b, r);
+                    self.sign_set(c, x, y)
                 };
-                (r, carry)
+                (r, Some(carry))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let carry = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    // Signed overflow: the operands' signs differ and the
+                    // result's differs from the first's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, b);
+                    let y = self.s.m.bin(c, Bin::Xor, a, r);
+                    self.sign_set(c, x, y)
+                };
+                (r, Some(carry))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -494,9 +536,6 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(());
                 }
-                None if name.starts_with("s_add") || name.starts_with("s_sub") => {
-                    Val::Missing("the carry of a scalar operation")
-                }
                 None => {
                     let z = self.s.m.i32(0);
                     Val::Bit(self.s.m.cmp(c, pred::NE, r, z))
@@ -505,6 +544,14 @@ impl<'a> Lower<'a> {
             self.vals.insert(scc, val);
         }
         Ok(())
+    }
+
+    /// Whether the sign bit of `x & y` is set: the signed overflow test of
+    /// `s_add_i32` and `s_sub_i32`, given the operand and result signs XORed.
+    pub(super) fn sign_set(&mut self, c: usize, x: V, y: V) -> V {
+        let t = self.s.m.bin(c, Bin::And, x, y);
+        let z = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::SLT, t, z)
     }
 
     /// `a + b (+ cin)` or `a - b (- cin)` with the carry (borrow) out, as the
@@ -578,7 +625,7 @@ impl<'a> Lower<'a> {
             .ok_or("an untracked descriptor")?;
         let kind = self.used_kind(src);
         let c = self.cur;
-        let (base, extra) = self.built_offset(src)?;
+        let (base, extra, root_bias) = self.built_offset(src)?;
         let offset = &((*offset as u32).wrapping_add(base) as i32);
         let mut addr = self.s.m.i32(*offset as u32);
         if let Some(x) = extra {
@@ -627,30 +674,12 @@ impl<'a> Lower<'a> {
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
-            let mut raw = Vec::new();
-            for k in 0..count {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    b,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(b, r, 0);
-                let x = self.as_int(x);
-                raw.push((x, zero));
-            }
+            let shift = self.view_shift_bounded(src, true)?;
+            let raw: Vec<(V, V)> = self
+                .raw_buffer_load_dwords(h, addr, shift, None, count)
+                .into_iter()
+                .map(|x| (x, zero))
+                .collect();
             let raw = self.end_guarded(at, &raw);
             let constant = self.s.m.i32(crate::emit::shader::VIEW_CONSTANT);
             let constant = self.s.m.bin(self.cur, Bin::And, word, constant);
@@ -672,35 +701,43 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+            // The console's range check gives zero for the bytes past the
+            // title's view; the whole-heap form of a table entry
+            // (`BYTES_IN_HEAP`) keeps the view's start but not its end. For
+            // the programs `by_hash::BOUNDED_SCALAR_READS` names (the mirror
+            // makeup's blur reads seven weight pairs, by a count from its
+            // constants, from a view of two), a read at an offset the code
+            // computes takes its entry as a slot alone: the host binds a raw
+            // view with the title's bounds, and D3D12 gives zero past it, also
+            // for single dwords of a wider load across its end. A read at an
+            // offset fixed in the code keeps the heap form: such offsets lie
+            // in the layout the title declared for the view. Every other
+            // program keeps the heap form.
+            if crate::emit::by_hash::current_lowering().bounded_scalar_reads
+                && !matches!(addr, V::Const(_))
+            {
+                self.note_slot(src);
+            }
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
-            for k in 0..count {
-                let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = match shift {
-                    Some(shift) => self.shifted(a, shift),
-                    None => a,
-                };
-                let mask = self.s.m.i8(1);
-                let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, a, u, mask, al],
-                );
-                let x = self.s.m.extract(c, r, 0);
-                let x = self.as_int(x);
+            let shift = self.view_shift_bounded(src, true)?;
+            for (k, x) in self
+                .raw_buffer_load_dwords(h, addr, shift, root_bias, count)
+                .into_iter()
+                .enumerate()
+            {
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
             return Ok(());
         }
+        if let Some(bias) = root_bias {
+            addr = self.s.m.bin(c, Bin::Add, addr, bias);
+        }
         let constant = match addr {
             V::Const(_)
-                if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
+                if matches!(soffset, Operand::Scalar { code: NULL, .. })
+                    && extra.is_none()
+                    && root_bias.is_none() =>
             {
                 Some(*offset as u32)
             }
@@ -710,10 +747,10 @@ impl<'a> Lower<'a> {
         // ([`Self::table_constants`]).
         if let Some((h, at)) = self.table_constants(src)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
-            let mut rows: HashMap<u32, V> = HashMap::new();
-            for k in 0..count {
-                let x = match constant {
-                    Some(base) => {
+            match constant {
+                Some(base) => {
+                    let mut rows: HashMap<u32, V> = HashMap::new();
+                    for k in 0..count {
                         let byte = base + 4 * k;
                         let row = match rows.get(&(byte >> 4)) {
                             Some(&r) => r,
@@ -724,15 +761,18 @@ impl<'a> Lower<'a> {
                             }
                         };
                         let x = self.s.m.extract(c, row, (byte >> 2) & 3);
-                        self.as_int(x)
+                        self.write(inst, Reg::S(code + k as u8), x, None);
                     }
-                    None => {
-                        let off = self.s.m.i32(4 * k);
-                        let a = self.s.m.bin(c, Bin::Add, addr, off);
-                        self.constants_dword(h, at, a)
+                }
+                None => {
+                    for (k, x) in self
+                        .constants_dwords(h, at, addr, count)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        self.write(inst, Reg::S(code + k as u8), x, None);
                     }
-                };
-                self.write(inst, Reg::S(code + k as u8), x, None);
+                }
             }
             return Ok(());
         }

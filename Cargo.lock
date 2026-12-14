@@ -543,6 +543,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -580,8 +581,10 @@ dependencies = [
  "anyhow",
  "blake3",
  "cc",
+ "loom",
  "palmline-core",
  "palmline-formats",
+ "palmline-gpu",
  "palmline-pipeline",
  "palmline-shader",
  "palmline-tracy",
@@ -620,7 +623,6 @@ dependencies = [
  "memchr",
  "palmline-core",
  "palmline-pe",
- "palmline-tracy",
  "thiserror",
  "tracing",
  "windows-sys",
@@ -717,6 +719,7 @@ name = "palmline-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "palmline-core",
  "palmline-tracy",
  "thiserror",
  "windows",

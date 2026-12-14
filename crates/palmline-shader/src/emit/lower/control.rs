@@ -17,7 +17,8 @@ impl<'a> Lower<'a> {
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
     /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// found. A partial host wave owns the group's final threads and does not advance the
+    /// counter. Branch-free, in the entry block, which every thread runs.
     fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
@@ -33,10 +34,29 @@ impl<'a> Lower<'a> {
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
+        let group = self.s.threads.expect("compute group").iter().product::<u32>();
+        let partial = if group % 32 != 0 {
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let yes = self.s.m.bool(true);
+            let bits = self.s.op(e, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            let lo = self.s.m.extract(e, bits, 0);
+            let count = self.s.op(e, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[lo]);
+            Some(self.s.m.cmp(e, pred::IULT, count, k32))
+        } else {
+            None
+        };
         let add = self.s.m.select(e, first, k32, zero);
+        let add = partial.map_or(add, |small| self.s.m.select(e, small, zero, add));
         let ptr = self.s.m.element(e, lds, k);
         let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        // A partial wave owns the tail even when it reaches the allocator
+        // first. Only full waves reserve ranges from the counter; otherwise
+        // a later full wave can extend past the group and leave a hole.
+        let base = partial.map_or(base, |small| {
+            let tail = self.s.m.i32(group / 32 * 32);
+            self.s.m.select(e, small, tail, base)
+        });
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
@@ -155,6 +175,97 @@ impl<'a> Lower<'a> {
         v
     }
 
+    /// The first dword of the second exchange slot (`exchange_extra`) for this thread's
+    /// console wave, computed once in the entry block.
+    pub(super) fn exchange_pair_extra(&mut self, slot: u32, extra: u32) -> V {
+        if let Some(v) = self.pair_extra {
+            return v;
+        }
+        let pair = self.exchange_pair(slot);
+        let e = self.s.entry;
+        let delta = self.s.m.i32(extra - slot);
+        let v = self.s.m.bin(e, Bin::Add, pair, delta);
+        self.pair_extra = Some(v);
+        v
+    }
+
+    /// P4-4 (4.1): exchanges two wave-uniform dwords `(a, b)` between the two 32-lane
+    /// halves of a console wave64 in a single pair of group barriers (4 -> 2 barriers)
+    /// when `exchange_extra` fits within the 32 KiB LDS budget; otherwise falls back
+    /// cleanly to two `exchange_halves` calls.
+    pub(super) fn exchange_halves_pair(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
+        let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
+            let z = self.s.m.i32(0);
+            return ((a, z), (b, z));
+        };
+        if small || self.local {
+            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+        }
+        let Some(extra) = self.exchange_extra else {
+            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
+        };
+        let pair_a = self.exchange_pair(slot);
+        let pair_b = self.exchange_pair_extra(slot, extra);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let idx_a = self.s.m.bin(at, Bin::Add, pair_a, half);
+        let idx_b = self.s.m.bin(at, Bin::Add, pair_b, half);
+        let lds = self.s.lds();
+        let ptr_a = self.s.m.element(at, lds, idx_a);
+        self.s.m.store(at, ptr_a, a);
+        let ptr_b = self.s.m.element(at, lds, idx_b);
+        self.s.m.store(at, ptr_b, b);
+        self.group_sync(at);
+        let one = self.s.m.i32(1);
+        let ka1 = self.s.m.bin(at, Bin::Add, pair_a, one);
+        let kb1 = self.s.m.bin(at, Bin::Add, pair_b, one);
+        let pa0 = self.s.m.element(at, lds, pair_a);
+        let pa1 = self.s.m.element(at, lds, ka1);
+        let pb0 = self.s.m.element(at, lds, pair_b);
+        let pb1 = self.s.m.element(at, lds, kb1);
+        let a_lo = self.s.m.load(at, pa0);
+        let a_hi = self.s.m.load(at, pa1);
+        let b_lo = self.s.m.load(at, pb0);
+        let b_hi = self.s.m.load(at, pb1);
+        self.group_sync(at);
+        ((a_lo, a_hi), (b_lo, b_hi))
+    }
+
+    /// P4-4 (4.4): unified Wave64-emulated ballot of `m` (or `!m` when `negated` is true)
+    /// returning `(lo_u32, hi_u32)` and caching per `(ir_blk, m, negated)` when `can_cache`
+    /// holds (unguarded top-level spine or finished `tail[b]` / `entry`).
+    pub(super) fn wave64_ballot(
+        &mut self,
+        ir_blk: Option<usize>,
+        at: usize,
+        m: Bool,
+        negated: bool,
+        can_cache: bool,
+    ) -> Result<(V, V), Why> {
+        let key = (ir_blk, m, negated);
+        if can_cache && let Some(&xy) = self.wave64_ballots.get(&key) {
+            return Ok(xy);
+        }
+        let mut bit = self.boolean(m, at)?;
+        if negated {
+            let t = self.s.m.bool(true);
+            bit = self.s.m.bin(at, Bin::Xor, bit, t);
+        }
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self
+            .s
+            .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let half = self.s.m.extract(at, r, 0);
+        let xy = self.exchange_halves(at, half);
+        if can_cache {
+            self.wave64_ballots.insert(key, xy);
+        }
+        Ok(xy)
+    }
+
     /// The console's decision of the branch closing IR block `b`, which the wave takes
     /// together ([`Structured::wide`]): `when` is the lane's own bit, and the branch is taken
     /// when some lane's `when` holds (`execnz`, `vccnz`, SCC of a mask operation set) or
@@ -178,19 +289,20 @@ impl<'a> Lower<'a> {
             Some(b) if b == self.cur_ir => self.cur,
             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
         };
-        let bit = self.boolean(m, at)?;
-        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
-        self.s.flags |= flags::WAVE_OPS;
         if !self.exchange.as_ref().is_some_and(|e| !e.1) {
+            let bit = self.boolean(m, at)?;
+            let i1t = self.s.t.i1;
+            let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
+            self.s.flags |= flags::WAVE_OPS;
             return Ok(some);
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {
             need(made.unwrap_or(0));
             return Err("a lane mask exchanged where not every lane runs");
         }
-        let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(at, some);
+        let can_cache = made != Some(self.cur_ir)
+            || (self.span.is_none() && self.guard_depth == 0);
+        let (lo, hi) = self.wave64_ballot(made, at, m, false, can_cache)?;
         let both = self.s.m.bin(at, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(at, pred::NE, both, z))
@@ -218,21 +330,17 @@ impl<'a> Lower<'a> {
             return Err(WHY);
         }
         let c = self.cur;
-        let mine = self.boolean(when, c)?;
-        // what the halves exchange is "some lane speaks against" either way (for `any`:
-        // some lane's `when` holds; else: some lane's does not), so a half with no lane says
-        // nothing
-        let set = if any {
-            mine
+        let can_cache = self.span.is_none() && self.guard_depth == 0;
+        // For `any == false` (every lane satisfies `when`), ballot `!when` and test
+        // `(lo_not | hi_not) == 0` so partial waves (`group % 64 != 0`) are exact.
+        let (target_b, negated) = if any {
+            (when, false)
+        } else if let Some(not_when) = self.x.st.bools.lookup_not(when) {
+            (not_when, false)
         } else {
-            let t = self.s.m.bool(true);
-            self.s.m.bin(c, Bin::Xor, mine, t)
+            (when, true)
         };
-        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
-        let some = self.s.op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
-        self.s.flags |= flags::WAVE_OPS;
-        let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
-        let (lo, hi) = self.exchange_halves(c, some);
+        let (lo, hi) = self.wave64_ballot(Some(b), c, target_b, negated, can_cache)?;
         let c = self.cur;
         let both = self.s.m.bin(c, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);

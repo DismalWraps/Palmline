@@ -17,6 +17,43 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+/// Subresource index encoded in `CopyLocation` when `kind == 0`
+/// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`).
+fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
+    (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Whether copying from `src_subresource` (`source_box`) to `dst_subresource`
+/// at `(x, y, z)` on the same texture must be skipped: full-subresource copies
+/// (`None`), degenerate/empty boxes (`min >= max`), or overlapping regions on
+/// the same subresource.
+fn same_subresource_copy_conflicts(
+    dst_subresource: u32,
+    src_subresource: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    if dst_subresource != src_subresource {
+        return false;
+    }
+    let Some([left, top, front, right, bottom, back]) = source_box else {
+        return true;
+    };
+    if left >= right || top >= bottom || front >= back {
+        return true;
+    }
+    let overlaps_1d = |src_min: u32, src_max: u32, dst_min: u32| -> bool {
+        let extent = u64::from(src_max - src_min);
+        let dst_max = u64::from(dst_min) + extent;
+        u64::from(src_min) < dst_max && u64::from(dst_min) < u64::from(src_max)
+    };
+    overlaps_1d(left, right, x)
+        && overlaps_1d(top, bottom, y)
+        && overlaps_1d(front, back, z)
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -39,6 +76,7 @@ pub(super) extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    crate::mesh_rest::leave(list);
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -113,6 +151,17 @@ pub(super) extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if to.as_raw() == texture.as_raw()
+            && let (Some(dst_sub), Some(src_sub)) =
+                (copy_location_subresource(&dst), copy_location_subresource(&src))
+        {
+            // SAFETY: `source_box`, when non-null, points to a readable title
+            // `D3D12_BOX` (`[u32; 6]`), as required by `CopyTextureRegion`.
+            let src_box = unsafe { source_box.as_ref() }.copied();
+            if same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, src_box) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -147,7 +196,16 @@ pub(super) extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(
+            std::mem::offset_of!(CopyLocation, footprint)
+                == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous)
+        );
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+        assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
+    };
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -375,6 +433,27 @@ pub(crate) fn copy_into_block(
     } else {
         None
     };
+    let texture = &copy.texture;
+    // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
+    // on the console and may not transition the texture into a copy-source
+    // layout first. For title-managed textures (`rest().is_none()`), bracket
+    // with a layout transition to `COPY_SOURCE` (and back) when the texture's
+    // current layout does not allow copy reads, or emit a copy-before barrier
+    // otherwise so prior GPU writes (and DCC on AMD) are visible to
+    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
+    // transitioned by `uses` via `own_use`.
+    let bracket = if copy.rest().is_none() {
+        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+            CopyBracket::Invalid => return false,
+            CopyBracket::Held => None,
+            CopyBracket::Around(l) => {
+                Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+            }
+        }
+    } else {
+        None
+    };
+    crate::mesh_rest::leave(list);
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
@@ -441,29 +520,27 @@ pub(super) extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
             return;
         }
+        crate::mesh_rest::leave(list);
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
+        // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList1) and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -471,7 +548,7 @@ pub(super) extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,

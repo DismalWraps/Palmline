@@ -21,6 +21,16 @@ pub(super) enum Quad {
     Pixels(u32, bool),
 }
 
+/// Outcome of [`State::prepare_for`] and [`State::execute_indirect`]: ready to
+/// record, skipped because its quad sample mask enables no pixel (`MaskedOut`
+/// returns without counting a drop or notifying occlusion queries), or dropped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Prepare {
+    Ready,
+    MaskedOut,
+    Dropped,
+}
+
 /// Diagnostics: the quad sample mask's counts ([`quad_report`]).
 #[cfg(feature = "diagnostics")]
 #[derive(Clone, Copy)]
@@ -190,16 +200,13 @@ impl State {
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
     }
 
-    /// A draw with the bound pipeline whose quad sample mask enables no pixel
-    /// and whose first stage stores nothing: it is not recorded (no pixel of
-    /// it exists, and its vertices leave nothing behind).
-    pub(super) fn masked_out(&mut self) -> bool {
+    /// Whether a draw with resolved pipeline `p` has a quad sample mask that
+    /// enables no pixel and a first stage that stores nothing (skipped without
+    /// recording, dropping, or notifying occlusion queries).
+    pub(crate) fn is_masked_out(&mut self, p: &HostPipeline) -> bool {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
         let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
             && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         #[cfg(feature = "diagnostics")]
@@ -208,6 +215,21 @@ impl State {
             self.quad_used();
         }
         out
+    }
+
+    /// Warm fast-path check for [`State::is_masked_out`] without blocking or
+    /// queuing a cold pipeline. When `self.pipeline` is still cold, `prepare_for`
+    /// and `execute_indirect` re-check `is_masked_out(p)` right after
+    /// `host_pipeline` resolves it so masked-out draws never leak into
+    /// `quad_pipeline` or draw whole pixels.
+    pub(crate) fn masked_out(&mut self) -> bool {
+        if self.quad_mask.is_none() {
+            return false;
+        }
+        let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
+            return false;
+        };
+        self.is_masked_out(p)
     }
 
     /// A mesh draw, direct or indirect, with no colour target set (the title's shadow tiles),

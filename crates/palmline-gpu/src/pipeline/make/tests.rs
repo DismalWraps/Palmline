@@ -1,4 +1,102 @@
 use super::*;
+use crate::pipeline::make::creation::FrameSpent;
+use crate::pipeline::make::residency::PageFile;
+use crate::pipeline::make::residency::cached;
+use crate::pipeline::make::residency::commit_sample_wanted;
+use crate::pipeline::make::residency::drawn_commit_paused;
+use crate::pipeline::make::residency::entry_offsets;
+use crate::pipeline::make::residency::growth_of;
+use crate::pipeline::make::residency::page_file_growth;
+use crate::pipeline::make::residency::page_file_volume;
+use crate::pipeline::make::residency::retain_built_graphics;
+use crate::pipeline::make::waits::DONE;
+use crate::pipeline::make::waits::InPlaySplit;
+use crate::pipeline::make::waits::parse_quad_variant_wait;
+use crate::pipeline::make::waits::record_budget_miss;
+use crate::pipeline::make::waits::run_budgeted_wait;
+use crate::pipeline::make::workers::asked_workers;
+use crate::pipeline::make::workers::resolve_asked_workers;
+use crate::pipeline::make::world_load::take_world_load_place;
+use crate::pipeline::make::world_load::world_load_cap;
+
+    /// A cached description gives `key_of_described`'s key at every length
+    /// of names and text around the chunk and subtree boundaries, and again
+    /// when its kept subtree values are reused.
+    #[test]
+    pub(super) fn a_cached_description_keys_as_the_plain_hash_does() {
+        let hash = "0123456789abcdef";
+        let long = "s".repeat(1100);
+        let name_sets: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("compute", hash)],
+            &[("vertex", hash), ("pixel", hash)],
+            &[("mesh", hash), ("amplification", hash), ("pixel", hash)],
+            // Names that end exactly at, and past, the first chunk.
+            &[(&long[..1008], hash)],
+            &[(&long, hash)],
+        ];
+        let lengths = [0, 1, 950, 981, 982, 1001, 1023, 1024, 1025, 2000, 2047, 2048, 2049, 3071, 3072, 4095, 4096, 4097, 5000, 8192, 9001];
+        for len in lengths {
+            let text: String = (0..len).map(|i| char::from(b'!' + (i * 7 % 90) as u8)).collect();
+            let described = Described::new(text.clone());
+            // Twice over the sets: the second pass reads the kept values.
+            for names in name_sets.iter().chain(&name_sets) {
+                let plain = key_of_described(names.iter().copied(), &text);
+                assert_eq!(described.key(names.iter().copied()), plain, "text of {len} bytes after {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    pub(super) fn different_hashes_of_the_same_length_share_only_the_right_subtrees() {
+        let text = "s".repeat(4097);
+        let described = Described::new(text.clone());
+        let first = [("compute", "0123456789abcdef")];
+        let second = [("compute", "fedcba9876543210")];
+
+        let first_plain = key_of_described(first.iter().copied(), &text);
+        let second_plain = key_of_described(second.iter().copied(), &text);
+        assert_ne!(first_plain, second_plain);
+
+        assert_eq!(described.key(first.iter().copied()), first_plain);
+        assert_eq!(described.key(second.iter().copied()), second_plain);
+        assert_eq!(described.key(first.iter().copied()), first_plain);
+    }
+
+    #[test]
+    pub(super) fn a_paused_guard_is_sampled_with_every_retention_setting_off() {
+        assert!(commit_sample_wanted(false, false, true));
+        assert!(!commit_sample_wanted(false, false, false));
+        assert!(commit_sample_wanted(true, false, false));
+        assert!(commit_sample_wanted(false, true, false));
+    }
+
+    #[test]
+    pub(super) fn the_page_file_query_runs_once_per_interval_however_often_it_is_asked() {
+        let cell = Mutex::new(None);
+        let reads = std::cell::Cell::new(0u32);
+        let read = || {
+            reads.set(reads.get() + 1);
+            u64::from(reads.get()) << 30
+        };
+        let start = Instant::now();
+        let every = Duration::from_secs(30);
+        // 1,000 stride checks inside one interval: one query.
+        for k in 0..1000u64 {
+            assert_eq!(
+                cached(&cell, start + Duration::from_millis(k * 20), every, read),
+                1 << 30
+            );
+        }
+        assert_eq!(reads.get(), 1);
+        // Due again at the interval: read once more, then kept.
+        assert_eq!(cached(&cell, start + every, every, read), 2 << 30);
+        assert_eq!(
+            cached(&cell, start + every + Duration::from_secs(1), every, read),
+            2 << 30
+        );
+        assert_eq!(reads.get(), 2);
+    }
 
 #[test]
 fn rx9000_by_device_id() {
@@ -37,13 +135,94 @@ fn amd_leave_out_defaults_and_switch() {
     assert_eq!(rx9000(Some("default,on,06a8af4c912176a2,xyz,1234")), vec![AMD_MESH_RX9000]);
 }
 
-#[test]
-fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
-    assert!(world_load_may_mark(0, false));
-    assert!(world_load_may_mark(WORLD_LOAD_MAX - 1, false));
-    assert!(!world_load_may_mark(WORLD_LOAD_MAX, false));
-    assert!(!world_load_may_mark(0, true));
-}
+    #[test]
+    fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
+        for cap in [256, 512, 1024] {
+            let last = u64::try_from(cap).unwrap() - 1;
+            assert!(world_load_may_mark(0, cap, false), "cap {cap}");
+            assert!(world_load_may_mark(last, cap, false), "cap {cap}: the last one");
+            assert!(!world_load_may_mark(last + 1, cap, false), "cap {cap}: past it");
+            assert!(!world_load_may_mark(0, cap, true), "cap {cap}: commit low");
+        }
+        // A larger cap admits what a smaller one refuses.
+        assert!(!world_load_may_mark(256, 256, false));
+        assert!(world_load_may_mark(256, 512, false));
+    }
+
+    #[test]
+    pub(super) fn world_load_places_taken_at_once_never_pass_the_cap() {
+        // Eight threads ask for a place at the same moment, with fewer
+        // places than threads: as many get one as there are places, and
+        // the count ends at the cap, whichever thread is first.
+        const THREADS: usize = 8;
+        for cap in [1usize, 3, 7] {
+            for _ in 0..200 {
+                let marked = AtomicU64::new(0);
+                let start = std::sync::Barrier::new(THREADS);
+                let got: usize = std::thread::scope(|s| {
+                    let asking: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            s.spawn(|| {
+                                start.wait();
+                                usize::from(take_world_load_place(&marked, cap))
+                            })
+                        })
+                        .collect();
+                    asking.into_iter().map(|t| t.join().expect("a thread that asks for a place")).sum()
+                });
+                assert_eq!(got, cap, "cap {cap}: places given");
+                assert_eq!(marked.load(Ordering::Relaxed), cap as u64, "cap {cap}: the count");
+            }
+        }
+        // One thread: a place while one is left, none after, and the count stays.
+        let marked = AtomicU64::new(0);
+        assert!(take_world_load_place(&marked, 2));
+        assert!(take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert!(!take_world_load_place(&marked, 2));
+        assert_eq!(marked.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    pub(super) fn world_load_cap_scales_with_commit_headroom() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(world_load_cap(None), 256, "unread: the floor");
+        assert_eq!(world_load_cap(Some(0)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB - 1)), 256);
+        assert_eq!(world_load_cap(Some(8 * GIB)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB - 1)), 512);
+        assert_eq!(world_load_cap(Some(16 * GIB)), 1024);
+        assert_eq!(world_load_cap(Some(u64::MAX)), 1024);
+    }
+
+    #[test]
+    pub(super) fn since_report_gives_the_in_play_split_of_its_stretch_only() {
+        use crate::pipeline::blobs::InPlay;
+        let reading = |blob: (u64, u64), compiled: (u64, u64)| {
+            // As `in_play_counts` gives them: whole microseconds / 1000.
+            let one = |(n, us): (u64, u64)| InPlay { n, total_ms: us as f64 / 1e3, longest_ms: 0.0 };
+            InPlaySplit::of((one(blob), one(compiled)))
+        };
+        let start = InPlaySplit::default();
+        // First stretch: 3 from their blob in 4,501 us, 2 compiled in 1.25 s.
+        let first = reading((3, 4_501), (2, 1_250_003));
+        assert_eq!(
+            first.since(start),
+            InPlaySplit { from_blob: 3, from_blob_us: 4_501, compiled: 2, compiled_us: 1_250_003 }
+        );
+        // Second stretch: one more of each; only those are its own.
+        let second = reading((4, 5_000), (3, 1_900_003));
+        assert_eq!(
+            second.since(first),
+            InPlaySplit { from_blob: 1, from_blob_us: 499, compiled: 1, compiled_us: 650_000 }
+        );
+        // A stretch with none is all zero, and an older reading never wraps.
+        assert_eq!(second.since(second), InPlaySplit::default());
+        assert_eq!(first.since(second), InPlaySplit::default());
+        // Microseconds survive the millisecond reading exactly, past an hour.
+        let long = reading((0, 0), (1, 3_600_000_001));
+        assert_eq!(long.compiled_us, 3_600_000_001);
+    }
 
 #[test]
 fn a_warmed_pipeline_is_queued_again_only_for_the_world_load() {
@@ -70,24 +249,192 @@ fn world_load_window_needs_the_detour_and_closes() {
     assert!(!in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
 }
 
-#[test]
-fn keep_world_load_is_off_unless_one() {
-    assert!(!parse_keep_world_load(None));
-    assert!(parse_keep_world_load(Some("1")));
-    assert!(parse_keep_world_load(Some(" 1 ")));
-    assert!(!parse_keep_world_load(Some("")));
-    assert!(!parse_keep_world_load(Some("junk")));
-    assert!(!parse_keep_world_load(Some("0")));
-    assert!(!parse_keep_world_load(Some(" 0 ")));
-}
+    #[test]
+    pub(super) fn asked_workers_names_the_modes_and_clamps_a_number() {
+        assert_eq!(asked_workers(Some("low"), 16), Some(4));
+        assert_eq!(asked_workers(Some(" LOW "), 16), Some(4));
+        assert_eq!(asked_workers(Some("medium"), 16), Some(8));
+        assert_eq!(asked_workers(Some("med"), 16), Some(8));
+        assert_eq!(asked_workers(Some("high"), 16), Some(12));
+        assert_eq!(asked_workers(Some("max"), 16), Some(16));
+        assert_eq!(asked_workers(Some("full"), 16), Some(16));
+        assert_eq!(asked_workers(Some("3"), 16), Some(3));
+        assert_eq!(asked_workers(Some("0"), 16), Some(1));
+        assert_eq!(asked_workers(Some("99"), 16), Some(32));
+        assert_eq!(asked_workers(Some("default"), 16), None);
+        assert_eq!(asked_workers(Some("garbage"), 16), None);
+        assert_eq!(asked_workers(None, 16), None);
+    }
 
-#[test]
-fn commit_headroom_saturates_at_zero() {
-    let commit = SystemCommit { used: 60 << 30, limit: 64 << 30 };
-    assert_eq!(commit.headroom(), 4 << 30);
-    let over_limit = SystemCommit { used: 65 << 30, ..commit };
-    assert_eq!(over_limit.headroom(), 0);
-}
+    #[test]
+    pub(super) fn the_environment_wins_over_the_settings_file_asked_workers() {
+        assert_eq!(resolve_asked_workers(Some("low"), Some("max"), 16), Some(4));
+        assert_eq!(resolve_asked_workers(Some("garbage"), Some("low"), 16), Some(4));
+        assert_eq!(resolve_asked_workers(None, Some("3"), 16), Some(3));
+        assert_eq!(resolve_asked_workers(None, None, 16), None);
+    }
+
+    #[test]
+    pub(super) fn keep_world_load_is_on_unless_zero() {
+        assert!(parse_keep_world_load(None));
+        assert!(!parse_keep_world_load(Some(false)));
+        assert!(parse_keep_world_load(Some(true)));
+        // Through the switch reading: unset or blanked is on, an off word off.
+        let read = |v: Option<&str>| {
+            parse_keep_world_load(palmline_core::switch::asked_in(
+                "PALMLINE_KEEP_WORLD_LOAD",
+                v.map(std::ffi::OsStr::new),
+            ))
+        };
+        assert!(read(None));
+        assert!(read(Some("")));
+        assert!(read(Some("1")));
+        for off in ["0", "off", "false"] {
+            assert!(!read(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn commit_headroom_saturates_at_zero() {
+        let commit = SystemCommit {
+            used: 60 << 30,
+            limit: 64 << 30,
+            ceiling: 64 << 30,
+        };
+        assert_eq!(commit.headroom(), 4 << 30);
+        let over_limit = SystemCommit { used: 65 << 30, ..commit };
+        assert_eq!(over_limit.headroom(), 0);
+    }
+
+    #[test]
+    pub(super) fn headroom_counts_what_the_page_file_can_still_grow() {
+        const GIB: u64 = 1 << 30;
+        // #2446: 32 GB RAM, page file 8 GB now of 24 GB at most, 37.4 of 40.1 GB committed.
+        let pf = PageFile {
+            size: 8 * GIB,
+            most: 24 * GIB,
+            volume_free: 500 * GIB,
+        };
+        let growable = growth_of(&[(pf, 'C')]);
+        assert_eq!(growable, 16 * GIB);
+        let commit = SystemCommit {
+            used: 37_387 << 20,
+            limit: 40_084 << 20,
+            ceiling: (40_084 << 20) + growable,
+        };
+        assert!(commit.headroom() > 18 * GIB);
+        assert!(!drawn_commit_headroom_low(commit.headroom()));
+        assert_eq!(commit.growable(), 16 * GIB);
+
+        // A fixed page file (maximum = size) adds nothing; a full volume caps the growth.
+        assert_eq!(
+            growth_of(&[(
+                PageFile {
+                    most: 8 * GIB,
+                    ..pf
+                },
+                'C'
+            )]),
+            0
+        );
+        assert_eq!(
+            growth_of(&[(
+                PageFile {
+                    volume_free: 3 * GIB,
+                    ..pf
+                },
+                'C'
+            )]),
+            3 * GIB
+        );
+        // Two files on one volume share its free space; another volume adds its own.
+        let d = PageFile {
+            size: GIB,
+            most: 5 * GIB,
+            volume_free: 2 * GIB,
+        };
+        assert_eq!(
+            growth_of(&[
+                (
+                    PageFile {
+                        volume_free: 10 * GIB,
+                        ..pf
+                    },
+                    'C'
+                ),
+                (d, 'C')
+            ]),
+            10 * GIB
+        );
+        assert_eq!(growth_of(&[(pf, 'C'), (d, 'D')]), 18 * GIB);
+        // Nothing read: nothing added.
+        assert_eq!(growth_of(&[]), 0);
+    }
+
+    #[test]
+    pub(super) fn page_file_names_give_their_drive() {
+        assert_eq!(page_file_volume("\\??\\C:\\pagefile.sys"), Some('C'));
+        assert_eq!(page_file_volume("d:\\pagefile.sys"), Some('D'));
+        assert_eq!(
+            page_file_volume("\\Device\\HarddiskVolume3\\pagefile.sys"),
+            None
+        );
+        assert_eq!(page_file_volume(""), None);
+    }
+
+    #[test]
+    pub(super) fn a_page_file_grown_after_the_reading_is_not_counted_twice() {
+        const GIB: u64 = 1 << 30;
+        // Read: limit 40 GiB, the page file can grow 16 GiB more.
+        let ceiling = 40 * GIB + 16 * GIB;
+        // Windows then grows the file by 4 GiB: a fresh limit of 44 GiB,
+        // 50 GiB in use. The kept ceiling still holds: 6 GiB left, not 10.
+        let grown = SystemCommit {
+            used: 50 * GIB,
+            limit: 44 * GIB,
+            ceiling,
+        };
+        assert_eq!(grown.headroom(), 6 * GIB);
+        assert_eq!(grown.growable(), 12 * GIB);
+        // A limit past the kept ceiling (a page file made larger since)
+        // counts as it is.
+        let raised = SystemCommit {
+            used: 50 * GIB,
+            limit: 60 * GIB,
+            ceiling,
+        };
+        assert_eq!(raised.headroom(), 10 * GIB);
+        assert_eq!(raised.growable(), 0);
+    }
+
+    #[test]
+    pub(super) fn the_page_file_list_is_walked_only_over_whole_entries() {
+        // Entries of 48 bytes; `next` gives each entry's offset to the next.
+        let chain = |nexts: &'static [(usize, u32)]| {
+            move |at: usize| nexts.iter().find(|n| n.0 == at).map_or(0, |n| n.1)
+        };
+        // Nothing written.
+        assert_eq!(entry_offsets(0, 48, chain(&[])), Vec::<usize>::new());
+        // Less than one entry.
+        assert_eq!(entry_offsets(40, 48, chain(&[])), Vec::<usize>::new());
+        // One entry, the last.
+        assert_eq!(entry_offsets(48, 48, chain(&[(0, 0)])), vec![0]);
+        // Three chained.
+        assert_eq!(entry_offsets(160, 48, chain(&[(0, 56), (56, 56), (112, 0)])), vec![0, 56, 112]);
+        // The second entry is cut off by the end of what was written.
+        assert_eq!(entry_offsets(80, 48, chain(&[(0, 56)])), vec![0]);
+        // An offset that does not move past its entry (a loop, an overlap).
+        assert_eq!(entry_offsets(200, 48, chain(&[(0, 8)])), vec![0]);
+        // An offset far past the end.
+        assert_eq!(entry_offsets(100, 48, chain(&[(0, u32::MAX)])), vec![0]);
+    }
+
+    #[test]
+    pub(super) fn the_page_file_query_reads_on_this_machine() {
+        // Whatever the setup, the query answers without fault; a system with
+        // a page file below its maximum reports some growth.
+        let _ = page_file_growth();
+    }
 
 #[test]
 fn only_disk_warmed_unasked_pipelines_become_eligible_for_recreation() {
@@ -109,6 +456,41 @@ fn only_disk_warmed_unasked_pipelines_become_eligible_for_recreation() {
         assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
     }
 }
+
+    #[test]
+    pub(super) fn a_panicked_make_wakes_a_waiter_and_the_worker_processes_the_next_job() {
+        let p = pending("compute", "panicked");
+        let next = pending("compute", "next");
+        let next_made = Arc::new(AtomicBool::new(false));
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                let (lock, done) = &DONE;
+                let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                waiting_tx.send(()).unwrap();
+                let held = done
+                    .wait_while(held, |_| p.made.get().is_none())
+                    .unwrap_or_else(|e| e.into_inner());
+                drop(held);
+                p.made.get().is_some()
+            })
+        };
+        waiting_rx.recv().unwrap();
+        let worker = {
+            let p = p.clone();
+            let next = next.clone();
+            let next_made = next_made.clone();
+            std::thread::spawn(move || {
+                p.catch_make(|| std::panic::resume_unwind(Box::new("simulated pipeline panic")));
+                next.catch_make(|| next_made.store(true, Ordering::Relaxed));
+            })
+        };
+        assert!(waiter.join().unwrap(), "panic result was not published to the waiter");
+        worker.join().unwrap();
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(next_made.load(Ordering::Relaxed), "worker did not process its next job");
+    }
 
 #[test]
 fn menu_input_comes_early_only_when_asked_behind_the_phase_barrier_and_not_in_a_preload() {
@@ -164,6 +546,20 @@ fn parse_quad_prewarm_is_on_only_for_one() {
     assert!(parse_quad_prewarm(Some(" 1 ")));
 }
 
+    #[test]
+    pub(super) fn parse_quad_variant_wait_is_on_only_for_trimmed_one() {
+        assert!(!parse_quad_variant_wait(None));
+        assert!(!parse_quad_variant_wait(Some("")));
+        assert!(!parse_quad_variant_wait(Some("0")));
+        assert!(!parse_quad_variant_wait(Some("0 ")));
+        assert!(!parse_quad_variant_wait(Some("true")));
+        assert!(!parse_quad_variant_wait(Some("11")));
+        assert!(parse_quad_variant_wait(Some("1")));
+        // The trailing space cmd keeps after `set PALMLINE_QUAD_VARIANT_WAIT=1 && ...`.
+        assert!(parse_quad_variant_wait(Some("1 ")));
+        assert!(parse_quad_variant_wait(Some(" 1 ")));
+    }
+
 #[test]
 fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
     // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
@@ -207,16 +603,18 @@ fn named_preload_modes_are_memory_capped_but_numeric_overrides_are_not() {
     assert_eq!((old_high - new_high) * 512, 10 * 1024);
 }
 
-fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
-    let shader = Arc::new(Shader {
-        stage,
-        hash: name.to_owned(),
-        container: Default::default(),
-        translated: OnceLock::new(),
-        quad: OnceLock::new(),
-    });
-    Arc::new(Pending::new(vec![shader], None))
-}
+    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+        let shader = Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+        });
+        Arc::new(Pending::new(vec![shader], None))
+    }
 
 fn drained(queue: &mut Queue) -> Vec<String> {
     std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
@@ -255,15 +653,17 @@ fn the_background_lanes_are_only_the_background_workers_and_an_ask_moves_one_up(
     assert_eq!(kept.queue_state.load(Ordering::Relaxed), MAKING);
 }
 
-fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
-    Arc::new(Shader {
-        stage,
-        hash: name.to_owned(),
-        container: Default::default(),
-        translated: OnceLock::new(),
-        quad: OnceLock::new(),
-    })
-}
+    fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+        Arc::new(Shader {
+            stage,
+            hash: name.to_owned(),
+            container: Default::default(),
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            unreplaced_quad: OnceLock::new(),
+        })
+    }
 
 /// What worker `worker` pops, by its shaders' names.
 fn took(queue: &mut Queue, worker: usize) -> String {
@@ -396,6 +796,48 @@ fn a_wait_is_said_only_when_long_and_in_play() {
     assert!(!long_in_play(Duration::from_secs(5), true));
 }
 
+    #[test]
+    pub(super) fn a_wait_out_of_frame_budget_does_not_mark_the_pipeline_waited_for() {
+        // Frames no other test uses: `wait_budgeted`'s budget is per frame.
+        let frame = u64::MAX - 7;
+        let p = Pending::new(Vec::new(), None);
+        // The frame's budget is used up: it returns without waiting, so a
+        // worker's creation of `p` is not counted in play.
+        wait_budgeted(&p, frame, Duration::ZERO);
+        assert!(!p.waited.load(Ordering::Relaxed));
+        // A newer frame begins a budget of its own, so it waits (here until
+        // the budget runs out, as nothing makes `p`): marked.
+        wait_budgeted(&p, frame + 1, Duration::from_millis(2));
+        assert!(p.waited.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    pub(super) fn a_same_frame_repeat_after_a_budget_miss_does_not_mark_the_pipeline_waited_for() {
+        let frame = u64::MAX - 20;
+        let p = Pending::new(Vec::new(), None);
+        let ask = |p: &Pending, frame| {
+            run_budgeted_wait(
+                false,
+                false,
+                &p.dropped_frame,
+                frame,
+                Some(Duration::from_millis(2)),
+                false,
+                |budget| wait_budgeted(p, frame, budget),
+                || p.made.get().is_some(),
+            )
+        };
+        // The first ask waits out its budget and misses: marked.
+        assert_eq!(ask(&p, frame), BudgetedWait::Wait(Duration::from_millis(2)));
+        assert!(p.waited.load(Ordering::Relaxed));
+        // A second pipeline asked for again in the same frame returns at once
+        // without waiting, so it is not counted in play.
+        let q = Pending::new(Vec::new(), None);
+        q.dropped_frame.store(frame, Ordering::Release);
+        assert_eq!(ask(&q, frame), BudgetedWait::SkipInFlight);
+        assert!(!q.waited.load(Ordering::Relaxed));
+    }
+
 #[test]
 fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
     assert!(raised_now(true, true));
@@ -403,6 +845,28 @@ fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
     assert!(!raised_now(true, false));
     assert!(!raised_now(false, false));
 }
+
+    #[test]
+    pub(super) fn guarded_pipeline_completions_sample_even_with_interleaved_demand_and_honor_a_pause() {
+        let builds = AtomicU64::new(0);
+        let low = AtomicBool::new(false);
+        // Guarded builds take the odd slots, ordinary draws all even slots.
+        // The last guarded completion samples low headroom before retaining its PSO.
+        for i in 1..=DRAWN_COMMIT_CHECK_STRIDE {
+            let keep = retain_built_graphics(true, &builds, &low, || low.store(true, Ordering::Relaxed));
+            assert_eq!(keep, i < DRAWN_COMMIT_CHECK_STRIDE);
+            assert!(!retain_built_graphics(false, &builds, &low, || panic!("ordinary draw sampled")));
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), DRAWN_COMMIT_CHECK_STRIDE);
+
+        // A second speculative build already in flight sees the pause at completion.
+        let keep = retain_built_graphics(true, &builds, &low, || panic!("already paused"));
+        let unasked = pending("pixel", "background");
+        assert!(unasked.release_if_unasked(keep));
+        let demanded = pending("pixel", "a draw asked during the build");
+        demanded.asked.store(1, Ordering::Relaxed);
+        assert!(!demanded.release_if_unasked(keep));
+    }
 
 #[test]
 fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
@@ -530,30 +994,68 @@ fn a_first_compiler_crash_is_a_strike_that_leaves_nothing_out() {
     assert_eq!(parse_bad_keys(&both, fp), HashSet::from([key.to_owned()]));
 }
 
-#[test]
-fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
-    let b = Some(Duration::from_millis(8));
-    // With PALMLINE_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
-    for lasting in [false, true] {
-        for is_quad in [false, true] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+    #[test]
+    pub(super) fn the_commit_pause_ends_once_headroom_is_back_above_the_band() {
+        const GIB: u64 = 1 << 30;
+        // Running: pauses below 4 GiB only.
+        assert!(!drawn_commit_paused(false, 5 * GIB));
+        assert!(!drawn_commit_paused(false, 4 * GIB));
+        assert!(drawn_commit_paused(false, 4 * GIB - 1));
+        // Paused: stays paused inside the band, resumes from 6 GiB.
+        assert!(drawn_commit_paused(true, 2 * GIB));
+        assert!(drawn_commit_paused(true, 5 * GIB));
+        assert!(drawn_commit_paused(true, 6 * GIB - 1));
+        assert!(!drawn_commit_paused(true, 6 * GIB));
+        assert!(!drawn_commit_paused(true, 16 * GIB));
+
+        // #2446's run: one sample at 2.6 GiB, then the page file grows.
+        let mut paused = false;
+        let mut seen = Vec::new();
+        for headroom_mib in [9000u64, 2696, 3500, 5000, 7000, 7500, 4500, 3000] {
+            paused = drawn_commit_paused(paused, headroom_mib << 20);
+            seen.push(paused);
+        }
+        assert_eq!(seen, [false, true, true, true, false, false, false, true]);
+    }
+
+    #[test]
+    pub(super) fn quad_mask_variants_skip_wait_budget_and_same_frame_retries_skip_in_flight() {
+        let b = Some(Duration::from_millis(8));
+        // With PALMLINE_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
+        for lasting in [false, true] {
+            for is_quad in [false, true] {
+                for dropped_frame in [u64::MAX, 10, 11] {
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, dropped_frame, 11, None, true),
+                        BudgetedWait::DefaultPath
+                    );
+                }
             }
         }
+        // Lasting pipelines always keep the default wait path.
+        for is_quad in [false, true] {
+            for dropped_frame in [u64::MAX, 10, 11] {
+                assert_eq!(
+                    budgeted_wait(true, is_quad, dropped_frame, 11, b, true),
+                    BudgetedWait::DefaultPath
+                );
+            }
+        }
+        // Non-lasting quad_mask variants skip spending wait budget immediately (#1277).
+        assert_eq!(budgeted_wait(false, true, u64::MAX, 10, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 10, 10, b, true), BudgetedWait::SkipQuadVariant);
+        assert_eq!(budgeted_wait(false, true, 10, 11, b, true), BudgetedWait::SkipQuadVariant);
+        // Normal non-lasting pipelines spend budget on first miss, skip repeats in the
+        // same frame (and 1-frame stale reads across ORIGIN), and fall back to DefaultPath
+        // on strictly later frames to preserve Issue #335 cross-frame protection.
+        assert_eq!(
+            budgeted_wait(false, false, u64::MAX, 10, b, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(budgeted_wait(false, false, 10, 10, b, true), BudgetedWait::SkipInFlight);
+        assert_eq!(budgeted_wait(false, false, 11, 10, b, true), BudgetedWait::SkipInFlight);
+        assert_eq!(budgeted_wait(false, false, 10, 11, b, true), BudgetedWait::DefaultPath);
     }
-    // Lasting pipelines keep the default wait path.
-    assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
-    assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
-    // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-    assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-    assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-    // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
-    assert_eq!(
-        budgeted_wait(false, false, false, b, true),
-        BudgetedWait::Wait(Duration::from_millis(8))
-    );
-    assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
-}
 
 #[test]
 fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
@@ -564,39 +1066,92 @@ fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {
     assert!(!keeps_quad_variant(false, true));
 }
 
-#[test]
-fn quad_mask_variants_are_not_waited_for_by_default() {
-    let b = Some(Duration::from_millis(8));
-    for budget in [None, b] {
-        for dropped_once in [false, true] {
-            assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
-            // A lasting variant (a bake target) keeps the default wait.
-            assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+    #[test]
+    fn quad_mask_variants_are_not_waited_for_by_default() {
+        let b = Some(Duration::from_millis(8));
+        for budget in [None, b] {
+            for dropped_frame in [u64::MAX, 10, 11] {
+                assert_eq!(
+                    budgeted_wait(false, true, dropped_frame, 11, budget, false),
+                    BudgetedWait::SkipQuadVariant
+                );
+                // A lasting variant (a bake target) keeps the default wait.
+                assert_eq!(
+                    budgeted_wait(true, true, dropped_frame, 11, budget, false),
+                    BudgetedWait::DefaultPath
+                );
+            }
         }
+        // Other pipelines are unchanged by it.
+        assert_eq!(budgeted_wait(false, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(
+            budgeted_wait(false, false, u64::MAX, 10, b, false),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
     }
-    // Other pipelines are unchanged by it.
-    assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
-    assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
-    assert_eq!(
-        budgeted_wait(false, false, false, b, false),
-        BudgetedWait::Wait(Duration::from_millis(8))
-    );
-}
 
-#[test]
-fn blocked_time_counts_the_whole_wait_past_the_frame_budget() {
-    // A title thread making a pipeline itself does not stop at `left`:
-    // the counter keeps the compile past the budget, which the clamped
-    // value used for the give-back would drop.
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    let before = BLOCKED_US.load(Ordering::Relaxed);
-    run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
-        assert!(left <= Duration::from_millis(2));
-        std::thread::sleep(Duration::from_millis(20));
-    });
-    let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
-    assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
-}
+    #[test]
+    fn blocked_time_counts_the_whole_wait_past_the_frame_budget() {
+        // A title thread making a pipeline itself does not stop at `left`:
+        // the counter keeps the compile past the budget, which the clamped
+        // value used for the give-back would drop.
+        static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        // The wait is counted for the stats line too.
+        let _waits = super::testing::counted_waits();
+        let before = BLOCKED_US.load(Ordering::Relaxed);
+        run_with_frame_budget(&SPENT, Duration::from_millis(2), 42, |left| {
+            assert!(left <= Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(20));
+        });
+        let added = BLOCKED_US.load(Ordering::Relaxed).saturating_sub(before);
+        assert!(added >= 10_000, "only {added} us of a >=20 ms wait counted");
+    }
+
+    #[test]
+    pub(super) fn a_thread_still_on_an_older_frame_takes_none_of_a_newer_frames_budget() {
+        let budget = Duration::from_millis(500);
+        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        // Frame 11 waits and uses nearly nothing: all but that is given back.
+        let mut ran = 0;
+        run_with_frame_budget(&spent, budget, 11, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+        });
+        let after_11 = *spent.lock().unwrap();
+        assert_eq!(after_11.0, Some(11));
+        assert!(after_11.1 < budget);
+        // A late thread of frame 10 gets no wait and leaves frame 11's
+        // count as it is (it used to reset it and wait a whole budget).
+        run_with_frame_budget(&spent, budget, 10, |_| ran += 1);
+        assert_eq!(ran, 1, "the older frame waited");
+        assert_eq!(*spent.lock().unwrap(), after_11);
+        // Frame 11 goes on with what it has left, not a fresh budget.
+        run_with_frame_budget(&spent, budget, 11, |left| {
+            assert_eq!(left, budget - after_11.1);
+            ran += 1;
+        });
+        assert_eq!(ran, 2);
+        // A newer frame begins with a whole budget.
+        run_with_frame_budget(&spent, budget, 12, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+        });
+        assert_eq!(ran, 3);
+        assert_eq!(spent.lock().unwrap().0, Some(12));
+    }
+
+    #[test]
+    pub(super) fn a_frame_whose_budget_is_taken_gives_a_second_thread_nothing() {
+        let budget = Duration::from_millis(500);
+        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        // While one thread waits with the whole budget, another of the same
+        // frame finds none left and does not wait.
+        run_with_frame_budget(&spent, budget, 7, |left| {
+            assert_eq!(left, budget);
+            run_with_frame_budget(&spent, budget, 7, |_| panic!("a second budget in one frame"));
+        });
+    }
 
 #[test]
 fn boost_targets_only_a_worker_making_a_pipeline_not_yet_made() {
@@ -1143,6 +1698,286 @@ fn a_departing_worker_clears_only_its_own_maker() {
     assert_eq!(taken.maker.load(Ordering::Acquire), 0);
 }
 
+    #[test]
+    pub(super) fn dropped_frame_state_transitions_across_same_and_next_frame() {
+        let b = Some(Duration::from_millis(8));
+
+        // 1. A pipeline that finishes within its budgeted wait keeps `NO_DROPPED_FRAME`.
+        let fast = pending("vertex", "v_fast");
+        let mut waited = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                fast.lasting(),
+                fast.base.is_some(),
+                &fast.dropped_frame,
+                10,
+                b,
+                false,
+                |_| waited += 1,
+                || true,
+            ),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(waited, 1);
+        assert_eq!(fast.dropped_frame.load(Ordering::Acquire), NO_DROPPED_FRAME);
+
+        // 2. First miss on frame 10 records `10`; same-frame repeat returns
+        //    `SkipInFlight` without re-waiting; next frame escalates to
+        //    `DefaultPath` (#335).
+        let slow = pending("vertex", "v_slow");
+        let mut wait_calls = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                slow.lasting(),
+                slow.base.is_some(),
+                &slow.dropped_frame,
+                10,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(wait_calls, 1);
+        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 10);
+
+        // Same-frame repeat skips immediately (0 us, wait_fn not called).
+        assert_eq!(
+            run_budgeted_wait(
+                slow.lasting(),
+                slow.base.is_some(),
+                &slow.dropped_frame,
+                10,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(wait_calls, 1);
+
+        // Strictly later frame escalates to DefaultPath (#335).
+        assert_eq!(
+            run_budgeted_wait(
+                slow.lasting(),
+                slow.base.is_some(),
+                &slow.dropped_frame,
+                11,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(wait_calls, 1);
+
+        // 3. Frame 0 transitions cleanly out of `NO_DROPPED_FRAME` without
+        //    sentinel collision: repeat on 0 skips, frame 1 escalates.
+        let zero = pending("vertex", "v_zero");
+        let mut zero_waits = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                zero.lasting(),
+                zero.base.is_some(),
+                &zero.dropped_frame,
+                0,
+                b,
+                false,
+                |_| zero_waits += 1,
+                || false,
+            ),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(zero_waits, 1);
+        assert_eq!(zero.dropped_frame.load(Ordering::Acquire), 0);
+        assert_eq!(
+            run_budgeted_wait(
+                zero.lasting(),
+                zero.base.is_some(),
+                &zero.dropped_frame,
+                0,
+                b,
+                false,
+                |_| zero_waits += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(
+                zero.lasting(),
+                zero.base.is_some(),
+                &zero.dropped_frame,
+                1,
+                b,
+                false,
+                |_| zero_waits += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(zero_waits, 1);
+    }
+
+    #[test]
+    pub(super) fn out_of_order_budget_misses_preserve_latest_frame() {
+        let b = Some(Duration::from_millis(8));
+
+        // Scenario 1: later frame (12) drops first, then a delayed concurrent
+        // miss from earlier frame (11) arrives second. The marker must keep 12
+        // so repeats in frame 12 (and 11) still skip instead of escalating to
+        // same-frame `DefaultPath`, while strictly later frame 13 retries.
+        let p = pending("vertex", "v_race_12_11");
+        record_budget_miss(&p.dropped_frame, 12);
+        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 12);
+        record_budget_miss(&p.dropped_frame, 11);
+        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 12);
+
+        let mut wait_calls = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                &p.dropped_frame,
+                12,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                &p.dropped_frame,
+                11,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(
+                p.lasting(),
+                p.base.is_some(),
+                &p.dropped_frame,
+                13,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(wait_calls, 0);
+
+        // Scenario 2: frame 12 drops first, concurrent frame 13 drops next,
+        // then a delayed frame 12 report arrives. The marker must advance to
+        // and stay at 13 so frame 13 repeats still skip, while frame 14 retries.
+        let q = pending("vertex", "v_race_12_13_12");
+        record_budget_miss(&q.dropped_frame, 12);
+        assert_eq!(q.dropped_frame.load(Ordering::Acquire), 12);
+        record_budget_miss(&q.dropped_frame, 13);
+        assert_eq!(q.dropped_frame.load(Ordering::Acquire), 13);
+        record_budget_miss(&q.dropped_frame, 12);
+        assert_eq!(q.dropped_frame.load(Ordering::Acquire), 13);
+
+        assert_eq!(
+            run_budgeted_wait(
+                q.lasting(),
+                q.base.is_some(),
+                &q.dropped_frame,
+                13,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(
+                q.lasting(),
+                q.base.is_some(),
+                &q.dropped_frame,
+                12,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(
+                q.lasting(),
+                q.base.is_some(),
+                &q.dropped_frame,
+                14,
+                b,
+                false,
+                |_| wait_calls += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(wait_calls, 0);
+    }
+
+    #[test]
+    pub(super) fn peek_returns_none_without_side_effects_on_cold_pipeline() {
+        let p = pending("vertex", "v_cold");
+        assert!(peek(&p).is_none());
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(p.dropped_frame.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    pub(super) fn frame_budget_exhausts_within_frame_and_resets_next_frame() {
+        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        let budget = Duration::from_millis(8);
+        let mut ran = 0usize;
+
+        // First caller sleeps past the budget, exhausting frame 100.
+        run_with_frame_budget(&spent, budget, 100, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+            std::thread::sleep(Duration::from_millis(12));
+        });
+        assert_eq!(ran, 1);
+
+        // Second caller in the same frame sees zero remaining budget and skips closure.
+        run_with_frame_budget(&spent, budget, 100, |_| {
+            ran += 1;
+        });
+        assert_eq!(ran, 1);
+
+        // Concurrent caller while budget is held by another thread also skips immediately.
+        {
+            let mut guard = spent.lock().unwrap();
+            *guard = (Some(101), budget);
+        }
+        run_with_frame_budget(&spent, budget, 101, |_| {
+            ran += 1;
+        });
+        assert_eq!(ran, 1);
+
+        // Next frame resets the shared budget cleanly.
+        run_with_frame_budget(&spent, budget, 102, |left| {
+            assert_eq!(left, budget);
+            ran += 1;
+        });
+        assert_eq!(ran, 2);
+    }
+
 #[test]
 fn workers_past_two_pause_while_memory_is_short() {
     use super::workers::{lower_known, parse_pipeline_memory_floor, pauses_for_memory};
@@ -1186,22 +2021,6 @@ fn a_compiler_fault_is_one_inside_amdxc64_or_a_call_to_null_from_it() {
     assert_eq!(compiler_fault_at(0x10, 0, 0x5000_0000, base, end, unread), None);
     assert_eq!(compiler_fault_at(0, 8, 0x5000_0004, base, end, unread), None);
     assert_eq!(compiler_fault_at(0, 8, 0x8000, base, end, unread), None);
-}
-
-/// A wait whose frame's budget is used up returns without waiting, so a
-/// worker's creation of the pipeline is not counted in play; a wait that
-/// does wait marks it (after larpcity/larp ee38f881, #1844).
-#[test]
-fn only_a_wait_that_waits_marks_the_pipeline_waited_for() {
-    // Frames no other test uses: the budgeted wait's budget is per frame.
-    let frame = u64::MAX - 7;
-    let p = Pending::new(Vec::new(), None);
-    wait_budgeted(&p, frame, Duration::ZERO);
-    assert!(!p.waited.load(Ordering::Relaxed));
-    // A newer frame has a budget of its own: it waits (until the budget
-    // runs out, as nothing makes `p`), and marks it.
-    wait_budgeted(&p, frame + 1, Duration::from_millis(2));
-    assert!(p.waited.load(Ordering::Relaxed));
 }
 
 /// The hold's last line says whether the start reused the blobs on disk.

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::watch::PAGE;
 
 use super::{NOT_WATCHED, Shadow};
+use super::card::WATCH_SCRATCH;
 use super::merge::{MERGED, changed_runs};
 
 /// Since the last frame line, why `Shadow::merge_under_writes` asked for
@@ -19,7 +20,7 @@ impl Shadow {
     /// title bytes behind, and why: a range shaders may be writing holds a
     /// page the title wrote since the copy last took it. The answer comes
     /// from the write-watch journal alone, as the submission's one asking
-    /// left it (`crate::watch::asked`); where the journal cannot say it is
+    /// left it (`crate::watch::asked_any`); where the journal cannot say it is
     /// yes. A page the copy never took whole counts as written if the title
     /// ever wrote it. Why: 0 the memory
     /// is not write-watched, 1 the submission's asking did not cover the
@@ -49,11 +50,11 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().find_map(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => written
-                .into_iter()
-                .any(|(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                .then_some(2),
+        busy.into_iter().find_map(|(a, e)| match crate::watch::asked_any(a, e, |page, write| {
+            page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+        }) {
+            Some(true) => Some(2),
+            Some(false) => None,
             None => Some(1),
         })
     }
@@ -110,17 +111,19 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
+            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
+                let mut written = cell.borrow_mut();
+                let now = crate::watch::writes_into(a, e, &mut written)?;
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let stale: Vec<usize> = written
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
+                    .collect();
+                Some((now, stale))
+            }) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
-            };
-            let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                written
-                    .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|(page, _)| page)
-                    .collect()
             };
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
@@ -221,7 +224,9 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes(first, last) {
+                let copied_opt = WATCH_SCRATCH.with(|cell| {
+                    let mut written = cell.borrow_mut();
+                    let now = crate::watch::writes_into(first, last, &mut written)?;
                     self.watched.store(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -231,6 +236,9 @@ impl Shadow {
                         crate::askwhy::asked(first, last, us);
                     }
                     let copied = self.copy_stale_pieces(&group, span, now, &written);
+                    Some(copied)
+                });
+                if let Some(copied) = copied_opt {
                     #[cfg(feature = "diagnostics")]
                     {
                         use crate::copystat::{C, add};

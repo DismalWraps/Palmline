@@ -31,9 +31,10 @@ pub(super) static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 /// Loaded on first use; `PALMLINE_WARM_BAD=0` leaves the file unread.
 static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-/// Whether `warm-bad.txt` is ignored (`PALMLINE_WARM_BAD=0`).
+/// Whether `warm-bad.txt` is ignored (`PALMLINE_WARM_BAD=0`, or another off
+/// word of [`palmline_core::switch`]; an empty or other value keeps it read).
 fn warm_bad_disabled() -> bool {
-    std::env::var("PALMLINE_WARM_BAD").is_ok_and(|v| v.trim() == "0")
+    palmline_core::switch::asked("PALMLINE_WARM_BAD") == Some(false)
 }
 
 /// Whether the host GPU is an AMD card (read-only use of the existing host
@@ -191,11 +192,25 @@ pub(super) fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
-/// Whether the driver's compiler crashes are caught
-/// (`PALMLINE_COMPILER_GUARD=0`: not).
-fn guard_on() -> bool {
+/// Whether the driver's compiler crashes are caught (on x86_64 only): unless
+/// `PALMLINE_COMPILER_GUARD=0` says otherwise, on every card maker's (the
+/// crashes seen were AMD's Windows driver's, `amdxc64.dll`, and Intel's).
+pub(super) fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PALMLINE_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
+    // The handler tells the driver's faults by the faulting instruction's
+    // address, which it reads on x86_64 only.
+    *ON.get_or_init(|| {
+        guard_for(
+            palmline_core::switch::asked("PALMLINE_COMPILER_GUARD"),
+            cfg!(target_arch = "x86_64"),
+        )
+    })
+}
+
+/// [`guard_on`]'s rule: on x86_64 (`x86_64`) as `asked` says, on when unset;
+/// never elsewhere.
+pub(super) fn guard_for(asked: Option<bool>, x86_64: bool) -> bool {
+    x86_64 && asked.unwrap_or(true)
 }
 
 /// Worker threads that can be told apart by the guard, over the run.
@@ -294,7 +309,7 @@ pub(super) fn guard_start() {
         unsafe {
             AddVectoredExceptionHandler(1, Some(compiler_crashed));
         }
-        tracing::info!("the driver's compiler crashing on a worker is caught (PALMLINE_COMPILER_GUARD=0: not)");
+        tracing::info!("the driver's compiler crashing on a worker is caught (PALMLINE_COMPILER_GUARD is on)");
     });
 }
 
@@ -458,7 +473,7 @@ fn watch() {
                 crate::host::fail(format_args!(
                     "pipelines: none created in {} s since the driver's compiler crashed, with {} in the making: \
                      the driver is stuck where the crash left it. The pipeline it crashed on is in warm-bad.txt, \
-                     and the next run passes over it (palmline #208; PALMLINE_COMPILER_GUARD=0: not caught)",
+                     and the next run passes over it (PALMLINE_COMPILER_GUARD is on)",
                     STUCK_AFTER_CRASH.as_secs(),
                     making_now()
                 ));
@@ -485,7 +500,7 @@ fn lost(slot: usize) {
         shaders = ?p.shaders,
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
-        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (palmline #208; PALMLINE_COMPILER_GUARD=0: not caught)"
+        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (PALMLINE_COMPILER_GUARD is on)"
     );
     // Left out for the rest of this run either way.
     let known = bad_keys(|keys| !keys.insert(p.key.clone()));
@@ -530,8 +545,7 @@ fn lost(slot: usize) {
     if caught > MAX_GUARD_REPLACEMENTS {
         crate::host::fail(format_args!(
             "pipelines: the driver's compiler crashed {caught} times in this run; each crash is noted in warm-bad.txt \
-             and a pipeline that crashes it in two runs is left out from then on (palmline #208; PALMLINE_COMPILER_GUARD=0: \
-             not caught)"
+             and a pipeline that crashes it in two runs is left out from then on (PALMLINE_COMPILER_GUARD is on)"
         ));
     } else if !(if background { super::workers::spawn_background_worker() } else { spawn_worker() }) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
@@ -540,3 +554,10 @@ fn lost(slot: usize) {
 
 /// Workers [`lost`] replaces in one run before the run is ended.
 const MAX_GUARD_REPLACEMENTS: u64 = 4;
+
+pub(super) static PRELOAD_EXIT: OnceLock<fn()> = OnceLock::new();
+
+/// Register the runner's orderly shutdown before starting preload workers.
+pub fn on_preload_exit(hook: fn()) {
+    let _ = PRELOAD_EXIT.set(hook);
+}

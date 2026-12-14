@@ -61,7 +61,11 @@ fn wave64_mesh_counts(words: &[u32]) -> [(HostShader, u32); 2] {
     [true, false].map(|on| {
         let was = super::MESH_COUNTS_TEST.replace(Some(on));
         lower::TEST_MESH_COUNTS_SET.set(0);
+        // The deferred counts of `find_mesh_alloc` take such a program first; left out
+        // here, so that the switch's own path is what is tested.
+        let deferred = lower::TEST_NO_MESH_ALLOC.replace(true);
         let ms = emit(&c, &native, &p, &st, &io, &res).expect("the mesh program translates");
+        lower::TEST_NO_MESH_ALLOC.set(deferred);
         super::MESH_COUNTS_TEST.set(was);
         #[cfg(windows)]
         if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {

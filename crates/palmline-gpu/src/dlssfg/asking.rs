@@ -277,8 +277,9 @@ pub(super) fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The frames asked to be generated to each of the title's (0 off, up to
-/// five), for Streamline's frame generation (`crate::slfg`), which says
-/// itself what the card gives.
+/// five), as asked, whether or not a generator can make them: Streamline's
+/// frame generation (`crate::slfg`) says itself what the card gives, and
+/// the swap chain's back buffers count frame generation that is asked for.
 pub(crate) fn asked_count() -> u32 {
     asked()
 }

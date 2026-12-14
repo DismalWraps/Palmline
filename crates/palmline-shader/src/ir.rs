@@ -27,6 +27,8 @@ pub enum Reg {
     S(u8),
     Scc,
     V(u8),
+    /// Bit 9 of HW_REG_MODE, which scalar instructions set for the entire wave.
+    ModeIeee,
 }
 
 pub const VCC: u8 = 106;
@@ -205,6 +207,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     let next_offsets: Vec<Option<usize>> = (0..list.len())
         .map(|i| list.get(i + 1).map(|n| n.offset))
         .collect();
+    let mut writes_ieee = false;
     for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
         let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
@@ -237,12 +240,20 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         // Lanes disabled in EXEC keep the old value: `effects` counts a
         // written VGPR as read too.
         if let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, true)? {
+            writes_ieee |= writes.last() == Some(&(Reg::ModeIeee, NONE));
             blocks[b].insts.push(Inst {
                 machine,
                 fields,
                 reads,
                 writes,
             });
+        }
+    }
+    if writes_ieee {
+        for inst in blocks.iter_mut().flat_map(|block| &mut block.insts) {
+            if inst.name() == "v_med3_f32" {
+                inst.reads.push((Reg::ModeIeee, NONE));
+            }
         }
     }
     link(&mut blocks);
@@ -360,7 +371,7 @@ fn unspill(
                     Reg::S(c) => used[usize::from(c)] = true,
                     Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
                     Reg::V(r) => other[usize::from(r)] = true,
-                    Reg::Scc => {}
+                    Reg::Scc | Reg::ModeIeee => {}
                 }
             }
         }
@@ -1024,12 +1035,81 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     strip(p, which)
 }
 
+/// Route both sides of a forward entry EXECZ through a single barrier. The nonempty
+/// side must reach it once, without changing EXEC. Retest the same EXEC after the
+/// meeting: neither side speculates the other side's memory accesses.
+pub(crate) fn reconverge_entry_barrier(program: &Program) -> Option<Program> {
+    let entry = program.blocks.first()?;
+    let Exit::Branch { taken, not_taken } = entry.exit else { return None };
+    let guard = entry.insts.last()?;
+    if guard.name() != "s_cbranch_execz" || !entry.preds.is_empty() { return None; }
+    // Moving the barrier does not make an SCC selected by different edges a
+    // per-thread value. Keep the original join for the wave-wide safety check.
+    if program.blocks[taken].phis.iter().any(|phi| phi.reg == Reg::Scc) { return None; }
+    let mut barriers = program.blocks.iter().enumerate().flat_map(|(block, code)| {
+        code.insts.iter().enumerate().filter(|(_, inst)| inst.name() == "s_barrier").map(move |(index, _)| (block, index))
+    });
+    let (site, index) = barriers.next()?;
+    if barriers.next().is_some() || site == 0 || site == taken { return None; }
+    let mut prefix = vec![not_taken];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(block) = prefix.pop() {
+        if block == taken { return None; }
+        if !visited.insert(block) { continue; }
+        let code = &program.blocks[block];
+        let instructions = if block == site { &code.insts[..index] } else { &code.insts };
+        if instructions.iter().any(|inst| inst.writes.iter().any(|(reg, _)| matches!(reg, Reg::S(126 | 127)))) { return None; }
+        if block != site {
+            let successors = code.exit.successors();
+            if successors.is_empty() || successors.iter().any(|&next| next <= block) { return None; }
+            prefix.extend(successors);
+        }
+    }
+    if !visited.contains(&site) || visited.iter().any(|&block| program.blocks[block].preds.iter().any(|pred| *pred != 0 && (!visited.contains(pred) || *pred == site))) { return None; }
+    let mut blocks = program.blocks.clone();
+    let meeting = blocks.len();
+    let tail = blocks[site].insts.split_off(index + 1);
+    let barrier = blocks[site].insts.pop()?;
+    let tail_offset = tail.first().map_or(barrier.machine.offset + 4, |inst| inst.machine.offset);
+    let old_exit = blocks[site].exit;
+    blocks[0].exit = Exit::Branch { taken: meeting, not_taken };
+    blocks[site].exit = Exit::Jump(meeting);
+    blocks.push(Block { offset: barrier.machine.offset, preds: Vec::new(), phis: Vec::new(), insts: vec![barrier, guard.clone()], exit: Exit::Branch { taken, not_taken: meeting + 1 } });
+    blocks.push(Block { offset: tail_offset, preds: Vec::new(), phis: Vec::new(), insts: tail, exit: old_exit });
+    for block in &mut blocks { block.phis.clear(); }
+    link(&mut blocks);
+    Some(rename(blocks, program.wave64, program.vgprs))
+}
+
+#[cfg(test)]
+#[test]
+fn entry_barrier_meets_before_testing_exec_again() {
+    fn program(body: &[u32]) -> Program {
+        let mut words = vec![0x7d84_0080, 0xbe94_246a, 0xbf88_0000 | body.len() as u32];
+        words.extend_from_slice(body);
+        words.extend([0xbefe_0414, 0xbf81_0000]);
+        let bytes = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        build(&bytes, true, 8).unwrap()
+    }
+    let fixed = reconverge_entry_barrier(&program(&[0x7e02_0281, 0xbf8a_0000, 0x7e04_0282])).unwrap();
+    let Exit::Branch { taken: meeting, not_taken: writer } = fixed.blocks[0].exit else { panic!() };
+    assert_eq!(fixed.blocks[writer].exit, Exit::Jump(meeting));
+    let block = &fixed.blocks[meeting];
+    assert_eq!(block.insts.iter().map(Inst::name).collect::<Vec<_>>(), ["s_barrier", "s_cbranch_execz"]);
+    let Exit::Branch { taken: skip, not_taken: reader } = block.exit else { panic!() };
+    assert_eq!(fixed.blocks[reader].exit, Exit::Jump(skip));
+    assert_eq!(fixed.blocks[reader].insts[0].name(), "v_mov_b32");
+    assert!(reconverge_entry_barrier(&program(&[0xbf8a_0000, 0xbf8a_0000])).is_none());
+    assert!(reconverge_entry_barrier(&program(&[0xbefe_0414, 0xbf8a_0000])).is_none());
+}
+
 /// `p` with the branches closing the blocks of `which` left out (each with the block it
 /// goes on to): an `s_cbranch_execz` keeps its instruction as the mark of where a wave would
 /// have left ([`left`]); the other branch (an `s_cbranch_execnz` over a far jump, see
 /// [`early_out_continuation`]) has no mark and goes. Branches that turn out [`unfit`] are
 /// put back, until none is. `None` if no branch is left out.
 fn strip(p: &Program, mut which: Vec<(usize, usize)>) -> Option<Program> {
+
     loop {
         if which.is_empty() {
             return None;
@@ -1665,7 +1745,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         for phi in &join.phis {
             let scalar = match phi.reg {
                 Reg::S(c) => c != 126 && c != 127,
-                Reg::Scc => true,
+                Reg::Scc | Reg::ModeIeee => true,
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
@@ -1799,8 +1879,8 @@ fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Va
 
 /// Placeholder before renaming.
 pub(crate) const NONE: Value = Value(u32::MAX);
-/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255, MODE.IEEE.
+const REGS: usize = 256 + 1 + 256 + 1;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1808,6 +1888,7 @@ fn index(reg: Reg) -> usize {
         Reg::S(c) => usize::from(c),
         Reg::Scc => 256,
         Reg::V(r) => 257 + usize::from(r),
+        Reg::ModeIeee => 513,
     }
 }
 
@@ -1815,7 +1896,9 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        257..=512 => Reg::V((i - 257) as u8),
+        513 => Reg::ModeIeee,
+        _ => unreachable!("register index outside RegSet"),
     }
 }
 
@@ -1831,7 +1914,7 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 
 /// In [`Reg`] order, which is also index order. Ported from slatefield's
 /// sparse register-set walk in VIctory/Darner: most blocks use only a
-/// handful of the 513 possible registers.
+/// handful of registers.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
     let (mut word, mut bits) = (0, set[0]);
     std::iter::from_fn(move || loop {
@@ -2267,7 +2350,7 @@ fn effects(
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
     );
     match fields {
-        Fields::Sop { dst, src, .. } => {
+        Fields::Sop { dst, src, imm } => {
             if name.starts_with("s_movrel")
                 || name.starts_with("s_subvector_loop")
                 || matches!(name, "s_call_b64" | "s_rfe_b64")
@@ -2299,6 +2382,17 @@ fn effects(
             }
             if writes_scc(inst.encoding, name) {
                 w.push((Reg::Scc, NONE));
+            }
+            match name {
+                "s_setreg_imm32_b32" | "s_setreg_b32"
+                    if imm.and_then(gfx10::mode_bits).is_some_and(|bits| bits.contains(&gfx10::MODE_IEEE)) =>
+                {
+                    w.push((Reg::ModeIeee, NONE));
+                }
+                "s_getreg_b32" if imm.and_then(gfx10::mode_bits) == Some(gfx10::MODE_IEEE..gfx10::MODE_IEEE + 1) => {
+                    push_read(Reg::ModeIeee);
+                }
+                _ => {}
             }
         }
         Fields::Sopp { .. } => match name {

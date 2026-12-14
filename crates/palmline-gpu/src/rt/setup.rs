@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::host::host;
 use crate::sparse::{Class, Sparse};
 
-use super::{C, COUNTS_DWORDS, C_NO_MEMORY, Copies, Ready, TIER, made};
+use super::{C, COUNTS_BYTES, C_NO_MEMORY, Copies, CountsHeap, Ready, TIER, counts_heap_for, made};
 use super::misses::{MISSES, make_misses};
 use super::passes::{COPY_ROOT, DECODE_ROOT, INSTANCES_ROOT, POSITIONS_ROOT, TRIANGLES_ROOT, pass};
 use super::pool::{POOL_CHUNK, Pool, pool_bytes, ranges};
@@ -82,12 +82,25 @@ pub(super) fn make_ready() -> Result<Ready, Off> {
         return Err(Off::SetUp);
     };
     tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) =
-        host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4).ok_or(Off::SetUp)?;
+    // Only diagnostics builds read the counts on the CPU; elsewhere they live in the
+    // card's own memory, where the passes' atomics on them do not cross the bus.
+    #[cfg(feature = "diagnostics")]
+    let (counts, counts_data) = match counts_heap_for(true) {
+        CountsHeap::CpuShared => {
+            let (counts, data) =
+                host.shared_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES).ok_or(Off::SetUp)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, COUNTS_BYTES as usize) };
+            (counts, data as usize)
+        }
+        CountsHeap::DeviceLocal => unreachable!(),
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let counts = match counts_heap_for(false) {
+        CountsHeap::DeviceLocal => host.uav_buffer(crate::hostmem::Pool::RayTracing, COUNTS_BYTES).ok_or(Off::SetUp)?,
+        CountsHeap::CpuShared => unreachable!(),
+    };
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device).ok_or(Off::SetUp)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.top.GetGPUVirtualAddress() };
@@ -101,7 +114,7 @@ pub(super) fn make_ready() -> Result<Ready, Off> {
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
-        counts_data: data as usize,
+        counts_data,
         copies,
     })
 }
@@ -333,6 +346,13 @@ pub(super) fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed_buffer(size, state, what)
+}
+
+/// A committed device-local buffer for ray tracing (`crate::hostmem::Pool::RayTracing`).
+#[track_caller]
+fn committed_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    let host = host()?;
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {

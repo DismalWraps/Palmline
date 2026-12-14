@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::Pending;
 use super::hold::finished;
 use super::priority::boost_maker;
-use super::waits::{BLOCKED_US, DONE, waiting_for};
+use super::waits::{BLOCKED_US, DONE, waiting_for, waits};
 use super::workers::{MAKING, QUEUE, QUEUED, REQUESTED};
 
 /// The waits past the frame's budget ([`wait_lasting`]) go only to work
@@ -79,7 +79,7 @@ pub(super) fn claim(p: &Pending) -> bool {
 pub(super) fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let began = super::contention::title_begins();
-    crate::pipeline::spent::cpu_timed(|| p.make());
+    crate::pipeline::spent::cpu_timed(|| p.make(None));
     super::contention::title_ends(p, began);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
@@ -147,6 +147,7 @@ pub(super) fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     waiting_for(p);
     let started = Instant::now();
+    waits().begin();
     if !p.computes() && claim(p) {
         make_here(p);
     } else {
@@ -155,6 +156,7 @@ pub(super) fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    waits().end(whole.as_micros() as u64);
     let waited = whole.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());

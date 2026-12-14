@@ -87,6 +87,7 @@ pub use listed::{
 pub(crate) use listed::site;
 pub(super) use listed::feed;
 pub use substitute::substituted;
+pub(crate) use substitute::substituted_hashed;
 pub(crate) use substitute::note;
 pub(crate) use synthetic::{Kind, Synthetic};
 

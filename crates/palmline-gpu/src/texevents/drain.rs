@@ -143,8 +143,106 @@ pub(crate) fn take() -> Option<Drained> {
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
     #[cfg(feature = "diagnostics")]
-    add(DRAIN_US, began.elapsed().as_micros() as u64);
+    {
+        let drain_ns = elapsed_ns(began);
+        add(DRAIN_US, drain_ns / 1_000);
+        record_drain_ns(drain_ns);
+    }
     Some(Drained { unbind, uploads, mirrors })
+}
+
+/// The nanoseconds since `began`, for the drains' totals ([`DrainStats`]):
+/// whole microseconds would count a sub-microsecond drain as nothing.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn elapsed_ns(began: std::time::Instant) -> u64 {
+    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Adds `ns` nanoseconds of drain work ahead of a submission
+/// (`Host::mips_send`, [`take`], `Host::texture_drain`) to the totals.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_drain_ns(ns: u64) {
+    DRAIN.drain_ns.fetch_add(ns, Relaxed);
+}
+
+/// Counts one submission that had drain work ahead of its lists
+/// (`Host::mips_send`, [`take`] or both), in diagnostics builds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_drain_submission() {
+    DRAIN.drains.fetch_add(1, Relaxed);
+}
+
+/// What the drains (`Host::mips_send`, [`take`], `Host::texture_drain`) did
+/// ahead of submissions since the start: the thread that submits waits for
+/// all of it. A reader keeps the totals it last printed and prints
+/// [`DrainStats::since`] them. Drain totals are collected only in diagnostics builds
+/// (`MADE_BY`); the submissions and their time only in diagnostics builds,
+/// Non-diagnostics builds compile these counters and reports out.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainStats {
+    /// Submissions that had drain work ahead of them (diagnostics builds).
+    pub(crate) drains: u64,
+    /// Nanoseconds in `mips_send`, [`take`] (with the uploads it read and
+    /// detiled itself) and `texture_drain` (diagnostics builds).
+    pub(crate) drain_ns: u64,
+    /// Host textures a texture-event drain ([`take`], `texture_drain`) was
+    /// the first to need, and so made ([`Maker::Drain`]).
+    pub(crate) made: u64,
+    /// Host textures the mip handles' copies were the first to need
+    /// ([`Maker::Handles`]): those not made ahead.
+    pub(crate) made_handles: u64,
+    /// Host textures the mip handles' thread made ahead of the drain that
+    /// sends their copies ([`Maker::Ahead`]).
+    pub(crate) made_ahead: u64,
+    /// Textures left to the drain because the thread's queue had no place
+    /// for them (`crate::mips::ahead_no_place`), and because the host had
+    /// no memory for the make ahead.
+    pub(crate) ahead_no_place: u64,
+    pub(crate) ahead_no_memory: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl DrainStats {
+    /// What was done after `earlier`, a snapshot of the same totals: a
+    /// total read lower than the snapshot (none goes down) counts as 0.
+    pub(crate) fn since(self, earlier: DrainStats) -> DrainStats {
+        DrainStats {
+            drains: self.drains.saturating_sub(earlier.drains),
+            drain_ns: self.drain_ns.saturating_sub(earlier.drain_ns),
+            made: self.made.saturating_sub(earlier.made),
+            made_handles: self.made_handles.saturating_sub(earlier.made_handles),
+            made_ahead: self.made_ahead.saturating_sub(earlier.made_ahead),
+            ahead_no_place: self.ahead_no_place.saturating_sub(earlier.ahead_no_place),
+            ahead_no_memory: self.ahead_no_memory.saturating_sub(earlier.ahead_no_memory),
+        }
+    }
+}
+
+/// [`DrainStats`]' counts, on a cache line of their own: written by the
+/// thread that submits, once a drain, in diagnostics builds.
+#[repr(align(64))]
+#[cfg(feature = "diagnostics")]
+struct DrainCounts {
+    drains: AtomicU64,
+    drain_ns: AtomicU64,
+}
+
+#[cfg(feature = "diagnostics")]
+static DRAIN: DrainCounts = DrainCounts { drains: AtomicU64::new(0), drain_ns: AtomicU64::new(0) };
+
+/// The drains' totals since the start ([`DrainStats`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn drain_totals() -> DrainStats {
+    DrainStats {
+        drains: DRAIN.drains.load(Relaxed),
+        drain_ns: DRAIN.drain_ns.load(Relaxed),
+        made: MADE_BY[Maker::Drain as usize].load(Relaxed),
+        made_handles: MADE_BY[Maker::Handles as usize].load(Relaxed),
+        made_ahead: MADE_BY[Maker::Ahead as usize].load(Relaxed),
+        ahead_no_place: crate::mips::ahead_no_place(),
+        ahead_no_memory: AHEAD_FAILED.load(Relaxed),
+    }
 }
 
 /// The host state of the registry's textures after a drain.

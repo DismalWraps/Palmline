@@ -1,6 +1,7 @@
 //! Lists for the layer's copies and small uploads, the classes of copies, and the runs of
 //! bytes a set of copies writes ([`copy_runs`]).
 
+use crate::host::take_early_skips;
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
@@ -60,6 +61,144 @@ pub(super) static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync:
 /// was put on the queue).
 pub(super) static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// With `PALMLINE_CARD_TIMES`: what the copies sent to the copy queue since its
+/// fence was last signalled carry ([`copy_wait_classes`] bits).
+pub(crate) static COPY_PENDING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// With `PALMLINE_CARD_TIMES`: the copy queue's fence signals not yet seen
+/// reached, oldest first (`(fence_value, class_bits)`). When uncompleted
+/// signals exceed [`COPY_SIGNALLED_MOST`], evicted entries fold their highest
+/// fence value into `dropped_up_to` and their class union into
+/// `dropped_classes` until the fence reaches `dropped_up_to`.
+pub(super) struct CopySignalled {
+    entries: std::collections::VecDeque<(u64, u8)>,
+    dropped_up_to: u64,
+    dropped_classes: u8,
+}
+
+impl CopySignalled {
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new(), dropped_up_to: 0, dropped_classes: 0 }
+    }
+
+    fn evict_to(&mut self, keep: usize) {
+        while self.entries.len() > keep {
+            if let Some((v, bits)) = self.entries.pop_front() {
+                self.dropped_up_to = self.dropped_up_to.max(v);
+                self.dropped_classes |= bits;
+            }
+        }
+    }
+}
+
+/// Guarded copy-signal history for [`Host::behind_copies`], under the
+/// submission lock as the signals are ([`Host::signal_copies`]).
+pub(crate) static COPY_SIGNALLED: Mutex<CopySignalled> = Mutex::new(CopySignalled::new());
+
+/// The bit of copies' class `class` in what a wait for the copy queue was
+/// for (`crate::cardzones::behind_copies`).
+const fn copy_wait_classes(class: usize) -> u8 {
+    1 << class
+}
+
+/// Among the copies a wait was for: the copy queue was told to wait for
+/// tile mappings on the graphics queue ahead of them
+/// ([`Host::copies_behind_tiles`]).
+pub(crate) const COPY_BEHIND_TILES: u8 = 1 << COPY_CLASSES;
+
+/// Bit set when [`COPY_SIGNALLED`] evicted uncompleted signals above the
+/// fence's completed value before this wait, so reported classes come from the
+/// dropped summary combined with kept entries up to the waited value.
+pub(crate) const COPY_WAIT_TRUNCATED: u8 = 1 << (COPY_CLASSES + 1);
+
+/// Number of distinct bit combinations [`copy_wait_classes`],
+/// [`COPY_BEHIND_TILES`], and [`COPY_WAIT_TRUNCATED`] span.
+pub(crate) const COPY_WAIT_SETS: usize = 1 << (COPY_CLASSES + 2);
+
+const _: () = assert!(COPY_CLASSES + 2 <= u8::BITS as usize);
+
+/// Names what a wait for the copy queue was for, for the report:
+/// [`copy_wait_classes`], [`COPY_BEHIND_TILES`], and
+/// [`COPY_WAIT_TRUNCATED`] bits.
+pub(crate) fn copy_wait_classes_name(bits: u8) -> String {
+    const NAMES: [&str; COPY_CLASSES] = ["the fed graphics heap", "buffer objects", "taken buffers", "pieces"];
+    let names: Vec<&str> = (0..COPY_CLASSES).filter(|&c| bits & copy_wait_classes(c) != 0).map(|c| NAMES[c]).collect();
+    let truncated = bits & COPY_WAIT_TRUNCATED != 0;
+    let mut name = if names.is_empty() {
+        if truncated {
+            "of unknown classes (signal history truncated)".to_owned()
+        } else {
+            "of no class seen not yet run".to_owned()
+        }
+    } else {
+        let mut s = format!("of {}", names.join(" and "));
+        if truncated {
+            s.push_str(" (signal history truncated; classes incomplete)");
+        }
+        s
+    };
+    if bits & COPY_BEHIND_TILES != 0 {
+        name.push_str(" (the copy queue behind tile mappings on the graphics queue)");
+    }
+    name
+}
+
+/// The most signals [`COPY_SIGNALLED`] keeps individually before folding
+/// the oldest entries into `dropped_up_to` and `dropped_classes`.
+const COPY_SIGNALLED_MOST: usize = 1024;
+
+/// Of the copy queue's fence signals `signalled`, those up to `reached`
+/// are dropped; returned, what those above it and up to `value` carried,
+/// including any evicted uncompleted signals until `reached` catches up past
+/// `dropped_up_to`.
+pub(crate) fn classes_not_run(signalled: &mut CopySignalled, reached: u64, value: u64) -> u8 {
+    while signalled.entries.front().is_some_and(|&(v, _)| v <= reached) {
+        signalled.entries.pop_front();
+    }
+    if reached >= signalled.dropped_up_to {
+        signalled.dropped_up_to = 0;
+        signalled.dropped_classes = 0;
+    }
+    signalled.evict_to(COPY_SIGNALLED_MOST);
+    if value <= reached {
+        return 0;
+    }
+    let mut bits = if signalled.dropped_up_to > reached {
+        signalled.dropped_classes | COPY_WAIT_TRUNCATED
+    } else {
+        0
+    };
+    for &(_, entry_bits) in signalled.entries.iter().take_while(|&&(v, _)| v <= value) {
+        bits |= entry_bits;
+    }
+    bits
+}
+
+/// The copy queue's fence was signalled `value` for copies that carried
+/// `bits`: kept in `signalled`, folding the oldest entries past
+/// [`COPY_SIGNALLED_MOST`] into the dropped summary so memory stays bounded
+/// without silently dropping uncompleted signal history.
+pub(crate) fn copy_signalled(signalled: &mut CopySignalled, value: u64, bits: u8) {
+    signalled.evict_to(COPY_SIGNALLED_MOST - 1);
+    signalled.entries.push_back((value, bits));
+}
+
+fn copy_pending_bits(local: &[u64; 2 * COPY_CLASSES]) -> u8 {
+    (0..COPY_CLASSES).filter(|&c| local[2 * c] != 0).fold(0, |b, c| b | copy_wait_classes(c))
+}
+
+/// With `PALMLINE_CARD_TIMES`: copies of the classes `local` counts
+/// ([`COPY_COUNTS`] layout) were sent to the copy queue.
+pub(crate) fn copy_pending(local: &[u64; 2 * COPY_CLASSES]) {
+    if !crate::cardzones::times() {
+        return;
+    }
+    let bits = copy_pending_bits(local);
+    if bits != 0 {
+        COPY_PENDING.fetch_or(bits, Ordering::Relaxed);
+    }
+}
+
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
@@ -97,6 +236,19 @@ pub(crate) struct CopyUp {
     pub(crate) len: u64,
 }
 
+/// The bytes of [`Host::zeros`].
+pub(crate) const ZEROS_LEN: u64 = 1 << 16;
+
+/// The copies from [`Host::zeros`] that fill `tail` bytes from offset `len`
+/// of a buffer with zeros: where in the buffer, and how many bytes, each
+/// [`ZEROS_LEN`] at most. None for no tail.
+pub(crate) fn zero_pieces(len: u64, tail: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..tail.div_ceil(ZEROS_LEN)).map(move |i| {
+        let done = i * ZEROS_LEN;
+        (len + done, (tail - done).min(ZEROS_LEN))
+    })
+}
+
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
 /// touch joined.
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
@@ -113,6 +265,55 @@ pub(crate) struct CopyRef<'a> {
 #[derive(Default)]
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
+impl Spans {
+    /// Add the bytes only if later writes do not already cover all of them.
+    /// Reuse the predecessor found by the coverage check. A touching range
+    /// on the left can usually grow in place.
+    fn add_if_uncovered(&mut self, from: u64, mut to: u64, scratch: &mut Vec<u64>) -> bool {
+        use std::ops::Bound::{Excluded, Included};
+
+        let mut extended = None;
+        if let Some((&left, end)) = self.0.range_mut(..=from).next_back() {
+            if *end >= to {
+                return false;
+            }
+            if *end >= from {
+                *end = to;
+                extended = Some(left);
+            }
+        }
+        // The predecessor already accounts for a key at `from`. Existing
+        // spans never touch, so absorbing a successor cannot reach another.
+        scratch.clear();
+        scratch.extend(self.0.range((Excluded(from), Included(to))).map(|(&a, _)| a));
+        if extended.is_some() && scratch.is_empty() {
+            return true;
+        }
+        for &a in scratch.iter() {
+            to = to.max(self.0.remove(&a).unwrap());
+        }
+        self.0.insert(extended.unwrap_or(from), to);
+        true
+    }
+
+    /// A conflicting write starts a new run. Leave this run untouched on
+    /// failure. Otherwise only the two immediate neighbours can touch.
+    fn try_add_disjoint(&mut self, from: u64, mut to: u64) -> bool {
+        let start = match self.0.range(..to).next_back() {
+            Some((_, &end)) if end > from => return false,
+            Some((&left, &end)) if end == from => left,
+            _ => from,
+        };
+        if let Some(right) = self.0.remove(&to) {
+            to = right;
+        }
+        self.0.insert(start, to);
+        true
+    }
+}
+
+// Keep the straightforward, independent operations for the reference planner.
+#[cfg(test)]
 impl Spans {
     /// Whether one range holds all of `[from, to)`.
     fn covers(&self, from: u64, to: u64) -> bool {
@@ -296,8 +497,7 @@ pub(super) fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64))
                 let mut survivors = 0usize;
                 let mut last_survivor = 0usize;
                 for &(_, at, end_at, idx) in cluster.iter() {
-                    if !cluster_spans.covers(at, end_at) {
-                        cluster_spans.add(at, end_at, scratch);
+                    if cluster_spans.add_if_uncovered(at, end_at, scratch) {
                         survivors += 1;
                         last_survivor = idx as usize;
                     } else {
@@ -340,41 +540,34 @@ pub(super) fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64))
             run_map.clear();
             *gen_ctr = 1;
         }
-        let mut cur_gen = *gen_ctr;
-        let mut runs: Vec<Vec<usize>> = Vec::new();
+        // At least one copy survived pass 1.
+        let mut runs = vec![Vec::new()];
         for i in 0..n {
             let st = state[i];
             if st == 0 {
                 continue;
             }
-            if st == 1 {
-                if runs.is_empty() {
+            if st == 2 {
+                let (to, at, len) = get(i);
+                let end_at = at.saturating_add(len);
+                let entry = run_map.entry(to).or_default();
+                if entry.gen_id != *gen_ctr {
+                    entry.spans.0.clear();
+                    entry.gen_id = *gen_ctr;
+                }
+                if !entry.spans.try_add_disjoint(at, end_at) {
                     runs.push(Vec::new());
+                    *gen_ctr = gen_ctr.wrapping_add(1);
+                    if *gen_ctr == 0 {
+                        run_map.clear();
+                        *gen_ctr = 1;
+                    }
+                    let first = run_map.entry(to).or_default();
+                    first.gen_id = *gen_ctr;
+                    first.spans.0.clear();
+                    first.spans.0.insert(at, end_at);
                 }
-                runs.last_mut().unwrap().push(i);
-                continue;
             }
-            let (to, at, len) = get(i);
-            let end_at = at + len;
-            let conflict = runs.is_empty()
-                || run_map
-                    .get(&to)
-                    .is_some_and(|g| g.gen_id == cur_gen && g.spans.meets(at, end_at));
-            if conflict {
-                runs.push(Vec::new());
-                *gen_ctr = gen_ctr.wrapping_add(1);
-                if *gen_ctr == 0 {
-                    run_map.clear();
-                    *gen_ctr = 1;
-                }
-                cur_gen = *gen_ctr;
-            }
-            let entry = run_map.entry(to).or_default();
-            if entry.gen_id != cur_gen {
-                entry.spans.0.clear();
-                entry.gen_id = cur_gen;
-            }
-            entry.spans.add(at, end_at, scratch);
             runs.last_mut().unwrap().push(i);
         }
         if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
@@ -387,6 +580,8 @@ pub(super) fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64))
 
 #[cfg(test)]
 mod oversized_generation_tests {
+    use crate::host::present::fitting_size;
+    use crate::host::present::generation_warning;
     use super::super::present::{downscaled, oversized_generation_warning};
 
     fn close(a: f64, b: f64) -> bool {
@@ -400,7 +595,7 @@ mod oversized_generation_tests {
         // 56% more pixels made than shown.
         let (kw, kh, surplus) = downscaled((3840, 2160), (2560, 1440)).unwrap();
         assert!(close(kw, 2.0 / 3.0) && close(kh, 2.0 / 3.0) && close(surplus, 5.0 / 9.0));
-        let said = oversized_generation_warning((3840, 2160), (2560, 1440)).unwrap();
+        let said = oversized_generation_warning((3840, 2160), (2560, 1440), OFFERED).unwrap();
         assert!(
             said.starts_with(
                 "frame generation is making 3840x2160 frames shown in a 2560x1440 window, which scales them down (to 67% of their width and 67% of their height): 56% of each generated frame's pixels"
@@ -415,13 +610,43 @@ mod oversized_generation_tests {
         ));
     }
 
+    /// The resolution setting's choices (`palmline_game::settings`).
+    const OFFERED: &[(u32, u32)] =
+        &[(3840, 2160), (5120, 1440), (3440, 1440), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+
+    #[test]
+    fn the_advice_names_a_size_the_setting_takes_that_the_window_shows_whole() {
+        // A framed window on a 1440p screen: the client is not a size the
+        // setting takes, and 2560x1440 does not fit in it.
+        let said = oversized_generation_warning((3840, 2160), (2560, 1377), OFFERED).unwrap();
+        assert!(said.contains("PALMLINE_RESOLUTION=1920x1080 or the F1 Resolution row (#2445)"), "{said}");
+        assert!(!said.contains("2560x1377 or"), "{said}");
+        // A 1366x768 screen: 1280x720.
+        let said = oversized_generation_warning((1920, 1080), (1366, 768), OFFERED).unwrap();
+        assert!(said.contains("PALMLINE_RESOLUTION=1280x720"), "{said}");
+        // An exact fit is named as it is.
+        assert_eq!(fitting_size(OFFERED, (2560, 1440)), Some((2560, 1440)));
+        // A wide client takes the widest that fits, by pixels.
+        assert_eq!(fitting_size(OFFERED, (5120, 1440)), Some((5120, 1440)));
+    }
+
+    #[test]
+    fn a_window_no_offered_size_fits_in_is_told_so() {
+        let said = oversized_generation_warning((3840, 2160), (1000, 600), OFFERED).unwrap();
+        assert!(said.contains("No output size the title offers fits in this window"), "{said}");
+        assert!(!said.contains("PALMLINE_RESOLUTION="), "{said}");
+        // Sizes not known yet: no number is named.
+        let said = oversized_generation_warning((3840, 2160), (2560, 1377), &[]).unwrap();
+        assert!(said.contains("a size no larger than the window: PALMLINE_RESOLUTION or"), "{said}");
+    }
+
     #[test]
     fn a_stretched_window_scales_down_only_one_axis() {
         // 4K stretched across a 5120x1440 ultrawide client: scaled up across
         // (all its columns' samples shown), two thirds down.
         let (kw, kh, surplus) = downscaled((3840, 2160), (5120, 1440)).unwrap();
         assert!(close(kw, 1.0) && close(kh, 2.0 / 3.0) && close(surplus, 1.0 / 3.0));
-        let said = oversized_generation_warning((3840, 2160), (5120, 1440)).unwrap();
+        let said = oversized_generation_warning((3840, 2160), (5120, 1440), OFFERED).unwrap();
         assert!(
             said.contains("(to 100% of their width and 67% of their height): 33%"),
             "{said}"
@@ -438,8 +663,158 @@ mod oversized_generation_tests {
         assert_eq!(downscaled((2560, 1440), (3840, 2160)), None);
         assert_eq!(downscaled((3840, 2160), (0, 0)), None);
         assert_eq!(
-            oversized_generation_warning((1920, 1080), (2560, 1440)),
+            oversized_generation_warning((1920, 1080), (2560, 1440), OFFERED),
             None
+        );
+
+    }
+
+    /// The gate `frames_generated` consults, with its inputs explicit
+    /// (`hwnd`/`size` as the statics hold them, `client` as read from the
+    /// window, `offered` as the setting offers): no window, no output size,
+    /// an unreadable client, or an output the window shows whole all say
+    /// nothing, and only an oversized output in a readable window warns.
+    /// The generator-off and generator-supported states never reach the
+    /// gate (no frame is generated there); this pins every distinction the
+    /// gate itself makes, without writing the process-wide statics.
+    #[test]
+    fn the_generation_warning_gate_takes_explicit_inputs() {
+        fn packed(w: u32, h: u32) -> u64 {
+            (u64::from(w) << 32) | u64::from(h)
+        }
+        // No window yet: nothing to warn into.
+        assert_eq!(generation_warning(0, packed(3840, 2160), Some((2560, 1440)), OFFERED), None);
+        // A window, but the swap chain has no size yet.
+        assert_eq!(generation_warning(1, 0, Some((2560, 1440)), OFFERED), None);
+        // Window and size, but the client area cannot be read.
+        assert_eq!(generation_warning(1, packed(3840, 2160), None, OFFERED), None);
+        // An output the window shows whole (scaled up, or exact fit): the
+        // supported case says nothing.
+        assert_eq!(generation_warning(1, packed(2560, 1440), Some((3840, 2160)), OFFERED), None);
+        assert_eq!(generation_warning(1, packed(2560, 1440), Some((2560, 1440)), OFFERED), None);
+        // Oversized output in a readable window: the warning, naming the
+        // largest offered size the window shows whole.
+        let said = generation_warning(1, packed(3840, 2160), Some((2560, 1440)), OFFERED).unwrap();
+        assert!(said.contains("PALMLINE_RESOLUTION=2560x1440"), "{said}");
+    }
+}
+
+#[cfg(test)]
+mod copy_wait_classes_tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_is_for_the_classes_of_the_signals_above_the_reached_value_and_up_to_its_own() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let pieces = copy_wait_classes(CopyClass::Pieces as usize);
+        let objects = copy_wait_classes(CopyClass::Object as usize);
+        let mut s = CopySignalled::new();
+        for (v, bits) in [(1, objects), (2, heap), (3, pieces | COPY_BEHIND_TILES), (4, objects)] {
+            copy_signalled(&mut s, v, bits);
+        }
+        // Reached 1: signals 2 and 3 not run for a wait at 3; 4 is above the wait.
+        assert_eq!(classes_not_run(&mut s, 1, 3), heap | pieces | COPY_BEHIND_TILES);
+        assert_eq!(s.entries.front().map(|&(v, _)| v), Some(2));
+        // Everything reached: nothing not run, and the reached signals are dropped.
+        assert_eq!(classes_not_run(&mut s, 4, 4), 0);
+        assert!(s.entries.is_empty());
+    }
+
+    #[test]
+    fn the_signals_kept_are_bounded() {
+        let mut s = CopySignalled::new();
+        s.entries = (1..=COPY_SIGNALLED_MOST as u64 + 10).map(|v| (v, 1)).collect();
+        assert_eq!(classes_not_run(&mut s, 0, 0), 0);
+        assert_eq!(s.entries.len(), COPY_SIGNALLED_MOST);
+        assert_eq!(s.dropped_up_to, 10);
+    }
+
+    #[test]
+    fn signals_never_waited_for_stay_bounded() {
+        let mut s = CopySignalled::new();
+        for v in 1..=3 * COPY_SIGNALLED_MOST as u64 {
+            copy_signalled(&mut s, v, 1);
+        }
+        assert_eq!(s.entries.len(), COPY_SIGNALLED_MOST);
+        // The newest are the ones kept.
+        assert_eq!(s.entries.back().map(|&(v, _)| v), Some(3 * COPY_SIGNALLED_MOST as u64));
+        assert_eq!(s.entries.front().map(|&(v, _)| v), Some(2 * COPY_SIGNALLED_MOST as u64 + 1));
+        assert_eq!(s.dropped_up_to, 2 * COPY_SIGNALLED_MOST as u64);
+    }
+
+    #[test]
+    fn uncompleted_signals_past_cap_preserve_dropped_classes_and_mark_truncation() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let pieces = copy_wait_classes(CopyClass::Pieces as usize);
+        let objects = copy_wait_classes(CopyClass::Object as usize);
+        let mut s = CopySignalled::new();
+
+        let overflow = 12u64;
+        let evicted = overflow + 1;
+        let wait_at = COPY_SIGNALLED_MOST as u64 + overflow;
+        for v in 1..=evicted {
+            copy_signalled(&mut s, v, heap);
+        }
+        for v in (evicted + 1)..=wait_at {
+            copy_signalled(&mut s, v, pieces);
+        }
+        copy_signalled(&mut s, wait_at + 1, objects);
+        assert_eq!(s.dropped_up_to, evicted);
+
+        // Wait beyond the oldest dropped value preserves evicted classes and marks truncation,
+        // while ignoring signals above the waited value.
+        let bits = classes_not_run(&mut s, 0, wait_at);
+        assert_eq!(bits, heap | pieces | COPY_WAIT_TRUNCATED);
+        assert_eq!(bits & objects, 0);
+        let name = copy_wait_classes_name(bits);
+        assert!(name.contains("fed graphics heap") && name.contains("pieces") && name.contains("truncated"), "{name}");
+
+        // A wait whose fence falls inside the dropped horizon never returns empty.
+        assert_eq!(classes_not_run(&mut s, 0, 5), heap | COPY_WAIT_TRUNCATED);
+
+        // Once the fence completes past the dropped horizon, truncation clears cleanly.
+        let exact = classes_not_run(&mut s, evicted, wait_at);
+        assert_eq!(exact, pieces);
+
+        // Overflow with zero class bits still marks truncation rather than claiming no classes.
+        let mut empty = CopySignalled::new();
+        for v in 1..=COPY_SIGNALLED_MOST as u64 + 50 {
+            copy_signalled(&mut empty, v, 0);
+        }
+        let empty_bits = classes_not_run(&mut empty, 0, COPY_SIGNALLED_MOST as u64 + 50);
+        assert_eq!(empty_bits, COPY_WAIT_TRUNCATED);
+        let empty_name = copy_wait_classes_name(empty_bits);
+        assert!(empty_name.contains("unknown classes") && empty_name.contains("truncated"), "{empty_name}");
+    }
+
+    #[test]
+    fn copy_pending_bits_match_nonzero_copy_counts_only() {
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        assert_eq!(copy_pending_bits(&local), 0);
+        local[2 * CopyClass::Taken as usize + 1] = 4096;
+        assert_eq!(copy_pending_bits(&local), 0);
+        local[2 * CopyClass::Heap as usize] = 3;
+        local[2 * CopyClass::Pieces as usize] = 1;
+        assert_eq!(
+            copy_pending_bits(&local),
+            copy_wait_classes(CopyClass::Heap as usize) | copy_wait_classes(CopyClass::Pieces as usize)
+        );
+    }
+
+    #[test]
+    fn names_say_the_classes_and_the_tile_wait() {
+        let heap = copy_wait_classes(CopyClass::Heap as usize);
+        let bits = heap | copy_wait_classes(CopyClass::Pieces as usize);
+        assert_eq!(copy_wait_classes_name(bits), "of the fed graphics heap and pieces");
+        assert!(copy_wait_classes_name(bits | COPY_BEHIND_TILES).ends_with("tile mappings on the graphics queue)"));
+        assert_eq!(copy_wait_classes_name(0), "of no class seen not yet run");
+        assert_eq!(
+            copy_wait_classes_name(COPY_WAIT_TRUNCATED),
+            "of unknown classes (signal history truncated)"
+        );
+        assert_eq!(
+            copy_wait_classes_name(heap | COPY_WAIT_TRUNCATED),
+            "of the fed graphics heap (signal history truncated; classes incomplete)"
         );
     }
 }
@@ -447,6 +822,34 @@ mod oversized_generation_tests {
 #[cfg(test)]
 mod copy_runs_tests {
     use super::*;
+
+    /// A tail's zeros come in pieces of the zeros' size at most, end to
+    /// end from the upload's end, all of the tail and nothing past it.
+    #[test]
+    fn zero_pieces_cover_the_tail_and_nothing_else() {
+        assert_eq!(zero_pieces(1024, 0).count(), 0);
+        assert_eq!(zero_pieces(1024, 64_512).collect::<Vec<_>>(), [(1024, 64_512)]);
+        assert_eq!(zero_pieces(0, ZEROS_LEN).collect::<Vec<_>>(), [(0, ZEROS_LEN)]);
+        assert_eq!(
+            zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
+            [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
+        );
+    }
+
+    #[test]
+    fn copy_spans_bridge_neighbours_and_reject_conflicts_without_mutating() {
+        let mut spans = Spans::default();
+        let mut scratch = Vec::new();
+        for start in [0, 8, 16, 24] {
+            assert!(spans.try_add_disjoint(start, start + 4));
+        }
+        assert!(spans.try_add_disjoint(4, 8));
+        assert!(!spans.try_add_disjoint(11, 16));
+        assert_eq!(spans.0, [(0, 12), (16, 20), (24, 28)].into());
+        assert!(spans.add_if_uncovered(10, 24, &mut scratch));
+        assert!(!spans.add_if_uncovered(0, 28, &mut scratch));
+        assert_eq!(spans.0, [(0, 28)].into());
+    }
 
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
@@ -568,7 +971,8 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let skips = take_early_skips();
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && skips == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -584,7 +988,7 @@ pub(crate) fn copy_line(frames: f64) {
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; early feed skipped: busy {:.2}, live {:.2}",
         h.0,
         h.1,
         o.0,
@@ -597,5 +1001,7 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(skips[0]),
+        n(skips[1]),
     );
 }

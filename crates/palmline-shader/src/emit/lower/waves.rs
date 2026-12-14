@@ -550,7 +550,13 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
-pub(super) fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+pub(super) fn lds_left_out(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[Meetings]>,
+    fence_only: &HashSet<usize>,
+) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -590,7 +596,7 @@ pub(super) fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Opt
                     }
                     dirty = false;
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
+                LdsUse::Barrier if lowered && all[b] && !fence_only.contains(&b) => dirty = false,
                 _ => {}
             }
         }

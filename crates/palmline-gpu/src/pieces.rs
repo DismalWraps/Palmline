@@ -165,6 +165,47 @@ pub fn open(base: usize, len: usize) {
     );
 }
 
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires D3D12 and a private pieces reservation"]
+    fn a_lookup_must_fit_the_backing_buffer_even_inside_one_slot() {
+        const CHILD: &str = "PALMLINE_TEST_PIECE_BUFFER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "pieces::lookup_tests::a_lookup_must_fit_the_backing_buffer_even_inside_one_slot",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("the test binary started again");
+            let report = String::from_utf8_lossy(&out.stdout);
+            eprint!("{}", String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && report.contains("test result: ok. 1 passed;"), "{report}");
+            return;
+        }
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no compatible D3D12 device");
+            return;
+        }
+        let base = 0x7000_0000u64;
+        let bytes = 64 << 10;
+        open(base as usize, LARGE as usize);
+        let mut table = State::default();
+        assert_eq!(table.new_buffer(1, bytes, false), Some(0));
+        let last = base + bytes - 16;
+        let copy = crate::shadow::find(last, 16).expect("a view ending at the buffer boundary");
+        assert_eq!(copy.span(), (base, bytes));
+        assert!(crate::shadow::find(last, 17).is_none());
+        assert!(crate::shadow::find(base + bytes, 1).is_none());
+    }
+}
+
 /// The address range could not be reserved: no buffer gets a piece (said).
 pub fn not_reserved(len: usize) {
     tracing::warn!(
@@ -179,6 +220,13 @@ pub fn holds(at: u64, len: u64) -> bool {
     let _ = len;
     let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
     at.wrapping_sub(base) < size
+}
+
+/// Whether the watch `[start, end)` touches the synthetic address
+/// reservation. A watch can start below it, unlike an address passed to `answer`.
+pub(crate) fn meets_reservation(start: u64, end: u64) -> bool {
+    let (base, size) = (RANGE[0].load(Relaxed), RANGE[1].load(Relaxed));
+    start < end && size != 0 && end > base && (start < base || start - base < size)
 }
 
 /// The classes of buffer objects a piece is counted by: the vtables of a
@@ -1007,40 +1055,35 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
-    readable_live(at, len, reader).0
+    readable_piece(at, len, reader).0
 }
 
-/// A piece whose system copy is read later than it was looked up (at a
-/// submission): its address and which making of it it was.
+/// The identity behind a system address recorded for a later CPU read.
 #[derive(Clone, Copy)]
-pub(crate) struct LivePiece {
-    address: u64,
+pub(crate) struct PieceRead {
+    base: u64,
     id: u64,
 }
 
-impl LivePiece {
-    /// Runs `read` over `[from, from + len)` of the piece's system copy if
-    /// it is still the piece looked up (not released, not made again) and
-    /// the bytes lie in what its copy uses; None otherwise. The pieces'
-    /// lock is held through `read`, and the streaming allocator releases a
-    /// block's pieces ([`released`]) before it decommits the block or hands
-    /// it out again (`crate::pager`), so the bytes read are this piece's,
-    /// not the next owner's. `read` must not take the allocator's lock,
-    /// which is taken before this one.
-    pub(crate) fn read<T>(self, from: usize, len: usize, read: impl FnOnce() -> T) -> Option<T> {
+impl PieceRead {
+    /// Leases the recorded bytes for the copy only. The pager calls
+    /// [`released`] under its own lock before returning even a single slot.
+    /// The copy must not take the pager lock or wait for a mapping change.
+    pub(crate) fn with_source<T>(self, from: usize, len: usize, copy: impl FnOnce() -> Option<T>) -> Option<T> {
         let g = state();
-        let p = g.as_ref()?.pieces.get(&self.address)?;
-        let end = from.checked_sub(p.system)?.checked_add(len)?;
-        if p.id != self.id || end > p.used {
+        let p = g.as_ref()?.pieces.get(&self.base)?;
+        // The aligned GPU allocation can extend past the actual system copy.
+        if p.id != self.id || from.checked_sub(p.system)?.checked_add(len)? > p.used {
             return None;
         }
-        Some(read())
+        let result = copy();
+        drop(g);
+        result
     }
 }
 
-/// [`readable`], with the piece `at` lies in where it is a piece's address
-/// (for a read made later: [`LivePiece::read`]).
-pub(crate) fn readable_live(at: u64, len: u64, reader: Reader) -> (u64, Option<LivePiece>) {
+/// Like [`readable`], also recording the piece identity in the same lookup.
+pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<PieceRead>) {
     if !holds(at, len) {
         return (at, None);
     }
@@ -1053,7 +1096,7 @@ pub(crate) fn readable_live(at: u64, len: u64, reader: Reader) -> (u64, Option<L
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    (p.system as u64 + (at - a), Some(LivePiece { address: *a, id: p.id }))
+    (p.system as u64 + (at - a), Some(PieceRead { base: *a, id: p.id }))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1630,6 +1673,79 @@ fn whole_for(said: Option<&str>, dedicated: u64, uma: bool) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) const ADDRESS: u64 = 1 << 46;
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    /// A single piece address with real release indexing, without a GPU upload.
+    pub(crate) struct PieceRange {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        #[cfg(feature = "diagnostics")]
+        gone: u64,
+    }
+
+    impl PieceRange {
+        pub(crate) fn new() -> Self {
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(RANGE[1].load(Relaxed), 0);
+            assert!(state().is_none());
+            RANGE[0].store(ADDRESS, Relaxed);
+            RANGE[1].store(UNIT, Relaxed);
+            Self {
+                _lock: lock,
+                #[cfg(feature = "diagnostics")]
+                gone: FRAME[RECTS_GONE].load(Relaxed),
+            }
+        }
+
+        pub(crate) fn place(&self, bytes: &[u8]) {
+            assert!(!bytes.is_empty());
+            let len = (bytes.len() as u64).next_multiple_of(UNIT);
+            RANGE[1].store(len, Relaxed);
+            let system = bytes.as_ptr() as usize;
+            let mut g = state();
+            let s = g.get_or_insert_with(State::default);
+            s.next_id += 1;
+            let piece = Piece {
+                id: s.next_id,
+                slot: 0,
+                offset: 0,
+                len,
+                system,
+                used: bytes.len(),
+                object: 0,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            };
+            assert!(s.pieces.insert(ADDRESS, piece).is_none());
+            for part in system / REACH..=(system + bytes.len() - 1) / REACH {
+                s.by_system.entry(part).or_default().push(ADDRESS);
+            }
+        }
+
+        #[cfg(feature = "diagnostics")]
+        pub(crate) fn gone(&self) -> u64 {
+            FRAME[RECTS_GONE].load(Relaxed) - self.gone
+        }
+    }
+
+    impl Drop for PieceRange {
+        fn drop(&mut self) {
+            RANGE[1].store(0, Relaxed);
+            RANGE[0].store(0, Relaxed);
+            *state() = None;
+            NEXT_REST.store(u64::MAX, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
 mod whole_tests {
     use super::whole_for;
 
@@ -1652,5 +1768,32 @@ mod whole_tests {
             assert!(whole_for(Some("1"), dedicated, true));
             assert!(!whole_for(Some("0"), dedicated, false));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{ADDRESS, PieceRange};
+    use super::*;
+
+    #[test]
+    fn deferred_rect_read_holds_release_lock_through_copy_and_rejects_padding() {
+        let bytes = [0x11; 64];
+        let range = PieceRange::new();
+        range.place(&bytes);
+        let (from, piece) = readable_piece(ADDRESS + 16, 48, Reader::Rects);
+        let piece = piece.expect("a live piece");
+        let from = from as usize;
+        let blocked = piece.with_source(from, 48, || {
+            // A concurrent release must not get past the identity check.
+            let probe = std::thread::spawn(|| {
+                matches!(STATE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+            });
+            Some(probe.join().unwrap())
+        });
+        assert_eq!(blocked, Some(true));
+        assert_eq!(piece.with_source(from, 49, || Some(())), None);
+        released(from, 1);
+        assert_eq!(piece.with_source(from, 48, || Some(())), None);
     }
 }

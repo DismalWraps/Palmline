@@ -11,6 +11,14 @@ use crate::resource::{Site, Source};
 use super::{Lower, Val, Why};
 use super::lane_analysis::{SPLIT_JOINS, all_lane_blocks, need};
 use super::switches::{LANE_PAIRS, LOCAL_WAVES, MEASURED, ONLY_DATA, host_uses_wave32};
+use crate::emit::shader::flags;
+use super::PendingSlotWord;
+use super::PendingSlotWordArgs;
+use super::PendingSlotWordArgsRef;
+use super::SlotWordKey;
+use super::UniformJoins;
+use super::plain_wave_form;
+use super::used_kind_of_leaf;
 
 impl<'a> Lower<'a> {
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
@@ -260,12 +268,14 @@ impl<'a> Lower<'a> {
                 // Not the bytes the host's raw view begins early by
                 // (`view_shift`; a null view counts none).
                 if props.0 & 0xFF == 11
-                    && let Some(shift) = self.view_shift(&src)?
+                    && let Some((shift, _)) = self.view_shift_bounded(&src, props == (11, 0))?
                 {
+                    let c = self.cur;
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
                     n = self.s.m.bin(c, Bin::Sub, most, shift);
                 }
+                let c = self.cur;
                 let stride = used.map_or(0, |u| u.stride);
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
@@ -314,34 +324,47 @@ impl<'a> Lower<'a> {
         if let Source::LanePhi { args, .. } = src {
             return args.iter().flatten().find_map(|a| self.used_kind(a));
         }
-        if let Source::Built { address, .. } = src {
-            let rp = self.x.native.layout.get(address.param)?;
-            return self
-                .x
-                .native
-                .used
-                .iter()
-                .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data);
+        used_kind_of_leaf(self.x, self.scalar, src)
+    }
+
+    /// Emits a descriptor heap handle, omitting the `VIEW_LIMIT` `UMin` clamp
+    /// when `!sampler && bounded` (the caller has proved `index <= VIEW_LIMIT`:
+    /// a `ResourceHeap` index already clamped to `view_title_limit() <= VIEW_LIMIT`).
+    /// A slot read from a table's list is never bounded: the list word is read at
+    /// an offset the title computes, and the list view spans the whole scratch
+    /// chunk, so a read past a list yields any 28-bit slot.
+    pub(super) fn heap_handle(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        bounded: bool,
+    ) -> V {
+        if sampler || !bounded {
+            return self.s.heap_handle(block, index, sampler, nonuniform, props);
         }
-        let (Source::Loaded { load, first } | Source::Fetched { load, first }) = src else {
-            return None;
+        self.s.flags |= flags::RESOURCE_HEAP;
+        #[cfg(test)]
+        crate::emit::shader::HEAP_HANDLES.with(|h| h.borrow_mut().push((false, nonuniform)));
+        let (s, n) = (self.s.m.bool(false), self.s.m.bool(nonuniform));
+        let h = self.s.op(
+            block,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            self.s.t.handle,
+            218,
+            &[index, s, n],
+        );
+        // a UAV (bit 12) of a program of ordered views: rasterizer ordered (bit 13)
+        let props0 = if self.s.ordered_views && props.0 & 0x1000 != 0 {
+            self.s.flags |= flags::ROVS;
+            props.0 | 0x2000
+        } else {
+            props.0
         };
-        let a = self.scalar.get(load)?;
-        let rp = self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table {
-            return None;
-        }
-        let dword = (a.offset / 4) + u32::from(*first);
-        self.x
-            .native
-            .used
-            .iter()
-            .filter(|u| {
-                u.root == RootType::Table
-                    && u.user_data == rp.user_data
-                    && u.table_offset_dwords <= dword
-            })
-            .max_by_key(|u| u.table_offset_dwords)
+        self.s.annotate(block, h, props0, props.1)
     }
 
     /// AMD `amdxc64` (RX 9060 XT / 9070 / 9070 XT) crash fix (port of DexNom/VIctory PR 62 / Darner amd.rs):
@@ -363,8 +386,8 @@ impl<'a> Lower<'a> {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
-        let index = self.listed(src, index, false, props);
-        Ok(self.s.heap_handle(self.cur, index, false, true, props))
+        let (index, bounded) = self.listed(src, index, false, props);
+        Ok(self.heap_handle(self.cur, index, false, true, props, bounded))
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -382,13 +405,11 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                let index = self.listed(src, index, sampler, props);
+                let (index, bounded) = self.listed(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let h = self.heap_handle(self.cur, index, sampler, per_lane, props, bounded);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -457,24 +478,24 @@ impl<'a> Lower<'a> {
             }
             Source::Phi { block, args } => {
                 let _ = site;
-                let per_lane = self.split_join(src)?;
+                let per_lane = self.split_join(src);
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let phi = self.listed(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, phi, sampler, per_lane, props))
+                let (phi, bounded) = self.listed(src, phi, sampler, props);
+                Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bounded))
             }
             Source::Select { scc, args } => {
-                let per_lane = self.split_join(src)?;
+                let per_lane = self.split_join(src);
                 let index = self.select_index(*scc, args, sampler)?;
-                let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
+                let (index, bounded) = self.listed(src, index, sampler, props);
+                Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
+                let (index, bounded) = self.listed(src, index, sampler, props);
+                Ok(self.heap_handle(self.cur, index, sampler, true, props, bounded))
             }
         }
     }
@@ -492,106 +513,193 @@ impl<'a> Lower<'a> {
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
     /// known; an AMD host, [`crate::emit::amd_split_joins`]), or where the retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
-    fn whole_blocks(&self) -> Option<&[bool]> {
-        self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st)).as_deref()
+    fn whole_blocks(&self) -> Option<&'a [bool]> {
+        self.fixed.whole_blocks(self.x.st)
     }
 
-    fn split_join(&self, src: &Source) -> Result<bool, Why> {
-        if self.joined_alike(src) {
-            return Ok(false);
+    /// For a handle made from the scalar descriptor `src`: whether it can differ between lanes
+    /// ([`Self::joined_alike_at`]). Where it can, the console still holds one descriptor for the
+    /// wave: the per-lane branches whose lanes meet again at its joins run their regions for
+    /// the whole wave there. In a compute program [`crate::emit::widen_seeded`] can make them so: the
+    /// lowering names every such join's predecessors across the program and stops with
+    /// [`LANE_MASK`] after lowering all blocks cleanly, the retry takes those branches wave-wide,
+    /// and the joins are then alike. That is done only in a thread group of one console wave,
+    /// where that wave is one host wave and the program is lowered in its plain form. Elsewhere
+    /// (another stage; a group of several console waves; a wave64 program on a host of 32-lane
+    /// waves, whose retries are the forms of [`crate::emit::emit_forms`] for such programs; lane pairs
+    /// or each host wave on its own; a program with an indirect exit, whose per-lane regions are
+    /// not known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
+    /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
+    fn split_join(&self, src: &Source) -> bool {
+        if self.joined_alike_at(src, self.cur_ir) {
+            return false;
         }
         // (a group of one console wave: in a group of several the waves would decide the
         // branch each on its own, and a group barrier in its region would wait for waves that
         // never enter it, as [`super::widen`] says)
         let wave = if self.x.native.wave64 { 64 } else { 32 };
-        let whole = self.whole_blocks();
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
-            && !(self.x.native.wave64 && host_uses_wave32())
-            && !LANE_PAIRS.get()
-            && !LOCAL_WAVES.get()
+            && plain_wave_form(self.x)
             // Not on an AMD host (`PALMLINE_AMD_SPLIT_JOINS`): AMD's compiler crashed on the
             // widened form, or the card lost its device on entering the world.
             && !crate::emit::amd_split_joins()
-            && whole.is_some();
+            && self.whole_blocks().is_some();
         if !widenable || SPLIT_JOINS.get() {
-            return Ok(true);
+            return true;
         }
         let mut preds = Vec::new();
-        let mut visited: HashSet<*const Source> = HashSet::new();
-        fn split_preds_dag(
-            p: &Program,
-            whole: Option<&[bool]>,
-            src: &Source,
-            visited: &mut HashSet<*const Source>,
-            out: &mut Vec<usize>,
-        ) {
-            if !visited.insert(src as *const Source) {
-                return;
-            }
-            match src {
-                Source::Phi { block, args } => {
-                    for &q in &p.blocks[*block].preds {
-                        if !whole.is_some_and(|w| w.get(q).copied().unwrap_or(false)) {
-                            out.push(q);
-                        }
-                    }
-                    args.iter().for_each(|a| split_preds_dag(p, whole, a, visited, out));
-                }
-                Source::Select { args, .. } => args.iter().for_each(|a| split_preds_dag(p, whole, a, visited, out)),
-                _ => {}
-            }
+        let mut visited = HashSet::new();
+        self.collect_split_preds(src, self.cur_ir, &mut visited, &mut preds);
+        if preds.is_empty() {
+            return true;
         }
-        split_preds_dag(self.x.p, whole, src, &mut visited, &mut preds);
         preds.into_iter().for_each(need);
         self.split_join_needed.set(true);
-        Ok(true)
+        true
     }
 
-    /// Whether every lane that reaches a use of the scalar descriptor `src`
-    /// holds the same one. The console keeps it in SGPRs, one for the wave,
-    /// but a branch on a lane mask (`s_cbranch_execz`, `vccz`) is the lane's
-    /// own branch here ([`crate::structure`]), so a descriptor joined where
-    /// such a branch's lanes meet again is the one each lane's own path
-    /// brought: that join counts only where every predecessor is a block all
-    /// lanes run (as for [`lane_uniform`]). The choice of a select is SCC,
-    /// the same in every lane. A handle made from a descriptor that is not
-    /// alike is marked non-uniform (`NonUniformResourceIndex`).
-    fn joined_alike(&self, src: &Source) -> bool {
-        let key = src as *const Source;
+    pub(super) fn collect_split_preds(
+        &self,
+        src: &Source,
+        at_block: usize,
+        visited: &mut HashSet<(*const Source, usize)>,
+        out: &mut Vec<usize>,
+    ) {
+        if !visited.insert((src as *const Source, at_block)) || self.joined_alike_at(src, at_block) {
+            return;
+        }
+        match src {
+            Source::Phi { block, args } => {
+                let whole = self.whole_blocks();
+                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.rpo[q] == usize::MAX {
+                        continue;
+                    }
+                    if !whole.is_some_and(|w| w.get(q).copied().unwrap_or(false)) {
+                        out.push(q);
+                    }
+                    self.collect_split_preds(arg, q, visited, out);
+                }
+            }
+            Source::Select { args, .. } => {
+                args.iter()
+                    .for_each(|a| self.collect_split_preds(a, at_block, visited, out));
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether every lane that reaches `at_block` holds the same scalar descriptor `src`.
+    /// The console keeps it in SGPRs, one for the wave, whereas a branch on a lane mask
+    /// (`s_cbranch_execz`, `vccz`) is the lane's own branch here ([`crate::structure`]), so a
+    /// descriptor joined where such a branch's lanes meet again is the one each lane's own path
+    /// brought. A join holds one descriptor for the wave either when every reachable predecessor
+    /// is a block all lanes run (as for [`lane_uniform`]), or when its acyclic dominator hammock
+    /// splits solely on wave-uniform conditions ([`UniformJoins`]) and loads from wave-uniform
+    /// addresses. The choice of a select is SCC, the same in every lane. A handle made from a
+    /// descriptor that is not alike is marked non-uniform (`NonUniformResourceIndex`).
+    pub(super) fn joined_alike_at(&self, src: &Source, at_block: usize) -> bool {
+        let key = (src as *const Source, at_block);
         if let Some(&cached) = self.joined_alike_memo.borrow().get(&key) {
             return cached;
         }
         let ans = match src {
             Source::Phi { block, args } => {
-                let wb = self.whole_blocks();
-                let whole = |q: &usize| wb.is_some_and(|w| w.get(*q).copied().unwrap_or(false));
-                self.x.p.blocks[*block].preds.iter().all(whole) && args.iter().all(|a| self.joined_alike(a))
+                let whole = self.whole_blocks();
+                let all_whole = self.x.p.blocks[*block]
+                    .preds
+                    .iter()
+                    .filter(|&&q| self.rpo[q] != usize::MAX)
+                    .all(|&q| whole.is_some_and(|w| w.get(q).copied().unwrap_or(false)));
+                let join_ok = all_whole
+                    || self.fixed.uniform_joins(self.x).is_some_and(|uj| {
+                        uj.is_uniform_join(self.x.p, self.x.st, *block, at_block)
+                            && self.leaves_wave_uniform(src, uj)
+                    });
+                join_ok
+                    && self.x.p.blocks[*block]
+                        .preds
+                        .iter()
+                        .zip(args)
+                        .all(|(&q, a)| self.rpo[q] == usize::MAX || self.joined_alike_at(a, q))
             }
-            Source::Select { args, .. } => args.iter().all(|a| self.joined_alike(a)),
+            Source::Select { scc, args } => {
+                let whole = self.whole_blocks();
+                let at_whole = whole.is_some_and(|w| w.get(at_block).copied().unwrap_or(false));
+                let scc_ok = at_whole
+                    || self
+                        .fixed
+                        .uniform_joins(self.x)
+                        .is_some_and(|uj| uj.wave_uniform.contains(scc));
+                scc_ok && args.iter().all(|a| self.joined_alike_at(a, at_block))
+            }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
-            Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => true,
+            Source::Loaded { load, .. } => !self.x.res.waterfall.loads.contains(load),
+            Source::Built { .. } | Source::Constant(_) => true,
         };
         self.joined_alike_memo.borrow_mut().insert(key, ans);
         ans
     }
 
-    /// The heap slot of the view handle with `props` that `index`, the
-    /// word of `src`, makes, in the current block. A raw handle of a shader
-    /// view read through a table's list takes the word either way
-    /// ([`Self::in_heap`]): the heap view's slot where the word names bytes
-    /// in it, and the view's shift ([`Self::view_shift`]) is then their
-    /// offset. Every other handle takes the word as a slot, and what `src`
-    /// may name of a table is noted for the host
-    /// ([`crate::emit::HostShader::slot_views`]).
-    fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> V {
-        if sampler {
-            return index;
+    pub(super) fn leaves_wave_uniform(&self, src: &Source, uj: &UniformJoins) -> bool {
+        match src {
+            Source::Phi { args, .. } => args.iter().all(|a| self.leaves_wave_uniform(a, uj)),
+            Source::Select { scc, args } => {
+                uj.wave_uniform.contains(scc)
+                    && args.iter().all(|a| self.leaves_wave_uniform(a, uj))
+            }
+            Source::Loaded { load, .. } => {
+                !self.x.res.waterfall.loads.contains(load)
+                    && self.scalar.get(load).is_some_and(|a| {
+                        a.dynamic.is_none_or(|d| uj.wave_uniform.contains(&d))
+                    })
+            }
+            Source::Built { address, .. } => {
+                address.dynamic.is_none_or(|d| uj.wave_uniform.contains(&d))
+            }
+            Source::Constant(_) => true,
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => false,
         }
+    }
+
+    /// The heap slot of the view handle with `props` that `index`, the
+    /// word of `src`, makes, in the current block, together with whether the
+    /// slot is already statically bounded to `<= VIEW_LIMIT` (so
+    /// [`Self::heap_handle`] may omit `UMin(slot, VIEW_LIMIT)`): only a
+    /// `ResourceHeap` index is; a list word is whatever the title's offset
+    /// reads, and keeps the clamp to the null slot.
+    ///
+    /// A raw handle of a shader view (`props == (11, 0)`) read through a
+    /// table's list takes the word either way ([`Self::in_heap`]): the heap
+    /// view's slot where bit 31 is set, and otherwise the word with bits
+    /// `28..29` (packed shift) stripped. Every other handle takes the word as
+    /// a slot, masking ONLY bits `28..29` (`0xCFFF_FFFF`) while preserving bit
+    /// 31 (`CONSTANTS_IN_HEAP` from `CONSTANTS_OTHER_KIND`) and keeping the
+    /// `VIEW_LIMIT` `UMin` clamp so bit-31 words always map to `NULL_SLOT`.
+    fn listed(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
+        if sampler {
+            return (index, false);
+        }
+        let tl = crate::emit::shader::view_title_limit();
+        let vl = crate::emit::shader::view_heap_limit();
+        let heap_bounded = |l: &Self| {
+            tl != 0
+                && (vl == 0 || tl <= vl)
+                && l.through_root(src, RootType::ResourceHeap, true)
+        };
         if props != (11, 0) {
             self.note_slot(src);
-            return index;
+            if self.through_tables(src, false) {
+                let mask = self.s.m.i32(0xcfff_ffff);
+                let index = self.s.m.bin(self.cur, Bin::And, index, mask);
+                return (index, false);
+            }
+            return (index, heap_bounded(self));
         }
-        if self.through_tables(src, false) { self.in_heap(index).1 } else { index }
+        if self.through_tables(src, false) {
+            return (self.in_heap(index).1, false);
+        }
+        (index, heap_bounded(self))
     }
 
     /// Whether the dwords the descriptor load `inst` at `site` writes are
@@ -629,7 +737,7 @@ impl<'a> Lower<'a> {
     /// [`crate::emit::HostShader::slot_views`]: the table entry the code loads
     /// from a fixed place; every entry of the table where the place is not
     /// fixed (an offset the code computes, a lane's own entry).
-    fn note_slot(&mut self, src: &Source) {
+    pub(super) fn note_slot(&mut self, src: &Source) {
         for leaf in src.leaves() {
             let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
                 continue;
@@ -655,17 +763,18 @@ impl<'a> Lower<'a> {
     /// whether its top bit says the bytes lie in the heap view
     /// ([`crate::emit::shader::CONSTANTS_IN_HEAP`],
     /// [`crate::emit::shader::BYTES_IN_HEAP`]); the heap slot of the raw view to
-    /// read them through, the heap view's then and else the word; and the
+    /// read them through, the heap view's then and else the word with bits
+    /// `28..29` (packed raw-view shift) stripped (`& 0x0FFF_FFFF`); and the
     /// byte at which they begin in the heap view (the low 28 bits, in units
     /// of 16 bytes), which means nothing otherwise.
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
         let c = self.cur;
         let zero = self.s.m.i32(0);
-        let top = self.s.m.i32(31);
-        let flag = self.s.m.bin(c, Bin::LShr, entry, top);
-        let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
+        let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
+        let mask = self.s.m.i32(0x0fff_ffff);
+        let clean = self.s.m.bin(c, Bin::And, entry, mask);
         let heap_view = self.s.m.i32(crate::emit::shader::heap_view_slot());
-        let slot = self.s.m.select(c, in_heap, heap_view, entry);
+        let slot = self.s.m.select(c, in_heap, heap_view, clean);
         // (The shift drops the flag: offsets are below 2^32 bytes.)
         let four = self.s.m.i32(4);
         let offset = self.s.m.bin(c, Bin::Shl, entry, four);
@@ -673,8 +782,8 @@ impl<'a> Lower<'a> {
     }
 
     /// Whether a descriptor `src` picks from is loaded through a root
-    /// parameter of type `Table` (`all`: every one of them).
-    fn through_tables(&self, src: &Source, all: bool) -> bool {
+    /// parameter of type `root` (`all`: every leaf of `src`).
+    pub(super) fn through_root(&self, src: &Source, root: RootType, all: bool) -> bool {
         let mut leaves = Vec::new();
         fn walk<'s>(src: &'s Source, leaves: &mut Vec<&'s Source>) {
             match src {
@@ -686,19 +795,25 @@ impl<'a> Lower<'a> {
             }
         }
         walk(src, &mut leaves);
-        let tabled = |leaf: &&Source| match leaf {
+        let matches_root = |leaf: &&Source| match leaf {
             Source::Loaded { load, .. } | Source::Fetched { load, .. } => self
                 .scalar
                 .get(load)
                 .and_then(|a| self.x.native.layout.get(a.param))
-                .is_some_and(|p| p.root == RootType::Table),
+                .is_some_and(|p| p.root == root),
             _ => false,
         };
         if all {
-            !leaves.is_empty() && leaves.iter().all(tabled)
+            !leaves.is_empty() && leaves.iter().all(matches_root)
         } else {
-            leaves.iter().any(tabled)
+            leaves.iter().any(matches_root)
         }
+    }
+
+    /// Whether a descriptor `src` picks from is loaded through a root
+    /// parameter of type `Table` (`all`: every one of them).
+    fn through_tables(&self, src: &Source, all: bool) -> bool {
+        self.through_root(src, RootType::Table, all)
     }
 
     /// The constants of the constant view `src` names in a descriptor
@@ -736,11 +851,11 @@ impl<'a> Lower<'a> {
                 (entry, self.x.res.waterfall.loads.contains(load))
             }
             Source::Phi { block, args } => {
-                let per_lane = self.split_join(src)?;
+                let per_lane = self.split_join(src);
                 (self.descriptor_phi(*block, args, false, 8)?, per_lane)
             }
             Source::Select { scc, args } => {
-                let per_lane = self.split_join(src)?;
+                let per_lane = self.split_join(src);
                 (self.select_index(*scc, args, false)?, per_lane)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -752,7 +867,9 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
-        let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+        // (`slot` is a list word's low 28 bits where it is not the heap view's:
+        // clamped to the null slot like every other list word, see `listed`.)
+        let h = self.heap_handle(c, slot, false, per_lane, (11, 0), false);
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
@@ -761,45 +878,87 @@ impl<'a> Lower<'a> {
 
     /// The 16 bytes of row `row` of the constants at byte `at` of raw
     /// buffer `h` ([`Self::table_constants`]), as the load's result: four
-    /// floats to read as integers.
+    /// 32-bit integers (`ResRet.i32`).
     pub(super) fn constants_row(&mut self, h: V, at: V, row: u32) -> V {
         let c = self.cur;
         let k = self.s.m.i32(row << 4);
         let byte = self.s.m.bin(c, Bin::Add, at, k);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(15);
-        let align = self.s.m.i32(4);
-        self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        )
+        // `at <= CONSTANTS_REACH` (`0x7fff_0000`), so `row << 4 <= 0xffc0`
+        // (`row <= 4092`) guarantees `byte <= 0x7fff_ffc0`.
+        let proven = row.checked_shl(4).is_some_and(|off| off <= 0xffc0);
+        self.s.raw_buffer_load_i32(c, h, byte, 15, 4, proven)
     }
 
-    /// The dword at the computed byte `a` (taken down to a dword's start,
-    /// as a constant buffer's rows are read) of the constants at byte `at`
-    /// of raw buffer `h` ([`Self::table_constants`]).
-    pub(super) fn constants_dword(&mut self, h: V, at: V, a: V) -> V {
+    /// Loads `count` consecutive dwords from raw buffer `h` starting at byte
+    /// `addr` (with optional bounded view `shift` or root `direct_shift <= 15`),
+    /// chunking into up to 4-dword (`mask = 15`, 128-bit) `rawBufferLoad.i32`
+    /// calls with 1 `shifted_bounded()` wrap check per chunk.
+    pub(super) fn raw_buffer_load_dwords(
+        &mut self,
+        h: V,
+        addr: V,
+        shift: Option<(V, u32)>,
+        direct_shift: Option<V>,
+        count: u32,
+    ) -> Vec<V> {
+        let b = self.cur;
+        let mut out = Vec::with_capacity(count as usize);
+        let mut k = 0u32;
+        while k < count {
+            let n = (count - k).min(4);
+            let a = if k == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * k);
+                self.s.m.bin(b, Bin::Add, addr, off)
+            };
+            let off_max = self.s.m.known_u32_max(a, 12);
+            let (a, proven) = match (shift, direct_shift) {
+                (Some((shift, shift_max)), _) => (
+                    self.shifted_bounded(a, shift, shift_max),
+                    off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max),
+                ),
+                (None, Some(bias)) => (self.s.m.bin(b, Bin::Add, a, bias), off_max <= 0x7fff_ffb0),
+                (None, None) => (a, off_max <= 0x7fff_ffc0),
+            };
+            let mask = (1u8 << n) - 1;
+            let r = self.s.raw_buffer_load_i32(b, h, a, mask, 4, proven);
+            for j in 0..n {
+                out.push(self.s.m.extract(b, r, j));
+            }
+            k += n;
+        }
+        out
+    }
+
+    /// `count` consecutive dwords starting at the computed byte `a` (taken down
+    /// to a dword's start, as a constant buffer's rows are read) of the
+    /// constants at byte `at` of raw buffer `h` ([`Self::table_constants`]),
+    /// chunked into up to 4-dword (`mask = 15`) `rawBufferLoad.i32` calls.
+    pub(super) fn constants_dwords(&mut self, h: V, at: V, a: V, count: u32) -> Vec<V> {
         let c = self.cur;
         let whole = self.s.m.i32(!3);
-        let a = self.s.m.bin(c, Bin::And, a, whole);
-        let byte = self.s.m.bin(c, Bin::Add, at, a);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let x = self.s.m.extract(c, r, 0);
-        self.as_int(x)
+        let aligned = self.s.m.bin(c, Bin::And, a, whole);
+        let mut out = Vec::with_capacity(count as usize);
+        let mut k = 0u32;
+        while k < count {
+            let n = (count - k).min(4);
+            let off = if k == 0 {
+                aligned
+            } else {
+                let d = self.s.m.i32(4 * k);
+                self.s.m.bin(c, Bin::Add, aligned, d)
+            };
+            let proven = self.s.m.known_u32_max(off, 12) <= 0xffc0;
+            let byte = self.s.m.bin(c, Bin::Add, at, off);
+            let mask = (1u8 << n) - 1;
+            let r = self.s.raw_buffer_load_i32(c, h, byte, mask, 4, proven);
+            for j in 0..n {
+                out.push(self.s.m.extract(c, r, j));
+            }
+            k += n;
+        }
+        out
     }
 
     /// A read of the table's constant view `src` names, for
@@ -836,18 +995,38 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.select(self.cur, cond, set, clear))
     }
 
-    /// The heap index a descriptor phi picks. Each predecessor computes its
-    /// heap index at its end and the join picks one with a phi; a
-    /// predecessor whose descriptor is itself chosen by control flow (a
-    /// phi of an earlier join, which dominates it) gives that join's phi,
-    /// at most `depth` joins deep.
-    fn descriptor_phi(
+    pub(super) fn descriptor_phi_valid(&self, block: usize, args: &[Source], depth: u32) -> bool {
+        if self.block[block].is_none() {
+            return false;
+        }
+        let mut any_pred = false;
+        for (&q, arg) in self.x.p.blocks[block].preds.iter().zip(args) {
+            if self.block[q].is_none() {
+                continue;
+            }
+            let ok = match arg {
+                Source::Loaded { .. } => true,
+                Source::Phi { block: inner, args: inner_args } if depth > 0 => {
+                    self.descriptor_phi_valid(*inner, inner_args, depth - 1)
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+            any_pred = true;
+        }
+        any_pred
+    }
+
+    pub(super) fn fill_descriptor_phi(
         &mut self,
+        phi: V,
         block: usize,
         args: &[Source],
         sampler: bool,
         depth: u32,
-    ) -> Result<V, Why> {
+    ) -> Result<(), Why> {
         const WHY: Why = "a descriptor chosen by control flow";
         let p = self.x.p;
         let mut incoming = Vec::new();
@@ -871,9 +1050,41 @@ impl<'a> Lower<'a> {
             };
             incoming.push((index, at));
         }
-        let join = self.block[block].ok_or(WHY)?;
-        let phi = self.s.m.phi(join, self.s.t.i32);
         self.s.m.set_phi(phi, incoming);
+        Ok(())
+    }
+
+    /// The heap index a descriptor phi picks. Each predecessor computes its
+    /// heap index at its end and the join picks one with a phi; a
+    /// predecessor whose descriptor is itself chosen by control flow (a
+    /// phi of an earlier join, which dominates it) gives that join's phi,
+    /// at most `depth` joins deep. Predecessors not yet lowered (such as loop
+    /// back-edges) are patched in [`Self::fill_phis`].
+    fn descriptor_phi(
+        &mut self,
+        block: usize,
+        args: &[Source],
+        sampler: bool,
+        depth: u32,
+    ) -> Result<V, Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        let join = self.block[block].ok_or(WHY)?;
+        let p = self.x.p;
+        let pending = p.blocks[block]
+            .preds
+            .iter()
+            .any(|&q| self.block[q].is_some() && self.tail[q].is_none());
+        if pending {
+            if !self.descriptor_phi_valid(block, args, depth) {
+                return Err(WHY);
+            }
+            let phi = self.s.m.phi(join, self.s.t.i32);
+            self.pending_descriptor_phis
+                .push((phi, block, args.to_vec(), sampler, depth));
+            return Ok(phi);
+        }
+        let phi = self.s.m.phi(join, self.s.t.i32);
+        self.fill_descriptor_phi(phi, block, args, sampler, depth)?;
         Ok(phi)
     }
 
@@ -957,29 +1168,292 @@ impl<'a> Lower<'a> {
         Ok(Some((int, signed)))
     }
 
-    /// The host's dword for the buffer view `src` names, if the program
-    /// picks it from the view heap: its stride and kind
-    /// ([`crate::emit::shader::SLOT_STRIDES`]), in the current block.
+    pub(super) fn is_heap_load(&self, load: Site) -> bool {
+        self.scalar
+            .get(&load)
+            .and_then(|a| self.x.native.layout.get(a.param))
+            .is_some_and(|p| p.root == RootType::ResourceHeap)
+    }
+
+    /// Validates that every reachable leaf of `src` within `depth` steps is a
+    /// `ResourceHeap` `Source::Loaded` descriptor (`Source::Fetched` is
+    /// excluded) whose enclosing joins are reachable, and returns its
+    /// structural cache key in a single pass. `visited` breaks cycles cleanly
+    /// for loop-carried joins; predecessors not yet lowered (`tail[q]` is
+    /// `None`) are permitted and patched in [`Self::fill_phis`].
+    pub(super) fn slot_word_key(
+        &self,
+        src: &Source,
+        visited: &mut HashSet<*const Source>,
+    ) -> Option<SlotWordKey> {
+        match src {
+            Source::Loaded { load, first } => {
+                self.is_heap_load(*load).then_some(SlotWordKey::Loaded(*load, *first))
+            }
+            Source::Select { scc, args } if args.len() == 2 => {
+                let a = self.slot_word_key(&args[0], visited)?;
+                let b = self.slot_word_key(&args[1], visited)?;
+                Some(SlotWordKey::Select(*scc, vec![a, b]))
+            }
+            Source::Lanes { mask, args } if args.len() == 2 => {
+                let a = self.slot_word_key(&args[0], visited)?;
+                let b = self.slot_word_key(&args[1], visited)?;
+                Some(SlotWordKey::Lanes(*mask, vec![a, b]))
+            }
+            Source::LanePhi { block, args } => {
+                self.block[*block]?;
+                if !visited.insert(src as *const Source) {
+                    return Some(SlotWordKey::BackRef(*block));
+                }
+                let mut any_some = false;
+                let mut keys = Vec::new();
+                for (&q, opt) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    match opt {
+                        Some(a) => {
+                            let Some(k) = self.slot_word_key(a, visited) else {
+                                visited.remove(&(src as *const Source));
+                                return None;
+                            };
+                            keys.push(Some(k));
+                            any_some = true;
+                        }
+                        None => keys.push(None),
+                    }
+                }
+                visited.remove(&(src as *const Source));
+                any_some.then_some(SlotWordKey::LanePhi(*block, keys))
+            }
+            Source::Phi { block, args } => {
+                self.block[*block]?;
+                if !visited.insert(src as *const Source) {
+                    return Some(SlotWordKey::BackRef(*block));
+                }
+                let mut keys = Vec::new();
+                for (&q, a) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let Some(k) = self.slot_word_key(a, visited) else {
+                        visited.remove(&(src as *const Source));
+                        return None;
+                    };
+                    keys.push(k);
+                }
+                visited.remove(&(src as *const Source));
+                (!keys.is_empty()).then_some(SlotWordKey::Phi(*block, keys))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn load_clamped_slot_word(&mut self, index: V) -> V {
+        let c = self.cur;
+        // Inside the table whatever the index (lanes that do not run
+        // compute one too): a root view has no bounds of its own.
+        let last = self.s.m.i32(crate::emit::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let h = self.s.root_srv_handle(crate::emit::shader::SLOT_STRIDES);
+        // `slot <= SLOT_STRIDES_COUNT - 1` (`0x1f_ffff`), so `byte <= 0x7f_fffc <= 0x7fff_ffc0`.
+        let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
+        #[cfg(test)]
+        {
+            self.slot_word_loads_emitted += 1;
+        }
+        self.s.m.extract(c, r, 0)
+    }
+
+    pub(super) fn fill_slot_word_phi(
+        &mut self,
+        phi: V,
+        block: usize,
+        args: PendingSlotWordArgsRef<'_>,
+    ) -> Result<(), Why> {
+        let p = self.x.p;
+        let mut incoming = Vec::new();
+        match args {
+            PendingSlotWordArgsRef::Phi(args) => {
+                for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or("a descriptor joined from a later block")?;
+                    let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let res = self.slot_word(arg);
+                    self.cur = here;
+                    let word = res?.ok_or("a composite slot_word without a heap leaf")?;
+                    incoming.push((word, at));
+                }
+            }
+            PendingSlotWordArgsRef::LanePhi(args) => {
+                for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or("a descriptor joined from a later block")?;
+                    let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
+                    let word = match arg {
+                        Some(arg) => {
+                            let here = std::mem::replace(&mut self.cur, at);
+                            let res = self.slot_word(arg);
+                            self.cur = here;
+                            res?.ok_or("a composite slot_word without a heap leaf")?
+                        }
+                        // `resource::track` emits `None` solely for edges proven
+                        // unreachable (`meet == false`) for every lane reaching
+                        // this access. Matching `lane_heap_index`, supply inert 0
+                        // with no `SLOT_STRIDES` load so dead edges can never
+                        // affect any active lane.
+                        None => self.s.m.i32(0),
+                    };
+                    incoming.push((word, at));
+                }
+            }
+        }
+        self.s.m.set_phi(phi, incoming);
+        Ok(())
+    }
+
+    /// The host's dword for the buffer view `src` names, when every reachable
+    /// branch of `src` picks its descriptor from the view heap (`ResourceHeap`):
+    /// its stride and kind ([`crate::emit::shader::SLOT_STRIDES`]), in the current
+    /// block.
     pub(super) fn slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
-        let Source::Loaded { load, first } = src else {
+        match src {
+            Source::Loaded { load, first } => {
+                if !self.is_heap_load(*load) {
+                    return Ok(None);
+                }
+                let key = (self.cur, *load, *first);
+                if let Some(&v) = self.strides.get(&key) {
+                    return Ok(Some(v));
+                }
+                let slot = self.heap_index(*load, *first, false)?;
+                let v = self.load_clamped_slot_word(slot);
+                self.strides.insert(key, v);
+                Ok(Some(v))
+            }
+            Source::Lanes { mask, args } | Source::Select { scc: mask, args }
+                if args.len() == 2 =>
+            {
+                let Some(key) = self.slot_word_key(src, &mut HashSet::new()) else {
+                    return Ok(None);
+                };
+                let cache_key = (self.cur, key);
+                if let Some(&v) = self.composite_strides.get(&cache_key) {
+                    return Ok(Some(v));
+                }
+                let cond = if matches!(src, Source::Lanes { .. }) {
+                    let &m = self
+                        .x
+                        .st
+                        .masks
+                        .get(mask)
+                        .ok_or("a descriptor chosen per lane by an untracked mask")?;
+                    self.boolean(m, self.cur)?
+                } else {
+                    match self.get(*mask)? {
+                        Val::Bit(x) => x,
+                        _ => return Err("SCC without a value"),
+                    }
+                };
+                let (Some(set), Some(clear)) =
+                    (self.slot_word(&args[0])?, self.slot_word(&args[1])?)
+                else {
+                    return Ok(None);
+                };
+                let v = self.s.m.select(self.cur, cond, set, clear);
+                #[cfg(test)]
+                {
+                    self.slot_word_composites_emitted += 1;
+                }
+                self.composite_strides.insert(cache_key, v);
+                Ok(Some(v))
+            }
+            Source::LanePhi { block, args } => {
+                self.slot_word_phi(src, *block, PendingSlotWordArgsRef::LanePhi(args))
+            }
+            Source::Phi { block, args } => {
+                self.slot_word_phi(src, *block, PendingSlotWordArgsRef::Phi(args))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// [`Self::slot_word`] for a `buffer_atomic_*` under [`table_atomics`]: the host's dword
+    /// for the buffer view `src` names, whether the program picks it from the view heap or
+    /// takes it through a descriptor table (loaded, phi, select and lane forms; `0` where a
+    /// table's entry names bytes directly in the heap view), in the current block. Ported
+    /// from the Arc line's `2d8345d2` onto main's slot words.
+    pub(super) fn table_slot_word(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        let index = match src {
+            Source::Built { .. } | Source::Constant(_) => return Ok(None),
+            Source::Loaded { load, first } => {
+                let wanted = self
+                    .scalar
+                    .get(load)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::ResourceHeap || p.root == RootType::Table);
+                if !wanted {
+                    return Ok(None);
+                }
+                self.heap_index(*load, *first, false)?
+            }
+            Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8)?,
+            Source::Select { scc, args } => self.select_index(*scc, args, false)?,
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
+                self.lane_heap_index(src, false)?
+            }
+        };
+        let mut v = self.load_clamped_slot_word(index);
+        if self.through_tables(src, false) {
+            let (in_heap, _, _) = self.in_heap(index);
+            let zero = self.s.m.i32(0);
+            v = self.s.m.select(self.cur, in_heap, zero, v);
+        }
+        Ok(Some(v))
+    }
+
+    pub(super) fn slot_word_phi(
+        &mut self,
+        src: &Source,
+        block: usize,
+        args: PendingSlotWordArgsRef<'_>,
+    ) -> Result<Option<V>, Why> {
+        let Some(key) = self.slot_word_key(src, &mut HashSet::new()) else {
             return Ok(None);
         };
-        let heap = self
-            .scalar
-            .get(load)
-            .and_then(|a| self.x.native.layout.get(a.param))
-            .is_some_and(|p| p.root == RootType::ResourceHeap);
-        if !heap {
-            return Ok(None);
-        }
-        let key = (self.cur, *load, *first);
-        if let Some(&v) = self.strides.get(&key) {
+        let join = self.block[block].expect("checked by slot_word_key");
+        let cache_key = (join, key);
+        if let Some(&v) = self.composite_strides.get(&cache_key) {
             return Ok(Some(v));
         }
-        let slot = self.heap_index(*load, *first, false)?;
-        let v = self.stride_at(slot);
-        self.strides.insert(key, v);
-        Ok(Some(v))
+        let phi = self.s.m.phi(join, self.s.t.i32);
+        #[cfg(test)]
+        {
+            self.slot_word_composites_emitted += 1;
+        }
+        self.composite_strides.insert(cache_key, phi);
+        let pending = self.x.p.blocks[block]
+            .preds
+            .iter()
+            .any(|&q| self.block[q].is_some() && self.tail[q].is_none());
+        if pending {
+            let owned = match args {
+                PendingSlotWordArgsRef::Phi(a) => PendingSlotWordArgs::Phi(a.to_vec()),
+                PendingSlotWordArgsRef::LanePhi(a) => PendingSlotWordArgs::LanePhi(a.to_vec()),
+            };
+            self.pending_slot_words.push(PendingSlotWord { phi, block, args: owned });
+        } else {
+            self.fill_slot_word_phi(phi, block, args)?;
+        }
+        Ok(Some(phi))
     }
 
     /// [`Self::slot_word`], and with [`crate::emit::typed_table_atomics`]
@@ -1049,21 +1523,32 @@ impl<'a> Lower<'a> {
     }
 
     /// The bytes by which the raw view of the buffer descriptor `src` begins
-    /// before the console's view (`shader.rs` `SLOT_SHIFTS`), for a
-    /// descriptor from a table or the view heap: read from the host's table
-    /// by the heap slot the handle is made from, in the current block. None
-    /// for root views (their bias is [`Self::root_bias`]) and constant
-    /// descriptors.
+    /// before the console's view, for a descriptor from a table or the view
+    /// heap (the slot's `t253` `SLOT_SHIFTS` dword, or a table word's
+    /// `BYTES_IN_HEAP` offset), in the current block. None for root views
+    /// (their bias is [`Self::root_bias`]) and constant descriptors.
     pub(super) fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        Ok(self.view_shift_bounded(src, true)?.map(|(v, _)| v))
+    }
+
+    /// [`Self::view_shift`] together with a statically proven upper bound on
+    /// the shift in bytes. Pass `allow_in_heap = true` for raw SRVs
+    /// (`props == (11, 0)`) and `false` for raw UAVs (`props == (11 | 0x1000, 0)`),
+    /// where `BYTES_IN_HEAP` is never used.
+    pub(super) fn view_shift_bounded(
+        &mut self,
+        src: &Source,
+        allow_in_heap: bool,
+    ) -> Result<Option<(V, u32)>, Why> {
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let key = (self.cur, *load, *first, allow_in_heap);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let v = self.listed_shift_bounded(src, index, allow_in_heap);
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -1073,20 +1558,55 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        Ok(Some(self.listed_shift(src, index)))
+        Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
     }
 
-    /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
-    /// through a table's list, the offset of its bytes in the heap view
-    /// where the word names them there ([`Self::in_heap`]), as the raw
-    /// handle of [`Self::listed`] is then the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    /// [`Self::view_shift_bounded`] of `index`, the word of `src`: the `t253`
+    /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
+    /// (`allow_in_heap == true`) `entry << 4` when bit 31 (`BYTES_IN_HEAP`)
+    /// is set. A tabled word is masked with `0xCFFF_FFFF` first: bits
+    /// `28..29` (the shift the layer packed into it) are cleared and bit 31
+    /// is kept for `in_heap` / `UMin`.
+    ///
+    /// The packed bits are not read. They hold the slot's shift as it was
+    /// when the layer built the table word, while the heap slot and its
+    /// `t253` dword are rewritten in place when the slot takes another view;
+    /// a word built before that rewrite and read after it gives the old
+    /// shift for the new view.
+    pub(super) fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
-            return self.shift_at(index);
+            return (self.shift_at(index), crate::emit::shader::CONSTANTS_REACH as u32);
         }
-        let (in_heap, _, offset) = self.in_heap(index);
-        let shift = self.shift_at(index);
-        self.s.m.select(self.cur, in_heap, offset, shift)
+        let key = (self.cur, index, allow_in_heap);
+        if let Some(&v) = self.listed_shifts.get(&key) {
+            return v;
+        }
+        let c = self.cur;
+        // There is no constant-index case to branch on: reaching here means
+        // `src` goes through a table (the guard above), and a tabled word's
+        // index is the `SLOT_TABLES` load `heap_slot` emits -- a runtime value,
+        // never a translation-time constant. A descriptor phi, select, or
+        // per-lane pick is an instruction too. Every index takes the masked
+        // path below.
+        let mask = self.s.m.i32(0xcfff_ffff);
+        let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
+        let zero = self.s.m.i32(0);
+        let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
+        // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
+        // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
+        // into `t253`, which faults smaller test tables and misses L1$ at tail).
+        let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
+        let shift = self.shift_at(shift_idx);
+        let res = if !allow_in_heap {
+            (shift, crate::emit::shader::CONSTANTS_REACH as u32)
+        } else {
+            let four = self.s.m.i32(4);
+            let offset = self.s.m.bin(c, Bin::Shl, index, four);
+            let v = self.s.m.select(c, in_heap, offset, shift);
+            (v, crate::emit::shader::CONSTANTS_REACH as u32)
+        };
+        self.listed_shifts.insert(key, res);
+        res
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -1101,31 +1621,39 @@ impl<'a> Lower<'a> {
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let h = self.s.root_srv_handle(crate::emit::shader::SLOT_SHIFTS);
-        let iu = self.s.m.undef(self.s.t.i32);
-        let mask = self.s.m.i8(1);
-        let align = self.s.m.i32(4);
-        let r = self.s.op(
-            c,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            self.s.t.res_ret,
-            139,
-            &[h, byte, iu, mask, align],
-        );
-        let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        // `slot <= SLOT_STRIDES_COUNT - 1` (`0x1f_ffff`), so `byte <= 0x7f_fffc <= 0x7fff_ffc0`.
+        let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
+        self.s.m.extract(c, r, 0)
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
-    /// early, in the current block: `off + shift`, or `off` itself where the
+    /// early (bounded by `shift_max`), in the current block: `off + shift`, or
+    /// `off` itself where the sum passes 2^32.
+    pub(super) fn shifted_bounded(&mut self, off: V, shift: V, shift_max: u32) -> V {
+        let c = self.cur;
+        let biased = self.s.m.bin(c, Bin::Add, off, shift);
+        // `off <= u32::MAX - shift_max` guarantees `off + shift <= u32::MAX`
+        // (cannot wrap 32 bits).
+        if self.s.m.known_u32_max(off, 12) <= u32::MAX - shift_max {
+            return biased;
+        }
+        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
+        self.s.m.select(c, wrapped, off, biased)
+    }
+
+    /// The byte offset `off` through a raw view that begins `shift` bytes
+    /// early (from [`Self::view_shift`], bounded by `CONSTANTS_REACH = 0x7fff_0000`),
+    /// in the current block: `off + shift`, or `off` itself where the
     /// sum passes 2^32. An offset of 2^32 - 4, say (an element below index
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
     pub(super) fn shifted(&mut self, off: V, shift: V) -> V {
-        let c = self.cur;
-        let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
-        self.s.m.select(c, wrapped, off, biased)
+        let shift_max = self
+            .s
+            .m
+            .known_u32_max(shift, 12)
+            .min(crate::emit::shader::CONSTANTS_REACH as u32);
+        self.shifted_bounded(off, shift, shift_max)
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -1291,19 +1819,9 @@ impl<'a> Lower<'a> {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
                 let h = self.s.root_srv_handle(crate::emit::shader::SLOT_TABLES);
-                let iu = self.s.m.undef(i32t);
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let r = self.s.op(
-                    c,
-                    "rawBufferLoad.f32",
-                    Attr::ReadOnly,
-                    self.s.t.res_ret,
-                    139,
-                    &[h, byte, iu, mask, align],
-                );
-                let f = self.s.m.extract(c, r, 0);
-                self.as_int(f)
+                // `index = addr >> 5 <= 0x07ff_ffff`, so `byte <= 0x1fff_fffc <= 0x7fff_ffc0`.
+                let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
+                self.s.m.extract(c, r, 0)
             }
             RootType::ResourceHeap => match crate::emit::shader::view_title_limit() {
                 0 => index,

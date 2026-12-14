@@ -140,6 +140,7 @@ mod at;
 pub mod mips;
 
 // What the rest of the crate takes from here (`crate::texevents::...`).
+pub(crate) use hosted::{VIEWS_BY_LISTS, VIEW_AGES, ViewNote, view_age_line, view_age_watched};
 pub(crate) use drain::{Drained, shader_read, take, take_objects};
 pub use feed::video_written;
 pub(crate) use feed::object_told;
@@ -162,7 +163,7 @@ pub(crate) use placed::{left, placed, slot_writing, slot_written};
 pub use releases::unmapped;
 pub(crate) use releases::{
     freed_held, linger, linger_over, lingered, ours, released, slot_freed, slot_returning,
-    slots_showing,
+    slots_showing_batch,
 };
 pub(crate) use report::nulled;
 #[cfg(feature = "diagnostics")]

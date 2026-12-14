@@ -309,7 +309,7 @@ fn give_back<T>(
 
 /// The first of `n` free slots in a row in `taken`, searched from `next`
 /// round the ring (a run does not wrap past the end).
-fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+pub(crate) fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
     let len = taken.len();
     if n == 0 || n > len {
         return None;
@@ -333,7 +333,7 @@ fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
 /// across `next` is found too. From `next == 0` the first part is the whole
 /// ring and there is nothing before `next` to come back for. `n` is at
 /// least 1 ([`free_run`] returns before it otherwise).
-fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
+pub(crate) fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
     let next = next.min(len);
     let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
     (next..len).chain(0..back)
@@ -482,7 +482,7 @@ mod tests {
 /// Whether the `failures`-th refusal of dynamic slots is worth a warning:
 /// the first and every 1024th after, so that an exhaustion that lasts
 /// stays visible in the log without a line per refusal.
-fn dynamic_refusal_due(failures: u64) -> bool {
+pub(crate) fn dynamic_refusal_due(failures: u64) -> bool {
     failures == 1 || failures.is_multiple_of(1024)
 }
 

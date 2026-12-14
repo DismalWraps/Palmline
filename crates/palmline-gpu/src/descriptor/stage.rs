@@ -1779,6 +1779,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // the heap's table of shifts.
     let resource = match super::host::make(&view, at) {
         Some((resource, shift)) => {
+            let stride_word = super::host::view_stride_word(&view);
+            let shift = super::host::shift_for_stride(shift, stride_word);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             super::host::write_table_stride(heap.strides.as_deref(), heap.base + slot, super::host::view_stride_word(&view));
             #[cfg(feature = "diagnostics")]
@@ -2029,6 +2031,8 @@ impl Mine {
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
+        let stride_word = super::host::view_stride_word(&view);
+        let shift = super::host::shift_for_stride(shift, stride_word);
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
         super::host::write_table_stride(heap.strides.as_deref(), heap.base + slot, super::host::view_stride_word(&view));
         #[cfg(feature = "diagnostics")]
@@ -2097,17 +2101,69 @@ impl Mine {
     }
 }
 
+/// Clears entry `e`'s published key if it still answers `generation`.
+fn clear_released_key(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// Called with the view table locked; returns whether entry `i`'s page
+/// exists so the caller can retire any kept view after dropping `VIEWS`.
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    let Some(e) = entry_made(i) else {
+        return false;
+    };
+    clear_released_key(e, generation);
+    true
+}
+
+/// Retires table entry `i`'s kept view for `generation` after `VIEWS` has
+/// been dropped. Rechecks `held`'s generation under `e.kept` so a reused
+/// slot of a newer generation is preserved, and clears any key published
+/// between `VIEWS` unlock and `e.kept` acquisition before clearing `e.view`.
+fn forgot_in(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    i: u32,
+    generation: u32,
+) -> Option<Ended> {
+    let e = table.made(i)?;
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if (held.as_ref()?.key >> 32) as u32 != generation {
+        return None;
+    }
+    clear_released_key(e, generation);
+    e.used.store(0, Relaxed);
+    // Its key cleared, then its place: it answers no more, and ends.
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// Retires any kept views for `(entry, generation)` pairs collected while
+/// `VIEWS` was held, batching them through [`retire_all`] once `VIEWS` has
+/// been dropped.
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let retired: Vec<Ended> = entries
+        .iter()
+        .filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation))
+        .collect();
+    if !retired.is_empty() {
+        retire_all(retired);
     }
 }
 
@@ -2677,11 +2733,15 @@ mod sweep_tests {
     ) {
         let e = table.entry(idx).expect("valid page index");
         e.used.store(used, Relaxed);
-        e.key.store(key, Release);
         if let Some((a, b)) = range {
             ranged.lock().unwrap().get_or_insert_with(Ranged::default).insert(idx, 1, a, b);
         }
-        *e.kept.lock().unwrap() = Some(fake_kept(key, range));
+        let kept = fake_kept(key, range);
+        // Write order matches `put_kept`: held entry, then `view`, then `key`.
+        let view_ptr = Arc::as_ptr(&kept).cast_mut();
+        *e.kept.lock().unwrap() = Some(kept);
+        e.view.store(view_ptr, Release);
+        e.key.store(key, Release);
     }
 
     #[test]

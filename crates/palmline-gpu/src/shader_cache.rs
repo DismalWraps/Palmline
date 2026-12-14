@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use palmline_pipeline::{Cache, CacheKey, Converter};
 use palmline_shader::emit::{HostShader, StaticSampler, UserData};
+use palmline_shader::native::StageIo;
 use palmline_shader::resource::RootIndexedView;
-use palmline_shader::{HwStage, RootType};
+use palmline_shader::{HwStage, NativeProgram, RootType, UsedResource};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +34,13 @@ pub fn use_shader_cache(dir: PathBuf) {
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
+    }
+}
+
+/// Flushes any pending async shader cache writes to disk.
+pub(crate) fn end() {
+    if let Some(cache) = CACHE.get() {
+        cache.flush();
     }
 }
 
@@ -129,6 +137,12 @@ fn hash_settings(hash: &mut blake3::Hasher) {
     // by it): each only while on, so the translations cached without
     // them keep their key.
     hash.update(&translation_switches_on());
+    // And whether pixel programs read barycentrics from inputs of ours (a card
+    // without them, `palmline_shader::emit::set_emulate_barycentrics`): only while
+    // on, so the keys of other hosts stay as they were.
+    if palmline_shader::emit::barycentrics_emulated() {
+        hash.update(b"barycentrics_emulated\0");
+    }
     // And `PALMLINE_HOST_FLOAT`'s float forms (NVIDIA only): only while on, so the
     // keys without them stay as they were.
     let float_bits = palmline_shader::emit::host_float_bits();
@@ -224,6 +238,111 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| palmline_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, QUAD, translate)
+}
+
+/// What a pipeline needs to know of a container's console programs besides their
+/// translation (`crate::pipeline` `Translated`): read in one pass over their code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NativeMeta {
+    pub(crate) used: Vec<UsedResource>,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) stores_images: bool,
+    pub(crate) threads: Option<[u32; 3]>,
+    pub(crate) depth_first: bool,
+    pub(crate) diag: Option<(u32, [u32; 3])>,
+}
+
+/// Single-pass inspection of a console program's GFX10 ISA for buffer, raw-address,
+/// and image stores/atomics.
+pub(crate) fn inspect_stores(program: &NativeProgram) -> (bool, bool, bool) {
+    use palmline_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return (true, true, true);
+    };
+    let (mut stores, mut by_addr, mut images) = (false, false, false);
+    for i in &code {
+        let name = i.name();
+        match i.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    stores = true;
+                }
+            }
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    stores = true;
+                    by_addr = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    stores = true;
+                    by_addr = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    images = true;
+                }
+            }
+            _ => {}
+        }
+        if stores && by_addr && images {
+            break;
+        }
+    }
+    (stores, by_addr, images)
+}
+
+pub(crate) fn depth_first_of(programs: &[NativeProgram]) -> bool {
+    programs.iter().any(|p| {
+        matches!(
+            (p.stage, &p.io),
+            (HwStage::Ps, StageIo::Ps { db_shader_control, .. })
+                if db_shader_control & 1 << 12 != 0 && db_shader_control & (0b111 | 1 << 8) == 0
+        )
+    })
+}
+
+pub(crate) fn native_meta(programs: &[NativeProgram], diag: Option<(u32, [u32; 3])>) -> NativeMeta {
+    let (mut stores, mut stores_by_address, mut stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        (false, false, false)
+    };
+    for p in programs {
+        let (s, sa, si) = inspect_stores(p);
+        stores |= s;
+        stores_by_address |= sa;
+        stores_images |= si;
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+    }
+    let threads = programs.iter().find_map(|p| match p.io {
+        StageIo::Cs(cs) => Some(cs.threads),
+        _ => None,
+    });
+    let depth_first = depth_first_of(programs);
+    let used = programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
+        .map(|p| p.used.clone())
+        .unwrap_or_default();
+    NativeMeta {
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        depth_first,
+        diag,
+    }
 }
 
 /// The entries' converter names: a translation, and a pixel program's quad

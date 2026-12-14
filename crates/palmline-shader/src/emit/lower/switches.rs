@@ -6,15 +6,18 @@ use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::ir::{Inst, Program, Reg, Value};
 use crate::native::HwStage;
 use crate::structure::Structured;
+use crate::structure::LaneExit;
+use std::collections::HashSet;
+use super::lane_analysis::all_lane_blocks;
 
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
-/// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
-/// without affecting NVIDIA GPUs.
+/// Tells the translator whether the host GPU is AMD (as `palmline-gpu`'s
+/// `Host::is_amd` decides), enabling AMD-only workarounds (such as BVH
+/// builder atomic UAV fences) without affecting other GPUs.
 pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -24,18 +27,144 @@ pub(in crate::emit) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Tells the translator whether the host GPU is Intel (`VendorId == 0x8086`): the host's
+/// vendor ([`crate::emit::set_host_vendor`]) becomes Intel's, or an Intel vendor told before
+/// is forgotten. The host device tells the vendor itself; this is for tools and tests.
+pub fn set_host_intel(on: bool) {
+    if on {
+        crate::emit::set_host_vendor(crate::emit::INTEL);
+    } else if crate::emit::host_vendor() == crate::emit::INTEL {
+        crate::emit::set_host_vendor(0);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: override [`host_is_intel`].
+    pub(crate) static TEST_HOST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is Intel's ([`crate::emit::set_host_vendor`]).
+pub fn host_is_intel() -> bool {
+    #[cfg(test)]
+    if let Some(intel) = TEST_HOST_INTEL.get() {
+        return intel;
+    }
+    crate::emit::host_vendor() == crate::emit::INTEL
+}
+
+/// The forms of a translation that are for Intel's driver and compiler
+/// (`igc-default64.dll`; #2246), one bit each, as this translator's own switches give them:
+/// see [`intel_forms`].
+pub const INTEL_COMMITTED_GUARD: u8 = 1;
+
+/// See [`table_atomics`].
+pub const INTEL_TABLE_ATOMICS: u8 = 2;
+
+/// See [`lds_wave_fence_on`].
+pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
+
+/// Whether the LDS wave fence is on for some programs ([`crate::emit::lds_wave_fence_key`]):
+/// which programs take it is [`crate::emit::lds_wave_fence_for`]'s.
+pub fn lds_wave_fence_on() -> bool {
+    intel_forms() & INTEL_LDS_WAVE_FENCE != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`intel_forms`] as given, whatever the host and the
+    /// environment say.
+    pub(crate) static TEST_INTEL_FORMS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// The Intel forms that are on (`INTEL_*` bits), each by this translator's switch for it: the
+/// committed hit's getters behind a hit ([`crate::emit::rt_hit_guard`], `PALMLINE_RT_HIT_GUARD`:
+/// on for Intel and AMD cards), typed atomics through a table's view
+/// ([`crate::emit::typed_table_atomics`], `PALMLINE_TYPED_TABLE_ATOMICS`) and the LDS wave fence
+/// ([`crate::emit::lds_wave_fence_key`], `PALMLINE_LDS_WAVE_FENCE`). The lowering asks those
+/// switches itself; the shader cache keys them each.
+pub fn intel_forms() -> u8 {
+    #[cfg(test)]
+    if let Some(forms) = TEST_INTEL_FORMS.get() {
+        return forms;
+    }
+    let mut forms = 0;
+    if crate::emit::rt_hit_guard() {
+        forms |= INTEL_COMMITTED_GUARD;
+    }
+    if crate::emit::typed_table_atomics() {
+        forms |= INTEL_TABLE_ATOMICS;
+    }
+    if crate::emit::lds_wave_fence_key().is_some() {
+        forms |= INTEL_LDS_WAVE_FENCE;
+    }
+    forms
+}
+
+/// Whether an inline ray query reads its committed hit's getters only behind a hit
+/// ([`intel_forms`], [`crate::emit::rt_hit_guard`]).
+pub(super) fn committed_guard() -> bool {
+    intel_forms() & INTEL_COMMITTED_GUARD != 0
+}
+
+/// Whether a `buffer_atomic_*` through a table's view of a 32-bit integer format is a typed
+/// atomic ([`intel_forms`], [`crate::emit::typed_table_atomics`]).
+pub fn table_atomics() -> bool {
+    intel_forms() & INTEL_TABLE_ATOMICS != 0
+}
+
 /// `PALMLINE_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
 /// read once; the host is asked at each call (it is told when the device
 /// is made).
+/// `PALMLINE_GROUP_SYNC=1`: the title's `s_barrier` waits for the whole group only where every
+/// thread of it is sure to arrive: in a block every lane runs, in a program no lane can leave at
+/// the iteration limit ([`fence_only_barriers`]). Elsewhere it keeps its fences and does not
+/// wait. A wait some thread never reaches is undefined on the host and stands until the card is
+/// reset on Intel Arc A-series cards; the console's barrier is the wave's, and a wave that ended
+/// is not waited for. Off by default: every barrier waits.
+pub fn group_sync_reached_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::asked("PALMLINE_GROUP_SYNC").unwrap_or(false))
+}
+
+/// The blocks whose `s_barrier` a thread of the group may never reach
+/// ([`group_sync_reached_only`]): those some lanes do not run, and every one in a program with a
+/// loop closed by a plain jump (a lane still in it at the iteration limit leaves the program).
+pub(super) fn fence_only_barriers(p: &Program, st: &Structured) -> HashSet<usize> {
+    if !group_sync_reached_only() {
+        return HashSet::new();
+    }
+    barriers_a_thread_may_miss(p, st)
+}
+
+/// The blocks of [`fence_only_barriers`], whatever `PALMLINE_GROUP_SYNC` says.
+pub(crate) fn barriers_a_thread_may_miss(p: &Program, st: &Structured) -> HashSet<usize> {
+    let barrier = |b: usize| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier");
+    if !(0..p.blocks.len()).any(barrier) {
+        return HashSet::new();
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut place = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        place[b] = n;
+    }
+    let back = |from: usize, to: usize| {
+        let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+        at(from) != usize::MAX && at(to) <= at(from)
+    };
+    let cut_short = st.exits.iter().enumerate().any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+    let all = all_lane_blocks(st);
+    (0..p.blocks.len())
+        .filter(|&b| barrier(b))
+        .filter(|&b| cut_short || all.as_ref().is_none_or(|all| !all.get(b).copied().unwrap_or(false)))
+        .collect()
+}
+
 pub fn coherent_views_enabled() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("PALMLINE_COHERENT_VIEWS").as_deref().map(str::trim) {
-        Ok("0") => Some(false),
-        Ok("1") => Some(true),
-        _ => None,
-    });
+    let asked = *ASKED.get_or_init(|| palmline_core::switch::asked("PALMLINE_COHERENT_VIEWS"));
     asked.unwrap_or_else(host_is_amd)
 }
 
@@ -44,11 +173,10 @@ pub fn coherent_views_enabled() -> bool {
 /// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
 /// on NVIDIA, and overrideable via `PALMLINE_BVH_FENCES=0|1`.
 pub fn bvh_fences_enabled() -> bool {
-    match std::env::var("PALMLINE_BVH_FENCES").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
-    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| palmline_core::switch::asked("PALMLINE_BVH_FENCES"))
+        .unwrap_or_else(|| HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether pixel-shader `heap_handle` calls without `NonUniformResourceIndex`
@@ -65,11 +193,17 @@ pub fn bvh_fences_enabled() -> bool {
 /// (`0x887A0006`). Limited to pixel shaders (ported from iceboerg00/palmline-amd
 /// `5d7f95f`) so compute shaders keep per-lane indices intact.
 pub fn heap_first_lane_enabled() -> bool {
-    heap_first_lane_for(
-        host_is_amd(),
-        crate::emit::on_wine(),
-        std::env::var("PALMLINE_HEAP_FIRST_LANE").ok().as_deref(),
-    )
+    // Read once: this runs for every heap handle lowered. The host's vendor
+    // stays live, as the device is made after the first translations.
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| palmline_core::switch::asked("PALMLINE_HEAP_FIRST_LANE"));
+    heap_first_lane_default(host_is_amd(), crate::emit::on_wine(), asked)
+}
+
+/// [`heap_first_lane_for`] with the AMD Windows defaults this build has (on: an AMD card
+/// under Windows takes it unless asked otherwise).
+pub(super) fn heap_first_lane_default(is_amd: bool, on_wine: bool, asked: Option<bool>) -> bool {
+    heap_first_lane_for(true, is_amd, on_wine, asked)
 }
 
 /// Default for [`ps_keep_waterfall_enabled`]; set once when the host device is made (`true`
@@ -237,16 +371,15 @@ mod heap_nonuniform_tests {
     }
 }
 
+/// [`heap_first_lane_enabled`]'s rule: as `asked` says, else on an AMD host
+/// outside Wine when the AMD Windows defaults (`defaults`) are on.
 pub(in crate::emit) fn heap_first_lane_for(
+    defaults: bool,
     is_amd: bool,
     on_wine: bool,
-    override_val: Option<&str>,
+    asked: Option<bool>,
 ) -> bool {
-    match override_val.map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => is_amd && !on_wine,
-    }
+    asked.unwrap_or(defaults && is_amd && !on_wine)
 }
 
 #[cfg(test)]
@@ -301,11 +434,9 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
-/// Bitmask of the host float forms in use (bit 0: native FMax/FMin, bit 1: the legacy
-/// multiply's test of the one factor that is no finite non-zero constant, bit 2: med3 of
-/// two constants as a clamp). Opt-in on NVIDIA by `PALMLINE_HOST_FLOAT=1` (or a bitmask
-/// `1..7`; larp #484, from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / Darner); 0 (off) by
-/// default, so default translations and shader caches stay as they are.
+/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
+/// bit 2: med3 clamp). Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA
+/// via [`resolve_host_float_bits`]); override with `PALMLINE_HOST_FLOAT=0` (off) or `1..7`.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
@@ -313,21 +444,26 @@ pub fn host_float_bits() -> u32 {
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
-        std::env::var("PALMLINE_HOST_FLOAT")
-            .ok()
-            .and_then(|v| {
-                let s = v.trim();
-                if s == "0" || s.eq_ignore_ascii_case("off") {
-                    Some(0)
-                } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                    Some(0b111)
-                } else {
-                    s.parse::<u32>().ok().map(|b| b & 0b111)
-                }
-            })
-            .unwrap_or(0)
+        std::env::var("PALMLINE_HOST_FLOAT").ok().and_then(|v| {
+            let s = v.trim();
+            if s == "0" || s.eq_ignore_ascii_case("off") {
+                Some(0)
+            } else if s == "1" || s.eq_ignore_ascii_case("on") {
+                Some(0b111)
+            } else {
+                s.parse::<u32>().ok().map(|b| b & 0b111)
+            }
+        }).unwrap_or(0b111)
     });
     resolve_host_float_bits(bits, crate::emit::host_nvidia())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether barycentrics are emulated ([`barycentrics_emulated`]),
+    /// whatever [`set_emulate_barycentrics`] said.
+    pub(crate) static TEST_EMULATE_BARYCENTRICS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 
@@ -496,6 +632,46 @@ pub(in crate::emit) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> 
     n
 }
 
+pub(super) static EMULATE_BARYCENTRICS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host has no `SV_Barycentrics` (and so no
+/// `attributeAtVertex`), as GTX 10 series cards and RDNA 1 under Windows: a pixel program
+/// then reads them from inputs of ours instead ([`EMULATED_BARYCENTRICS`],
+/// [`EMULATED_CORNER`]), which the geometry stage `crate::emit::bary_gs::barycentric_gs` writes
+/// between the title's vertex shader and it. After GabrieelDuart/GabeGTA6 da2af1f.
+pub fn set_emulate_barycentrics(on: bool) {
+    EMULATE_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether barycentrics are read from inputs of ours ([`set_emulate_barycentrics`]).
+pub fn barycentrics_emulated() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EMULATE_BARYCENTRICS.get() {
+        return on;
+    }
+    EMULATE_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The input of ours that stands for `SV_Barycentrics` (x, y, z: the weights of the
+/// triangle's corners 0, 1, 2) where they are emulated.
+pub const EMULATED_BARYCENTRICS: &str = "PALMLINEBARY";
+
+/// Prefix of an input of ours holding another input's value at a triangle's corner 0, 1 or
+/// 2 (`PALMLINEV1_` then that input's name, the same index), constant, where
+/// `attributeAtVertex` is emulated.
+pub const EMULATED_CORNER: &str = "PALMLINEV";
+
+/// Whether the host's own widest waves are 32 lanes: [`host_uses_wave32`] without the forms
+/// for 32 lanes that a 64-lane host also tries ([`with_forced_wave32`]) and without lane pairs.
+pub(in crate::emit) fn host_max_wave_is_32() -> bool {
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return wave32;
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
@@ -565,6 +741,47 @@ mod panic_restore_tests {
     }
 
     #[test]
+    pub(super) fn lowering_modes_restore_their_thread_local_flags_after_unwind() {
+        unwinds(|| with_made(|| panic!("made")));
+        assert!(!MADE.get());
+
+        unwinds(|| with_console_branches(|| panic!("console branches")));
+        assert!(!CONSOLE_BRANCHES.get());
+
+        unwinds(|| with_local_waves_any(|| panic!("local waves any")));
+        assert!(!LOCAL_ANY.get());
+        assert!(!LOCAL_WAVES.get());
+
+        unwinds(|| with_idle_lds_reads(true, || panic!("idle LDS reads")));
+        assert!(!IDLE_LDS_READS.get());
+
+        unwinds(|| with_local_waves(|| panic!("local waves")));
+        assert!(!LOCAL_WAVES.get());
+
+        unwinds(|| with_measured_descriptors(|| panic!("measured descriptors")));
+        assert!(!MEASURED.get());
+
+        unwinds(|| with_quad_mask(|| panic!("quad mask")));
+        assert!(!QUAD_MASK.get());
+
+        unwinds(|| with_lane_pairs(|| panic!("lane pairs")));
+        assert!(!LANE_PAIRS.get());
+
+        unwinds(|| with_forced_wave32(|| panic!("forced wave32")));
+        assert!(!FORCED_WAVE32.get());
+    }
+
+    #[test]
+    pub(super) fn nested_lowering_modes_restore_the_previous_value_after_unwind() {
+        with_made(|| {
+            assert!(made_on());
+            unwinds(|| with_made(|| panic!("nested made")));
+            assert!(made_on());
+        });
+        assert!(!made_on());
+    }
+
+    #[test]
     fn lowering_switches_are_back_off_after_an_unwind() {
         unwinds(|| with_made(|| panic!("made")));
         assert!(!MADE.get());
@@ -603,5 +820,389 @@ mod panic_restore_tests {
             assert!(made_on());
         });
         assert!(!made_on());
+    }
+}
+
+#[cfg(test)]
+mod norm_quotient_tests {
+    use crate::emit::lower::norm_quotient_consts;
+
+    /// Exhaustive 0-bit-error check of `norm_quotient_consts` for ALL 131,068 codes
+    /// across `w = 2..=16`, under BOTH fused FMA and unfused mul+add, plus SNORM symmetry.
+    #[test]
+    fn norm_quotient_exact_product_split_is_bit_exact_for_all_widths_2_to_16() {
+        let mut checked = 0usize;
+        for w in 2..=16u32 {
+            let d = (1u64 << w) - 1;
+            let (hi_bits, lo_bits) = norm_quotient_consts(w);
+            let hi = f32::from_bits(hi_bits);
+            let lo = f32::from_bits(lo_bits);
+            for a in 0..=d {
+                let fa = a as f32;
+                let exact = ((a as f64) / (d as f64)) as f32;
+                // Fused FMA (`v_fma_f32`)
+                let fused = fa.mul_add(hi, fa * lo);
+                // Unfused mul+add (`v_mad_f32` / WARP)
+                let unfused = (fa * hi) + (fa * lo);
+                assert_eq!(
+                    fused.to_bits(),
+                    exact.to_bits(),
+                    "w={w} a={a} fused mismatch: got {:#010x}, want {:#010x}",
+                    fused.to_bits(),
+                    exact.to_bits()
+                );
+                assert_eq!(
+                    unfused.to_bits(),
+                    exact.to_bits(),
+                    "w={w} a={a} unfused mismatch: got {:#010x}, want {:#010x}",
+                    unfused.to_bits(),
+                    exact.to_bits()
+                );
+                // Negative SNORM symmetry (`-a / d == -(a / d)`)
+                if a > 0 {
+                    let nfa = -(a as f32);
+                    let nexact = -exact;
+                    assert_eq!(nfa.mul_add(hi, nfa * lo).to_bits(), nexact.to_bits());
+                    assert_eq!(((nfa * hi) + (nfa * lo)).to_bits(), nexact.to_bits());
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 131_068);
+    }
+}
+
+/// Golden check of the SCC that `s_add_i32` and `s_sub_i32` emit: with
+/// constant operands, the cleaned-up module of a program that picks 1 or 0
+/// by that SCC and stores it lists exactly as the one that stores the
+/// constant signed overflow (not whether the result is nonzero).
+#[cfg(test)]
+mod scalar_scc_tests {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_ADD_I32: u32 = 0x02;
+    const S_SUB_I32: u32 = 0x03;
+    /// SOPK opcode.
+    const S_ADDK_I32: u32 = 0x0f;
+    const S_MOV_B32: u32 = 0xBE80_0300;
+    /// The 32-bit literal after the instruction.
+    const LITERAL: u32 = 255;
+    /// Inline constants 1 and 0.
+    const ONE: u32 = 129;
+    const ZERO: u32 = 128;
+
+    const fn sop2(opcode: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+        0x8000_0000 | opcode << 23 | dst << 16 | src1 << 8 | src0
+    }
+
+    /// The listing of the program `make` followed by: s5 = the value it
+    /// left (`s_mov_b32`'s or `s_cselect_b32`'s), stored at the address in s[2:3].
+    fn listing(make: &[u32]) -> String {
+        let mut words = make.to_vec();
+        // v_mov_b32 v0, s2; v1, s3; v2, s5
+        words.extend([0x7E00_0202, 0x7E02_0203, 0x7E04_0205]);
+        // global_store_dword v[0:1], v2, off
+        words.extend([0xDC00_8000 | 0x1C << 18, 125 << 16 | 2 << 8]);
+        words.push(0xBF81_0000);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 3,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        crate::emit::lower::lower(&crate::emit::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        crate::emit::shader::LISTING.with(|l| l.take())
+    }
+
+    /// `op s4, a, b` (a and b put in s6 and s7 first), then `s_cselect_b32 s5, 1, 0`.
+    fn picked(op: u32, a: i32, b: i32) -> String {
+        listing(&[
+            S_MOV_B32 | 6 << 16 | LITERAL,
+            a as u32,
+            S_MOV_B32 | 7 << 16 | LITERAL,
+            b as u32,
+            sop2(op, 4, 6, 7),
+            sop2(0x0a, 5, ONE, ZERO),
+        ])
+    }
+
+    /// `s4 = a`, then `s_addk_i32 s4, k` (k sign-extended from 16 bits),
+    /// then `s_cselect_b32 s5, 1, 0`.
+    fn picked_addk(a: i32, k: u16) -> String {
+        listing(&[
+            S_MOV_B32 | 4 << 16 | LITERAL,
+            a as u32,
+            0xB000_0000 | S_ADDK_I32 << 23 | 4 << 16 | u32::from(k),
+            sop2(0x0a, 5, ONE, ZERO),
+        ])
+    }
+
+    #[test]
+    fn emitted_scc_is_the_signed_overflow() {
+        let one = listing(&[S_MOV_B32 | 5 << 16 | ONE]);
+        let zero = listing(&[S_MOV_B32 | 5 << 16 | ZERO]);
+        assert_ne!(one, zero);
+        let cases = [
+            // s_add_i32, overflowing.
+            (S_ADD_I32, i32::MAX, 1, true),
+            (S_ADD_I32, i32::MIN, -1, true),
+            (S_ADD_I32, i32::MAX, i32::MAX, true),
+            (S_ADD_I32, i32::MIN, i32::MIN, true),
+            // s_add_i32, not overflowing: nonzero results among them.
+            (S_ADD_I32, i32::MAX, 0, false),
+            (S_ADD_I32, i32::MIN, i32::MAX, false),
+            (S_ADD_I32, i32::MIN, 1, false),
+            (S_ADD_I32, 1, 2, false),
+            (S_ADD_I32, -1, 1, false),
+            // s_sub_i32, overflowing.
+            (S_SUB_I32, i32::MIN, 1, true),
+            (S_SUB_I32, i32::MAX, -1, true),
+            (S_SUB_I32, 0, i32::MIN, true),
+            (S_SUB_I32, i32::MAX, i32::MIN, true),
+            // s_sub_i32, not overflowing: nonzero results among them.
+            (S_SUB_I32, i32::MIN, 0, false),
+            (S_SUB_I32, i32::MAX, 1, false),
+            (S_SUB_I32, -1, i32::MIN, false),
+            (S_SUB_I32, i32::MIN, i32::MIN, false),
+            (S_SUB_I32, 5, 3, false),
+        ];
+        for (op, a, b, overflow) in cases {
+            let name = if op == S_ADD_I32 { "s_add_i32" } else { "s_sub_i32" };
+            let want = if overflow { &one } else { &zero };
+            let got = picked(op, a, b);
+            assert!(
+                got == *want,
+                "{name} {a}, {b}: SCC should be {}\n--- got\n{got}--- want\n{want}",
+                u8::from(overflow)
+            );
+        }
+        // s_addk_i32 at both ends of its 16-bit constant: 0x8000 is -32768
+        // and 0x7fff is 32767, so a zero-extended 0x8000 would get these wrong.
+        let addk = [
+            (i32::MAX, 0x7fff, true),
+            (i32::MIN, 0x8000, true),
+            (i32::MIN + 0x7fff, 0x8000, true),
+            (i32::MAX, 0x8000, false),
+            (i32::MIN, 0x7fff, false),
+            (i32::MAX - 0x7fff, 0x7fff, false),
+            (0, 0x8000, false),
+        ];
+        for (a, k, overflow) in addk {
+            let want = if overflow { &one } else { &zero };
+            let got = picked_addk(a, k);
+            assert!(
+                got == *want,
+                "s_addk_i32 {a}, {k:#x}: SCC should be {}
+--- got
+{got}--- want
+{want}",
+                u8::from(overflow)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/support/dxc.rs"]
+mod test_dxc;
+
+#[cfg(test)]
+mod cube_least_level_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    /// The compute shader samples a cube with zero gradients in v5..v8, then stores
+    /// the sampled value. v9..v12 supply the coordinates and optional least level.
+    fn sample_dxil(sample: [u32; 2], level_source: u32, wave64: bool) -> Vec<u8> {
+        let root = |user_data, slot| RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let range = |kind, table_offset_dwords, dwords, user_data, slot| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data,
+            slot,
+        };
+        // Keep both least levels in both programs. Only the source of v12 changes.
+        let select_level = 0x7E18_0300 | level_source; // v_mov_b32 v12, v13/v14
+        let words = [
+            0xBE84_0300u32, // s_mov_b32 s4, s0
+            0xBE85_0380,    // s_mov_b32 s5, 0
+            0xBE86_0301,    // s_mov_b32 s6, s1
+            0xBE87_0380,    // s_mov_b32 s7, 0
+            0xF40C_0202,
+            0xFA00_0000, // s_load_dwordx8 s[8:15], s[4:5], 0
+            0xF408_0403,
+            0xFA00_0000, // s_load_dwordx4 s[16:19], s[6:7], 0
+            0xF408_0502,
+            0xFA00_0040, // s_load_dwordx4 s[20:23], s[4:5], 64
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7E0C_0280, // v_mov_b32 v6, 0
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x7E10_0280, // v_mov_b32 v8, 0
+            0x7E12_02FF,
+            1.5f32.to_bits(), // v9: coordinates
+            0x7E14_02FF,
+            1.5f32.to_bits(), // v10: second coordinate
+            0x7E16_02FF,
+            2.0f32.to_bits(), // v11: face
+            0x7E1A_02FF,
+            1.0f32.to_bits(), // v13: low least level
+            0x7E1C_02FF,
+            4.0f32.to_bits(), // v14: high least level
+            select_level,
+            sample[0],
+            sample[1],
+            0xE070_0000,
+            0x8005_0400, // buffer_store_dword v4, off, s[20:23], 0
+            0xBF81_0000, // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 16,
+            layout: vec![root(0, 0), root(1, 1)],
+            used: vec![
+                range(ResourceType::Srv, 0, 8, 0, 0),
+                range(ResourceType::Sampler, 0, 4, 1, 1),
+                range(ResourceType::Uav, 16, 4, 0, 0),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        #[allow(unused_mut)]
+        let mut l = crate::emit::lower::lower(&crate::emit::lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut l.dxil).expect("DXIL validation failed");
+        }
+        l.dxil
+    }
+
+    const SAMPLE_D: u32 = 0xF088_0118;
+    const SAMPLE_D_CL: u32 = 0xF08C_0118;
+    const A32: u32 = 0x0082_0405;
+
+    #[test]
+    fn a_cube_sample_with_gradients_applies_its_least_level() {
+        for wave64 in [false, true] {
+            let sample = |opcode, source| sample_dxil([opcode, A32], source, wave64);
+            assert!(
+                sample(SAMPLE_D, 13) == sample(SAMPLE_D, 14),
+                "plain sample, wave64={wave64}"
+            );
+            assert!(
+                sample(SAMPLE_D_CL, 13) != sample(SAMPLE_D_CL, 14),
+                "ignored clamp, wave64={wave64}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires dxc on PATH to disassemble emitted DXIL"]
+    fn cube_sample_level_uses_the_maximum_of_log_lod_and_the_selected_clamp() {
+        fn result_of<'a>(dump: &'a str, call: &str) -> Option<&'a str> {
+            dump.lines()
+                .filter_map(|line| line.trim().split_once(" = "))
+                .find_map(|(result, instruction)| instruction.contains(call).then_some(result))
+        }
+
+        for wave64 in [false, true] {
+            for (source, clamp) in [(13, "1.000000e+00"), (14, "4.000000e+00")] {
+                for opcode in [SAMPLE_D, SAMPLE_D_CL] {
+                    let bytes = sample_dxil([opcode, A32], source, wave64);
+                    let dump = super::test_dxc::disassemble(&bytes);
+                    let log = result_of(&dump, "@dx.op.unary.f32(i32 23,").expect("log2 LOD");
+                    let lod = if opcode == SAMPLE_D_CL {
+                        let fmax =
+                            |x, y| format!("@dx.op.binary.f32(i32 35, float {x}, float {y})");
+                        result_of(&dump, &fmax(log, clamp))
+                            .or_else(|| result_of(&dump, &fmax(clamp, log)))
+                            .expect("FMax of the log2 LOD and selected least level")
+                    } else {
+                        log
+                    };
+                    assert!(
+                        dump.lines().any(|line| {
+                            line.contains("@dx.op.sampleLevel.f32(i32 62,")
+                                && line.contains(&format!(", float {lod})"))
+                        }),
+                        "expected SampleLevel to consume {lod}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod intel_form_tests {
+    use super::{INTEL_COMMITTED_GUARD, TEST_INTEL_FORMS, committed_guard};
+
+    #[test]
+    fn the_committed_guard_is_its_bit_of_the_forms() {
+        let was = TEST_INTEL_FORMS.replace(Some(0));
+        assert!(!committed_guard());
+        TEST_INTEL_FORMS.set(Some(INTEL_COMMITTED_GUARD));
+        assert!(committed_guard());
+        TEST_INTEL_FORMS.set(was);
     }
 }

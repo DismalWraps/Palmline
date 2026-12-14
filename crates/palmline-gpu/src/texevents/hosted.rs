@@ -1,6 +1,7 @@
 //! The registry's host textures ([`Hosted`]): described at an event, made by
 //! the first that needs them, counted alive; and those of mip handles.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -36,11 +37,12 @@ const MIP_HANDLE: usize = 3;
 /// by the first that needs it ([`Hosted::texture`]): the texture thread,
 /// handed the event's upload at once, before it reads the bytes; or, if
 /// they come first, the drain that sends the upload or a bind or copy that
-/// makes a slot showing it. Nothing of the title's call needs it: the call
-/// writes a record, and the levels' footprints follow from the
-/// description. Placing a texture in a heap in the title's call took 3.5
-/// ms of a 20 ms stretch of the title's serial thread where many views
-/// were written (a kernel trace).
+/// makes a slot showing it. A mip handle's texture is made ahead too, once
+/// a copy into it is queued ([`Hosted::make_ahead`]). Nothing of the
+/// title's call needs it: the call writes a record, and the levels'
+/// footprints follow from the description. Placing a texture in a heap
+/// in the title's call took 3.5 ms of a 20 ms stretch of the title's
+/// serial thread where many views were written (a kernel trace).
 pub(crate) struct Hosted {
     /// The host's description of it.
     pub(super) desc: D3D12_RESOURCE_DESC,
@@ -49,6 +51,10 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
+    /// which [`Hosted::texture`] takes from here; `None` inside: the host
+    /// had no memory for it then, or the texture was needed first.
+    ahead: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     pub(super) kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -72,6 +78,12 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// The host views made of it (their words), each with the number of
+    /// the last submission started when it was made ([`view_age`]).
+    viewed: Mutex<Vec<([u32; 10], ViewNote)>>,
+    /// The view words of the event that described it ([`placed`]): the
+    /// view made ahead when the texture is made.
+    pub(super) first_view: OnceLock<[u32; 10]>,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -110,11 +122,19 @@ pub(super) static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
+#[cfg(feature = "diagnostics")]
+static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+#[cfg(not(feature = "diagnostics"))]
 pub(super) static MADE_BY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub(super) static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+/// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
+/// to the maker that needs the texture). Written by the one thread that
+/// makes ahead.
+#[cfg(feature = "diagnostics")]
+static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
@@ -126,6 +146,38 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
+    /// The mip handles' copies ahead of a submission (`Host::mips_send`).
+    #[cfg(feature = "diagnostics")]
+    Handles = 3,
+    /// The mip handles' thread that makes the textures of queued copies
+    /// before the drain that sends them (`crate::mips`).
+    #[cfg(feature = "diagnostics")]
+    Ahead = 4,
+}
+
+/// One try at making a value ahead of the first that needs it: `make` runs
+/// unless a try was made before, or a maker that needs the value has asked
+/// already ([`ahead_or_now`]). What the cell holds then, and whether
+/// `make` ran.
+fn try_ahead<T>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> (&Option<T>, bool) {
+    let mut ran = false;
+    let held = ahead.get_or_init(|| {
+        ran = true;
+        make()
+    });
+    (held, ran)
+}
+
+/// The value for a maker that needs it now: the one a try ahead left in
+/// `ahead`, else `make`'s. A try in the air is waited for, and none starts
+/// after this, so one value is never made twice; a try that gave nothing
+/// is no verdict, `make` runs all the same. With the value, whether it
+/// came from ahead.
+fn ahead_or_now<T: Clone>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    match ahead.get_or_init(|| None) {
+        Some(value) => (Some(value.clone()), true),
+        None => (make(), false),
+    }
 }
 
 impl Hosted {
@@ -138,6 +190,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -145,6 +198,8 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -194,46 +249,118 @@ impl Hosted {
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// that asks while another makes it waits for that one's, a make
+    /// ahead in the air too). `None`: the host had no memory for it, and
+    /// has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+        self.texture_impl::<true>(by)
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn texture_uncounted(&self) -> Option<&ID3D12Resource> {
+        self.texture_impl::<false>(Maker::Drain)
+    }
+
+    fn texture_impl<const COUNT_MAKER: bool>(&self, by: Maker) -> Option<&ID3D12Resource> {
         self.made
             .get_or_init(|| {
-                let _zone = palmline_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let (made, ahead) = ahead_or_now(&self.ahead, || {
+                    let _zone = palmline_tracy::zone!("texture events: a host texture for the placement");
+                    self.make_texture(crate::host::host()?)
+                });
+                let Some((texture, bytes)) = made else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                // Counted before the cell has it, so a reader that finds it
+                // finds it counted.
+                let maker = if COUNT_MAKER {
+                    if ahead {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            Some(Maker::Ahead)
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        {
+                            None
+                        }
+                    } else {
+                        Some(by)
+                    }
+                } else {
+                    None
                 };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
+                self.count_made(bytes, maker);
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
+    }
+
+    /// Makes its texture ahead of the first that needs it, on the mip
+    /// handles' thread (`crate::mips`), which holds no lock of theirs. One
+    /// that needs it meanwhile waits for this make instead of placing a
+    /// second texture ([`ahead_or_now`]); a make the host has no memory
+    /// for is left to that one, which asks again after the frame's trim
+    /// has freed card memory.
+    pub(crate) fn make_ahead(&self) {
+        if self.settled() {
+            return;
+        }
+        let Some(host) = crate::host::host() else { return };
+        let (made, ran) = try_ahead(&self.ahead, || {
+            let _zone = palmline_tracy::zone!("texture events: a host texture made ahead");
+            self.make_texture(host)
+        });
+        if made.is_some() {
+            // Published at once, so it is counted and retired as any other.
+            #[cfg(feature = "diagnostics")]
+            let _ = self.texture(Maker::Ahead);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = self.texture_uncounted();
+        } else if ran {
+            #[cfg(feature = "diagnostics")]
+            AHEAD_FAILED.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Places its host texture and gives its bytes on the card, counting
+    /// nothing but a texture made with another description than its own.
+    /// `None`: the host had no memory for it.
+    fn make_texture(&self, host: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
+        let texture = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        Some((texture, bytes))
+    }
+
+    /// Counts a texture of `bytes` made by `by` as alive and made.
+    fn count_made(&self, bytes: u64, by: Option<Maker>) {
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        if let Some(by) = by {
+            MADE_BY[by as usize].fetch_add(1, Relaxed);
+        }
     }
 
     /// The texture if it was made.
@@ -244,6 +371,12 @@ impl Hosted {
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+    }
+
+    /// Whether a maker settled it: its texture was made, or the host had
+    /// no memory for it.
+    pub(crate) fn settled(&self) -> bool {
+        self.made.get().is_some()
     }
 
     /// The host had no memory for it (it never will).
@@ -283,8 +416,165 @@ impl Hosted {
     /// order).
     pub(super) fn copied_before_any_reader(&self) -> bool {
         let sent = self.sent.load(Relaxed);
-        sent != 0 && crate::host::finished() + 1 >= sent
+        sent != 0 && crate::host::finished() + 1 >= sent && (!view_age() || self.views_old())
     }
+
+    /// What is noted of the host view of `words`, if anything.
+    pub(crate) fn view_note(&self, words: &[u32; 10]) -> Option<ViewNote> {
+        self.viewed.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(w, _)| w == words).map(|&(_, note)| note)
+    }
+
+    /// Notes of the host view of `words` that it was made, or that none is
+    /// made of them ([`note_view`]).
+    pub(crate) fn view_noted(&self, words: &[u32; 10], note: ViewNote) {
+        let mut viewed = self.viewed.lock().unwrap_or_else(|e| e.into_inner());
+        note_view(&mut viewed, words, note);
+        VIEWS_MOST.fetch_max(viewed.len() as u64, Relaxed);
+    }
+
+    /// Every submission started before any of its views was made has
+    /// finished: no list on the card is older than a view of it.
+    fn views_old(&self) -> bool {
+        views_old_at(&self.viewed.lock().unwrap_or_else(|e| e.into_inner()), crate::host::finished())
+    }
+}
+
+/// What is noted of a texture's host view of some view words
+/// ([`Hosted::view_noted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewNote {
+    /// Made, with this many submissions started.
+    Made(u64),
+    /// The slot's write makes no view of these words (a texture the host
+    /// had no memory for, a view that does not fit its texture): the slot
+    /// reads null, and there is nothing to wait for.
+    NoView,
+}
+
+/// Notes `note` of the view of `words` among a texture's `viewed`. The
+/// first note that a view was made is kept: the view is as old as its
+/// first making. A note that none is made gives way to a later note that
+/// one was, which counts from then: it is never read as an old view.
+fn note_view(viewed: &mut Vec<([u32; 10], ViewNote)>, words: &[u32; 10], note: ViewNote) {
+    match viewed.iter_mut().find(|(w, _)| w == words) {
+        None => viewed.push((*words, note)),
+        Some((_, was @ ViewNote::NoView)) => *was = note,
+        Some((_, ViewNote::Made(_))) => {}
+    }
+}
+
+/// [`Hosted::views_old`] for the views `viewed` with `finished` submissions
+/// finished (words no view is made of have none to be young).
+fn views_old_at(viewed: &[([u32; 10], ViewNote)], finished: u64) -> bool {
+    viewed.iter().all(|&(_, note)| !matches!(note, ViewNote::Made(stamp) if finished < stamp))
+}
+
+/// Whether a title slot waits before it is made of a view with `note`
+/// (`None`: no view was made ahead, and the slot's write would make it),
+/// with `finished` submissions finished. A view with no note waits as a
+/// young one does: only a view known to be older than every list on the
+/// card is shown.
+pub(crate) fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
+    match note {
+        None => true,
+        Some(ViewNote::Made(stamp)) => finished < stamp,
+        Some(ViewNote::NoView) => false,
+    }
+}
+
+/// A slot is made of a registry texture only with a host view older than
+/// every list on the card: under Wine, or with `PALMLINE_VIEW_AGE=1`
+/// ([`view_age_mode`]).
+///
+/// The host writes a slot from the CPU while lists sent before may still
+/// read it (a program that picks its textures by index reads whatever slot
+/// its data names). The host's image view is made by the write
+/// (`CreateShaderResourceView`), so such a list reads a view made after its
+/// submission, which vkd3d-proton's descriptor QA reports ("view made
+/// after the submission"). On a driver whose image descriptors are indices
+/// into a table of its own (NVIDIA), a list older than the view can read
+/// the entry's previous content: a view of memory freed since, a page
+/// fault on the card (Xid 31, Xid 109 on Linux).
+///
+/// So the view is made ahead, in a slot of a heap no list reads
+/// (`crate::descriptor::host` `preview`; vkd3d-proton keeps a texture's
+/// views by description, so the slot's write finds that one): when the
+/// texture is made, of its event's view ([`placed`]), and when a slot's
+/// record is first judged ([`hold`]). And a slot waits, held on what it
+/// shows, until every submission started before the view was made has
+/// finished ([`Hosted::views_old`]).
+pub(crate) fn view_age() -> bool {
+    view_age_mode() == VIEW_AGE_HELD
+}
+
+/// [`view_age_mode`]: nothing is noted or held (native Windows, whose
+/// descriptors carry the whole view).
+const VIEW_AGE_UNWATCHED: u8 = 0;
+/// [`view_age_mode`]: view ages are counted, nothing is held
+/// (`PALMLINE_VIEW_AGE=0`, for an A/B).
+const VIEW_AGE_COUNTED: u8 = 1;
+/// [`view_age_mode`]: views are made ahead and slots wait for them.
+const VIEW_AGE_HELD: u8 = 2;
+
+/// What [`view_age`] does in this run ([`view_age_mode_of`]).
+pub(crate) fn view_age_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| view_age_mode_of(std::env::var_os("PALMLINE_VIEW_AGE").as_deref(), crate::host::on_wine()))
+}
+
+/// The mode for `PALMLINE_VIEW_AGE`'s value and whether we run under Wine:
+/// held under Wine, unwatched on Windows. An off word (`palmline_core::switch`:
+/// `0`, `off`, `false`, `no`) counts only, an on word holds; unset, empty
+/// or any other value (warned of) leaves the platform's default.
+fn view_age_mode_of(var: Option<&std::ffi::OsStr>, wine: bool) -> u8 {
+    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    match palmline_core::switch::word_in("PALMLINE_VIEW_AGE", var, &WORDS) {
+        Some("0" | "off" | "false" | "no") => VIEW_AGE_COUNTED,
+        Some(_) => VIEW_AGE_HELD,
+        None if wine => VIEW_AGE_HELD,
+        None => VIEW_AGE_UNWATCHED,
+    }
+}
+
+/// Whether view ages are noted at all ([`view_age_mode`]).
+pub(crate) fn view_age_watched() -> bool {
+    view_age_mode() != VIEW_AGE_UNWATCHED
+}
+
+/// Title slots made of a registry texture by its view's age then: older
+/// than every running submission; younger than one; with nothing running.
+pub(crate) static VIEW_AGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Views first made in a list's own slot (`crate::descriptor::stage`,
+/// which only lists recorded after the making read).
+pub(crate) static VIEWS_BY_LISTS: AtomicU64 = AtomicU64::new(0);
+
+/// Title slots that waited for a view with no note ([`view_young_at`]).
+pub(crate) static VIEW_UNNOTED: AtomicU64 = AtomicU64::new(0);
+
+/// The most views noted of one texture.
+static VIEWS_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// The view-age counts, said once in 60 calls (a call a second).
+pub(crate) fn view_age_line() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if !view_age_watched() || CALLS.fetch_add(1, Relaxed) % 60 != 0 {
+        return;
+    }
+    let ages: [u64; 3] = std::array::from_fn(|i| VIEW_AGES[i].load(Relaxed));
+    tracing::info!(
+        "  view age ({}): {} views made ahead; title slots made of a registry texture: {} of a view older than every \
+         running submission, {} of a younger one, {} with nothing running; {} waited for a view not made ahead; {} views \
+         first made in a list's own slot; at most {} views of one texture",
+        if view_age() { "on" } else { "off" },
+        crate::descriptor::host::PREVIEWS.load(Relaxed),
+        ages[0],
+        ages[1],
+        ages[2],
+        VIEW_UNNOTED.load(Relaxed),
+        VIEWS_BY_LISTS.load(Relaxed),
+        VIEWS_MOST.load(Relaxed),
+    );
 }
 
 impl Drop for Hosted {
@@ -328,7 +618,7 @@ pub(crate) fn handle_released(handle: u64) {
 /// on showing the entry's texture, whose copies are ahead of every list
 /// sent from here on, until the drain that sends the new texture's copies
 /// makes it the entry ([`handle_sent`]) and then the slots that show the
-/// handle again ([`slots_showing`]) under [`hold`], which keeps each on the
+/// handle again ([`slots_showing_batch`]) under [`hold`], which keeps each on the
 /// old texture until the new one's copy runs before every list that can
 /// read it. A making on a bind or a copy shows the older texture too: the
 /// slot it writes is read by every list that names it, those of a

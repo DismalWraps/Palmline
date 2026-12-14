@@ -237,7 +237,7 @@ fn compile(
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-enable-16bit-types", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
     if let Some(dir) = includes {
         command.arg("-I").arg(dir);
     }

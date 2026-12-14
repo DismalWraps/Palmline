@@ -151,6 +151,9 @@ static WAITED_ON_BACKGROUND: Timed = Timed::new();
 /// with a mesh shader.
 static BACKGROUND_IN_WORLD: Timed = Timed::new();
 static BACKGROUND_MESH_IN_WORLD: Timed = Timed::new();
+/// The background's creations compiled in the world (no blob, or one the
+/// driver refused): what a translator change or a new driver leaves it.
+static BACKGROUND_COMPILED_IN_WORLD: Timed = Timed::new();
 
 /// Whether `p` has a mesh shader.
 pub(super) fn has_mesh(p: &Pending) -> bool {
@@ -166,12 +169,16 @@ pub(super) fn background_begins() {
 /// A background worker made `p`.
 pub(super) fn background_ends(p: &Pending) {
     MAKING.fetch_sub(1, Ordering::Relaxed);
-    if let Some((true, driver)) = crate::pipeline::blobs::take_last_driver()
+    if let Some((from_blob, driver)) = crate::pipeline::blobs::take_last_driver()
         && IN_WORLD.load(Ordering::Relaxed)
     {
-        BACKGROUND_IN_WORLD.add(driver);
-        if has_mesh(p) {
-            BACKGROUND_MESH_IN_WORLD.add(driver);
+        if !from_blob {
+            BACKGROUND_COMPILED_IN_WORLD.add(driver);
+        } else {
+            BACKGROUND_IN_WORLD.add(driver);
+            if has_mesh(p) {
+                BACKGROUND_MESH_IN_WORLD.add(driver);
+            }
         }
     }
 }
@@ -228,16 +235,18 @@ pub(super) fn title_waited(waited: Duration, maker: u32) {
 /// progress thread every quarter second).
 pub(super) fn tick() {
     const SAY_EVERY: Duration = Duration::from_secs(30);
-    static SAID: std::sync::Mutex<Option<(Instant, [u64; 4])>> = std::sync::Mutex::new(None);
+    static SAID: std::sync::Mutex<Option<(Instant, [u64; 6])>> = std::sync::Mutex::new(None);
     let alone = TITLE_ALONE.read();
     let beside = TITLE_BESIDE.read();
     let compiled = TITLE_COMPILED.read();
     let waited = WAITED_ON_BACKGROUND.read();
     let world = BACKGROUND_IN_WORLD.read();
     let mesh = BACKGROUND_MESH_IN_WORLD.read();
-    let counts = [alone.0, beside.0, compiled.0, waited.0];
+    let background_compiled = BACKGROUND_COMPILED_IN_WORLD.read();
+    // (The background's counts too: a line while only it makes them.)
+    let counts = [alone.0, beside.0, compiled.0, waited.0, world.0, background_compiled.0];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if said.is_some_and(|(at, last)| at.elapsed() < SAY_EVERY || last == counts) || counts == [0; 4] {
+    if said.is_some_and(|(at, last)| at.elapsed() < SAY_EVERY || last == counts) || counts == [0; 6] {
         return;
     }
     *said = Some((Instant::now(), counts));
@@ -249,6 +258,7 @@ pub(super) fn tick() {
         title_waited_on_a_background_worker = %f(waited),
         background_from_blob_in_the_world = %f(world),
         background_mesh_from_blob_in_the_world = %f(mesh),
+        background_compiled_in_the_world = %f(background_compiled),
         background_held_back_s = format_args!("{:.1}", HELD_BACK_US.load(Ordering::Relaxed) as f64 / 1e6),
         "pipelines in play: the title's own creations (in the driver's call; alone: no background make under way when \
          it began), its waits for a background worker, and the background's creations in the world"

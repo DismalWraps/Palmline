@@ -63,7 +63,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW]);
     }
     list
 }
@@ -73,10 +73,12 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// The recommended settings for this PC, reviewed before anything changes.
+const RECOMMEND_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= RECOMMEND_ROW
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -115,6 +117,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     }
     if o == IMPORT_ROW && act & CONFIRM != 0 {
         s.menu.note = Some(share::start_import(s));
+        return;
+    }
+    if o == RECOMMEND_ROW && act & CONFIRM != 0 {
+        crate::settings::recommend::open(s, false);
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
@@ -234,9 +240,7 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
-                s.menu.note = Some(
-                    "Fixed by PALMLINE_CONTROLS=pad in the environment: not changed here.".to_owned(),
-                );
+                s.menu.note = Some(palmline_core::i18n::text("controls.note.fixed_by_pad").to_owned());
             }
             ControlRow::Bind(control_idx) => start_rebind(s, control_idx),
             _ => {
@@ -251,7 +255,7 @@ fn act_on_controls(s: &mut State, act: u32) {
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(in crate::settings) fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     let mut col = 0usize;
     let mut is_first_word = true;
@@ -324,14 +328,18 @@ fn when_text(when: When) -> (&'static str, Tone) {
     }
 }
 
+/// The tabs' names, as message keys. The Controls tab shares its name with
+/// the new look's (`look.tab.controls`), which every locale translates.
+const PAGE_NAMES: [&str; PAGE_COUNT] = [
+    "menu.page.picture",
+    "menu.page.start",
+    "look.tab.controls",
+    "menu.page.untested",
+];
+
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, palmline_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
-        palmline_core::i18n::text("menu.page.picture"),
-        palmline_core::i18n::text("menu.page.start"),
-        palmline_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
-        palmline_core::i18n::text("menu.page.untested"),
-    ];
+    let page_names = PAGE_NAMES.map(|key| palmline_core::i18n::text(key));
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| palmline_core::i18n::display_width(name) as u16 + 4)
@@ -351,6 +359,38 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
+pub(super) fn fit_control_text(text: &str, width: usize) -> String {
+    use palmline_core::i18n::{char_width, display_width};
+
+    if display_width(text) <= width {
+        return text.to_owned();
+    }
+    let mut remaining = width.saturating_sub(3);
+    let mut clipped: String = text
+        .chars()
+        .take_while(|&ch| {
+            let width = char_width(ch);
+            if width > remaining {
+                return false;
+            }
+            remaining -= width;
+            true
+        })
+        .collect();
+    clipped.push_str(&"..."[..width.min(3)]);
+    clipped
+}
+
+pub(super) fn control_default_hint(profile: mouse::Profile, control: mouse::ControlMeta) -> String {
+    let hint = mouse::default_hint_text(profile, control.key)
+        .unwrap_or_else(|| control.default_text.to_owned());
+    let default = match hint.as_str() {
+        "none" => palmline_core::i18n::text("controls.unbound"),
+        key => key,
+    };
+    palmline_core::i18n::format("controls.effect.bind_default", &[&default])
+}
+
 fn show_controls(s: &State) {
     let list = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
@@ -360,11 +400,7 @@ fn show_controls(s: &State) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(
-                1,
-                "Live Mouse & Keyboard settings (saved to controls.ini).",
-                Tone::Dim,
-            ),
+            span(1, palmline_core::i18n::text("controls.live_note"), Tone::Dim),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -378,25 +414,44 @@ fn show_controls(s: &State) {
         let selected = top + slot == at;
         let (label, value, tag, _) = control_row_info(item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, label, label_tone)];
-        let tag_tone = match tag {
-            "env" => Tone::Fixed,
-            "restart" => Tone::Later,
-            _ => Tone::Now,
+        let mut spans = vec![span(
+            LABEL_AT,
+            fit_control_text(label, (VALUE_AT - LABEL_AT - 1) as usize),
+            label_tone,
+        )];
+        let tag_text = palmline_core::i18n::text(tag);
+        let tag_tone = if tag == "controls.tag.env" {
+            Tone::Fixed
+        } else if tag == "controls.tag.restart" {
+            Tone::Later
+        } else {
+            Tone::Now
         };
         if selected && s.menu.rebind.is_some() {
-            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
-            spans.push(span(WHEN_AT, "listening", Tone::Later));
+            spans.push(span(
+                VALUE_AT,
+                palmline_core::i18n::text("controls.press_key"),
+                Tone::Later,
+            ));
+            spans.push(span(
+                WHEN_AT,
+                palmline_core::i18n::text("controls.listening"),
+                Tone::Later,
+            ));
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
                 format!("< {} >", control_edit_choice_text(item, e)),
                 Tone::Value,
             ));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, tag_text, tag_tone));
         } else {
-            spans.push(span(VALUE_AT, value, Tone::Value));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(
+                VALUE_AT,
+                fit_control_text(&value, (WHEN_AT - VALUE_AT - 1) as usize),
+                Tone::Value,
+            ));
+            spans.push(span(WHEN_AT, tag_text, tag_tone));
         }
         rows.push(row(
             if selected {
@@ -412,7 +467,7 @@ fn show_controls(s: &State) {
     let selected_about = list
         .get(at)
         .map(|&item| control_row_info(item).3)
-        .unwrap_or("");
+        .unwrap_or_default();
     let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
@@ -420,15 +475,11 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+        palmline_core::i18n::text("controls.effect.rebind").to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!(
-            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
-        )
+        control_default_hint(mouse::profile(), mouse::CONTROLS[i])
     } else {
-        "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
-            .to_owned()
+        palmline_core::i18n::text("controls.effect.generic").to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
@@ -448,37 +499,37 @@ fn show_controls(s: &State) {
     }
 
     let max_status = (COLUMNS - 2) as usize;
-    let mut status = s
-        .menu
-        .note
-        .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
-    if status.len() > max_status {
-        let keep = max_status.saturating_sub(3);
-        let tail: String = status
-            .chars()
-            .rev()
-            .take(keep)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        status = format!("...{tail}");
-    }
-    rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+    let status = s.menu.note.clone().unwrap_or_else(|| {
+        palmline_core::i18n::format("controls.current_file", &[&mouse::controls_path().display()])
+    });
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, share::shorten_tail(&status, max_status), Tone::Later)],
+    ));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press new key/Mouse3-5   Esc cancel   Delete clear"
+        palmline_core::i18n::text("controls.hints.rebind")
     } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        palmline_core::i18n::text("controls.hints.edit")
     } else {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F1 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
-    });
+    show_rows(rows, s);
+}
+
+pub(super) fn playtime_line(s: &State) -> Option<String> {
+    let minutes = s.menu.playtime?;
+    let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
+    let total = minutes.total.map_or_else(|| "?".to_owned(), time);
+    Some(palmline_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]))
+}
+
+fn show_rows(mut rows: Vec<Row>, s: &State) {
+    if let Some(line) = playtime_line(s) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Dim)]));
+    }
+    overlay::show(Panel { columns: COLUMNS, rows });
 }
 
 /// The start page: each switch with its value, the restart and the quit.
@@ -617,6 +668,7 @@ pub(super) fn show(s: &State) {
             let (label, value, when) = match o {
                 STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
                 EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
+                RECOMMEND_ROW => ("recommend.row.label", "recommend.row.value", "menu.when.now"),
                 _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
             };
             rows.push(row(
@@ -676,6 +728,7 @@ pub(super) fn show(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(palmline_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&palmline_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(RECOMMEND_ROW)) => wrap(palmline_core::i18n::text("recommend.row.about"), (COLUMNS - 2) as usize),
         (None, Some(_)) => wrap(palmline_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
@@ -732,8 +785,20 @@ pub(super) fn show(s: &State) {
         palmline_core::i18n::text("menu.hints.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
-        columns: COLUMNS,
-        rows,
-    });
+    show_rows(rows, s);
+}
+
+#[cfg(test)]
+mod page_name_tests {
+    use super::PAGE_NAMES;
+
+    #[test]
+    fn every_tab_name_is_a_message_the_locales_have() {
+        for key in PAGE_NAMES {
+            assert!(
+                palmline_core::i18n::lookup(key).is_some(),
+                "{key} is in no locale"
+            );
+        }
+    }
 }

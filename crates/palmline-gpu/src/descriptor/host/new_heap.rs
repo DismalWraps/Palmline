@@ -1,6 +1,8 @@
 //! Making a host heap: its size against the host's view limit, its null
 //! slots, and the GPU ranges kept for device-removed reports.
 
+use crate::descriptor::host::buffer_slots::table_atomics;
+use crate::descriptor::host::stripes::mode_from;
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -63,7 +65,7 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
-        let fits = |count: u32| {
+        let fits = |count: u32| -> windows::core::Result<()> {
             // SAFETY: plain heap creation; the heap is released at once.
             let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
                 host.device
@@ -101,15 +103,14 @@ pub(crate) fn probe_view_limit() {
                     "host shader-visible descriptor heap allocation failed"
                 );
             }
-            made.is_ok()
+            made.map(drop)
         };
         // Port of iceboerg00/palmline-amd (45cc4f60): replacement shaders (`shader-replace`)
         // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
         // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
         // those slots so lighting & RT shadows read garbage and rendered pitch black!
         // `PALMLINE_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
-        let uncapped = std::env::var("PALMLINE_VIEW_HEAP")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        let uncapped = palmline_core::switch::word("PALMLINE_VIEW_HEAP", &["uncapped"]).is_some();
         // Other vendors keep the larger heap when every replacement has its
         // variant for it (as before the port).
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
@@ -121,14 +122,18 @@ pub(crate) fn probe_view_limit() {
                  lighting can render wrong with them"
             );
         }
-        let views = if (uncapped || wide_ok) && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
+        let (views, uncapped_probe_hresult) = if uncapped || wide_ok {
+            match fits(UNCAPPED_VIEWS) {
+                Ok(()) => (UNCAPPED_VIEWS, None),
+                Err(error) => (PORTABLE_VIEWS, Some(error.code())),
+            }
         } else {
-            PORTABLE_VIEWS
+            (PORTABLE_VIEWS, None)
         };
         tracing::info!(
             views,
             missing_wide_variants,
+            uncapped_probe_hresult = ?uncapped_probe_hresult,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
@@ -331,12 +336,17 @@ impl HostHeap {
             (SINGLES, end + 1)
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        if !sampler && table_atomics() && slots_end > palmline_shader::emit::SLOT_STRIDES_COUNT {
+            tracing::warn!(
+                slots_end,
+                table = palmline_shader::emit::SLOT_STRIDES_COUNT,
+                "host view heap: its slots go past the table of strides; atomics through tables' views in \
+                 the slots past it stay raw (PALMLINE_TABLE_ATOMICS)"
+            );
+        }
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && palmline_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = std::env::var("PALMLINE_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let mode = mode_from(std::env::var("PALMLINE_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,
@@ -377,6 +387,9 @@ impl HostHeap {
             shifts,
             buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            buffer_held: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
@@ -458,13 +471,13 @@ impl HostHeap {
 /// How many slots from the first `fill_null` makes null: a view heap's
 /// every slot; a sampler heap's title slots only, as `count..size` already
 /// holds the linear samplers written when the heap is made.
-fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+pub(crate) fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
     if sampler { count.min(size) } else { size }
 }
 
 /// The slots of `fill_null`'s CPU-side block: at most 64K, and no more than
 /// it fills (a 2,048-slot sampler heap gets a 2,048-slot block).
-fn null_fill_block_size(total: u32) -> u32 {
+pub(crate) fn null_fill_block_size(total: u32) -> u32 {
     total.min(1 << 16)
 }
 

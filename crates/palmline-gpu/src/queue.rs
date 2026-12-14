@@ -113,6 +113,10 @@ enum Held {
     Pix(PixOp),
 }
 
+/// Serializes tests that share the global `WAITING` / `RELEASING` queue state.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The queues that hold something (their addresses). A queue is taken off
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
@@ -143,7 +147,7 @@ fn waiting_queues() -> &'static std::sync::Mutex<std::sync::Arc<Vec<usize>>> {
 /// being freed while a pass reads it from its copy of [`WAITING`]
 /// ([`release`]).
 static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Set when a speculative `release_held(false, _)` sees `RELEASING` busy and
+/// Set when a speculative `release_held` sees `RELEASING` busy and
 /// returns without blocking; the current holder re-checks after its pass.
 static RECHECK: AtomicBool = AtomicBool::new(false);
 
@@ -236,7 +240,7 @@ fn watch_values() {
                     "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
                 );
             }
-            release_held(false, Releaser::Watcher);
+            release_held(Releaser::Watcher);
         }
     }
 }
@@ -286,7 +290,7 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // dispatches, wait, draws"), so two lists each waited for a write behind
 // the other's wait and only the present moved them, in the wrong order.
 //
-// A present runs what queues still hold: a wait is not kept across frames.
+// A present can run what the presenting queue still holds past an unmet wait.
 
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
@@ -325,8 +329,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // Large submissions are split into closed groups (`sendprep`) so the
+        // GPU starts executing earlier groups while later groups prepare.
+        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -342,7 +347,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
-    // the present runs what the queues still hold before it shows anything.
+    // a present on this queue releases its held lists before showing a frame.
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
@@ -371,7 +376,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false, Releaser::Queue);
+    release_held(Releaser::Queue);
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -415,6 +420,10 @@ impl Force {
 /// are reached (larp pull request 6031). Off: every queue is let past, as
 /// before.
 fn present_own_waits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_OWN_WAITS.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = own_waits_of(std::env::var("PALMLINE_PRESENT_OWN_WAITS").ok().as_deref());
@@ -425,6 +434,26 @@ fn present_own_waits() -> bool {
         }
         on
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`present_own_waits`] says on this thread, in place
+    /// of the variable (read once a process).
+    static TEST_OWN_WAITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests: [`present_own_waits`] says `on` on this thread until the
+/// returned guard is dropped.
+#[cfg(test)]
+pub(crate) fn own_waits_for_test(on: bool) -> impl Drop {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_OWN_WAITS.set(self.0);
+        }
+    }
+    Restore(TEST_OWN_WAITS.replace(Some(on)))
 }
 
 fn own_waits_of(value: Option<&str>) -> bool {
@@ -497,6 +526,7 @@ fn drain_held_with(force: Force, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 tracing::warn!(
                                     queue = format_args!("{q:#x}"),
                                     ?wait,
+                                    memory = ?wait.now(),
                                     "queues: a wait for a memory value was not met at a present; the queue runs on"
                                 );
                             }
@@ -510,7 +540,7 @@ fn drain_held_with(force: Force, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         #[cfg(feature = "diagnostics")]
                         crate::capture::op(q, || {
                             format!(
-                                "RUN held submission of {} lists (forced {all})",
+                                "RUN held submission of {} lists (forced {force})",
                                 order.len()
                             )
                         });
@@ -594,13 +624,12 @@ fn drain_held_with(force: Force, mut on_pix: impl FnMut(&Queue, PixOp)) {
     stands_at_value(at_value);
 }
 
-/// Runs what waiting queues hold as far as their fences have been reached
-/// (`all`: all of it), each queue's in the order it was given. Called
+/// Runs ready work in each waiting queue's submission order. Called
 /// where a fence may have moved: after a signal and after a submission (a
 /// list's bottom-of-pipe write may be into a fence), never from inside
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
-pub(crate) fn release_held(all: bool, by: Releaser) {
+pub(crate) fn release_held(by: Releaser) {
     if lock(waiting_queues()).is_empty() {
         return;
     }
@@ -609,7 +638,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
     // intermediate signal value, and present drains synchronously.
-    let mut guard = if opt && !all && !matches!(by, Releaser::Fence | Releaser::Present) {
+    let mut guard = if opt && !matches!(by, Releaser::Fence | Releaser::Present) {
         RECHECK.store(true, Ordering::SeqCst);
         match RELEASING.try_lock() {
             Ok(g) => g,
@@ -621,7 +650,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(if all { Force::All } else { Force::Nothing });
+        drain_held(Force::Nothing);
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -638,16 +667,22 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 /// and then the forced pass ([`force_at_present`]) under a single
 /// `RELEASING` guard so a ready producer is always submitted before any
 /// consumer is forced past an unmet wait.
-fn release_held_at_present(presenting: This, late: bool) {
-    release_held_at_present_forcing(force_at_present(presenting as usize, present_own_waits()), late);
+pub(crate) fn release_held_at_present(presenting: This, late: bool) {
+    release_held_at_present_forcing(force_at_present(presenting as usize, present_own_waits()), late, || {});
 }
 
-fn release_held_at_present_forcing(force: Force, late: bool) {
+#[cfg(test)]
+pub(crate) fn release_held_at_present_with(presenting: This, late: bool, before_drain: impl FnOnce()) {
+    release_held_at_present_forcing(force_at_present(presenting as usize, present_own_waits()), late, before_drain);
+}
+
+fn release_held_at_present_forcing(force: Force, late: bool, before_drain: impl FnOnce()) {
     if lock(waiting_queues()).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
+    before_drain();
     RECHECK.store(false, Ordering::SeqCst);
     if late {
         drain_held(Force::Nothing);
@@ -655,7 +690,7 @@ fn release_held_at_present_forcing(force: Force, late: bool) {
     drain_held(force);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
-        release_held(false, Releaser::Present);
+        release_held(Releaser::Present);
     }
 }
 
@@ -825,7 +860,7 @@ extern "system" fn release(this: This) -> u32 {
     // Hand off any speculative rescan that saw `RELEASING` busy while this
     // queue was being destroyed.
     if held_releasing && RECHECK.load(Ordering::SeqCst) {
-        release_held(false, Releaser::Queue);
+        release_held(Releaser::Queue);
     }
     count
 }
@@ -876,7 +911,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false, Releaser::Queue);
+        release_held(Releaser::Queue);
         return;
     }
     let _ = this;
@@ -1090,7 +1125,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 }
             }
             // The fence may have got there meanwhile.
-            release_held(false, Releaser::Queue);
+            release_held(Releaser::Queue);
         }
     }
     let _ = (this, value);
@@ -1847,6 +1882,8 @@ mod tests {
             out
         };
         let release_com = |obj: This| {
+            // SAFETY: obj is a live COM object created by this test; slot 2
+            // is IUnknown::Release and has this function signature.
             let rel: extern "system" fn(This) -> u32 =
                 unsafe { std::mem::transmute(*(*obj).table().add(2)) };
             rel(obj);
@@ -1972,6 +2009,8 @@ mod tests {
             q
         };
         let release_com = |obj: This| -> u32 {
+            // SAFETY: obj is a live COM object created by this test; slot 2
+            // is IUnknown::Release and has this function signature.
             let rel: extern "system" fn(This) -> u32 =
                 unsafe { std::mem::transmute(*(*obj).table().add(2)) };
             rel(obj)
@@ -2061,7 +2100,7 @@ mod tests {
 
                 let force = force_at_present(presenting as usize, own_only);
                 for _ in 0..256 {
-                    release_held_at_present_forcing(force, false);
+                    release_held_at_present_forcing(force, false, || {});
                 }
                 let after = (crate::fence::value(presenting_done), crate::fence::value(other_done));
                 if own_only {
@@ -2093,7 +2132,10 @@ mod tests {
     fn suspend_returns_once_the_flights_in_the_air_have_landed() {
         use std::time::{Duration, Instant};
         const LANDING: Duration = Duration::from_millis(150);
-        crate::host::host().expect("a D3D12 device");
+        let Some(_host) = crate::host::host() else {
+            println!("skipping: no D3D12 device");
+            return;
+        };
         assert!(crate::host::late(), "flights are settled only with late submission (PALMLINE_GPU_TIMING unset)");
         crate::host::set_line_landing(true);
         let landed = std::thread::spawn(|| {

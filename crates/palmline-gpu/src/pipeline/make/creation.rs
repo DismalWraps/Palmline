@@ -4,9 +4,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::Pending;
+use super::residency::{DRAWN_COMMIT_LOW, drawn_before, drawn_set, keep_drawn_pipelines_enabled, peak_memory};
 use super::hold::{HOLD, PHASES_DONE, give_input_early, holding_input, progress, warming_up};
 use super::workers::start;
 use super::world_load::{
@@ -69,7 +70,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
     // The world's load (after the menu's hold, before the render phases):
-    // kept once made (`PALMLINE_KEEP_WORLD_LOAD=1`, opt-in). Otherwise these
+    // kept once made (`PALMLINE_KEEP_WORLD_LOAD`, on unless `0`). Otherwise these
     // are made and let go with nothing asking, and the world's first frames
     // make them again at their draws (139 in the first second of one run, a
     // 1.6 s frame).
@@ -149,7 +150,10 @@ pub(super) fn listed() {
         crate::pipeline::manifest::load();
         let with_variant = crate::pipeline::created::quads();
         let played = crate::pipeline::created::played();
-        let [mut queued, mut variants, mut kept_for_play] = [0u64; 3];
+        // Drawn keys among the listed ones, only when that retention is on
+        // (otherwise its list is never read).
+        let count_drawn = keep_drawn_pipelines_enabled();
+        let [mut queued, mut variants, mut kept_for_play, mut listed_drawn] = [0u64; 4];
         // What is read here is also what the first save of the list needs
         // of the files (`crate::pipeline::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
@@ -161,6 +165,7 @@ pub(super) fn listed() {
             }
             queue(&p);
             queued += 1;
+            listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
             // `PALMLINE_QUAD_PREWARM=1`: also every pipeline that can take the
             // quad sample mask (the title's dithered fade-in), not only those
             // an earlier run's draw asked a variant of. An unseen variant is
@@ -182,27 +187,49 @@ pub(super) fn listed() {
             }
             p
         }));
-        let without_shader = match read {
+        let (without_shader, catalog_bytes, catalog_mapped) = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
+                let bytes = read.catalog_bytes;
+                let mapped = read.catalog_mapped;
                 crate::pipeline::created::seed(read);
-                n
+                (n, bytes, mapped)
             }
             Some(Err(e)) => {
                 tracing::warn!(error = %e, "pipelines: the listed creations could not be read");
-                0
+                (0, 0, false)
             }
-            None => 0,
+            None => (0, 0, false),
         };
+        let (peak_private, peak_working) = peak_memory().unwrap_or((0, 0));
         tracing::info!(
+            catalog_bytes,
+            catalog_mmap = catalog_mapped,
             listed = queued + without_shader,
             queued,
             quad_mask_variants = variants,
             kept_for_play,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
+            peak_private_mib = peak_private >> 20,
+            peak_working_mib = peak_working >> 20,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        if count_drawn {
+            // Of the keys draws of earlier runs left: those the list names
+            // are made by the hold, the others only if the title creates
+            // them again. Whether each is then kept is the commit guard's
+            // call when it is made, so this says the guard's state now, not
+            // a count of kept ones.
+            let drawn = u64::try_from(drawn_set().len()).unwrap_or(u64::MAX);
+            tracing::info!(
+                drawn,
+                listed = listed_drawn,
+                not_listed = drawn.saturating_sub(listed_drawn),
+                paused_by_commit_guard = DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                "pipelines: of the graphics pipelines draws asked for in earlier runs, those the queued list names"
+            );
+        }
         give_input_early(PHASES_HOOKED.load(Ordering::Acquire));
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
@@ -246,3 +273,7 @@ pub(super) static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 pub(super) static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The frame a wait budget belongs to (none before the first wait) and what
+/// was waited of it, or is taken by a thread waiting now.
+pub(super) type FrameSpent = (Option<u64>, Duration);

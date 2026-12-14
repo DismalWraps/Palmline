@@ -12,7 +12,7 @@ use super::waves::MEETING_MODE;
 use super::switches::bvh_fences_enabled;
 
 impl<'a> Lower<'a> {
-    pub(super) fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
+    pub(super) fn inst(&mut self, b: usize, i: usize, run: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         self.cur_inst = i;
@@ -74,7 +74,17 @@ impl<'a> Lower<'a> {
         // (`PALMLINE_LDS_WAVE_FENCE=coalesced`: a fence before this read, after this write)
         let fence_before = !lds_barrier && self.lds_fences.before_read.contains(&(b, i));
         let fence_after = self.lds_fences.after_write.contains(&(b, i));
-        if live.is_none() || lds_barrier || fence_before {
+        // `PALMLINE_LDS_WAVE_FENCE` (`crate::emit::lds_wave_fence_for`): a console wave keeps
+        // its lanes' LDS accesses in order; a shared-memory fence before each keeps them so
+        // on the host (Intel's compiler reorders them otherwise). Not where the program's rule
+        // says its LDS needs none (`by_hash::Rule::NoLdsFence`).
+        let lds_wave_fence = !self.split_lds
+            && self.s.threads.is_some()
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && crate::emit::lds_wave_fence_for(crate::emit::by_hash::current_hash())
+            && !crate::emit::by_hash::current_no_lds_fence();
+        if live.is_none() || lds_barrier || fence_before || lds_wave_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -84,20 +94,10 @@ impl<'a> Lower<'a> {
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
-        } else if !self.split_lds
-            && self.s.threads.is_some()
-            && matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && crate::emit::lds_wave_fence_for(crate::emit::by_hash::current_hash())
-        {
-            // `PALMLINE_LDS_WAVE_FENCE` (`crate::emit::lds_wave_fence_for`): a console wave keeps
-            // its lanes' LDS accesses in order; a shared-memory fence before each keeps them so
-            // on the host (Intel's compiler reorders them otherwise)
+        } else if lds_wave_fence || fence_before {
             let (fence, void) = (self.s.m.i32(8), self.s.t.void);
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-        } else if fence_before {
-            let (fence, void) = (self.s.m.i32(8), self.s.t.void);
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+            self.lds_fence_count += 1;
         }
         if let Some(live) = live {
             // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
@@ -141,7 +141,7 @@ impl<'a> Lower<'a> {
         }
         // (`PALMLINE_MESH_COUNTS`: the output counts follow the block's first barrier)
         let counts_here = name == "s_barrier"
-            && matches!(self.mesh_counts, Some((at, _)) if at == b)
+            && matches!(self.count_request, Some((at, _)) if at == b)
             && self.x.p.blocks[b].insts.iter().position(|i| i.name() == "s_barrier") == Some(i);
         // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
         // Darner builder_fences): ensures leaf/node writes before an atomic are visible
@@ -165,7 +165,8 @@ impl<'a> Lower<'a> {
                 // thread of the group never reaches is undefined on the
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
-                // waited for.
+                // waited for. With `PALMLINE_GROUP_SYNC=1` one some thread may
+                // not reach keeps its fences only (`fence_only_barriers`).
                 // (`PALMLINE_INTEL_BARRIER_GROUP`: the group's UAV fence, mode 4, where no UAV
                 // write can come before the barrier and nothing passes between groups)
                 let group_only = self.writes_uavs
@@ -173,8 +174,13 @@ impl<'a> Lower<'a> {
                     && !self.x.p.blocks.iter().flat_map(|b| &b.insts).any(between_groups)
                     && !uav_written_before(self.x.p, b, i);
                 let uav = if group_only { 4 } else { 2 };
-                let mode = if self.writes_uavs { 1 | uav | 8 } else { 1 | 8 };
-                self.meets.push(b);
+                let mut mode = if self.writes_uavs { 1 | uav | 8 } else { 1 | 8 };
+                // (a barrier without the wait is no meeting of the group)
+                if self.fence_only.contains(&b) {
+                    mode &= !1;
+                } else {
+                    self.meets.push(b);
+                }
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -203,9 +209,11 @@ impl<'a> Lower<'a> {
                 if r.is_ok() && fence_after {
                     let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                     self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+                    self.lds_fence_count += 1;
                 }
                 r
             }
+            Fields::Flat { .. } if run > 1 => self.float_atomic_batch(b, i, run),
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };

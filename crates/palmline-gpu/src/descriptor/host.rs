@@ -61,6 +61,8 @@ pub(crate) mod drawstat;
 
 // What the rest of the crate takes from here (`crate::descriptor::host::...`).
 pub(super) use buffer_make::{NotFed, fed_bytes};
+pub(crate) use buffer_slots::shift_for_stride;
+pub(crate) use texture_views::{PREVIEWS, preview};
 pub(crate) use buffer_slots::{FREED_SLOTS, Shifts};
 pub(super) use buffer_slots::{write_shift, write_table_stride, view_stride_word};
 pub(super) use null_views::null_stride_word;
@@ -163,6 +165,12 @@ pub(crate) struct HostHeap {
     /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
     /// views skip locking `buffers` and `changed`.
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// View heaps: 1 bit per title slot, set while a buffer view slot the
+    /// title freed is held back from its pool (`crate::slotfree`): lists in
+    /// flight may still pick it by an index from before the free, so no
+    /// making lets go of its host slot or its stride until the hold ends
+    /// ([`HostHeap::buffer_slot_freeing`], [`HostHeap::buffer_slot_returning`]).
+    buffer_held: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
@@ -253,6 +261,15 @@ impl HostHeap {
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
         write_shift(self.shifts.as_ref().map(|s| &*s.1), index, shift);
+    }
+
+    /// The shift in bytes currently recorded for host slot `slot` in this
+    /// heap's shift table (0 for non-raw views, out-of-range slots, or heaps
+    /// without a shift table; 0, 4, 8 or 12 for raw buffer views;
+    /// `SHIFT_STRUCTURE` for acceleration-structure views).
+    #[inline]
+    pub(crate) fn shift_of(&self, slot: u32) -> u32 {
+        self.shifts.as_ref().map_or(0, |s| s.1.held_shift(slot))
     }
 
     /// Host slot `index` is about to hold a descriptor that is no structure

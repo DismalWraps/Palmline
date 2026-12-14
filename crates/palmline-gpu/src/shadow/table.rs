@@ -9,9 +9,9 @@ use super::Shadow;
 #[cfg(feature = "diagnostics")]
 use super::lookup::LOST;
 
-pub(super) struct Entry {
+pub(super) struct Entry<S = Arc<Shadow>> {
     pub(super) end: u64,
-    pub(super) shadow: Option<Arc<Shadow>>,
+    pub(super) shadow: Option<S>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     pub(super) taken: bool,

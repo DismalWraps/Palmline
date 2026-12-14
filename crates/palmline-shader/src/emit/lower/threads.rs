@@ -10,6 +10,11 @@ use crate::native::StageIo;
 use super::{Lower, Val, Why};
 use super::lane_analysis::{LIVE_QUADS, all_lane_blocks, quad_blocks};
 use super::switches::LANE_PAIRS;
+use crate::emit::bitcode::Term;
+use super::MeshAllocPlan;
+use super::MeshBoolNode;
+use super::MeshCone;
+use super::MeshExprNode;
 
 impl<'a> Lower<'a> {
     /// Component `c` of the thread id in the group. With console lanes, the
@@ -84,15 +89,12 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Mesh: the counts and the primitives no lane exports. The console's
-    /// counts come from one lane's allocation request, which DXIL cannot
-    /// express (one call, dominating every output write).
-    // shortcut: the counts are the declared maxima and each lane first culls
-    // its primitive (all indices 0, zero area), so primitives past the
-    // program's count are culled and vertices past it unused; this costs
-    // the host the unused vertex and primitive slots. Pass the program's own
-    // counts if that shows in frame time.
-    pub(super) fn mesh_prologue(&mut self, mut mesh: crate::emit::shader::Mesh) -> Result<(), Why> {
+    /// Validates and clamps declared mesh shader limits (topology, threads,
+    /// 32 KiB D3D12 mesh output cap), updating `self.s.mesh` if clamped.
+    pub(super) fn mesh_validate_and_clamp(
+        &mut self,
+        mut mesh: crate::emit::shader::Mesh,
+    ) -> Result<crate::emit::shader::Mesh, Why> {
         let threads = self.s.threads.expect("mesh")[0];
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
@@ -117,11 +119,21 @@ impl<'a> Lower<'a> {
             // refuse them here if one hangs.
             self.s.mesh = Some(mesh);
         }
-        if self.mesh_counts.is_some() {
-            // (the counts and the culled primitives follow the barrier after the request:
-            // `mesh_counts_now`)
-            return Ok(());
+        Ok(mesh)
+    }
+
+    /// Mesh fallback prologue: used when a mesh shader does not pass all M1
+    /// structural verification checks for deferred dynamic `setMeshOutputCounts`
+    /// ([`find_mesh_alloc`]). The counts are the declared maxima (clamped by
+    /// [`Self::mesh_validate_and_clamp`]) and each lane first culls its primitive (all
+    /// indices 0, zero area), so primitives past the program's count are culled and
+    /// vertices past it unused. With [`crate::emit::mesh_counts`] the counts and the culled
+    /// primitives follow the barrier after the request instead ([`Self::mesh_counts_now`]).
+    pub(super) fn mesh_prologue(&mut self, mesh: crate::emit::shader::Mesh) {
+        if self.count_request.is_some() {
+            return;
         }
+        let threads = self.s.threads.expect("mesh")[0];
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -158,6 +170,238 @@ impl<'a> Lower<'a> {
             );
             self.end_guarded(at, &[]);
         }
+    }
+
+    pub(super) fn eval_mesh_expr(
+        &mut self,
+        cone: &MeshCone,
+        id: usize,
+        e_vals: &mut [Option<V>],
+        b_vals: &mut [Option<V>],
+    ) -> Result<V, Why> {
+        if let Some(v) = e_vals[id] {
+            return Ok(v);
+        }
+        let c = self.cur;
+        let v = match cone.exprs[id] {
+            MeshExprNode::Const(k) => self.s.m.i32(k),
+            MeshExprNode::Leaf(val) => self.i32_of(val)?,
+            MeshExprNode::Packed { inner, shift } => {
+                let raw = self.eval_mesh_expr(cone, inner, e_vals, b_vals)?;
+                let shifted = if shift == 0 {
+                    raw
+                } else {
+                    let s = self.s.m.i32(shift);
+                    self.s.m.bin(c, Bin::LShr, raw, s)
+                };
+                let mask = self.s.m.i32(0x7FF);
+                self.s.m.bin(c, Bin::And, shifted, mask)
+            }
+            MeshExprNode::Bin(op, a, b) => {
+                let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
+                let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
+                self.s.m.bin(c, op, va, vb)
+            }
+            MeshExprNode::Shift(op, a, b) => {
+                let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
+                let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
+                let k31 = self.s.m.i32(31);
+                let sh = self.s.m.bin(c, Bin::And, vb, k31);
+                self.s.m.bin(c, op, va, sh)
+            }
+            MeshExprNode::MinU32(a, b) => {
+                let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
+                let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
+                let lt = self.s.m.cmp(c, pred::IULT, va, vb);
+                self.s.m.select(c, lt, va, vb)
+            }
+            MeshExprNode::MaxU32(a, b) => {
+                let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
+                let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
+                let gt = self.s.m.cmp(c, pred::IUGT, va, vb);
+                self.s.m.select(c, gt, va, vb)
+            }
+            MeshExprNode::SBfeU32(a, b) => {
+                let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
+                let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
+                let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
+                let w = self.s.m.bin(c, Bin::LShr, vb, k16);
+                let w = self.s.m.bin(c, Bin::And, w, k127);
+                self.bfe(va, vb, w, false)
+            }
+            MeshExprNode::Select(cond, a, b) => {
+                let vc = self.eval_mesh_bool(cone, cond, e_vals, b_vals)?;
+                let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
+                let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
+                self.s.m.select(c, vc, va, vb)
+            }
+            MeshExprNode::ReadFirstLane(inner) => {
+                let vi = self.eval_mesh_expr(cone, inner, e_vals, b_vals)?;
+                self.s.flags |= flags::WAVE_OPS;
+                self.s
+                    .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, self.s.t.i32, 118, &[vi])
+            }
+        };
+        e_vals[id] = Some(v);
+        Ok(v)
+    }
+
+    pub(super) fn eval_mesh_bool(
+        &mut self,
+        cone: &MeshCone,
+        id: usize,
+        e_vals: &mut [Option<V>],
+        b_vals: &mut [Option<V>],
+    ) -> Result<V, Why> {
+        if let Some(v) = b_vals[id] {
+            return Ok(v);
+        }
+        let c = self.cur;
+        let v = match cone.bools[id] {
+            MeshBoolNode::Const(k) => self.s.m.bool(k),
+            MeshBoolNode::AtomLeaf(atom) => self.atom(atom, c)?,
+            MeshBoolNode::BoolLeaf(b) => self.boolean(b, c)?,
+            MeshBoolNode::Cmp(p, a, b) => {
+                let va = self.eval_mesh_expr(cone, a, e_vals, b_vals)?;
+                let vb = self.eval_mesh_expr(cone, b, e_vals, b_vals)?;
+                self.s.m.cmp(c, p, va, vb)
+            }
+            MeshBoolNode::Ite(cond, lo, hi) => {
+                let a = self.eval_mesh_bool(cone, cond, e_vals, b_vals)?;
+                match (cone.bools[lo], cone.bools[hi]) {
+                    (MeshBoolNode::Const(false), MeshBoolNode::Const(true)) => a,
+                    (MeshBoolNode::Const(true), MeshBoolNode::Const(false)) => {
+                        let t = self.s.m.bool(true);
+                        self.s.m.bin(c, Bin::Xor, a, t)
+                    }
+                    (MeshBoolNode::Const(false), _) => {
+                        let h = self.eval_mesh_bool(cone, hi, e_vals, b_vals)?;
+                        self.s.m.bin(c, Bin::And, a, h)
+                    }
+                    (_, MeshBoolNode::Const(true)) => {
+                        let l = self.eval_mesh_bool(cone, lo, e_vals, b_vals)?;
+                        self.s.m.bin(c, Bin::Or, a, l)
+                    }
+                    (_, MeshBoolNode::Const(false)) => {
+                        let l = self.eval_mesh_bool(cone, lo, e_vals, b_vals)?;
+                        let t = self.s.m.bool(true);
+                        let na = self.s.m.bin(c, Bin::Xor, a, t);
+                        self.s.m.bin(c, Bin::And, na, l)
+                    }
+                    (MeshBoolNode::Const(true), _) => {
+                        let h = self.eval_mesh_bool(cone, hi, e_vals, b_vals)?;
+                        let t = self.s.m.bool(true);
+                        let na = self.s.m.bin(c, Bin::Xor, a, t);
+                        self.s.m.bin(c, Bin::Or, na, h)
+                    }
+                    _ => {
+                        let l = self.eval_mesh_bool(cone, lo, e_vals, b_vals)?;
+                        let h = self.eval_mesh_bool(cone, hi, e_vals, b_vals)?;
+                        self.s.m.select(c, a, h, l)
+                    }
+                }
+            }
+        };
+        b_vals[id] = Some(v);
+        Ok(v)
+    }
+
+    /// M1 + P4-1: emits hoisted deferred dynamic `setMeshOutputCounts(out_v, out_p)`
+    /// from the verified pure count cone at the earliest legal `all_lanes` site,
+    /// broadcasting thread 0's counts through 8 bytes of LDS if needed, optionally
+    /// early-returning empty meshlets (`if (out_v == 0) return;`) when no external
+    /// side effects exist, followed by guarded Phase-A `emitIndices` initialization
+    /// (`index < out_p`) unless Phase-B coverage was statically proven.
+    pub(super) fn emit_mesh_alloc(&mut self, plan: &MeshAllocPlan) -> Result<(), Why> {
+        let mesh = self.s.mesh.expect("mesh");
+        let threads = self.s.threads.expect("mesh")[0];
+        let mut e_vals = vec![None; plan.cone.exprs.len()];
+        let mut b_vals = vec![None; plan.cone.bools.len()];
+        let actual_v = self.eval_mesh_expr(&plan.cone, plan.cone.verts, &mut e_vals, &mut b_vals)?;
+        let actual_p = self.eval_mesh_expr(&plan.cone, plan.cone.prims, &mut e_vals, &mut b_vals)?;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let zero = self.s.m.i32(0);
+        let max_v = self.s.m.i32(mesh.max_vertices);
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        // Normalize empty / OOB meshlets so `(0, p > 0)` / `(v > 0, 0)` is never emitted.
+        let v_zero = self.s.m.cmp(c, pred::EQ, actual_v, zero);
+        let p_zero = self.s.m.cmp(c, pred::EQ, actual_p, zero);
+        let mut empty = self.s.m.bin(c, Bin::Or, v_zero, p_zero);
+        if let Some(oob_id) = plan.cone.oob {
+            let oob_v = self.eval_mesh_bool(&plan.cone, oob_id, &mut e_vals, &mut b_vals)?;
+            empty = self.s.m.bin(c, Bin::Or, empty, oob_v);
+        }
+        let clamped_v = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[actual_v, max_v]);
+        let clamped_p = self
+            .s
+            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[actual_p, max_p]);
+        let out_v = self.s.m.select(c, empty, zero, clamped_v);
+        let out_p = self.s.m.select(c, empty, zero, clamped_p);
+        let (out_v, out_p) = if let Some(slot) = plan.lds_slot {
+            let flat = self.mesh_thread();
+            let is0 = self.s.m.cmp(self.cur, pred::EQ, flat, zero);
+            let lds = self.s.lds();
+            let k0 = self.s.m.i32(slot);
+            let k1 = self.s.m.i32(slot + 1);
+            let at = self.begin_guarded(Some(is0));
+            let p0 = self.s.m.element(self.cur, lds, k0);
+            self.s.m.store(self.cur, p0, out_v);
+            let p1 = self.s.m.element(self.cur, lds, k1);
+            self.s.m.store(self.cur, p1, out_p);
+            self.end_guarded(at, &[]);
+            let c2 = self.cur;
+            self.group_sync(c2);
+            let p0 = self.s.m.element(c2, lds, k0);
+            let lv = self.s.m.load(c2, p0);
+            let p1 = self.s.m.element(c2, lds, k1);
+            let lp = self.s.m.load(c2, p1);
+            (lv, lp)
+        } else {
+            (out_v, out_p)
+        };
+        let c_emit = self.cur;
+        self.s
+            .op(c_emit, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[out_v, out_p]);
+        self.mesh_counts = Some((out_v, out_p));
+        if plan.early_return_empty {
+            // `out_v` is threadgroup-uniform (either uniform across group or broadcast
+            // post-barrier via `lds_slot`), so all threads take `ret void` together.
+            let is_empty = self.s.m.cmp(c_emit, pred::EQ, out_v, zero);
+            let empty_ret = self.s.m.new_block();
+            let cont = self.s.m.new_block();
+            self.s.m.terminate(c_emit, Term::CondBr(is_empty, empty_ret, cont));
+            self.s.m.terminate(empty_ret, Term::Ret);
+            self.cur = cont;
+        }
+        if !plan.skip_prim_init {
+            // Phase A (100% safe against conditional / wave-skipped `exp prim`):
+            // initialize only the dynamically allocated primitives `0..out_p`.
+            let flat = self.mesh_thread();
+            let passes = mesh.max_primitives.div_ceil(threads.max(1));
+            for pass in 0..passes {
+                let index = if pass == 0 {
+                    flat
+                } else {
+                    let past = self.s.m.i32(pass * threads);
+                    self.s.m.bin(self.cur, Bin::Add, flat, past)
+                };
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, index, out_p);
+                let at = self.begin_guarded(Some(in_bounds));
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, zero, zero, zero],
+                );
+                self.end_guarded(at, &[]);
+            }
+        }
         Ok(())
     }
 
@@ -165,7 +409,7 @@ impl<'a> Lower<'a> {
     /// vertices in bits 0-11, primitives from bit 12) in shared memory and, as yet, no export
     /// of its own path.
     pub(super) fn mesh_request(&mut self, inst: &Inst) -> Result<(), Why> {
-        let Some((_, base)) = self.mesh_counts else {
+        let Some((_, base)) = self.count_request else {
             return Ok(());
         };
         let m0 = self.i32_of(inst.read(Reg::S(crate::ir::M0)).ok_or("M0")?)?;
@@ -184,7 +428,7 @@ impl<'a> Lower<'a> {
     /// a primitive, every primitive of them culled first (that path's culled primitive, left out
     /// there). From Darner b7e8f43; GPL-3.0.
     pub(super) fn mesh_counts_now(&mut self) {
-        let (Some((_, base)), Some(mesh)) = (self.mesh_counts, self.s.mesh) else {
+        let (Some((_, base)), Some(mesh)) = (self.count_request, self.s.mesh) else {
             return;
         };
         let threads = self.s.threads.expect("mesh")[0];
@@ -455,12 +699,12 @@ impl<'a> Lower<'a> {
         let not_helper = self.s.m.bin(c, Bin::Xor, helper, t);
         let own = self.s.m.bin(c, Bin::And, own, not_helper);
         let own = self.s.m.cast(c, Cast::ZExt, own, self.s.t.i32);
-        let mut any = own;
-        for n in 0..4 {
-            let kn = self.s.m.i32(n);
-            let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, self.s.t.i32, 122, &[own, kn]);
-            any = self.s.m.bin(c, Bin::Or, any, read);
-        }
+        let op_x = self.s.m.i8(0);
+        let rx = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[own, op_x]);
+        let xy = self.s.m.bin(c, Bin::Or, own, rx);
+        let op_y = self.s.m.i8(1);
+        let ry = self.s.op(c, "quadOp.i32", Attr::NoUnwind, self.s.t.i32, 123, &[xy, op_y]);
+        let any = self.s.m.bin(c, Bin::Or, xy, ry);
         let z = self.s.m.i32(0);
         let q = self.s.m.cmp(c, pred::NE, any, z);
         LIVE_QUADS.with(|n| n.set([n.get()[0] + 1, n.get()[1]]));
@@ -487,16 +731,18 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
-    /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
-    /// lane: the console reads the first lane of EXEC, and a lane that got here with EXEC clear
-    /// (a guard, not a branch) is not one. With none, `x` of the wave's first lane here.
-    pub(super) fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V) {
+    /// `x` in the first lane of this host wave where `guard` holds, whether it has such a
+    /// lane, and (when `guard` is `Some`) the low 32-bit ballot dword of `guard` in this
+    /// host wave: the console reads the first lane of EXEC, and a lane that got here with
+    /// EXEC clear (a guard, not a branch) is not one. With none, `x` of the wave's first
+    /// lane here.
+    pub(super) fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V, Option<V>) {
         let c = self.cur;
         let i32t = self.s.t.i32;
         self.s.flags |= flags::WAVE_OPS;
         let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
         let Some(g) = guard else {
-            return (first, self.s.m.bool(true));
+            return (first, self.s.m.bool(true), None);
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
@@ -516,7 +762,27 @@ impl<'a> Lower<'a> {
         let me = if LANE_PAIRS.get() { z } else { self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]) };
         let lane = self.s.m.select(c, any, lane, me);
         let at = self.read_lane(x, lane);
-        (self.s.m.select(c, any, at, first), any)
+        (self.s.m.select(c, any, at, first), any, Some(lo))
+    }
+
+    /// `first_lane` for a 32-lane host wave when this half's 32-bit ballot dword is
+    /// already cached in `self.wave64_ballots` (skips emitting another `waveActiveBallot`).
+    pub(super) fn first_lane_from_half_ballot(&mut self, x: V, half_ballot: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
+        let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let z = self.s.m.i32(0);
+        let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half_ballot]);
+        let any = self.s.m.cmp(c, pred::NE, half_ballot, z);
+        let me = if LANE_PAIRS.get() {
+            z
+        } else {
+            self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
+        };
+        let lane = self.s.m.select(c, any, flo, me);
+        let at = self.read_lane(x, lane);
+        self.s.m.select(c, any, at, first)
     }
 
     pub(super) fn read_lane(&mut self, x: V, lane: V) -> V {

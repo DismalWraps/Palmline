@@ -86,6 +86,19 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
 
+/// A switch read as on unless it says 0, off, false or no (unset is on).
+fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
 /// Reported dedicated VRAM from which priorities are on by default
 /// (vanya890, larpcity/larp 2c83d1b).
 const MIN_DEFAULT_DEDICATED_VRAM_BYTES: u64 = 7 * 1024 * 1024 * 1024;
@@ -134,6 +147,31 @@ pub(crate) fn enabled() -> bool {
             override_setting = ?override_setting,
             "residency: WDDM tiered residency priorities (PALMLINE_RESIDENCY_PRIORITY)"
         );
+        on
+    })
+}
+
+/// Whether the shared alias pool's heaps (`crate::poolheap`, on the cards
+/// `crate::cardmem::share_pool` names) are tagged [`Priority::Critical`], as the committed
+/// render targets and depth buffers they stand for are
+/// (`PALMLINE_RESIDENCY_ALIAS_POOL`, default on, `0` turns it off; needs
+/// `PALMLINE_RESIDENCY_PRIORITY` on).
+///
+/// Left at the default priority, that heap (about 0.5 GiB of every pass's
+/// targets) ranks under the card buffer heaps and is what the system moves
+/// to the PC's memory when a new heap needs room: a kernel trace of a run
+/// on a card of 8 GB (issue #3789) shows a 512 MiB heap of aliased placed
+/// resources at the default class moved off the card for two new 128 MiB
+/// heaps of the high class, 22 failed moves back, and the wait for the card
+/// at 90 to 128 ms a frame from then on. On by default since a run on a
+/// card of 8 GB (issue #4650) compared the two: without it 25.9 fps fell to
+/// 7.7 with the wait for the card at 98 ms, with it 26.5 fps fell only to
+/// 18 to 20 with the wait at 3 to 15 ms.
+pub(crate) fn alias_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled() && flag_on(std::env::var_os("PALMLINE_RESIDENCY_ALIAS_POOL").as_deref());
+        tracing::info!(on, "residency: the shared alias pool's heaps at the render targets' priority (PALMLINE_RESIDENCY_ALIAS_POOL)");
         on
     })
 }
@@ -225,6 +263,7 @@ pub(crate) fn counts() -> [u64; 4] {
 
 #[cfg(test)]
 mod tests {
+    use crate::residency::flag_on;
     use std::ffi::OsStr;
 
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -270,6 +309,18 @@ mod tests {
         assert!(enabled_for_dedicated_vram(12 * GIB, None));
         assert!(enabled_for_dedicated_vram(6 * GIB, Some(true)));
         assert!(!enabled_for_dedicated_vram(12 * GIB, Some(false)));
+    }
+
+    #[test]
+    fn the_alias_pool_switch_is_on_unless_turned_off() {
+        // `alias_pool` reads PALMLINE_RESIDENCY_ALIAS_POOL with `flag_on`: unset is on.
+        assert!(flag_on(None));
+        for on in ["", "1", "on", "ON", "true", "Yes", " 1 ", "on\r\n"] {
+            assert!(flag_on(Some(OsStr::new(on))), "{on:?} should keep the alias pool's priority");
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 ", "0\r\n"] {
+            assert!(!flag_on(Some(OsStr::new(off))), "{off:?} should leave the alias pool's priority alone");
+        }
     }
 
     #[test]

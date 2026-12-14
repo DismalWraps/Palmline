@@ -65,6 +65,13 @@ pub(super) extern "system" fn clear_rtv(
     }
 }
 
+/// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.
+/// Zero means neither plane is cleared and the call is a D3D12-invalid no-op.
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 pub(super) extern "system" fn clear_dsv(
@@ -78,10 +85,14 @@ pub(super) extern "system" fn clear_dsv(
 ) {
     let _zone = palmline_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+    let Some(clear_flags) = dsv_clear_flags(flags) else {
+        return;
+    };
     let (Some(list), Some(record)) = (host_list_work(this), crate::descriptor::dsv_record(handle))
     else {
         return;
     };
+    crate::mesh_rest::leave(list);
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -119,7 +130,7 @@ pub(super) extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
 }
 

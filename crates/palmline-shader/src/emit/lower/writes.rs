@@ -7,6 +7,7 @@ use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg, Value};
 
 use super::{Lower, Val, Why};
+use super::IeeeMode;
 
 impl<'a> Lower<'a> {
     pub(super) fn set(&mut self, v: Option<Value>, val: Val) {
@@ -101,18 +102,27 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, field)
     }
 
+    pub(super) fn float_scale(&mut self, f: V, omod: u8) -> V {
+        if omod == 0 {
+            return f;
+        }
+        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(omod)];
+        let c = self.s.m.f32(factor.to_bits());
+        self.s.m.bin(self.cur, Bin::Mul, f, c)
+    }
+
     pub(super) fn write_f(&mut self, inst: &Inst, f: V, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
         let mut f = f;
-        match v.omod {
-            0 => {}
-            k => {
-                let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(k)];
-                let c = self.s.m.f32(factor.to_bits());
-                f = self.s.m.bin(self.cur, Bin::Mul, f, c);
-            }
+        // GFX10 ignores OMOD when IEEE is set. Runtime MED3 already scaled
+        // its disabled arm.
+        if v.omod != 0
+            && !(inst.name() == "v_med3_f32"
+                && (self.float_mode.ieee == IeeeMode::Fixed(true) || self.ieee.reads.contains(&self.cur_site)))
+        {
+            f = self.float_scale(f, v.omod);
         }
         if v.clamp {
             f = self.unary(7, f);
@@ -178,6 +188,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
         self.cur = then;
+        self.guard_depth += 1;
         Some((head, join))
     }
 
@@ -186,6 +197,7 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        self.guard_depth -= 1;
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;

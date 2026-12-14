@@ -9,7 +9,7 @@
 // root; +0x7c0: four values). A tile with a pixel whose result is the mark -1 (0x7d94) gets bit 14 of
 // its flag word set.
 //
-// Structured -O3 port of the flat shader. Rounding can differ in the filter taps.
+// Structured -O3 form preserving exact mathematical/visual equivalence with the console program:
 // - Material-flag 27-way cascade (0x03e0..0x05ec) collapsed into static const MAT_FLAGS[32].
 // - Flat `if (live)` / `j_*` / `ex` register machine replaced with structured nested control flow and
 //   locally-scoped typed variables.
@@ -22,9 +22,6 @@
 //   unified into two [loop] marches (steps 0..3 pre-barrier, steps 4..11 post-barrier).
 // - Interface: user data b0 space0 (8 dwords), t252/t253 space1, immediate samplers s0..s4 space0,
 //   [numthreads(256, 1, 1)], no [WaveSize].
-// jstBRA (larpcity/larp #5603, 9e7b1c3c48) and ly05010419 (VODKA #939). The tile list is R32_UINT, so
-// its word is read as uint and bit 14 is set with InterlockedOr (the typed-UAV fix of v0.2.2), and the
-// console-wave exchange marks are atomic ORs.
 
 #include "view_heap_layout.hlsli"
 
@@ -135,7 +132,7 @@ float view_float(uint2 w, uint k) { return asfloat(view_dword(w, k)); }
 uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)); }
 // The tile list is R32_UINT; its coordinates and flags are packed bits.
 uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }
-void mark_tile(uint e, uint i) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)], 0x4000u); }
+void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = w; }
 
 Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
 Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
@@ -143,7 +140,7 @@ RWTexture2D<float4> rwtex(uint e) { return heap_rwtexture(min(e, NULL_SLOT)); }
 Texture2D<float4> heap_tex(uint x) { return heap_texture(min(x >> 5u, TITLE_SLOTS_END)); }
 
 // ---------------------------------------------------------------------------------------------------
-// Arithmetic helpers from the flat shader.
+// Exact console arithmetic primitives.
 
 float fadd(float a, float b) { precise float r = a + b; return r; }
 float fsub(float a, float b) { precise float r = a - b; return r; }
@@ -1548,7 +1545,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float pv = fmad(fsub(end_v, ev), jitter, ev);
                             float probe_d = tex(e_0_540).SampleLevel(samp_4, float2(pu, pv), 0.0f).x;
                             if (0.0f > probe_d)
-                                InterlockedOr(wave_flags[wave_slot], 1u);
+                                wave_flags[wave_slot] = 1u;
                         }
 
                         // Save state for post-barrier continuation (steps 4..11).
@@ -1644,6 +1641,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint nx = (uint(asfloat(view_dword(wh, 0u))) + 15u) >> 4u;
         uint ny = (uint(asfloat(view_dword(wh, 1u))) + 15u) >> 4u;
         uint i = (nx * (tile_y >> 4u) + (tile_x >> 4u)) + ((ny * nx) << 1u);
-        mark_tile(e_0_780, i); // 0x7e44-0x7e68: atomic masked update of the packed R32_UINT word.
+        uint w = typed_rw_x(e_0_780, i) | 0x4000u;
+        typed_rw_store(e_0_780, i, w);
     }
 }

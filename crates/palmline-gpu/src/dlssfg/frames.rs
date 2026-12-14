@@ -1,6 +1,15 @@
 //! The title's present: the generator and count taken up ([`switch`]), the
 //! frame's pictures made and handed to the pacer, and the swap chain's resize.
 
+use crate::dlssfg::{FEATURES, LATE};
+use crate::dlssfg::FSR_RUNS;
+use crate::dlssfg::NGX_INVALID_PARAMETER;
+use crate::dlssfg::PRESENTED;
+use crate::dlssfg::availability::warn_if_dlss_version_mismatch;
+use crate::dlssfg::presenting::finish_proxy_show;
+use std::sync::Mutex;
+use std::time::Duration;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Once};
@@ -52,6 +61,9 @@ fn switch(
             p.catch_up(host);
             p.wait();
             p.land();
+            if midframe::midframe_on() {
+                p.mid.drain(&p.fence);
+            }
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -68,9 +80,12 @@ fn switch(
         None => {
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
-            let Some(made) = Presenting::new(host, swap_chain, window) else {
-                give_up(generator, format_args!("no fence"), || None);
-                return 0;
+            let made = match Presenting::new(host, swap_chain, window) {
+                Ok(made) => made,
+                Err(why) => {
+                    give_up(generator, format_args!("{why}"), || None);
+                    return 0;
+                }
             };
             *presenting = Some(made);
             static PACER: Once = Once::new();
@@ -105,6 +120,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    mut proxy: Option<&mut crate::fsrfg::Proxy>,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
@@ -113,14 +129,22 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
-    if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
-        return false;
+    if target.1 == 0 {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain.as_raw());
+        }
+        if generated_each() == 0 {
+            // Off, and nothing of ours is left.
+            return false;
+        }
     }
     let mut presenting = held(&PRESENTING);
     let _zone = palmline_tracy::zone!("frame generation: present");
     let each = switch(&mut presenting, host, swap_chain, (window, format), target);
     if each == 0 {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain.as_raw());
+        }
         return false;
     }
     let generator = target.0;
@@ -137,6 +161,10 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
+        #[cfg(feature = "diagnostics")]
+        if p.step <= Duration::from_millis(100) {
+            p.long_interval_reported = false;
+        }
         // Half the last step and half the one before: one long frame does
         // not double the next frame's steps.
         let step = clamp_step(p.step);
@@ -185,6 +213,28 @@ pub(crate) fn present(
         }
     }
     let failed = &FAILED[generator.index()];
+    let use_proxy = proxy.is_some()
+        && generator == Generator::Fsr
+        && each == 1
+        && format == DXGI_FORMAT_R8G8B8A8_UNORM
+        && window == size
+        && !crate::planes::exposure_active()
+        && crate::planes::aspect_viewport(window).is_none();
+    if let Some(proxy) = proxy.as_deref_mut().filter(|_| !use_proxy) {
+        if generator == Generator::Fsr {
+            static LOGGED_FALLBACK: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_FALLBACK.swap(true, Relaxed) {
+                tracing::info!(
+                    window = format_args!("{}x{}", window[0], window[1]),
+                    size = format_args!("{}x{}", size[0], size[1]),
+                    format = format.0,
+                    over_planes = over.len(),
+                    "FSR proxy: using manual pacer for this frame state (said once)"
+                );
+            }
+        }
+        proxy.disable(p.swap_chain.as_raw());
+    }
     let picture = (size[0], size[1], format.0);
     let wanted = Made {
         generator,
@@ -200,7 +250,8 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let generated_count = if use_proxy { 0 } else { each as usize };
+    let Some(pictures) = p.pictures_for(size, format, generated_count, over) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -210,17 +261,77 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    let mut feature = if use_proxy { None } else { p.feature.clone().filter(|f| f.made_for == wanted) };
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
+    let mut eval_invalid_param = false;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    #[cfg(feature = "diagnostics")]
+    if let Some(gap) = p
+        .last_generated_shown
+        .map(|last| now.saturating_duration_since(last))
+        && gap > Duration::from_millis(100)
+        && !p.generated_gap_reported
+    {
+        tracing::info!(
+            shown_gap_ms = gap.as_secs_f32() * 1000.0,
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: first dispatch after a gap in shown generated pictures"
+        );
+        p.generated_gap_reported = true;
+    }
+    #[cfg(feature = "diagnostics")]
+    if p.step > Duration::from_millis(100) && !p.long_interval_reported {
+        tracing::info!(
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: long present interval before generation"
+        );
+        p.long_interval_reported = true;
+    }
+    if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
+        && proxy.needs_generator(size, inputs.render, format, wanted.flags)
+    {
+        // Drain any in-flight `PREPARE_V2` command list before replacing the generator context.
+        p.wait();
+        match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
+            Ok(Some((provider, memory))) => {
+                FEATURES[generator.index()].fetch_add(1, Relaxed);
+                *held(&FSR_RUNS) = Some(provider.clone());
+                tracing::info!(
+                    picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                    render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
+                    flags = format_args!("{:#x}", wanted.flags), version = %provider,
+                    card_memory_mb = memory / (1 << 20), "FSR frame generation (proxy): context made"
+                );
+            }
+            Ok(None) => {}
+            Err(why) => {
+                tracing::error!(
+                    picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                    render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
+                    flags = format_args!("{:#x}", wanted.flags),
+                    "FSR frame generation (proxy): {why}; the title's frames are presented as they are"
+                );
+                p.refused = Some(wanted);
+                return aside(p, failed);
+            }
+        }
+    }
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
     let ran = p.run(host, CARD_KEPT, |list, zones| {
-        if feature.is_none() {
+        if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
@@ -244,6 +355,19 @@ pub(crate) fn present(
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);
+            if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
+                list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                zones.mark(list, Generator::Fsr.card_name());
+                let [right, up, forward, position] = view.axes();
+                let frame = crate::fsrfg::Frame {
+                    swap_chain, depth: &inputs.copies.depth, vectors: &inputs.copies.vectors,
+                    picture: &pictures.kept, output: None, size, format, render: inputs.render,
+                    jitter: inputs.jitter, vectors_scale: inputs.vectors_scale, planes: inputs.planes,
+                    fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None,
+                };
+                failure = proxy.prepare(list, &frame, wanted.flags).err();
+                return;
+            }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -282,6 +406,7 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
+                                eval_invalid_param = result == NGX_INVALID_PARAMETER;
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
@@ -304,7 +429,7 @@ pub(crate) fn present(
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: bare.unwrap_or(&pictures.kept),
-                            output: &pictures.generated[0],
+                            output: Some(&pictures.generated[0]),
                             size,
                             format,
                             render: inputs.render,
@@ -377,6 +502,9 @@ pub(crate) fn present(
         None => {}
     }
     if !ran {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
         // Nothing of ours ran: the caller's copy shows the frame.
         give_up(
             generator,
@@ -385,9 +513,15 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     }
-    if feature.is_none() || failure.is_some() {
+    if (!use_proxy && feature.is_none()) || failure.is_some() {
+        if let Some(proxy) = proxy.as_deref_mut() {
+            proxy.disable(swap_chain);
+        }
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
+            if eval_invalid_param {
+                warn_if_dlss_version_mismatch();
+            }
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
@@ -415,6 +549,45 @@ pub(crate) fn present(
         p.earlier = None;
         p.show(host, Shown::Kept);
         return true;
+    }
+    if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
+        let outcome = p.show_proxy(host, proxy);
+        return finish_proxy_show(
+            outcome,
+            p,
+            |p, ui_separate| {
+                p.failures = 0;
+                p.anew = false;
+                p.earlier = Some(view);
+                RESETS.fetch_add(u64::from(reset), Relaxed);
+                crate::host::frames_generated();
+                log_fsr_status(true, over.len(), ui_separate, &p.swap_chain);
+            },
+            |p| {
+                proxy.disable(swap_chain);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    tracing::warn!(
+                        "FSR frame generation (proxy): present failed; disabling proxy and falling back to manual presentation (said once; counted)"
+                    );
+                }
+                p.failures += 1;
+                if gives_up(p.failures) {
+                    give_up(
+                        generator,
+                        format_args!("{}", failures_in_a_row("proxy present failed")),
+                        || {
+                            to_try(
+                                generator,
+                                crate::dlss::model_folder().is_some(),
+                                dlssg_version,
+                            )
+                        },
+                    );
+                }
+                aside(p, failed);
+            },
+        );
     }
     p.failures = 0;
     p.anew = false;
@@ -459,8 +632,54 @@ pub(crate) fn before_resize() {
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
-    p.anchor = None;
+    p.let_go_of_anchor();
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// Logs a 10 s FSR frame-generation heartbeat without clearing `diagnostics` counters.
+fn log_fsr_status(proxy: bool, over_planes: usize, ui_separate: bool, swap_chain: &IDXGISwapChain3) {
+    // `(at, proxy, title, generated, presented, dxgi_presents, late, dropped, no_inputs, no_camera, failed)`.
+    static LAST: Mutex<Option<(Instant, bool, [u64; 8], Option<u32>)>> = Mutex::new(None);
+    let mut slot = held(&LAST);
+    let now = Instant::now();
+    if slot.as_ref().is_some_and(|s| s.1 == proxy && now.duration_since(s.0) < Duration::from_secs(10)) {
+        return;
+    }
+    let idx = Generator::Fsr.index();
+    let (proxy_gen, proxy_fail) = crate::fsrfg::proxy_stats();
+    let cur = [
+        TITLE_FRAMES.load(Relaxed),
+        if proxy { proxy_gen } else { GENERATED[idx].load(Relaxed) },
+        PRESENTED.load(Relaxed),
+        LATE.load(Relaxed),
+        DROPPED.load(Relaxed),
+        NO_INPUTS.load(Relaxed),
+        NO_CAMERA.load(Relaxed),
+        FAILED[idx].load(Relaxed).saturating_add(proxy_fail),
+    ];
+    // SAFETY: live swap chain under the presenter lock.
+    let dxgi = unsafe { swap_chain.GetLastPresentCount() }.ok();
+    if let Some((t0, was_proxy, prev, prev_dxgi)) = slot.replace((now, proxy, cur, dxgi))
+        && was_proxy == proxy
+    {
+        let secs = now.duration_since(t0).as_secs_f64();
+        if secs <= 0.5 {
+            return;
+        }
+        let d = |i: usize| cur[i].saturating_sub(prev[i]);
+        let pres_d = match (proxy, dxgi, prev_dxgi) {
+            (true, Some(c), Some(p)) if c.wrapping_sub(p) <= i32::MAX as u32 => u64::from(c.wrapping_sub(p)),
+            _ => d(2),
+        };
+        tracing::info!(
+            mode = if proxy { "proxy" } else { "pacer" }, over_planes, ui_separate,
+            title_fps = format_args!("{:.1}", d(0) as f64 / secs),
+            generated_fps = format_args!("{:.1}", d(1) as f64 / secs),
+            presented_fps = format_args!("{:.1}", pres_d as f64 / secs),
+            late = d(3), dropped = d(4), no_inputs = d(5), no_camera = d(6), failed = d(7),
+            "FSR frame generation: running"
+        );
+    }
 }

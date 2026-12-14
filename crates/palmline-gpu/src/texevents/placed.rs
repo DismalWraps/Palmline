@@ -1,6 +1,7 @@
 //! Device method 0x230 with a texture view: the registry's entry described
 //! or filled again, its upload queued; and the slot writes of an event.
 
+use crate::texevents::hosted::view_age;
 use std::sync::Arc;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::AtomicU64;
@@ -12,6 +13,7 @@ use super::at::*;
 use super::{BUFFER, EVENT, Entry, SERIAL, add, address, with_registry};
 #[cfg(feature = "diagnostics")]
 use super::Registry;
+use super::lookup::find;
 #[cfg(feature = "diagnostics")]
 use super::doubts::{NOT_THERE, OVERLAP, check_on, described, follow};
 use super::hosted::{AGAIN, Hosted, LEVELS, NEW, OTHER};
@@ -192,6 +194,13 @@ pub(crate) fn placed(view: &View) {
             for &other in &others {
                 follow(OVERLAP, other, Some((address, serial)), frame, String::new());
             }
+        }
+        // The view this event's record is made of ([`view_age`]).
+        if view_age()
+            && let Ok((found, words)) = find(r, view).texture
+            && Arc::ptr_eq(&found, &hosted)
+        {
+            let _ = hosted.first_view.set(words);
         }
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);

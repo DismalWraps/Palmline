@@ -1,6 +1,8 @@
 //! What the host writes down for reports after a failure: named objects, objects let go and
 //! shown again, the trail of recent steps, and what was being submitted.
 
+use crate::host::RETIRED_QUEUED;
+use crate::host::host_if_initialized;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -30,14 +32,19 @@ pub(crate) fn d3d12_debug_on() -> bool {
 /// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
 pub(crate) fn d3d12_gbv_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| d3d12_debug_on() && palmline_core::switch::on("PALMLINE_D3D12_GBV"))
+    *ON.get_or_init(|| {
+        // Read `PALMLINE_D3D12_GBV` first: behind `&&` it was never read (and
+        // never warned on an unknown word) when the debug layer was off.
+        let gbv = palmline_core::switch::on("PALMLINE_D3D12_GBV");
+        d3d12_debug_on() && gbv
+    })
 }
 
 /// `PALMLINE_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PALMLINE_NOTE_BUFFERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("PALMLINE_NOTE_BUFFERS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
 }
 
 /// `PALMLINE_NOTE_BUFFERS=1`: a log line for each host buffer of 1 MiB or
@@ -370,12 +377,13 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
         RETIREMENTS[0].load(Ordering::Relaxed),
         RETIREMENTS[1].load(Ordering::Relaxed),
+        RETIRED_QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
@@ -387,17 +395,27 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
+/// Whether the host device has been removed (its `GetDeviceRemovedReason`
+/// fails); false while there is no device. Makes no device.
+pub fn device_removed() -> bool {
+    // SAFETY: a query without arguments of the device the static host
+    // holds for the run; it only reads the device's state.
+    host_if_initialized()
+        .is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+}
+
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed. Then the flights still in the line, with their
 /// lists' pipelines (those the relay took out of it to land are said
 /// where it finds the removal, [`Host::relay_land`]); not waited for if
 /// another thread holds the line.
-pub(crate) fn log_removal_context() {
+pub fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    crate::tdr::note_removal();
     crate::tdr::note_removal();
     let line = match LINE.try_lock() {
         Ok(line) => line,

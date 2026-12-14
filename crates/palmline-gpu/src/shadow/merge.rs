@@ -50,22 +50,59 @@ pub(super) fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, r
 /// write to a guarded block anywhere waits for. A stretch of values the
 /// card changed in some bytes and not others (floats whose high byte
 /// stays) is a run every few bytes ([`STORED`] counts them). The bytes
-/// stored.
-pub(super) fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
+/// stored; the runs not wholly stored (title memory not writable there,
+/// `crate::host::write_mapped`) are added to `failed`, in order.
+pub(super) fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)], failed: &mut Vec<(usize, usize)>) -> usize {
     let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) else {
         return 0;
     };
+    let mut stored = 0;
     crate::watch::our_write(start + first, last + n - first, || {
         for &(a, n) in runs {
-            crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n);
+            if crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n) {
+                stored += n;
+            } else {
+                failed.push((a, n));
+            }
         }
     });
-    let stored: usize = runs.iter().map(|&(_, n)| n).sum();
     #[cfg(feature = "diagnostics")]
     for (count, v) in STORED.iter().zip([1, runs.len(), last + n - first, stored]) {
         count.fetch_add(v as u64, Ordering::Relaxed);
     }
     stored
+}
+
+/// A relay's reference (`held`, the stretch of the copy's reference that
+/// starts at offset `from` of the merged stretch) takes what the card wrote
+/// (`now`), except where a run of the merge could not be stored (`failed`,
+/// offsets in the merged stretch, in order): there it keeps what it held,
+/// so the card's bytes still differ from it and the next merge that looks
+/// at the piece (a later flight's relay while a flight declares the range,
+/// or a card copy's landing) stores them again. Once the range is done
+/// with, a PC copy's snapshot goes, and bytes still not stored are lost.
+///
+/// The cost where title memory stays unwritable (decommitted under us):
+/// every later relay of the range stores those runs again, each through
+/// the store's 64 KiB and then 4 KiB pieces, for as long as the range is
+/// relayed. The refusal is logged for its first few occurrences and
+/// counted after (`race`).
+pub(crate) fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize)]) {
+    let end = from + held.len();
+    let mut at = from;
+    for &(a, n) in failed {
+        let (a, b) = (a.max(from), (a + n).min(end));
+        if a >= b {
+            continue;
+        }
+        if at < a {
+            held[at - from..a - from].copy_from_slice(&now[at - from..a - from]);
+        }
+        at = at.max(b);
+    }
+    if at < end {
+        held[at - from..].copy_from_slice(&now[at - from..]);
+    }
 }
 
 /// Diagnostics, since the last frame-rate line, of [`store_runs`]: stores,
@@ -232,12 +269,76 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn changed_runs_sse2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+
+    let n = now.len().min(was.len());
+    let now_ptr = now.as_ptr();
+    let was_ptr = was.as_ptr();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        // Skip equal bytes 16 at a time using SSE2 unaligned loads.
+        while i + 16 <= n {
+            // SAFETY: i + 16 <= n <= now.len(), was.len(), and _mm_loadu_si128
+            // permits arbitrary byte alignment.
+            let eq = unsafe {
+                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
+                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
+            };
+            if eq == u16::MAX {
+                i += 16;
+            } else {
+                i += (!eq).trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+            i += 8;
+        }
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        // Skip differing bytes 16 at a time using SSE2 unaligned loads.
+        while i + 16 <= n {
+            // SAFETY: i + 16 <= n <= now.len(), was.len().
+            let eq = unsafe {
+                let a = _mm_loadu_si128(now_ptr.add(i) as *const __m128i);
+                let b = _mm_loadu_si128(was_ptr.add(i) as *const __m128i);
+                _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) as u16
+            };
+            if eq == 0 {
+                i += 16;
+            } else {
+                i += eq.trailing_zeros() as usize;
+                break;
+            }
+        }
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        runs.push((first, i - first));
+    }
+    runs
+}
 pub(super) fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     {
-        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        let n = now.len().min(was.len());
+        if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
             return unsafe { changed_runs_avx2(now, was) };
+        }
+        if n >= 16 {
+            // SAFETY: SSE2 is guaranteed on x86_64.
+            return unsafe { changed_runs_sse2(now, was) };
         }
     }
     changed_runs_scalar(now, was)
@@ -334,7 +435,8 @@ mod tests {
                     // Sparse 1..64 byte runs.
                     for _ in 0..12 {
                         let off = (next() as usize) % len;
-                        let run = 1 + ((next() as usize) % 64).min(len - off);
+                        // + 1 after the min: clamp to what is left, minus the one byte the +1 adds.
+                        let run = 1 + ((next() as usize) % 64).min(len - off - 1);
                         for j in off..off + run {
                             b[j] ^= 1;
                         }

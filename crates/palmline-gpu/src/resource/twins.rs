@@ -1,6 +1,7 @@
 //! Colour twins of depth textures the title also writes as unordered
 //! access ([`Twin`]), and the depth planes drawn from them.
 
+use crate::resource::formats::depth16_as_32;
 use crate::object::This;
 
 use super::{BUFFER, ResourceDesc, resource};
@@ -145,6 +146,7 @@ pub(super) fn twin_texture(
     const WITH_STENCIL: [u32; 2] = [19, 44];
     const R8_TYPELESS: u32 = 60;
     let typeless = family(pc_format(desc.format));
+    let typeless = if typeless == 53 && depth16_as_32() { 39 } else { typeless };
     let stencil = WITH_STENCIL.contains(&typeless);
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
         TWINS[1].fetch_add(1, Relaxed);

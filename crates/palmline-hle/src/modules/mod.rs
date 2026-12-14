@@ -70,7 +70,12 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         xsystem::module(),
     ];
     if title_memory {
-        all.push(xmem::release_module());
+        // First, not last: `registry::lookup` takes the first module that
+        // serves the DLL and exports the name, and `kernel` serves the memory
+        // API set and exports `VirtualFree` as a pass-through. Appended, this
+        // hook would never be bound, and a released reservation would be left
+        // to the 250 ms walk — the same-base reuse race it exists to prevent.
+        all.insert(0, xmem::release_module());
     }
     all
 }

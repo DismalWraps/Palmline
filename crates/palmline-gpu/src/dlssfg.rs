@@ -135,6 +135,9 @@ pub(crate) use intel::{XEFG_INPUT_STATE, XefgInputs, take_for_xefg};
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
+/// `NVSDK_NGX_Result_FAIL_InvalidParameter`.
+pub(crate) const NGX_INVALID_PARAMETER: u32 = 0xBAD0_0005;
+
 /// The most frames generated to one of the title's (a 6x rate).
 const MOST_GENERATED: u32 = 5;
 
@@ -151,6 +154,14 @@ const PICTURE_REST: D3D12_RESOURCE_STATES =
 /// The state our copies of the planes over the picture are in between the
 /// lists that use them: the one they are drawn from.
 const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+/// Resting state of the separate UI target registered with AMD's proxy swap
+/// chain (`ffx::STATE_PIXEL_COMPUTE_READ`, matching AMD's FidelityFX SDK
+/// sample so `uiResourceCopyList` and our command list agree on both 3.1.x
+/// and 4.0.x providers).
+pub(crate) const PROXY_UI_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+);
 
 /// Evaluations that fail in a row before a generator is given up for the
 /// run.
@@ -225,7 +236,7 @@ static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() };
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
 static FSR_VERSIONS: OnceLock<Vec<String>> = OnceLock::new();
-static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
+pub(crate) static FSR_RUNS: Mutex<Option<String>> = Mutex::new(None);
 
 /// Why a generator was given up for the run, once it was.
 static GAVE_UP: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
@@ -240,7 +251,7 @@ const NO_CAMERA_HOOK: &str = "no hook for this build (the title's viewport recor
 // Since the last report.
 /// By generator ([`Generator::index`]).
 static GENERATED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static PRESENTED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static PRESENTED: AtomicU64 = AtomicU64::new(0);
 static TITLE_FRAMES: AtomicU64 = AtomicU64::new(0);
 /// By generator.
 static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];

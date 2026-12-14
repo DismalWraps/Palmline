@@ -151,6 +151,105 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// shortcut: copies between such a target and a texture the title fills
 /// itself in the 16-bit format are skipped ([`stands_in`]); convert them
 /// if a pass turns out to need one.
+/// Whether 16-bit depth textures (`D16_UNORM` / `R16_TYPELESS` with depth flag)
+/// are promoted to 32-bit float (`D32_FLOAT` / `R32_TYPELESS`) on the host.
+/// On by default on an Intel Battlemage card under Windows (B580: D16 shadow-map array page
+/// faults, #3990); `PALMLINE_INTEL_DEPTH16_AS_32` `0`/`off` or `1`/`on` wins ([`depth16_as_32_for`]).
+pub(crate) fn depth16_as_32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = depth16_as_32_for(
+            std::env::var("PALMLINE_INTEL_DEPTH16_AS_32").ok().as_deref(),
+            crate::host::is_intel_battlemage(),
+        );
+        if on {
+            tracing::info!("depth: promoting D16_UNORM depth resources to D32_FLOAT on Intel Arc (PALMLINE_INTEL_DEPTH16_AS_32)");
+        }
+        on
+    })
+}
+
+/// [`depth16_as_32`] from `PALMLINE_INTEL_DEPTH16_AS_32` (spaces and case ignored) and whether
+/// the card is Battlemage.
+pub(crate) fn depth16_as_32_for(env: Option<&str>, battlemage: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => battlemage,
+    }
+}
+
+/// Pure helper for [`depth_format`]: promotes `D16_UNORM` (55) to `D32_FLOAT`
+/// (40) when `promote_d16` is true.
+pub(crate) fn depth_format_for(format: u32, promote_d16: bool) -> u32 {
+    if format == 55 && promote_d16 { 40 } else { format }
+}
+
+/// Depth format for host DSVs, PSOs, and clear values: promotes `D16_UNORM` (55)
+/// to `D32_FLOAT` (40) when [`depth16_as_32`] is active.
+pub(crate) fn depth_format(format: u32) -> u32 {
+    depth_format_for(format, depth16_as_32())
+}
+
+/// Pure helper for depth clear-value format promotion: promotes `D16_UNORM` (55)
+/// to `D32_FLOAT` (40) only on depth-stencil resources when `promote_d16` is true.
+pub(crate) fn depth_clear_format_for(format: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if flags & DEPTH != 0 {
+        depth_format_for(format, promote_d16)
+    } else {
+        format
+    }
+}
+
+/// Pure helper for depth resource format promotion: promotes `R16_TYPELESS` (53)
+/// to `R32_TYPELESS` (39) and `D16_UNORM` (55) to `D32_FLOAT` (40) only on
+/// depth-stencil resources (`flags & DEPTH != 0`) when `promote_d16` is true.
+pub(crate) fn depth_resource_format_for(format: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if flags & DEPTH != 0 && promote_d16 {
+        match format {
+            53 => 39,
+            55 => 40,
+            other => other,
+        }
+    } else {
+        format
+    }
+}
+
+/// Pure helper for SRV/UAV/DSV cast formats on a promoted 16-bit depth resource:
+/// maps `R16_FLOAT`/`R16_UNORM` (54/56) -> `R32_FLOAT` (41), `D16_UNORM` (55) ->
+/// `D32_FLOAT` (40), and `R16_UINT` (57) -> `R32_UINT` (42) when `promote_d16`
+/// is true.
+pub(crate) fn depth_view_cast_for(format: u32, promote_d16: bool) -> u32 {
+    if promote_d16 {
+        match format {
+            54 | 56 => 41,
+            55 => 40,
+            57 => 42,
+            other => other,
+        }
+    } else {
+        format
+    }
+}
+
+/// Pure helper for [`view_format`]'s depth-resource own-format lookup: promotes
+/// `R16_TYPELESS` (53) and `D16_UNORM` (55) to `D32_FLOAT` (40) on depth-stencil
+/// resources when `promote_d16` is true.
+pub(crate) fn view_own_depth_format_for(own: u32, flags: u32, promote_d16: bool) -> u32 {
+    const DEPTH: u32 = 2;
+    if promote_d16 && flags & DEPTH != 0 {
+        match own {
+            53 | 55 => 40,
+            _ => own,
+        }
+    } else {
+        own
+    }
+}
+
 pub(crate) fn target_format(format: u32) -> u32 {
     const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
@@ -252,7 +351,8 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
     let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
+    let desc = resource(this).desc;
+    let own = view_own_depth_format_for(pc_format(desc.format), desc.flags, depth16_as_32());
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
     // A stand-in target is typed.

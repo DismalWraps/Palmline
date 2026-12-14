@@ -110,7 +110,7 @@ mod tests {
             (
                 "draw/indirect.rs",
                 include_str!("draw/indirect.rs"),
-                "DISPATCH => self.bind(list, p, true)",
+                "if self.bind(list, p, true)",
                 "list.list.ExecuteIndirect(",
             ),
         ] {

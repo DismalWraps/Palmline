@@ -41,6 +41,7 @@ macro_rules! println {
         ::palmline_core::out::stdout(format_args!($($line)*))
     };
 }
+// (In some builds only the tests say a line to the standard error.)
 #[cfg(not(test))]
 #[allow(unused_macros)]
 macro_rules! eprintln {
@@ -52,20 +53,28 @@ macro_rules! eprintln {
 pub mod dof;
 pub mod filelog;
 pub mod firstperson;
+pub mod fov;
 mod host;
 pub mod mousehook;
+pub mod screenfx;
 pub mod modules;
 pub mod outside_close;
 pub mod population;
 pub mod inputnames;
 mod registry;
+pub mod playtime;
 pub mod rainrange;
+pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
+pub mod memcheck;
+pub mod scriptevents;
 pub mod settings;
+pub mod inputrules;
+pub mod weather;
 pub mod spatial_fallback;
 pub mod vehicle;
-pub mod weather;
+pub mod actionnames;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

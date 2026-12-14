@@ -16,9 +16,14 @@ action	interact	movement	8	Interact	Interagieren	E	-	dpad_right	-
 action	view	movement	9	Change camera	Kamera wechseln	V	-	view	back select
 action	look_behind	movement	10	Look behind	Nach hinten schauen	C	Mouse3	rs	rs
 action	right_stick_mouse	movement	11	Mouse as right stick (hold)	Maus als rechter Stick (halten)	Alt	-	-	rightstickmouse
-action	walk	movement	12	Walk (hold)	Gehen (halten)	-	-	-	-
-action	left_stick_drag	movement	13	Puzzle: mouse as left stick (hold)	Rätsel: Maus als linker Stick (halten)	-	Mouse4	-	-
-action	right_stick_drag	movement	14	Puzzle: mouse as right stick (hold)	Rätsel: Maus als rechter Stick (halten)	T	Mouse5	-	-
+action	right_stick_up	movement	12	Right Stick Up	Rechter Stick: oben	I	-	-	rightstickup
+action	right_stick_down	movement	13	Right Stick Down	Rechter Stick: unten	K	-	-	rightstickdown
+action	right_stick_left	movement	14	Right Stick Left	Rechter Stick: links	J	-	-	rightstickleft
+action	right_stick_right	movement	15	Right Stick Right	Rechter Stick: rechts	L	-	-	rightstickright
+action	walk	movement	16	Walk (hold)	Gehen (halten)	-	-	-	-
+action	soft_trigger	movement	17	Soft Trigger (hold)	Sanfter Trigger (halten)	-	-	-	softtrigger
+action	left_stick_drag	movement	18	Puzzle: mouse as left stick (hold)	Rätsel: Maus als linker Stick (halten)	-	Mouse4	-	-
+action	right_stick_drag	movement	19	Puzzle: mouse as right stick (hold)	Rätsel: Maus als rechter Stick (halten)	T	Mouse5	-	-
 action	aim_key	combat	1	Aim	Zielen	Z	Mouse2	lt	lt
 action	shoot_key	combat	2	Shoot	Schießen	X	Mouse1	rt	rt
 action	reload	combat	3	Reload	Nachladen	R	-	b	b
@@ -58,7 +63,7 @@ key	Backspace	0x08	BACK
 key	Tab	0x09	-
 key	Enter	0x0D	RETURN
 key	Shift	0x10	-
-key	Ctrl	0x11	CONTROL
+key	Ctrl	0x11	CONTROL CNTRL
 key	Alt	0x12	MENU
 key	CapsLock	0x14	CAPS
 key	Esc	0x1B	ESCAPE

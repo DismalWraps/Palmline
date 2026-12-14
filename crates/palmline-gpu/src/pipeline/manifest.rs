@@ -65,6 +65,21 @@ type Part = (String, [u8; 32]);
 /// itself. (Slices, not arrays of a stated length: a name added is one
 /// line, after larpcity/larp 4b92c07c, mihalij.)
 const RUNTIME_ONLY: &[&str] = &[
+    // Where some render targets' memory comes from (`placedrt`), how copy
+    // lists are submitted and copies remembered, the descriptor heap's
+    // stripes, the recording threads' priority and the skip of untouched
+    // lists, the shader dumps, and the view-age switch (`texevents`): read at
+    // run or record time, none reaches a pipeline's description.
+    "PALMLINE_COMMITTED_RT_PLACED_TEST",
+    "PALMLINE_COPY_ENHANCED_BARRIER",
+    "PALMLINE_COPY_MEMO",
+    "PALMLINE_DESCRIPTOR_STRIPES",
+    "PALMLINE_OPT_RECORD_PRIORITY",
+    "PALMLINE_OPT_SKIP_UNTOUCHED_LISTS",
+    "PALMLINE_SHADER_SAVE",
+    "PALMLINE_VIEW_AGE",
+    // A driving knob read in the input module (`palmline_hle`).
+    "PALMLINE_SMOOTH_STEERING",
     // Whether the driver compiles again in the background, not what it is
     // given.
     "PALMLINE_D3D12_BACKGROUND_OFF",
@@ -296,6 +311,21 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
 /// the translator never read.
 #[cfg(test)]
 const PREFIXES_READ_ELSEWHERE: &[&str] = &["PALMLINE_RADIO_", "PALMLINE_MP_", "PALMLINE_TRAINER_", "PALMLINE_DSTORAGE_", "PALMLINE_SOCIAL_"];
+
+/// Nor do these folders and files, which say where Palmline keeps or finds
+/// things outside the title's pipelines: its data and cache, captures, and
+/// the upscaler, frame generation and their loaders' libraries. Moving one,
+/// or only quoting it differently, threw the manifest away. Not
+/// `PALMLINE_SHADER_REPLACE`, whose replacements a description is made from.
+const PLACES: &[&str] = &[
+    "PALMLINE_DATA_DIR",
+    "PALMLINE_CACHE_DIR",
+    "PALMLINE_CAPTURE",
+    "PALMLINE_FSR_PATH",
+    "PALMLINE_DITTOSR_PATH",
+    "PALMLINE_STREAMLINE_DIR",
+    "PALMLINE_MFG_UNLOCKER_DLL",
+];
 
 /// `PALMLINE_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -679,6 +709,9 @@ struct Parts {
     /// reads (`super::host`, `super::make`): mesh shaders, depth bounds, and
     /// whether the card is AMD's.
     capabilities: [bool; 3],
+    /// Whether the device runs native 16-bit operations (`None` not known): a
+    /// device without them refuses the replacements that use them.
+    native_16bit_ops: Option<bool>,
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
@@ -732,6 +765,14 @@ impl Parts {
             ("shader replacements".to_owned(), self.replacements),
             ("driver".to_owned(), digest_of(&driver)),
             ("host capabilities".to_owned(), digest_of(&self.capabilities.map(u8::from))),
+            (
+                "native 16-bit ops".to_owned(),
+                digest_of(&[match self.native_16bit_ops {
+                    None => 0,
+                    Some(false) => 1,
+                    Some(true) => 2,
+                }]),
+            ),
             ("sampler places".to_owned(), digest_of(self.samplers)),
             ("d3d12.dll".to_owned(), digest_of(&self.modules[0])),
             ("D3D12Core.dll".to_owned(), digest_of(&self.modules[1])),
@@ -781,6 +822,7 @@ fn parts_now(dir: &Path) -> Parts {
             host.is_some_and(|h| h.depth_bounds()),
             host.is_some_and(|h| h.is_amd()),
         ],
+        native_16bit_ops: crate::host::native_16bit_ops(),
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
@@ -894,6 +936,7 @@ fn affects_blobs(key: &OsStr) -> bool {
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !INPUT_AND_PLAY_ONLY.contains(&key.as_str())
         && !PICTURE_AND_GAME_SETTINGS.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -927,6 +970,7 @@ mod tests {
             driver: Some(61664),
             blackwell: false,
             capabilities: [true, true, false],
+            native_16bit_ops: Some(true),
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"PALMLINE_X".to_vec(), b"1".to_vec())],

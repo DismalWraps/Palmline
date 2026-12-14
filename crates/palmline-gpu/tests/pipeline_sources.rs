@@ -58,6 +58,7 @@ const NOT_DESCRIBING: &[(&str, &str)] = &[
     ("pickwatch", "diagnostics: watches of picked views"),
     ("pieces", "where pieces of buffers lie"),
     ("pix", "PIX markers and whether PIX is there; its mode is in the blobs' folder, a part of the identity"),
+    ("placedrt", "render targets placed in a heap of their own; the textures' descriptions are the same"),
     ("planes", "the planes laid over the scene at present"),
     ("poolheap", "pooled heaps"),
     ("query", "query heaps"),
@@ -93,6 +94,11 @@ const NOT_DESCRIBING_PARTS: &[(&str, &str)] = &[
          gives is only looked up in the manifest, a key it changes finds no entry",
     ),
     ("pipeline/make/", "the makers' parts: the queue, its workers, the hold, waits, residency"),
+    (
+        "pipeline/catalog.rs",
+        "how the catalogs' bytes are read (a file mapping or a copy of the valid records); what \
+         a listed pipeline is described as is read from those bytes in `pipeline/created.rs`",
+    ),
 ];
 
 /// Whether `rel` (under `src`) is one of [`NOT_DESCRIBING_PARTS`].
@@ -531,7 +537,8 @@ fn declared_for_tests(src: &Path, rel: &str) -> Option<bool> {
                     None => name == stem && dir == own,
                 };
                 if this {
-                    return Some(attributes.contains(&"#[cfg(test)]"));
+                    // `#[cfg(test)]`, or tests on some systems only (`#[cfg(all(test, windows))]`).
+                    return Some(attributes.iter().any(|a| *a == "#[cfg(test)]" || a.starts_with("#[cfg(all(test,")));
                 }
             }
             attributes.clear();
@@ -663,6 +670,7 @@ fn every_translator_setting_is_in_the_shared_settings() {
         ("set_host_arc_b", &["size_uniform"]),
         ("set_host_rdna2", &["heap_nonuniform_programs"]),
         ("set_single_return", &["single_return"]),
+        ("set_emulate_barycentrics", &["barycentrics_emulated"]),
         ("set_ps_keep_waterfall_default", &["ps_keep_waterfall_enabled"]),
     ]);
     let cache = code_only(&std::fs::read_to_string(src.join("shader_cache.rs")).unwrap());

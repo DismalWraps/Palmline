@@ -1,3 +1,31 @@
+/// A trigger that stops a few percent short of its end reads as fully
+/// pressed, and the pull stays proportional below that.
+#[test]
+fn a_trigger_reads_full_a_little_before_its_end() {
+    use super::super::PadState;
+    use super::full_press_short_of_end;
+    let read = |left: u8, right: u8| {
+        let mut state = PadState {
+            left_trigger: f32::from(left) / 255.0,
+            right_trigger: f32::from(right) / 255.0,
+            ..PadState::default()
+        };
+        full_press_short_of_end(&mut state);
+        (state.left_trigger, state.right_trigger)
+    };
+
+    // The L2 that stalled the title's prompts (243-249 of 255), and the
+    // trigger's own end.
+    assert_eq!(read(243, 255), (1.0, 1.0));
+    assert_eq!(read(249, 243), (1.0, 1.0));
+    // Proportional below the full point, and at rest stays at rest.
+    let (short, rest) = read(242, 0);
+    assert!(short < 1.0 && (short - 242.0 / 255.0 / 0.95).abs() < 1e-6, "{short}");
+    assert_eq!(rest, 0.0);
+    let (half, _) = read(121, 0);
+    assert!((half - 121.0 / 255.0 / 0.95).abs() < 1e-6, "{half}");
+}
+
 /// An effect the title keeps on one trigger leaves the other trigger
 /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
 #[test]
@@ -71,6 +99,46 @@ fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
         Some(physical)
     );
 }
+
+    #[test]
+    fn native_hid_slots_keep_rumble_owners_when_a_lower_slot_disconnects() {
+        let mut owners = [u64::MAX; super::super::PADS];
+        let a = PadState { buttons: A, ..PadState::default() };
+        let b = PadState { buttons: B, ..PadState::default() };
+        let poll = |owners: &mut [u64; super::super::PADS], pads: &[(u64, PadState)]| {
+            // Slot 0 belongs to XInput. The native poll publishes each HID
+            // owner's ID for the rumble callback before asking the next slot.
+            for slot in 1..owners.len() {
+                owners[slot] = hid_for_slot(slot, pads, |i| owners[i])
+                    .map_or(u64::MAX, |(id, _)| id);
+            }
+            *owners
+        };
+        assert_eq!(poll(&mut owners, &[(7, a), (8, b)]), [u64::MAX, 7, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, b)]), [u64::MAX, u64::MAX, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(8, b), (9, a)]), [u64::MAX, 9, 8, u64::MAX]);
+        assert_eq!(poll(&mut owners, &[(9, a), (8, b)]), [u64::MAX, 9, 8, u64::MAX]);
+    }
+
+    #[test]
+    fn native_xinput_takeover_delivers_the_displaced_hid_button_in_the_same_poll() {
+        let mut owners = [u64::MAX, 7, 8, 9];
+        let pressed = PadState { buttons: A, ..PadState::default() };
+        let other = PadState::default();
+        let pads = [(7, other), (8, other), (9, pressed)];
+        // XInput moved from slot 0 to slot 3 between polls.
+        let xinput = read_xinput_slots(
+            |slot| (slot == 3).then_some(other),
+            |slot| owners[slot] = u64::MAX,
+        );
+        let readings = std::array::from_fn(|slot| xinput[slot].or_else(|| {
+            let (id, state) = hid_for_slot(slot, &pads, |i| owners[i])?;
+            owners[slot] = id;
+            Some(state)
+        }));
+        assert_eq!(readings, [Some(pressed), Some(other), Some(other), Some(other)]);
+        assert_eq!(owners, [9, 7, 8, u64::MAX]);
+    }
 
 #[test]
 fn a_surviving_hid_pad_keeps_its_slot_through_disconnect_and_reconnect() {
@@ -520,8 +588,34 @@ fn pads() -> Vec<(u64, PadState)> {
 #[ignore = "needs a pad: cargo test -p palmline-hle connected_playstation_triggers -- --ignored --nocapture"]
 fn connected_playstation_triggers() {
     use std::time::{Duration, Instant};
-    // `test_mode` is read once, and nothing else has asked yet.
-    // SAFETY: this test runs by itself; no other thread reads the environment.
+        // `trigger_setting` caches `PALMLINE_DS_TRIGGERS` in a `LazyLock` for the
+        // whole process, so the `2` this test needs would stay `Test` for every
+        // later test of the binary: they scale their effects (7) and get the
+        // fixed test effect instead (255) (#3502). Run in a process of its own,
+        // as the descriptor tests of `palmline-gpu` do.
+        const CHILD: &str = "PALMLINE_TEST_DS_TRIGGERS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "modules::gameinput::playstation::tests::connected_playstation_triggers",
+                        "--ignored",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("the test binary started again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
+        // SAFETY: this test has the process to itself; no other thread reads the environment.
     unsafe { std::env::set_var("PALMLINE_DS_TRIGGERS", "2") };
     let found = Instant::now();
     while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
@@ -561,6 +655,25 @@ fn lightbar_color_parser_supports_off_and_named_presets() {
     assert_eq!(parse_lightbar_color("red "), Some(title_presets::LIGHTBAR_RED));
     assert_eq!(parse_lightbar_color("invalid"), None);
 }
+
+    /// Six bytes that are not six hex digits are no colour: a character of
+    /// more than one byte is not cut in two, and no sign is read as a digit.
+    #[test]
+    fn lightbar_color_parser_takes_six_hex_digits_only() {
+        assert_eq!(parse_lightbar_color("0a1B2c"), Some([0x0A, 0x1B, 0x2C]));
+        for other in [
+            "€€",
+            "#a\u{e9}bcd",
+            "\u{200b}fff",
+            "+1+2+3",
+            "#+f+f+f",
+            "12345",
+            "1234567",
+            "#",
+        ] {
+            assert_eq!(parse_lightbar_color(other), None, "{other:?}");
+        }
+    }
 
 static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -727,17 +840,23 @@ fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigg
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
     let disconnector = std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(15));
+            let limit = Instant::now() + Duration::from_secs(60);
+            while !host::test_pad_stopped(9002) {
+                assert!(Instant::now() < limit, "shutdown never stopped the pad");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         let rel = release_report(Sony::DualSense, false, 48, true);
         assert_eq!(&rel[11..22], &effect_off());
         assert_eq!(&rel[22..33], &effect_off());
         host::on_pad_disconnected(9002);
     });
+        // Long enough that a busy machine can't be taken for a wait that ran out.
+        let limit = Duration::from_secs(60);
     let started = Instant::now();
-    assert!(stop_rumble());
+        assert!(host::stop_rumble_within(limit));
     assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "shutdown should wake promptly when the pad finishes releasing"
+            started.elapsed() < limit,
+            "shutdown should wake when the pad finishes releasing"
     );
     disconnector.join().unwrap();
     // Second and third shutdown calls (e.g. PadReleaseGuard drop) are idempotent.

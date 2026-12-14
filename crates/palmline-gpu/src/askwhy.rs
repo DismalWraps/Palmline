@@ -160,7 +160,7 @@ mod on {
     pub(crate) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var_os("PALMLINE_ASK_WHY").is_some_and(|v| v == "1");
+            let on = palmline_core::switch::exact_on("PALMLINE_ASK_WHY", "1");
             if on {
                 tracing::debug!(
                     "why refreshes ask (PALMLINE_ASK_WHY=1): every refresh of a host copy is classified by who asked \

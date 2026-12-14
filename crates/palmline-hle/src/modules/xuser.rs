@@ -219,7 +219,7 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
@@ -227,14 +227,18 @@ extern "system" fn token_async(
     body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    let method = text(method).unwrap_or_default();
     let url = text(url).unwrap_or_default();
     tracing::debug!(url = %url, "token and signature: offline");
-    // An achievement update asks for its token here: its progress is kept
-    // locally (`achievements`), and the call still fails (offline).
-    if super::achievements::is_update(&url) && !body.is_null() && body_size > 0 && body_size <= 64 * 1024 {
+    // An achievement update (`POST`) asks for its token here: its progress
+    // is kept locally (`achievements`), and the call still fails (offline).
+    let update = method == "POST" && super::achievements::is_update(&url);
+    if update && !body.is_null() && (1..=super::achievements::MAX_BODY).contains(&body_size) {
         // SAFETY: the title passes its request body, `body_size` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) };
         super::achievements::seen(&url, bytes);
+    } else if super::achievements::is_update(&url) {
+        tracing::debug!(method, body_size, "achievements: update not read");
     }
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }

@@ -129,6 +129,7 @@ fn split_windows_args(raw: &str) -> Vec<String> {
         if at == chars.len() {
             break;
         }
+
         let mut arg = String::new();
         let mut quoted = false;
         while at < chars.len() && (quoted || !matches!(chars[at], ' ' | '\t')) {

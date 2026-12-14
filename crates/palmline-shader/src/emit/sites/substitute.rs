@@ -209,8 +209,12 @@ fn drop_unreachable(blocks: &mut Vec<Block>) {
 /// `p`, the program in `c`, with its sites substituted when it is listed and every check
 /// passes; the outcome is logged by program.
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
+    substituted_hashed(crate::emit::by_hash::hash(c), native, p)
+}
+
+/// [`substituted`] for a container whose `by_hash::hash` is `hash`.
+pub(crate) fn substituted_hashed(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
     let _zone = palmline_tracy::zone!("shader: ray-query sites");
-    let hash = crate::emit::by_hash::hash(c);
     match plan(hash, native, p)? {
         Err(why) => {
             note(hash, &format!("translated with its walks: {why}"));

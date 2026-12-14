@@ -8,6 +8,7 @@ use crate::ir::{EXEC, Inst, Reg};
 
 use super::{Lower, Val, Why};
 use super::lane_analysis::MaskData;
+use super::switches::host_is_intel;
 
 impl<'a> Lower<'a> {
     pub(super) fn integer(&mut self, inst: &Inst, name: &'static str) -> Result<V, Why> {
@@ -202,12 +203,12 @@ impl<'a> Lower<'a> {
                         let t = pick(self, gt, a, b);
                         pick(self, gt, t, d)
                     }
-                    _ => {
+                    _ => self.integer_median_bounds(signed, [a, b, d]).unwrap_or_else(|| {
                         let lo = pick(self, lt, a, b);
                         let hi = pick(self, gt, a, b);
                         let t = pick(self, lt, hi, d);
                         pick(self, gt, lo, t)
-                    }
+                    }),
                 }
             }
             "v_perm_b32" => {
@@ -279,6 +280,33 @@ impl<'a> Lower<'a> {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                // Fast identity fold for literal all-ones mask (`-1`, Const(193)) in mesh
+                // shaders: eliminates redundant `countbits` + shift/mask chains at mesh
+                // shader entry while preserving exact console lane numbering (0..63).
+                // On an Intel host only; other hosts keep the general lowering.
+                if self.s.mesh.is_some()
+                    && host_is_intel()
+                    && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
+                {
+                    let lane = self.console_lane();
+                    if !self.x.native.wave64 {
+                        return Ok(if name == "v_mbcnt_lo_u32_b32" {
+                            self.s.m.bin(c, Bin::Add, lane, b)
+                        } else {
+                            b
+                        });
+                    }
+                    let k32 = k(self, 32);
+                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                    let count = if name == "v_mbcnt_lo_u32_b32" {
+                        self.s.m.select(c, low, lane, k32)
+                    } else {
+                        let zero = k(self, 0);
+                        let high = self.s.m.bin(c, Bin::Sub, lane, k32);
+                        self.s.m.select(c, low, zero, high)
+                    };
+                    return Ok(self.s.m.bin(c, Bin::Add, count, b));
+                }
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 let mut every_lane = false;
@@ -321,6 +349,63 @@ impl<'a> Lower<'a> {
                     // showed bands that flickered. Nothing changes in a host wave
                     // of 32.
                     lane = m31(self, lane);
+                }
+                // Fast path for all-ones mask (`-1` / `0xFFFF_FFFF`): the number of
+                // set bits below this lane is `min(below, 32)`, and a chained
+                // `v_mbcnt_hi(-1, v_mbcnt_lo(-1, 0))` simplifies directly to `lane`
+                // whenever `lane < 64` is guaranteed (never saturating wave128).
+                if self
+                    .s
+                    .m
+                    .int_k(a)
+                    .is_some_and(|(_, mask)| mask == u64::from(u32::MAX))
+                {
+                    let lane_max = self.s.m.known_u32_max(lane, 4);
+                    let lane_lt_64 =
+                        lane_max < 64 || self.s.wave_size.is_some_and(|w| w <= 64);
+                    if name == "v_mbcnt_hi_u32_b32"
+                        && lane_lt_64
+                        && self.mbcnt_lo_all.get(&b).copied() == Some(every_lane)
+                    {
+                        return Ok(lane);
+                    }
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let n = if lane_max <= 32 {
+                            lane
+                        } else {
+                            let k32 = k(self, 32);
+                            self.s.op(
+                                c,
+                                "binary.i32",
+                                Attr::ReadNone,
+                                self.s.t.i32,
+                                40,
+                                &[lane, k32],
+                            )
+                        };
+                        if self.s.m.int_k(b).is_some_and(|(_, z)| z == 0) {
+                            self.mbcnt_lo_all.insert(n, every_lane);
+                            return Ok(n);
+                        }
+                        return Ok(self.s.m.bin(c, Bin::Add, n, b));
+                    }
+                    let (k32, z) = (k(self, 32), k(self, 0));
+                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                    let below = self.s.m.select(c, low, z, t);
+                    let n = if lane_lt_64 {
+                        below
+                    } else {
+                        self.s.op(
+                            c,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            self.s.t.i32,
+                            40,
+                            &[below, k32],
+                        )
+                    };
+                    return Ok(self.s.m.bin(c, Bin::Add, n, b));
                 }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
@@ -480,7 +565,7 @@ impl<'a> Lower<'a> {
             }
             "u32" | "i32" | "u16" | "i16" => {
                 let (a, b) = if ty.ends_with("16") {
-                    let (mut a, mut b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+                    let (mut a, mut b) = (self.half_int_src(inst, 0)?, self.half_int_src(inst, 1)?);
                     if ty == "i16" {
                         let k16 = self.s.m.i32(16);
                         for x in [&mut a, &mut b] {

@@ -115,7 +115,8 @@ fn prepare_parsed(
         // the loader maps the copy away from its preferred base (Wine always
         // does for DYNAMIC_BASE images), and the loader then reads callbacks
         // from there. Make that entry a no-op.
-        let field_rva = tls.directory_rva + layout::TLS64_ADDRESS_OF_CALLBACKS as u32;
+        let field_rva = tls_callbacks_rva(tls.directory_rva)
+            .ok_or(PrepareError::Patch("TLS callback RVA overflow"))?;
         for (entry, target) in dir64_relocations(&bytes, &info) {
             if target == field_rva {
                 write_u16(&mut bytes, entry, 0)?; // IMAGE_REL_BASED_ABSOLUTE
@@ -132,11 +133,21 @@ fn prepare_parsed(
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
+const DIR64: u16 = 10;
+
+fn dir64_target(page: u32, entry: u16) -> Option<u32> {
+    (entry >> 12 == DIR64)
+        .then(|| page.checked_add(u32::from(entry & 0xFFF)))
+        .flatten()
+}
+
+fn tls_callbacks_rva(directory_rva: u32) -> Option<u32> {
+    directory_rva.checked_add(layout::TLS64_ADDRESS_OF_CALLBACKS as u32)
+}
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
 fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
-    const DIR64: u16 = 10;
     let mut out = Vec::new();
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
         return out;
@@ -164,8 +175,8 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
                 break;
             };
             let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64 {
-                out.push((entry, page + u32::from(e & 0xFFF)));
+            if let Some(target) = dir64_target(page, e) {
+                out.push((entry, target));
             }
         }
         at += block;

@@ -141,7 +141,7 @@ impl<'a> Lower<'a> {
         // ([`crate::emit::HostShader::half_views`]).
         let half = if typed { self.half_place(src, inst) } else { None };
         let halves = half.is_some();
-        let (base, extra) = self.built_offset(src)?;
+        let (base, extra, root_bias) = self.built_offset(src)?;
         if base != 0 {
             let b = self.s.m.i32(base);
             off = self.s.m.bin(c, Bin::Add, off, b);
@@ -201,18 +201,25 @@ impl<'a> Lower<'a> {
             if placed.is_some() {
                 self.note_constants(src, None);
             }
-            let h = match placed {
-                Some((h, _)) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
-            };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
-                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            match placed {
+                Some((h, at)) => {
+                    for (k, x) in self
+                        .constants_dwords(h, at, byte, count)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                }
+                None => {
+                    let h = self.handle(site, src, false, (13, 0x1_0000))?;
+                    for k in 0..count {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        let x = self.cbuffer_dword(h, a);
+                        self.write(inst, Reg::V(reg + k as u8), x, guard);
+                    }
+                }
             }
             return Ok(());
         }
@@ -233,12 +240,23 @@ impl<'a> Lower<'a> {
         // (`shader.rs` `SLOT_SHIFTS`). One kind of view, raw, then serves
         // every access to an untyped buffer. (An access still by index has
         // no stride the code or the host knows, and stops below.)
-        if (!typed || format.is_some())
-            && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
-        {
-            off = self.shifted(off, shift);
+        let mut raw_in_bounds = false;
+        if (!typed || format.is_some()) && index.is_none() {
+            if let Some((shift, shift_max)) = self.view_shift_bounded(src, !uav)? {
+                let off_max = self.s.m.known_u32_max(off, 12);
+                raw_in_bounds = off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max);
+                off = self.shifted_bounded(off, shift, shift_max);
+            } else if let Some(bias) = root_bias {
+                let off_max = self.s.m.known_u32_max(off, 12);
+                raw_in_bounds = off_max <= 0x7fff_ffb0;
+                off = self.s.m.bin(c, Bin::Add, off, bias);
+            } else {
+                raw_in_bounds = self.s.m.known_u32_max(off, 12) <= 0x7fff_ffc0;
+            }
+        } else if let Some(bias) = root_bias {
+            off = self.s.m.bin(c, Bin::Add, off, bias);
         }
+        let c = self.cur;
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -262,24 +280,14 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
-                let mask = self.s.m.i8(1);
-                let align = self.s.m.i32(4);
-                let dword = |l: &mut Self, at: V| {
-                    let r = l.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        l.s.t.res_ret,
-                        139,
-                        &[h, at, iu, mask, align],
-                    );
-                    let f = l.s.m.extract(c, r, 0);
-                    l.as_int(f)
+                let dword = |l: &mut Self, at: V, proven: bool| {
+                    let r = l.s.raw_buffer_load_i32(c, h, at, 1, 4, proven);
+                    l.s.m.extract(c, r, 0)
                 };
-                let low = dword(self, aligned);
+                let low = dword(self, aligned, raw_in_bounds);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
                 if bits == 16 {
-                    let high = dword(self, next);
+                    let high = dword(self, next, false);
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
                     x = self.s.m.bin(c, Bin::Or, x, high);
@@ -526,7 +534,11 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
-            for (k, x) in self.format_load(h, off, f, count)?.into_iter().enumerate() {
+            for (k, x) in self
+                .format_load(h, off, f, count, raw_in_bounds)?
+                .into_iter()
+                .enumerate()
+            {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -546,8 +558,7 @@ impl<'a> Lower<'a> {
                 }
                 let kind = if scalar_uint { 0x105 } else { 0x405 };
                 let h = self.handle(site, src, false, (10 | u, kind))?;
-                let i32t = self.s.t.i32;
-                let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let ret = self.s.t.res_ret_i32;
                 let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
                 if uav && self.s.coherent_views {
                     self.written_too(c, h, false);
@@ -569,20 +580,26 @@ impl<'a> Lower<'a> {
                 r
             }
         } else {
-            let mask = self.s.m.i8((1u8 << count) - 1);
-            let align = self.s.m.i32(4);
+            let mask_bits = (1u8 << count) - 1;
             match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h, off, iu, mask, align],
-                    )
+                    if d16 {
+                        let mask = self.s.m.i8(mask_bits);
+                        let align = self.s.m.i32(4);
+                        self.s.op(
+                            c,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h, off, iu, mask, align],
+                        )
+                    } else {
+                        self.s
+                            .raw_buffer_load_i32(c, h, off, mask_bits, 4, raw_in_bounds)
+                    }
                 }
             }
         };
@@ -630,7 +647,11 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = if scalar_uint || halves { x } else { self.as_int(x) };
+            let x = if scalar_uint || halves || !typed {
+                x
+            } else {
+                self.as_int(x)
+            };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())

@@ -25,7 +25,6 @@ pub const IDENTITY: [&[u8]; 2] = [fast_bcpack::VERSION.as_bytes(), TABLE_FILE];
 pub struct Tables(fast_bcpack::Tables);
 
 impl Tables {
-    /// The tables palmline ships with.
     pub fn builtin() -> Result<Tables, Error> {
         Tables::parse(TABLE_FILE)
     }
@@ -60,7 +59,7 @@ mod tests {
     const BC1: &str = "101010101010101003030303030303030101204020204020010104100404100400000000000000000202051105051105101010100303030301010101010101010000000002020202";
     const BC4: &str = "101010101010101003030303030303030101010140404040010101011010101000000000000000000202020211111111101010100303030340404040101010100000000011111111";
 
-    /// larp issue #1855's streams, refused by the decoder before this one; the expected
+    /// #1855's streams, refused by the decoder before this one; the expected
     /// blocks are GDK `BCPackDecompress` output.
     #[test]
     fn decodes_the_bc1_and_bc4_streams_of_issue_1855() {

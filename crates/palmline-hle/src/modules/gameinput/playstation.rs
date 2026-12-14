@@ -279,7 +279,9 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    // Six hex digits and nothing else: so each pair below is cut between
+    // characters, and `from_str_radix` is given no sign to take.
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -877,6 +879,27 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     })
 }
 
+/// How far a DualSense trigger has to travel to read as fully pressed: 95%.
+///
+/// The Xbox build's input checks ask for a press of very nearly 1.0 in
+/// places, and a DualSense trigger often stops a few percent short of its
+/// end: from wear or unit to unit, and further under the PS5 build's
+/// resistance, which palmline adds. One player's L2 read 0.97-0.98 on a normal
+/// full press in any program (1.0 only when forced), peaked at 243-249 of
+/// 255 under a title's resistance, and neither the title's hold-both prompt
+/// nor its workout reps (no resistance) counted.
+#[cfg(any(windows, test))]
+const FULL_PRESS: f32 = 0.95;
+
+/// Rescales both triggers so that [`FULL_PRESS`] of their travel reads as
+/// 1.0, keeping the pull proportional below it.
+#[cfg(any(windows, test))]
+fn full_press_short_of_end(state: &mut PadState) {
+    let stretch = |value: f32| (value / FULL_PRESS).min(1.0);
+    state.left_trigger = stretch(state.left_trigger);
+    state.right_trigger = stretch(state.right_trigger);
+}
+
 /// The Bluetooth address in a pairing feature report (0x09, the address at
 /// 1..7 on both transports), `None` when it is too short or all zeros.
 fn mac(pairing: &[u8]) -> Option<[u8; 6]> {
@@ -1130,6 +1153,39 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
     let vendor = hex("vid_").or_else(|| hex("vid&0002"))?;
     let product = hex("pid_").or_else(|| hex("pid&"))?;
     Sony::of(vendor, product)
+}
+
+/// Read every XInput slot first: a takeover must release its HID owner before
+/// even the lowest vacant slot tries to claim that device in this poll.
+#[cfg(any(windows, test))]
+pub(super) fn read_xinput_slots<T>(
+    mut read: impl FnMut(usize) -> Option<T>,
+    mut release_hid: impl FnMut(usize),
+) -> [Option<T>; super::PADS] {
+    std::array::from_fn(|slot| {
+        let state = read(slot);
+        if state.is_some() {
+            release_hid(slot);
+        }
+        state
+    })
+}
+
+/// Keep the device already routed to this slot, or take an unclaimed HID pad.
+#[cfg(any(windows, test))]
+pub(super) fn hid_for_slot(
+    slot: usize,
+    pads: &[(u64, PadState)],
+    owner: impl Fn(usize) -> u64,
+) -> Option<(u64, PadState)> {
+    if pads.is_empty() {
+        return None;
+    }
+    let current = owner(slot);
+    pads.iter()
+        .find(|(id, _)| *id == current)
+        .or_else(|| pads.iter().find(|(id, _)| !(0..super::PADS).any(|i| owner(i) == *id)))
+        .copied()
 }
 
 /// XInput does not identify the corresponding physical HID device. Prefer

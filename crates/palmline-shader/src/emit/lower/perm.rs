@@ -79,7 +79,7 @@ impl Lower<'_> {
                     parts.push(part);
                 }
             }
-            if ones != 0 {
+            if ones != 0 || parts.is_empty() {
                 parts.push(self.s.m.i32(ones));
             }
             let mut r = parts[0];
@@ -431,7 +431,7 @@ mod tests {
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let mut device: Option<ID3D12Device> = None;
                 if warp {
-                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                    let adapter = Host::warp_adapter(&factory)?;
                     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 } else {
                     D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -693,23 +693,14 @@ mod tests {
             let _one = crate::emit::host::GPU_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let mut ran = 0;
-            for (label, warp) in [("hardware", false), ("warp", true)] {
-                let host = match device(warp) {
-                    Ok(host) => host,
-                    Err(e) => {
-                        eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                        continue;
-                    }
-                };
-                let got = run_dwords(&host, shader, cases, dwords_per_case)
-                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+            crate::emit::buffer_tests::run_on_capable_backends(device, |label, host| {
+                let got = run_dwords(host, shader, cases, dwords_per_case)?;
                 for (idx, val) in got.iter().enumerate() {
                     check(label, idx, val);
                 }
-                ran += 1;
-            }
-            assert!(ran > 0, "no SM 6.6 device");
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{e}"));
         }
 
         #[test]
@@ -733,6 +724,10 @@ mod tests {
                 }
                 out
             }
+
+            // Detect Intel hardware adapter before lowering so Intel IGC DXIL
+            // workarounds are active when `build_cs` runs on an Intel GPU.
+            let _ = Host::new();
 
             let dyn_shader = build_cs(&vop3(0x344, 0, vgpr(1), vgpr(2), vgpr(3)));
             assert_eq!(
@@ -816,6 +811,28 @@ mod tests {
                     assert_eq!(got[0], perm_model(a, b, sel), "{backend} ubfe {sel:#010x}");
                 });
             }
+
+            // Verify non-Intel vs Intel lowering of constant bswap selector `0x0405_0607`:
+            // Intel emits 4 `tertiary.i32` (`Ubfe`) calls; non-Intel emits 0.
+            let mut bswap_words = vop3(0x344, 0, vgpr(1), vgpr(2), 0xFF).to_vec();
+            bswap_words.push(0x0405_0607);
+            let was = crate::emit::PERM_UBFE_TEST.replace(Some(false));
+            let (_, non_intel_ops) = crate::emit::shader::recording(|| build_cs(&bswap_words));
+            crate::emit::PERM_UBFE_TEST.set(Some(true));
+            let (_, intel_ops) = crate::emit::shader::recording(|| build_cs(&bswap_words));
+            crate::emit::PERM_UBFE_TEST.set(was);
+            assert_eq!(
+                non_intel_ops.iter().filter(|o| o.as_str() == "tertiary.i32").count(),
+                0,
+                "non-Intel constant v_perm_b32 should keep shift/mask lowering: {non_intel_ops:?}"
+            );
+            // `PALMLINE_PERM_UBFE` (on by default for an Intel adapter) gives the Intel form.
+            let intel_ubfe = 4;
+            assert_eq!(
+                intel_ops.iter().filter(|o| o.as_str() == "tertiary.i32").count(),
+                intel_ubfe,
+                "Intel constant v_perm_b32 should emit {intel_ubfe} Ubfe calls: {intel_ops:?}"
+            );
         }
 
         #[test]

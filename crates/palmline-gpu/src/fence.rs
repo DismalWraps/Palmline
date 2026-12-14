@@ -376,7 +376,7 @@ fn store(this: This, value: u64, may_rewind: bool) {
 pub(crate) fn queue_signal(this: This, value: u64) -> HRESULT {
     set(this, value);
     // A queue may have waited for it: what it held runs now.
-    crate::queue::release_held(false, crate::queue::Releaser::Fence);
+    crate::queue::release_held(crate::queue::Releaser::Fence);
     S_OK
 }
 /// `ID3D12Fence::Signal`, the title's signal from the CPU: may move the
@@ -384,7 +384,7 @@ pub(crate) fn queue_signal(this: This, value: u64) -> HRESULT {
 extern "system" fn signal(this: This, value: u64) -> HRESULT {
     store(this, value, true);
     // A queue may have waited for it: what it held runs now.
-    crate::queue::release_held(false, crate::queue::Releaser::Fence);
+    crate::queue::release_held(crate::queue::Releaser::Fence);
     S_OK
 }
 

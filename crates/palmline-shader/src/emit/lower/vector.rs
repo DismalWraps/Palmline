@@ -8,6 +8,7 @@ use crate::ir::{Inst, Reg};
 
 use super::{Lower, Val, Why};
 use super::lane_analysis::{MaskData, need};
+use super::IeeeMode;
 
 impl<'a> Lower<'a> {
     pub(super) fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -193,11 +194,14 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank
+            // (4 lanes of a row) write masks. Must use `console_lane()` so
+            // lanes 32..63 on wave32 test row_mask bits 2..3 instead of 0..1.
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -620,6 +624,15 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
+                float(self, r)
+            }
+            "v_med3_f32" if self.float_mode.ieee == IeeeMode::Fixed(true) => {
+                let words = self.med3_ieee_words(inst)?;
+                let r = self.med3_ieee(words);
+                float(self, r)
+            }
+            "v_med3_f32" if self.ieee.reads.contains(&self.cur_site) => {
+                let r = self.med3_runtime_ieee(inst, v.omod)?;
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -1097,14 +1110,20 @@ impl<'a> Lower<'a> {
                     // is asked, so it does not matter which lanes the host runs together.
                     return int(self, a);
                 }
-                let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                let g_bool = self.x.st.guards[self.cur_ir][self.cur_inst];
+                let can_cache_guard = guard.is_some()
+                    && g_bool.is_some()
+                    && self.span.is_none()
+                    && self.guard_depth == 0
+                    && self.inner.get(self.cur_ir).copied().flatten().is_none();
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: this takes the host wave's own first lane, exact when
                         // the value is the same in every lane of the console wave (the
                         // ray-tracing builder's scans read a sum of scalars this way, inside
                         // a loop whose exit is per console wave).
+                        let (mine, _, _) = self.first_lane(a, guard);
                         return int(self, mine);
                     }
                     let c = self.cur;
@@ -1114,21 +1133,60 @@ impl<'a> Lower<'a> {
                         // has. No half needs to ask the other whether it has
                         // a lane (an exchange of the constant 1: two group
                         // barriers), and the lower half's value is the answer.
+                        let (mine, _, _) = self.first_lane(a, None);
                         let (lo, _) = self.exchange_halves(c, mine);
                         lo
-                    } else {
-                        let i32t = self.s.t.i32;
-                        let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
+                    } else if can_cache_guard
+                        && let Some((lo_b, hi_b)) = self
+                            .wave64_ballots
+                            .get(&(Some(self.cur_ir), g_bool.expect("checked"), false))
+                            .copied()
+                    {
+                        // P4-4 (4.4): guard ballot already cached for this block — skip
+                        // `waveActiveBallot` and exchange only `mine` (2 barriers).
+                        let cl = self.console_lane();
+                        let k32 = self.s.m.i32(32);
+                        let is_lo = self.s.m.cmp(c, pred::IULT, cl, k32);
+                        let my_half = self.s.m.select(c, is_lo, lo_b, hi_b);
+                        let mine = self.first_lane_from_half_ballot(a, my_half);
                         let (lo, hi) = self.exchange_halves(c, mine);
                         let z = self.s.m.i32(0);
-                        let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_b, z);
+                        let in_hi = self.s.m.cmp(c, pred::NE, hi_b, z);
+                        // The upper half's lane only when the lower half has none; with
+                        // neither half in EXEC the console reads lane 0 (`lo`). One select
+                        // on one condition: on NVIDIA (RTX 5070 Ti, driver 610.88) the
+                        // nested `in_lo ? lo : (in_hi ? hi : lo)` returned `hi` when both
+                        // were false, although the DXIL is correct.
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
+                    } else {
+                        // P4-4 (4.1 + 4.4): exchange `(ballot_lo_or_has, mine)` in a single
+                        // barrier pair (4 -> 2 barriers), populating `wave64_ballots` when
+                        // `guard` is a top-level unguarded block boolean.
+                        let (mine, any, lo_w) = self.first_lane(a, guard);
+                        let i32t = self.s.t.i32;
+                        let has_or_ballot = match lo_w {
+                            Some(w) => w,
+                            None => self.s.m.cast(c, Cast::ZExt, any, i32t),
+                        };
+                        let ((lo_has, hi_has), (lo, hi)) =
+                            self.exchange_halves_pair(c, has_or_ballot, mine);
+                        if can_cache_guard && lo_w.is_some() {
+                            self.wave64_ballots.insert(
+                                (Some(self.cur_ir), g_bool.expect("checked"), false),
+                                (lo_has, hi_has),
+                            );
+                        }
+                        let z = self.s.m.i32(0);
+                        let lo_none = self.s.m.cmp(c, pred::EQ, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
-                        // neither half has a lane in EXEC: the console reads lane 0
-                        let hi = self.s.m.select(c, in_hi, hi, lo);
-                        self.s.m.select(c, in_lo, lo, hi)
+                        // see the cached path above: one select, `lo` unless only `hi` has a lane
+                        let use_hi = self.s.m.bin(c, Bin::And, in_hi, lo_none);
+                        self.s.m.select(c, use_hi, hi, lo)
                     }
                 } else {
+                    let (mine, _, _) = self.first_lane(a, guard);
                     mine
                 };
                 let r = self.helper_reads_own(a, r);

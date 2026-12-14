@@ -13,7 +13,7 @@ use crate::sparse::Class;
 use super::{
     C, COUNTS_DWORDS, C_ASIDE, C_BLOCKS_MADE, C_BLOCKS_RELEASED, C_BLOCKS_TITLE, C_BUILDS,
     C_CALL_BUILDS, C_CALL_COPIES, C_CALL_REHYDRATES, C_COMPACTED, C_COMPACTED_FROM, C_COMPACTED_TO,
-    C_COMPACT_UNFLAGGED, C_COMPACT_UNREAD, C_COMPACT_WHOLE, C_COPIES, C_COPY_OTHER_MODE, C_COPY_WITHOUT, C_DECODED,
+    C_COMPACT_UNFLAGGED, C_COMPACT_UNREAD, C_COMPACT_WHOLE, C_COPIES, C_COPY_OTHER_MODE, C_COPY_WITHOUT, C_DECODED, C_DECODES_KEPT, C_UPDATE_UNSIZED,
     C_ENDED_UNLEASED, C_ENDED_WITH_MEMORY, C_FREED, C_FREED_NEITHER, C_FREED_OTHER, C_IN_PLACE,
     C_LARGER, C_NAMED_ENDED, C_NO_LIST, C_NO_MEMORY, C_POSITIONS, C_POSITION_VERTICES,
     C_POST_ASKED, C_POST_GIVEN, C_POST_NO_BUFFER, C_POST_NO_COPY, C_POST_OTHER_TYPE,
@@ -161,8 +161,9 @@ pub(crate) fn report(frames: f64) {
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
-         {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
+         {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (taken from their full build by updates {:.2}), quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
+         updates given no compacted size (not compacted again, not asked) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
          {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
@@ -179,9 +180,11 @@ pub(crate) fn report(frames: f64) {
         per(C_COPIES),
         per(C_IN_PLACE),
         per(C_DECODED),
+        per(C_DECODES_KEPT),
         per(C_POSITIONS),
         per(C_POSITION_VERTICES),
         per(C_UPDATE_WITHOUT),
+        per(C_UPDATE_UNSIZED),
         per(C_COPY_WITHOUT),
         if refused.is_empty() { "none".to_owned() } else { refused.join(", ") },
         f64::from(misses) / frames,

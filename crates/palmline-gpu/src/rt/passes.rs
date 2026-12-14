@@ -189,6 +189,19 @@ pub(super) fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &
     }
 }
 
+/// Records the wait `wait` on one side of a structure copy, under Wine only.
+/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the
+/// build and trace stages. The Vulkan spec allows that, but on NVIDIA's
+/// driver it did not hold the copy back: loads that compact many structures
+/// faulted the card (an MMU fault at an address never mapped) until a barrier
+/// named the copy stage. On Windows the UAV barriers are enough, and nothing
+/// is recorded.
+pub(super) fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if crate::host::on_wine() {
+        crate::barriers::wait(l, wait);
+    }
+}
+
 pub(super) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -216,8 +229,8 @@ pub(super) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRI
 
 /// A compute pass of ours.
 pub(super) struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
 }
 
 impl Pass {
@@ -250,6 +263,21 @@ pub(super) const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3,
 
 pub(super) const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
+/// Whether a failed compile of a pass of ours, `errors` its error text, is the compiler's
+/// failing and not our source's. Microsoft's 2013 compiler says `unrecognized compiler target`
+/// (it does not know `cs_5_1`). A Wine builtin (vkd3d-shader) lacks `RWByteAddressBuffer`
+/// methods and says `Method 'Load4' is not defined on type …` or `Method 'InterlockedAdd' is not
+/// defined on type …`: the `is not defined on type` match catches both, and `Load4` is also
+/// matched by name. Wine 9's builtin fails every compile with E_NOTIMPL and no error text.
+pub(crate) fn compiler_hint(errors: Option<&str>) -> bool {
+    errors.is_none_or(|e| {
+        e.trim().is_empty()
+            || e.contains("unrecognized compiler target")
+            || e.contains("is not defined on type")
+            || e.contains("Load4")
+    })
+}
+
 /// One of our passes, `source` compiled for a root signature of `shape`.
 pub(super) fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
     let mut code: Option<ID3DBlob> = None;
@@ -276,11 +304,11 @@ pub(super) fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &Root
             let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
             String::from_utf8_lossy(b).into_owned()
         });
-        if crate::host::on_wine() {
+        if compiler_hint(text.as_deref()) && crate::host::on_wine() {
             tracing::warn!(
                 what,
                 errors = text.unwrap_or_default(),
-                "host ray tracing: a pass of ours does not compile (under Wine/Proton, install native d3dcompiler_47.dll e.g. via `winetricks d3dcompiler_47`)"
+                "host ray tracing: a pass of ours does not compile (run `linux/setup.sh` to install or update the compiler. If this error persists with a Wine builtin, retry with `--force-d3dcompiler`)"
             );
         } else {
             tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");

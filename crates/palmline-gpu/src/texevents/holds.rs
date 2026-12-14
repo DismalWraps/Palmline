@@ -1,6 +1,10 @@
 //! Slots kept showing the texture they showed until every list that can
 //! read them is ordered after the new texture's copy ([`hold`], [`Held`]).
 
+use crate::texevents::hosted::Maker;
+use crate::texevents::hosted::VIEW_UNNOTED;
+use crate::texevents::hosted::view_age;
+use crate::texevents::hosted::view_young_at;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
@@ -193,9 +197,11 @@ struct MakingSeen {
 /// Whether a write that shows `new` in a slot now comes before every list
 /// that can read the slot is ordered after its copy: `None` if not; else
 /// whether nothing runs on the card (the copy not sent yet, every
-/// submission started has finished).
-fn exposure(new: &Hosted) -> Option<bool> {
-    (!new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
+/// submission started has finished). `young`: its view is not known to be
+/// older than every list on the card ([`view_young_at`]), which is no
+/// better than a copy not run yet.
+fn exposure(new: &Hosted, young: bool) -> Option<bool> {
+    (young || !new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
 }
 
 /// Counts a write that came while a list could run before the copy (a
@@ -303,7 +309,7 @@ fn copy_before(new: &Hosted) -> u64 {
 /// registry when there is none. So a change of the registry comes either
 /// before the judgement, which sees it, or after the note, and finds the
 /// slot: an exchange of a mip handle's texture ([`handle_shows`],
-/// [`handle_sent`]) makes it again ([`slots_showing`]), and a release lets
+/// [`handle_sent`]) makes it again ([`slots_showing_batch`]), and a release lets
 /// it linger on the texture ([`release`]), both under the lock over the
 /// made keys (`crate::descriptor::host` `HostHeap::remake`,
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
@@ -323,6 +329,13 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    // The view the slot would be made of exists from here on, and is judged
+    // below with its age ([`view_age`]).
+    if view_age()
+        && let Ok((hosted, words)) = with_registry(|r| find(r, view)).texture
+    {
+        crate::descriptor::host::preview(&hosted, &words, Maker::Slot);
+    }
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -398,8 +411,24 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         #[cfg(not(feature = "diagnostics"))]
         let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
-        let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+        // A slot of any class waits for a view younger than a running
+        // submission ([`view_age`]): a list sent before the view was made
+        // must not read it, whatever the slot showed. Judged on the note of
+        // the very view the slot would be made of, read under this lock: a
+        // view with none (the registry changed since the making ahead
+        // above, or that making failed) waits too ([`view_young_at`]), and
+        // the drain's making of the due slot makes it ahead again.
+        let note = match &texture.texture {
+            Ok((hosted, words)) if view_age() => Some(hosted.view_note(words)),
+            // (Made null, or not watched: no view to wait for.)
+            _ => None,
+        };
+        let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
+        if note == Some(None) {
+            VIEW_UNNOTED.fetch_add(1, Relaxed);
+        }
+        let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
+        let keep = early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
         if !keep {
             r.show(handle, view, &texture);
         }

@@ -442,15 +442,15 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it. A WM_CLOSE sent
-    // straight to a top-level window (Task Manager's End task, Windows 11's
-    // close in Alt+Tab, other programs) is a close too: left to Windows it
-    // destroyed the window and the process ran on with nothing shown, and
-    // the launcher said the game was open. (After Clancy, ka1qux/clancy-larp
-    // 3536414, GPL-3.0.)
-    if is_close(message, wparam, || top_level(hwnd)) {
-        end_title("window closed", Box::new(|| {}));
+    // A close asked of the title's window: the system menu's (close button,
+    // Alt+F4, window or taskbar menu) or a WM_CLOSE sent to it (Task
+    // Manager's End task, Windows 11's close in Alt+Tab, `taskkill` without
+    // `/F`). A console title never sees one. Left to Windows it destroyed the
+    // window and the process ran on with nothing shown. A close of a helper or
+    // child window is not the title's (`palmline_gpu::is_title_window`).
+    let close_target = is_close_request(message, wparam) && palmline_gpu::is_title_window(hwnd);
+    if let Some(why) = close_request(message, wparam, close_target) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // The Windows session ends (log-off, shut-down): the process goes with
@@ -490,11 +490,16 @@ extern "system" fn window_proc(
         return 0;
     }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+        // DefWindowProc asks the parent first and honors its cursor only on TRUE.
+        return isize::from(message == wm::WM_SETCURSOR);
     }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
+            // Retire the presentation window if this is it (a compare-exchange
+            // inside `window_destroyed`, so a newer replacement is untouched),
+            // then drop this window's saved original procedure below.
+            palmline_gpu::window_destroyed(hwnd);
             procs.remove(&(hwnd as usize))
         } else {
             procs.get(&(hwnd as usize)).copied()
@@ -514,21 +519,6 @@ extern "system" fn window_proc(
     }
 }
 
-/// Whether a window message closes the title: the system menu's close
-/// (close button, Alt+F4, window or taskbar menu), or a WM_CLOSE sent
-/// straight to a window that `top_level` says has no parent window.
-fn is_close(message: u32, wparam: WPARAM, top_level: impl FnOnce() -> bool) -> bool {
-    (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
-        || (message == wm::WM_CLOSE && top_level())
-}
-
-/// Whether `hwnd` is a top-level window (not a child window).
-fn top_level(hwnd: HWND) -> bool {
-    // SAFETY: a plain query on the window this message is for.
-    let style = unsafe { wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) } as u32;
-    style & wm::WS_CHILD == 0
-}
-
 /// The window the picture is shown in is gone for good (`palmline_gpu::on_window_gone`:
 /// destroyed under the swap chain, and no other window of the process took its place): the
 /// title ends as on a close, suspended as the console ends it, with no
@@ -544,6 +534,29 @@ static ENDING: AtomicBool = AtomicBool::new(false);
 /// settings menu's quit or restart, or the title's own exit).
 pub fn ending() -> bool {
     ENDING.load(Ordering::SeqCst)
+}
+
+/// [`ending`], as the app's hooks ask it.
+pub fn title_ending() -> bool {
+    ending()
+}
+
+/// Whether `message` is a direct close or a masked system close command.
+fn is_close_request(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+}
+
+/// How a close asked of the window is logged, if `message` is one and `close_target`
+/// says it was sent to the title's window: a user close (`WM_SYSCOMMAND`/`SC_CLOSE`)
+/// or a `WM_CLOSE` sent by another program (`Process.CloseMainWindow`, `taskkill`
+/// without `/F`). Helper/child windows are ignored.
+fn close_request(message: u32, wparam: WPARAM, close_target: bool) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if close_target && wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if close_target => Some("window closed (WM_CLOSE)"),
+        _ => None,
+    }
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -646,6 +659,12 @@ pub(crate) fn relaunch_with(args: Vec<std::ffi::OsString>, env: &[(String, Optio
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
     }
+    if duplicated && !me.is_null() {
+        // Our duplicate: the child has its own inherited copy by now (or
+        // never started), so this process's handle goes back.
+        // SAFETY: a handle `DuplicateHandle` made for us above.
+        unsafe { CloseHandle(me) };
+    }
 }
 
 /// In a relaunched `palmline`: waits (30 s at most) for the process it
@@ -669,7 +688,42 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Hooks that run once when an orderly shutdown begins. `end` runs them
+/// before `TerminateProcess`, which skips any cleanup that would otherwise
+/// run after `run` returns.
+static ORDERLY_SHUTDOWN: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+static ORDERLY_SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Registers `hook` to run once when an orderly shutdown begins, before the
+/// process terminates. A hook runs on the thread that ends the title; keep
+/// it quick and non-panicking. Register before the title can end: a hook
+/// registered after the shutdown began never runs.
+pub fn on_orderly_shutdown(hook: Box<dyn FnOnce() + Send>) {
+    ORDERLY_SHUTDOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
+/// Runs the registered orderly-shutdown hooks, each exactly once, in
+/// registration order. `end` calls this before `TerminateProcess`; it is
+/// separate so tests can exercise the cleanup without ending the process.
+pub fn run_orderly_shutdown_hooks() {
+    if ORDERLY_SHUTDOWN_RAN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hooks = std::mem::take(&mut *ORDERLY_SHUTDOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    for hook in hooks {
+        hook();
+    }
+}
+
 fn end() {
+    // The next start must not see cleanup this process owes it (the crash
+    // marker, for one): TerminateProcess skips everything after `run`
+    // returns, so the hooks run here, before the process ends.
+    run_orderly_shutdown_hooks();
+    crate::playtime::checkpoint();
     // The cleanup on a thread of its own, for [`CLEANUP_DEADLINE`] at most:
     // a step that waits for ever (a lock a stuck thread keeps) no longer
     // keeps the process alive, and the step that held it is said. (After
@@ -759,18 +813,11 @@ mod wndproc_tests {
     }
 
     #[test]
-    fn a_close_is_the_system_menus_or_a_top_level_wm_close() {
-        assert!(is_close(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, || false));
-        // The low four bits of SC_* are the system's own.
-        assert!(is_close(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 0x2, || false));
-        assert!(!is_close(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize, || true));
-        assert!(is_close(wm::WM_CLOSE, 0, || true));
-        assert!(!is_close(wm::WM_CLOSE, 0, || false));
-        assert!(!is_close(wm::WM_DESTROY, 0, || true));
-    }
-
-    #[test]
     fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
+        // `CreateWindowExA` hooks the window into `mouse::handle_window_message`
+        // and registers the presenter callback; serialize with `mouse` tests that
+        // install process-global `MockOsGuard` / capture state under `MOUSE_TEST_LOCK`.
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
         PAINT_COUNT.store(0, Ordering::SeqCst);
         CUSTOM_COUNT.store(0, Ordering::SeqCst);
 
@@ -841,6 +888,97 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::core::w;
+
+    #[test]
+    fn direct_and_system_close_requests_are_recognized_and_target_filtered() {
+        assert!(is_close_request(wm::WM_CLOSE, 0));
+        assert!(is_close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1));
+        assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
+        assert!(!is_close_request(wm::WM_NCDESTROY, wm::SC_CLOSE as usize));
+        assert_eq!(
+            close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, true),
+            Some("window closed")
+        );
+        assert_eq!(
+            close_request(wm::WM_SYSCOMMAND, (wm::SC_CLOSE as usize) | 0x4, true),
+            Some("window closed")
+        );
+        assert_eq!(
+            close_request(wm::WM_CLOSE, 0, true),
+            Some("window closed (WM_CLOSE)")
+        );
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false), None);
+        assert_eq!(close_request(wm::WM_CLOSE, 0, false), None);
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true), None);
+    }
+
+    struct Window(HWND);
+
+    impl Window {
+        fn new(parent: HWND, style: u32) -> Self {
+            // SAFETY: a predefined STATIC class and NUL-terminated names; `parent`
+            // is null or a live window; no creation data is used.
+            let hwnd = unsafe {
+                wm::CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    w!("palmline lifecycle test"),
+                    style,
+                    0,
+                    0,
+                    1,
+                    1,
+                    parent,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            Self(hwnd)
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: destroy this test's own window once, after its children drop first.
+            let _ = unsafe { wm::DestroyWindow(self.0) };
+        }
+    }
+
+    /// Real windows fall into the ancestry categories the close-target
+    /// predicate (`is_title_window` in `palmline-gpu`) distinguishes: an owned
+    /// top-level window has an owner but is its own root, a child is not
+    /// its own root, and an unowned top-level window is its own root.
+    /// This pins only those categories against User32; the recorded-HWND
+    /// routing itself is exercised in `palmline-gpu`'s host tests
+    /// (`recorded_real_hwnd_is_the_only_close_target_and_survives_late_destroy`).
+    #[test]
+    fn real_windows_have_the_ancestry_categories_close_targeting_uses() {
+        let owner = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED);
+        let presentation = Window::new(owner.0, wm::WS_POPUP); // owned top-level, not a child
+        let helper = Window::new(owner.0, wm::WS_POPUP); // owned top-level helper
+        let secondary = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED); // unowned top-level helper
+        let child = Window::new(owner.0, wm::WS_CHILD);
+
+        // SAFETY: all windows are live; `GetParent` and `GetAncestor` only read User32 ancestry.
+        unsafe {
+            assert!(wm::GetParent(presentation.0) == owner.0);
+            assert!(wm::GetAncestor(owner.0, wm::GA_ROOT) == owner.0);
+            assert!(wm::GetAncestor(presentation.0, wm::GA_ROOT) == presentation.0);
+            assert!(wm::GetAncestor(helper.0, wm::GA_ROOT) == helper.0);
+            assert!(wm::GetAncestor(secondary.0, wm::GA_ROOT) == secondary.0);
+            assert!(wm::GetAncestor(child.0, wm::GA_ROOT) == owner.0);
+            assert!(wm::GetAncestor(child.0, wm::GA_ROOT) != child.0);
+        }
     }
 }
 
@@ -933,5 +1071,42 @@ mod erase_tests {
             wm::DestroyWindow(hwnd);
             wm::UnregisterClassW(class_name, instance);
         }
+    }
+}
+
+#[cfg(test)]
+mod orderly_shutdown_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    // The hook registry is process-wide and this is its only test, so the
+    // state stays isolated (one test per global state). `end` itself is not
+    // called here: TerminateProcess would end the test process with it.
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn orderly_shutdown_hooks_run_exactly_once_in_registration_order() {
+        RUNS.store(0, Ordering::SeqCst);
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for name in ["first", "second", "third"] {
+            let order = order.clone();
+            on_orderly_shutdown(Box::new(move || {
+                RUNS.fetch_add(1, Ordering::SeqCst);
+                order.lock().unwrap_or_else(|e| e.into_inner()).push(name);
+            }));
+        }
+
+        run_orderly_shutdown_hooks();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 3, "each hook ran once");
+        assert_eq!(
+            *order.lock().unwrap_or_else(|e| e.into_inner()),
+            ["first", "second", "third"],
+            "hooks ran in registration order"
+        );
+
+        // A second call is a no-op: the process ends after the first, and
+        // no hook runs twice.
+        run_orderly_shutdown_hooks();
+        assert_eq!(RUNS.load(Ordering::SeqCst), 3, "no hook ran twice");
     }
 }

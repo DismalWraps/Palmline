@@ -13,6 +13,7 @@ DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
 PRINT_ENV=0
+ZIP_LOGS=0
 PROFILE="release"
 GAME_ARG=""
 PASS_ARGS=()
@@ -25,6 +26,7 @@ Launch an Xbox Series title via palmline.exe inside Proton (umu-run).
 
 Options:
   --dry-run                Prepare without passing --execute to palmline.exe
+  --zip-logs               Collect logs from the configured Linux run without starting a game
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
@@ -37,6 +39,10 @@ EOF
 ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --zip-logs)
+      ZIP_LOGS=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -101,6 +107,11 @@ case "$PROFILE" in
     ;;
 esac
 
+if [[ "$ZIP_LOGS" -eq 1 && ( "$RUN_SETUP" -ne 0 || "$DRY_RUN" -ne 0 || "$PRINT_ENV" -ne 0 ) ]]; then
+  printf 'error: use --zip-logs separately from --setup, --dry-run or --print-env.\n' >&2
+  exit 1
+fi
+
 if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
   "$SCRIPT_DIR/setup.sh"
 fi
@@ -114,6 +125,49 @@ if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
     printf 'Install umu-launcher.\n' >&2
   fi
   exit 1
+fi
+
+PALMLINE_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/palmline.exe"
+if [[ ! -f "$PALMLINE_EXE" && -f "$REPO_ROOT/bin/palmline.exe" ]]; then
+  # Release package layout: prebuilt binary beside the linux/ folder.
+  PALMLINE_EXE="$REPO_ROOT/bin/palmline.exe"
+fi
+if [[ ! -f "$PALMLINE_EXE" ]]; then
+  printf 'error: palmline.exe not found at %s\n' "$PALMLINE_EXE" >&2
+  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/palmline.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
+  exit 1
+fi
+
+PROTON_DIR="$(palmline_find_proton || true)"
+if [[ -z "$PROTON_DIR" ]]; then
+  printf 'error: no Steam Proton installation found. Set PROTONPATH=/path/to/proton.\n' >&2
+  exit 1
+fi
+
+export GAMEID="${GAMEID:-umu-default}"
+export PROTONPATH="$PROTON_DIR"
+export PALMLINE_CACHE_DIR="${PALMLINE_CACHE_DIR:-$(palmline_to_wine_path "$PALMLINE_LINUX_CACHE")}"
+export PALMLINE_DATA_DIR="${PALMLINE_DATA_DIR:-$(palmline_to_wine_path "$PALMLINE_LINUX_DATA/data")}"
+
+if [[ "$ZIP_LOGS" -eq 1 ]]; then
+  log_args=()
+  log_mount=()
+  if [[ -f "$PALMLINE_LINUX_LOG" ]]; then
+    log_args=(--play-log "$(palmline_to_wine_path "$PALMLINE_LINUX_LOG")")
+    log_mount=("$PALMLINE_LINUX_LOG")
+  else
+    printf 'warning: play log missing at %s; collecting remaining diagnostics.\n' "$PALMLINE_LINUX_LOG" >&2
+  fi
+  data_mount="$(palmline_wine_dir_on_host "$PALMLINE_DATA_DIR" "$WINEPREFIX")"
+  # As in a normal launch, expose the cache so a pipeline directory named
+  # in settings.ini can be reached. The CLI selects its diagnostic text files.
+  cache_mount="$(palmline_wine_dir_on_host "$PALMLINE_CACHE_DIR" "$WINEPREFIX")"
+  pipeline_mount="$(palmline_wine_dir_on_host "${PALMLINE_PIPELINE_CACHE_DIR:-}" "$WINEPREFIX")"
+  PV_RW="$(palmline_collect_pv_paths "$REPO_ROOT" "$PALMLINE_LINUX_DATA" "$PALMLINE_LINUX_CACHE" "$WINEPREFIX" "$data_mount" "$cache_mount" "$pipeline_mount" "${log_mount[@]}")"
+  if [[ -n "$PV_RW" ]]; then
+    export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
+  fi
+  exec umu-run "$PALMLINE_EXE" zip-logs "${log_args[@]}"
 fi
 
 GAME_INPUT="${GAME_ARG:-${PALMLINE_GAME_EXE:-}}"
@@ -143,29 +197,12 @@ fi
 GAME_EXE="$(palmline_abspath "$GAME_EXE")"
 GAME_DIR="$(dirname "$GAME_EXE")"
 
-PALMLINE_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/palmline.exe"
-if [[ ! -f "$PALMLINE_EXE" && -f "$REPO_ROOT/bin/palmline.exe" ]]; then
-  # Release package layout: prebuilt binary beside the linux/ folder.
-  PALMLINE_EXE="$REPO_ROOT/bin/palmline.exe"
-fi
-if [[ ! -f "$PALMLINE_EXE" ]]; then
-  printf 'error: palmline.exe not found at %s\n' "$PALMLINE_EXE" >&2
-  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/palmline.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
-  exit 1
-fi
-
-PROTON_DIR="$(palmline_find_proton || true)"
-if [[ -z "$PROTON_DIR" ]]; then
-  printf 'error: no Steam Proton installation found. Set PROTONPATH=/path/to/proton.\n' >&2
-  exit 1
-fi
-
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
   printf 'warning: Proton prefix %s is not initialized yet; run %s/setup.sh first for best results.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 elif palmline_has_old_d3dcompiler; then
   printf 'warning: d3dcompiler_47.dll is an outdated 2013 version; run %s/setup.sh to update it for host ray tracing.\n' "$SCRIPT_DIR" >&2
 elif ! palmline_has_native_d3dcompiler; then
-  printf 'warning: native d3dcompiler_47.dll is not installed in %s/pfx; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
+  printf 'info: native d3dcompiler_47.dll is not installed in %s/pfx; using Wine builtin compiler for RT helper shaders. Host ray tracing still requires a D3D12 tier 1.1 device; run %s/setup.sh only if builtin shader compilation fails.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 fi
 
 if [[ -n "${PALMLINE_RESOLUTION:-}" ]]; then
@@ -182,8 +219,6 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 [[ "$DSTORAGE_DEFAULT" -lt 4 ]] && DSTORAGE_DEFAULT=4
 [[ "$DSTORAGE_DEFAULT" -gt 16 ]] && DSTORAGE_DEFAULT=16
 
-export GAMEID="${GAMEID:-umu-default}"
-export PROTONPATH="$PROTON_DIR"
 # When PALMLINE_PIPELINE_BLOBS=0 (#732 RADV/RDNA2 workaround), avoid forcing
 # vkd3d-proton's pipeline_library_app_cache unless the user set VKD3D_CONFIG.
 _blobs_lower="${PALMLINE_PIPELINE_BLOBS:-1}"
@@ -191,9 +226,6 @@ _blobs_lower="${_blobs_lower,,}"
 if [[ "$_blobs_lower" != "0" && "$_blobs_lower" != "off" ]]; then
   export VKD3D_CONFIG="${VKD3D_CONFIG:-pipeline_library_app_cache}"
 fi
-
-export PALMLINE_CACHE_DIR="${PALMLINE_CACHE_DIR:-$(palmline_to_wine_path "$PALMLINE_LINUX_CACHE")}"
-export PALMLINE_DATA_DIR="${PALMLINE_DATA_DIR:-$(palmline_to_wine_path "$PALMLINE_LINUX_DATA/data")}"
 
 SHADER_REPLACE_DIR="$REPO_ROOT/target/shader-replace"
 if [[ ! -d "$SHADER_REPLACE_DIR" && -d "$REPO_ROOT/bin/shader-replace" ]]; then
@@ -212,6 +244,7 @@ export PALMLINE_DSTORAGE_WORKERS="${PALMLINE_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT
 export PALMLINE_DSTORAGE_STAGING_MB="${PALMLINE_DSTORAGE_STAGING_MB:-128}"
 export PALMLINE_DSTORAGE_CACHE_GB="${PALMLINE_DSTORAGE_CACHE_GB:-64}"
 
+# Discover libraries without pinning the upscaler or its mode over settings.ini/F10.
 dlss_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
@@ -224,13 +257,17 @@ case "$GPU_VENDOR" in
 
     if [[ -e "$PALMLINE_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export PALMLINE_DLSS_PATH="${PALMLINE_DLSS_PATH:-$(palmline_to_wine_path "$PALMLINE_LINUX_DLSS_DIR")}"
-      export PALMLINE_UPSCALER="${PALMLINE_UPSCALER:-dlss}"
-      export PALMLINE_UPSCALER_SCALE="${PALMLINE_UPSCALER_SCALE:-balanced}"
       export PALMLINE_REFLEX="${PALMLINE_REFLEX:-boost}"
       dlss_symlinks+=("$PALMLINE_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$PALMLINE_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
         export PALMLINE_FRAME_GENERATION="${PALMLINE_FRAME_GENERATION:-2x}"
-        export PALMLINE_FRAME_GENERATOR="${PALMLINE_FRAME_GENERATOR:-dlss}"
+        # The generator is left unnamed on purpose: one named here is never
+        # replaced when it fails, and DLSS's cannot generate on RTX 20/30 (it
+        # needs an RTX 40 or newer card; NGX answers 0xBAD00001
+        # FeatureNotSupported), so naming it leaves frame generation off for
+        # the whole run. Unnamed, the layer takes DLSS's where it can generate
+        # and FSR's where it cannot. Name one here
+        # (PALMLINE_FRAME_GENERATOR=dlss|fsr|mvfg|ditto) to pin it.
         dlss_symlinks+=("$PALMLINE_LINUX_DLSS_DIR/nvngx_dlssg.dll")
       fi
       if [[ -e "$PALMLINE_LINUX_DLSS_DIR/nvngx_dlssd.dll" ]]; then
@@ -261,10 +298,6 @@ case "$GPU_VENDOR" in
         ,,) export RADV_EXPERIMENTAL="transfer_queue" ;;
         *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL},transfer_queue" ;;
       esac
-    fi
-    if [[ -n "${PALMLINE_FSR_PATH:-}" ]]; then
-      export PALMLINE_UPSCALER="${PALMLINE_UPSCALER:-fsr}"
-      export PALMLINE_UPSCALER_SCALE="${PALMLINE_UPSCALER_SCALE:-balanced}"
     fi
     ;;
 esac
@@ -365,6 +398,19 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   palmline_gpu_guard_start || exit 1
 fi
 
+# AMD's FidelityFX frame generation reads the Windows build and does not start on a Windows 10
+# build, which is what a Proton prefix reports ("the context could not be made (FidelityFX 6)").
+# Report Windows 11 to palmline.exe only (Wine's per-program setting), once per prefix.
+# PALMLINE_WIN11=0 leaves the prefix as it is.
+if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${PALMLINE_FSR_PATH:-}" && "${PALMLINE_WIN11:-1}" != "0" ]]     && ! palmline_has_win11_appdefault "$WINEPREFIX/pfx/user.reg"; then
+  printf 'Reporting Windows 11 to palmline.exe for FSR frame generation (PALMLINE_WIN11=0 skips this)...
+'
+  if ! umu-run reg add 'HKCU\Software\Wine\AppDefaults\palmline.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1; then
+    printf 'warning: could not set Windows 11 for palmline.exe: FSR frame generation may not start.
+' >&2
+  fi
+fi
+
 set +e
 umu-run cmd /c "$BATCH_WIN"
 UMU_RC=$?
@@ -372,6 +418,12 @@ set -e
 
 sleep 0.2
 PALMLINE_RC="$(sed -n 's/^\[palmline exited with code \([0-9-]*\)\].*/\1/p' "$PALMLINE_LINUX_LOG" | tail -n 1 | tr -d '\r')"
+
+# A run that ended before its first frame (#4000): say what is known and which
+# Proton to try, whatever the exit status was.
+palmline_no_first_frame_hint "$PALMLINE_LINUX_LOG" "$PROTON_DIR"
+# A run the driver's shader compiler ended, under a Proton known for it.
+palmline_old_translator_hint "$PALMLINE_LINUX_LOG" "$PROTON_DIR"
 
 if [[ "$UMU_RC" -ne 0 ]]; then
   exit "$UMU_RC"

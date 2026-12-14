@@ -69,9 +69,11 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),
         include_str!("emit/alike.rs"),
+        include_str!("emit/bary_gs.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
@@ -140,6 +142,13 @@ pub fn sources() -> &'static [&'static str] {
     ]
 }
 
+/// The synthetic rectangle-list geometry shader's source (`emit/rect.rs`, one of [`sources`]):
+/// pipeline creation adds it to a pipeline drawing rectangles (`palmline-gpu`
+/// `pipeline::manifest`).
+pub fn rect_source() -> &'static str {
+    include_str!("emit/rect.rs")
+}
+
 /// The switches the translation of a shader reads (`PALMLINE_...`): part of
 /// what a kept translation was made with. Not `PALMLINE_NAN_SCRUB`,
 /// `PALMLINE_HDR_CLAMP`, `PALMLINE_MESH_COUNTS`, `PALMLINE_INTEL_LEGACY_MUL`,
@@ -155,6 +164,7 @@ pub const SWITCHES: &[&str] = &[
     "PALMLINE_BVH_FENCES",
     "PALMLINE_COHERENT_VIEWS",
     "PALMLINE_DEFER_DISCARDS",
+    "PALMLINE_GROUP_SYNC",
     "PALMLINE_HEAP_FIRST_LANE",
     "PALMLINE_HEAP_NONUNIFORM",
     "PALMLINE_HOST_WAVE",

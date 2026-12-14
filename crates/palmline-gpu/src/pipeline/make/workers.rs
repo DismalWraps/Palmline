@@ -7,18 +7,21 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::affinity;
+
 use super::Pending;
 use super::claims::{BUSY, KEPT, KEPT_MS, MADE_HERE, WORKERS};
 use super::creation::CREATED;
 use super::guard::{
-    Compile, GUARD_CAUGHT, NEXT_SLOT, SKIPPED_BAD, WORKER_SLOT, amd_host, guard_start,
+    guard_on, Compile, GUARD_CAUGHT, NEXT_SLOT, SKIPPED_BAD, WORKER_SLOT, amd_host, guard_start,
 };
 use super::hold::{finished, warming_up};
 use super::priority::{
     BOOSTED, BOOSTS, BOOST_NONE, PRIORITY_LOCKS, after_made, boost_on_pop, keep_full_speed, register_worker,
     set_own_priority, set_own_thread_priority, worker_id,
 };
-use super::residency::{KEPT_COMPUTE, KEPT_FOR_DRAWS, RELEASED};
+use super::residency::{KEPT_COMPUTE, KEPT_FOR_DRAWS, RELEASED, configured_preload_threads};
 use super::waits::{SHORT, WAITING, blocked_ms};
 use super::watchdog::FEEDS;
 
@@ -230,7 +233,7 @@ pub(super) fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make(None);
         }
         return;
     }
@@ -326,6 +329,28 @@ fn next(worker: usize) -> Arc<Pending> {
     }
 }
 
+/// The worker count one asked-for value names, on `logical` processors:
+/// `low`, `medium`, `high`, `max` scale with them (the environment
+/// variables' modes, see [`worker_count`]), a number is clamped to 1–32,
+/// and anything else — including `default` — names no count.
+pub(super) fn asked_workers(value: Option<&str>, logical: usize) -> Option<usize> {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => Some((logical / 4).max(1)),
+        Some("medium" | "med") => Some((logical / 2).max(2)),
+        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
+        Some("max" | "full") => Some(logical.clamp(2, 32)),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+        None => None,
+    }
+}
+
+/// The asked-for worker count: the environment's value when it names one,
+/// else the settings file's (`preload_threads`, set by `palmline run` before the
+/// title starts; see [`configure_preload_threads`]).
+pub(super) fn resolve_asked_workers(env: Option<&str>, setting: Option<&str>, logical: usize) -> Option<usize> {
+    asked_workers(env, logical).or_else(|| asked_workers(setting, logical))
+}
+
 /// [`next`] for one of the background's workers ([`Queue::pop_background`]).
 fn next_background(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,10 +378,13 @@ fn next_background(worker: usize) -> Arc<Pending> {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// On AMD the default is capped at 8: the driver's compiler (amdxc64)
-/// crashes under parallel load (palmline #208). An explicit
-/// `PALMLINE_PRELOAD_THREADS` (or `PALMLINE_PRELOAD_CPU`) value still wins:
-/// `low`, `medium`, `high`, `max` or a number.
+/// On AMD under Windows, with the compiler guard asked for ([`guard_on`]),
+/// the default is capped at 8: the driver's compiler (amdxc64) crashes
+/// under parallel load. An explicit count still wins:
+/// `PALMLINE_PRELOAD_THREADS` (or `PALMLINE_PRELOAD_CPU`) sets one count for both:
+/// `low`, `medium`, `high`, `max` or a number; where neither variable names
+/// a count, the settings file's `preload_threads` ([`resolve_asked_workers`])
+/// does, and where that asks for none the counts above stand.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
@@ -368,20 +396,93 @@ fn worker_count() -> (usize, usize) {
     let env_val = std::env::var("PALMLINE_PRELOAD_THREADS")
         .or_else(|_| std::env::var("PALMLINE_PRELOAD_CPU"))
         .ok();
-    let asked = env_val.as_deref().and_then(|value| requested_workers(value, logical, ram_gib));
+    // The environment's value as before (its modes within what the memory lets,
+    // [`requested_workers`]), else the settings file's `preload_threads`.
+    let asked = env_val
+        .as_deref()
+        .and_then(|value| requested_workers(value, logical, ram_gib))
+        .or_else(|| resolve_asked_workers(None, configured_preload_threads(), logical).map(|n| (n, n)));
     let (mut workers, mut while_held) = asked.unwrap_or((default, hold_workers_for(logical, ram_gib)));
-    if asked.is_none() && !crate::host::on_wine() && amd_host() {
-        workers = workers.min(8);
-        while_held = while_held.min(8);
-        tracing::info!(
-            workers,
-            while_held,
-            logical,
-            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, palmline #208; PALMLINE_PRELOAD_THREADS wins)"
-        );
+    if asked.is_none() && guard_on() && !crate::host::on_wine() && amd_host() {
+        let capped = (workers.min(8), while_held.min(8));
+        if capped != (workers, while_held) {
+            (workers, while_held) = capped;
+            tracing::info!(
+                workers,
+                while_held,
+                logical,
+                "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, palmline #208; a count \
+                 from PALMLINE_PRELOAD_THREADS or the settings file's preload_threads wins)"
+            );
+        }
+    }
+    if asked.is_none() && caps_intel_workers(crate::host::host_vendor()) {
+        let cap = intel_workers_for(ram_gib, crate::host_is_uma());
+        let capped = (workers.min(cap), while_held.min(cap));
+        if capped != (workers, while_held) {
+            (workers, while_held) = capped;
+            tracing::info!(
+                workers,
+                while_held,
+                ram_gib = ?ram_gib,
+                "host pipeline workers: Intel default capped by the PC's memory (each igc-default64 or Mesa ANV \
+                 compile takes up to ~2 GB; a count from PALMLINE_PRELOAD_THREADS or the settings file's preload_threads wins)"
+            );
+        }
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// Whether the pipeline workers are capped by the PC's memory ([`intel_workers_for`]) on a
+/// host adapter of PCI vendor `vendor`: any Intel card, under Windows (igc-default64) or under
+/// Wine on Mesa's ANV, whose compiler also grows by gigabytes while it works through a cold
+/// cache (an A770 under Proton reached 20 GB with 4 workers).
+pub(super) fn caps_intel_workers(vendor: u32) -> bool {
+    vendor == crate::host::INTEL
+}
+
+/// The most pipeline workers on an Intel card under Windows for a PC with `ram_gib` of memory
+/// (rounded down): 3 up to 16 GiB, 4 up to 24, 6 past that and when it is not known. Intel's
+/// compiler takes up to ~2 GB of private memory a compile: six at once on a 16 GB PC paged a
+/// B580 system to a standstill at its first world load, and an A580 aborted with 17 at once
+/// (Arc VI's palmline-on-arc, `e6db6b4`).
+///
+/// An integrated Intel GPU (`uma`: Meteor Lake's Arc, sharing the PC's memory with the
+/// compiler and the title) gets 2 at most: a Core Ultra 7 155H with 32 GB crashed in
+/// `igc64.dll` (`0xC0000005`) with the default and built every pipeline with 2 (#6463).
+pub(super) fn intel_workers_for(ram_gib: Option<u64>, uma: bool) -> usize {
+    if uma {
+        return 2;
+    }
+    match ram_gib {
+        Some(g) if g <= 16 => 3,
+        Some(g) if g <= 24 => 4,
+        _ => 6,
+    }
+}
+
+#[cfg(test)]
+#[test]
+pub(super) fn intel_workers_follow_the_pcs_memory() {
+    assert_eq!(intel_workers_for(Some(15), false), 3);
+    assert_eq!(intel_workers_for(Some(16), false), 3);
+    assert_eq!(intel_workers_for(Some(23), false), 4);
+    assert_eq!(intel_workers_for(Some(31), false), 6);
+    assert_eq!(intel_workers_for(None, false), 6);
+    assert_eq!(intel_workers_for(Some(31), true), 2);
+    assert_eq!(intel_workers_for(Some(64), true), 2);
+}
+
+#[cfg(test)]
+#[test]
+pub(super) fn every_intel_adapter_caps_the_workers_and_no_other_vendor_does() {
+    // PCI vendor ids: Intel (Windows' driver, or Mesa's ANV through vkd3d-proton, which
+    // reports the Vulkan device's vendorID), NVIDIA, AMD, and none known yet.
+    assert!(caps_intel_workers(0x8086));
+    assert!(!caps_intel_workers(0x10de));
+    assert!(!caps_intel_workers(0x1002));
+    assert!(!caps_intel_workers(0));
 }
 
 /// Parses an explicit preload setting. Named presets respect the installed-RAM
@@ -491,8 +592,15 @@ pub(super) fn workers() -> bool {
         let mut running = false;
         guard_start();
         let (steady, while_held) = worker_count();
-        for i in 0..while_held {
-            running |= spawn_worker_slot(Some((i, steady)));
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let plan = affinity::plan(while_held);
+        for index in 0..while_held {
+            running |= spawn_worker_slot(Some(HoldRole {
+                index,
+                steady,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                mask: plan.get(index).copied(),
+            }));
         }
         running
     })
@@ -639,6 +747,14 @@ pub(super) fn spawn_worker() -> bool {
     spawn_worker_slot(None)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct HoldRole {
+    index: usize,
+    steady: usize,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    mask: Option<usize>,
+}
+
 /// The slots of the background's workers, a bit each (slots past 63 are
 /// not marked): `lost` replaces one with one of its kind
 /// ([`is_background_slot`]).
@@ -721,7 +837,7 @@ pub(super) fn spawn_background_worker() -> bool {
             {
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
-                crate::pipeline::spent::cpu_timed(|| p.make());
+                crate::pipeline::spent::cpu_timed(|| p.make(None));
             }
             super::contention::background_ends(&p);
             BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -739,7 +855,7 @@ pub(super) fn spawn_background_worker() -> bool {
     }
 }
 
-fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
+fn spawn_worker_slot(hold_role: Option<HoldRole>) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let mut builder = std::thread::Builder::new().name(format!("palmline-pipelines-{slot}"));
     if let Some(stack) = worker_stack() {
@@ -758,10 +874,16 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
             (Some(lock), Some(mark)) => (lock, mark),
             _ => (&spare.0, &spare.1),
         };
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let mask = hold_role
+            .and_then(|role| role.mask)
+            .filter(|_| affinity::unrestricted_thread());
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let mask = None;
         let mut raised: Option<bool> = None;
         loop {
-            if let Some((i, steady)) = hold_role
-                && leaves(i, steady, warming_up() || hold_workers_stay())
+            if let Some(role) = hold_role
+                && leaves(role.index, role.steady, warming_up() || hold_workers_stay())
             {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -800,7 +922,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 // returns: `lost` accounts for what follows for it.
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
-                crate::pipeline::spent::cpu_timed(|| p.make());
+                crate::pipeline::spent::cpu_timed(|| p.make(mask));
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
             // Raised by a waiter: only the worker sets itself back, at its

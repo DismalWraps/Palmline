@@ -503,7 +503,7 @@ fn say_blocked_refresh(copy: &crate::shadow::Shadow, from: usize, to: usize, by_
 }
 
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
-pub(super) fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+pub(crate) fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     if from >= to {
         return false;
     }
@@ -513,7 +513,7 @@ pub(super) fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool
 
 /// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
 /// another host copy or to a read-back (`owner == 0`).
-fn touches_other(
+pub(crate) fn touches_other(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     copy: usize,
@@ -527,7 +527,7 @@ fn touches_other(
 }
 
 /// `ranges` with `more`, in order, joined where they overlap or touch.
-pub(super) fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+pub(crate) fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
     let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
@@ -541,7 +541,7 @@ pub(super) fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoItera
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
-pub(super) fn join_copy_ranges(
+pub(crate) fn join_copy_ranges(
     ranges: &mut Vec<(usize, usize, usize)>,
     more: impl IntoIterator<Item = (usize, usize, usize)>,
 ) {

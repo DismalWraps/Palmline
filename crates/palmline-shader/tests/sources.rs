@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 const DATA_ENTRIES: &str = "// The entries of ";
 
 /// Whether `name` (relative to `src`, `/`-separated) is a module its parent
-/// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
+/// declares only for tests with one of the exact guards below.
 /// Such a file is never compiled into the translator, so editing it must not
 /// change every kept translation's key. Nothing else is exempt: a file the
 /// translator compiles, `#[cfg(test)]` blocks inside it included, stays listed.
@@ -31,16 +31,15 @@ fn test_only(src: &Path, name: &str) -> bool {
     } else {
         vec![src.join(dir).join("mod.rs"), src.join(dir.with_extension("rs"))]
     };
-    let decl = format!("#[cfg(test)]\nmod {stem};");
+    let decl = format!("mod {stem};");
     parents
         .iter()
         .filter_map(|p| std::fs::read_to_string(p).ok())
         .any(|t| {
-            t.lines()
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join("\n")
-                .contains(&decl)
+            let lines = t.lines().map(str::trim);
+            lines.clone().zip(lines.skip(1)).any(|(guard, line)| {
+                matches!(guard, "#[cfg(test)]" | "#[cfg(all(test, windows))]") && line == decl
+            })
         })
 }
 

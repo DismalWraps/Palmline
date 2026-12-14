@@ -27,9 +27,9 @@ use windows_sys::Win32::System::Threading::CreateEventW;
 
 use super::{
     CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-    clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-    release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-    sync_active_hooks, triggers,
+        clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
+        parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
+        serial_mac, sync_active_hooks, triggers,
 };
 
 /// How often to look for newly connected pads.
@@ -131,11 +131,16 @@ pub(in super::super) fn rumble(id: u64, low: u16, high: u16) {
 /// pending HID reads so each reader writes its release report immediately,
 /// and waits up to 250 ms for the writes to finish.
 pub(in super::super) fn stop_rumble() -> bool {
+        stop_rumble_within(Duration::from_millis(250))
+    }
+
+    /// [`stop_rumble`], waiting at most `limit` for the pads to be released.
+    pub(super) fn stop_rumble_within(limit: Duration) -> bool {
     RELEASING.store(true, Ordering::Release);
     CONNECTED_NOW.store(false, Ordering::Release);
     sync_active_hooks();
     clear_effects();
-    let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + limit;
     let mut pads = lock();
     if pads.is_empty() {
         return false;
@@ -202,6 +207,12 @@ pub(super) fn insert_test_pad(id: u64, releasing: bool) {
     CONNECTED_NOW.store(true, Ordering::Release);
     sync_active_hooks();
 }
+
+    /// Whether [`stop_rumble`] has stopped pad `id` and is waiting for it.
+    #[cfg(test)]
+    pub(super) fn test_pad_stopped(id: u64) -> bool {
+        lock().iter().any(|pad| pad.id == id && pad.rumble == (0, 0))
+    }
 
 #[cfg(test)]
 #[test]
@@ -670,6 +681,9 @@ fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
             Some(None)
         } else {
             parse(kind, report, bluetooth).map(|mut state| {
+                    if kind == Sony::DualSense {
+                        full_press_short_of_end(&mut state);
+                    }
                 if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                     let packets =
                         super::super::touchpad::parse_report(kind, report, bluetooth);
