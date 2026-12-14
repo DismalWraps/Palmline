@@ -803,6 +803,56 @@ pub const GPS_ROUTE_COUNT: usize = 0x10;
 pub const GPS_ROUTE_POINTS: usize = 0xA0;
 pub const GPS_ROUTE_POINT: usize = 16;
 pub const GPS_ROUTE_MOST: usize = 0x9FF;
+// The game's notices with a picture (own reading): the feed's toast, as the
+// game itself raises one for a named player or a character (`crate` users:
+// `apps/palmline` `phone.rs`). Called: the init, the string copy, the post
+// and the destructor; the getter only proves where the feed lies.
+
+/// `fn() -> feed`: `mov rax, [rip + ..]; ret`, the proof of [`FEED_GLOBAL`]
+/// (the UI's notice feed, null until the UI is up).
+pub const FEED_GET: &str = "feed get";
+/// `fn(*mut toast) -> *mut toast`: a toast made on the caller's memory
+/// ([`TOAST_SIZE`] bytes): its base for kind 0xC, its picture slot, its texts
+/// empty. The game's own uses make it on their stack.
+pub const TOAST_INIT: &str = "feed toast init";
+/// `fn(*mut *mut u8 slot, *const u8 text)`: a copy of a UTF-8 C string on the
+/// game's heap put into an empty text slot (the game's `strdup`).
+pub const TOAST_TEXT_SET: &str = "feed toast text set";
+/// `fn(feed, *const toast) -> u32`: the toast copied (its texts copied
+/// again) and queued for the UI, which shows it after the conditions of its
+/// kind ([`TOAST_KIND`]) allow; the id, or 0 when they refused it.
+pub const TOAST_POST: &str = "feed toast post";
+/// `fn(*mut toast, u32 free) -> *mut toast`: the toast's destructor (its
+/// texts freed); the memory itself only with `free` 1.
+pub const TOAST_DROP: &str = "feed toast drop";
+/// What a notice in the game's look needs: all of it, or none.
+pub const TOAST: &[&str] = &[FEED_GET, TOAST_INIT, TOAST_TEXT_SET, TOAST_POST, TOAST_DROP];
+/// `[+0x78aef28]`: the feed ([`FEED_GET`]).
+pub const FEED_GLOBAL: usize = 0x78A_EF28;
+/// A toast's size ([`TOAST_POST`]: `mov ecx, 0xc8` for its copy).
+pub const TOAST_SIZE: usize = 0xC8;
+/// In a toast: the kind's conditions hash (`u32`), which the feed asks
+/// before it takes the toast; two `u32` style hashes; the seconds shown
+/// (`f32`); the picture (`u64`); the title and the text (heap C strings).
+pub const TOAST_KIND: usize = 0x34;
+pub const TOAST_STYLE: usize = 0x3C;
+pub const TOAST_STYLE_2: usize = 0x40;
+pub const TOAST_SECONDS: usize = 0x4C;
+pub const TOAST_PICTURE: usize = 0x58;
+pub const TOAST_TITLE: usize = 0x98;
+pub const TOAST_TEXT: usize = 0xA8;
+/// The values the game gives the toast that names a player (its code at
+/// `+0x2957d10`: the name as given, a text of its own): kind, style, picture
+/// and seconds.
+pub const TOAST_PLAYER_KIND: u32 = 0x3310_4E7C;
+pub const TOAST_PLAYER_STYLE: u32 = 0xA738_9CF6;
+pub const TOAST_PLAYER_STYLE_2: u32 = 0x13F7_21AC;
+pub const TOAST_PLAYER_PICTURE: u64 = 0x45A6_A00E_796D_D897;
+pub const TOAST_PLAYER_SECONDS: f32 = 5.0;
+/// The pictures the game gives the toast of a character met (its code at
+/// `+0x2846870`), one per character.
+pub const TOAST_CHARACTER_PICTURES: [u64; 3] = [0xE03D_F9AA_43E0_B1CA, 0xCE7E_A918_43DC_DE03, 0x1108_29B2_6A12_FB4E];
+
 /// Build 1.0.2.1's `.data` section (its writable globals, the zero-filled
 /// rest included): offset and size in the image, from its section table.
 pub const DATA_SECTION: usize = 0x67E_2000;
@@ -930,6 +980,12 @@ const TABLES: &[Build] = &[Build {
         Code { name: GPS_ROUTE_SETUP, rva: 0x584_0868, hex: "b910000000ba40ee0b00e8c9b855ff4889c64885c0742f4889f1e8f9731b00488d8e90fb0200e8ed731b00488d8e20f70500e8e1731b004889f14881c1b0f20800e8d2731b000fb715c574c101488b0db474c101e85f0300004889f131d2488935a374c101c705a174c10104000400" },
         Code { name: GPS_ROUTE_BUILD, rva: 0x2A7_9680, hex: "41574156565753b8e07c0100e8afdabc024829c44889ce4881c110fa0200e8ddbf09ff488dbe70fb02004889f9e88eb458fd8b86d07c0100488d4e10ffc83dff0900000f9286e2fa02003dfe0900000f87e4000000488d5c24204c8d86d07c01004889dae867010000" },
         Code { name: SYSTEMS_WAYPOINT, rva: 0x584_1D94, hex: "488d8f20b908004c8d87b09f0800488d87a89f08004c8da710b40800488d9700b4080048890d9a60380248890d03d10602488d8f50c50800488905756dcb014c89058ea4cb01" },
+        // Own reading: the feed's toast with a picture (`TOAST`).
+        Code { name: FEED_GET, rva: 0x12_68F0, hex: "488b0531867807c3" },
+        Code { name: TOAST_INIT, rva: 0x237_F0E0, hex: "564883ec20ba0c0000004889cee84ec14f03488d05878b0204488d0d18a9e40348890648894e10488d4e58e8f0c04f0331c0c5f857c089869000000048c78698000000000000008986a0000000c5f81186a8000000c5f81186b40000004889f04883c4205ec3" },
+        Code { name: TOAST_TEXT_SET, rva: 0xC1_B970, hex: "56574883ec284889ce4889d1baffffffffe86aa23904488b0e4885c9750a4889064883c4285f5ec34889c7e8900718044889f8ebe9" },
+        Code { name: TOAST_POST, rva: 0x225_CFC0, hex: "5657534883ec204889ceb9c80000004889d7e859a1d3024885c075174889f1ba0c0000004531c04883c4205b5f5ee9dd4ca4ff4889c14889fa4889c3e81fed74038a4728488d0d0dcaf603488d97880000008843288b4750894350488d055eac1404c5fc104730c5fc11433048890348894b104889d9c5fc104758c5fc104f684881c188000000c5fc114358c5fc114b68c5f877e8678e2503c5fa10878c000000baffffffffc5fa11838c0000008b8790000000898390000000488b8f98000000e86a8bd50248898398000000baffffffff8b87a00000008983a0000000488b8fa8000000e8468bd502488983a80000004889f1ba0c0000004989d8c5f81087b0000000c5f81183b00000008b87c00000008983c0000000e90affffff" },
+        Code { name: TOAST_DROP, rva: 0x225_D170, hex: "56574883ec284889ce488b89a800000089d7e8c935d502488b8e98000000e8bd35d502488d8e88000000e8912ad902488d4e70e898c878ff488d05f1873c04488d0d42883c0448890648894e10488b4e184885c9740a488b01ba01000000ff10488d0541bffa034889f1488906e88e26d50285ff74084889f1e8f2eee5fd4889f04883c4285f5ec3" },
     ],
 }];
 
@@ -1015,7 +1071,7 @@ mod tests {
                 assert_eq!(c.bytes().len() * 2, c.hex.len(), "{}: not hex", c.name);
                 assert!(c.hex.chars().all(|x| x.is_ascii_hexdigit() && !x.is_ascii_uppercase()), "{}", c.name);
             }
-            for group in [ALWAYS, HEALTH, SPAWN_AND_SEAT, CLOTHES, LOOK, MULTIPLAYER, VEHICLE_LIST, PED_QUEUE, PED_DIRECT, PED_DIRECT_OUTFIT, WAYPOINT, &[SYSTEMS_WAYPOINT], GPS_ROUTE, BODY, BODY_READS, CAMERA, CAMERA_READS] {
+            for group in [ALWAYS, HEALTH, SPAWN_AND_SEAT, CLOTHES, LOOK, MULTIPLAYER, VEHICLE_LIST, PED_QUEUE, PED_DIRECT, PED_DIRECT_OUTFIT, WAYPOINT, &[SYSTEMS_WAYPOINT], GPS_ROUTE, BODY, BODY_READS, CAMERA, CAMERA_READS, TOAST] {
                 for name in group {
                     assert!(names.contains(name), "{name} is in a group but not in the table");
                 }
@@ -1447,6 +1503,34 @@ mod tests {
         assert_eq!(start[0x3F..0x42], [0x4C, 0x89, 0x05]);
         assert_eq!(rip_target(SYSTEMS_WAYPOINT, 0x42, 0x46), WAYPOINT_GLOBAL);
         const { assert!(WAYPOINT_IN_SYSTEMS < SYSTEMS_SIZE && 0xA_0AC0 < SYSTEMS_SIZE) };
+    }
+
+    #[test]
+    fn the_code_says_where_the_toast_and_its_fields_lie() {
+        let at = |name: &str| TABLES[0].code.iter().find(|c| c.name == name).unwrap().bytes();
+        let has = |name: &str, bytes: &[u8]| at(name).windows(bytes.len()).any(|w| w == bytes);
+        // The getter: `mov rax, [rip + ..]; ret`, the feed.
+        assert_eq!(at(FEED_GET)[..3], [0x48, 0x8B, 0x05]);
+        assert_eq!(at(FEED_GET)[7], 0xC3);
+        assert_eq!(rip_target(FEED_GET, 3, 7), FEED_GLOBAL);
+        // The init: kind 0xC for its base (`mov edx, 0xc`), the picture slot
+        // (`lea rcx, [rsi + 0x58]`), the title and the text emptied.
+        assert!(has(TOAST_INIT, &[0xBA, 0x0C, 0, 0, 0]));
+        assert!(has(TOAST_INIT, &[0x48, 0x8D, 0x4E, TOAST_PICTURE as u8]));
+        assert!(has(TOAST_INIT, &[&[0x48, 0xC7, 0x86][..], &(TOAST_TITLE as u32).to_le_bytes(), &[0, 0, 0, 0]].concat()));
+        assert!(has(TOAST_INIT, &[&[0xC5, 0xF8, 0x11, 0x86][..], &(TOAST_TEXT as u32).to_le_bytes()].concat()));
+        // The post: its copy of `TOAST_SIZE` bytes (`mov ecx, 0xc8`), the
+        // texts read from the title's and the text's slots.
+        assert!(has(TOAST_POST, &[&[0xB9][..], &(TOAST_SIZE as u32).to_le_bytes()].concat()));
+        assert!(has(TOAST_POST, &[&[0x48, 0x8B, 0x8F][..], &(TOAST_TITLE as u32).to_le_bytes()].concat()));
+        assert!(has(TOAST_POST, &[&[0x48, 0x8B, 0x8F][..], &(TOAST_TEXT as u32).to_le_bytes()].concat()));
+        // The destructor frees both texts; the memory only with its flag.
+        assert!(has(TOAST_DROP, &[&[0x48, 0x8B, 0x89][..], &(TOAST_TEXT as u32).to_le_bytes()].concat()));
+        assert!(has(TOAST_DROP, &[&[0x48, 0x8B, 0x8E][..], &(TOAST_TITLE as u32).to_le_bytes()].concat()));
+        assert!(has(TOAST_DROP, &[0x85, 0xFF, 0x74]));
+        // The text set: the copy, then stored only into an empty slot.
+        assert!(has(TOAST_TEXT_SET, &[0xBA, 0xFF, 0xFF, 0xFF, 0xFF]));
+        assert!(TOAST_SECONDS < TOAST_PICTURE && TOAST_TEXT + 8 <= TOAST_SIZE);
     }
 
     /// With the executable: `.data` is where its section table says.

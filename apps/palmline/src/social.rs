@@ -79,11 +79,25 @@ const QUICK: usize = 6;
 /// The longest row value before it is cut.
 const ROW_TEXT: usize = 70;
 
+/// How a notice shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notices {
+    Off,
+    /// Our card at the top right.
+    Card,
+    /// The game's own notice, as a message on the phone (`crate::phone`); the card when the game's
+    /// notice cannot take it.
+    Phone,
+}
+
+/// [`Notices`] in the menu's order, with what the menu's file keeps for each.
+const NOTICES: [(Notices, &str); 3] = [(Notices::Off, "0"), (Notices::Card, "1"), (Notices::Phone, "phone")];
+
 /// What it runs with now (the menu changes it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Wanted {
     on: bool,
-    toasts: bool,
+    notices: Notices,
     key: u8,
     /// Its index in [`SOCIAL_PADS`]; their count: none.
     pad: usize,
@@ -175,7 +189,10 @@ static CLIENT: Mutex<Option<Social>> = Mutex::new(None);
 static MODEL: Mutex<Option<Model>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 static OPEN: AtomicBool = AtomicBool::new(false);
-static TOAST_TX: OnceLock<SyncSender<Toast>> = OnceLock::new();
+/// A notice: the card, and the phone's sender and text when they differ from its lines.
+type Shown = (Toast, Option<(String, String)>);
+
+static TOAST_TX: OnceLock<SyncSender<Shown>> = OnceLock::new();
 
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -213,7 +230,8 @@ fn model<R>(f: impl FnOnce(&mut Model) -> R) -> R {
 fn read_wanted() -> Wanted {
     let key = kept(KEY).and_then(|n| gameinput::key_by_name(&n)).filter(|&vk| vk != modkeys::MENU_KEY).unwrap_or(DEFAULT_KEY);
     let pad = kept(PAD).map_or(0, |n| SOCIAL_PADS.iter().position(|(name, _)| *name == n).unwrap_or(SOCIAL_PADS.len()));
-    Wanted { on: kept(ON).as_deref() != Some("0"), toasts: kept(TOASTS).as_deref() != Some("0"), key, pad }
+    let notices = kept(TOASTS).and_then(|v| NOTICES.iter().find(|(_, k)| *k == v).map(|(n, _)| *n)).unwrap_or(Notices::Phone);
+    Wanted { on: kept(ON).as_deref() != Some("0"), notices, key, pad }
 }
 
 /// The overlay's key and pad buttons to the input, or none while it is off.
@@ -281,7 +299,11 @@ pub fn start() {
         },
         gameinput::key_name(w.key),
         pad_name(w.pad),
-        if w.toasts { "on" } else { "off" },
+        match w.notices {
+            Notices::Off => "off",
+            Notices::Card => "as cards",
+            Notices::Phone => "on the phone",
+        },
     );
     if w.on {
         connect();
@@ -378,7 +400,7 @@ fn events_loop(s: &Social) {
         match s.next_event(Duration::from_millis(500)) {
             Some(e) => {
                 let first = matches!(e, Event::Up(_));
-                let Taken { toast, always, then } = model(|m| take(m, e));
+                let Taken { toast, always, then, phone } = model(|m| take(m, e));
                 if first {
                     ask_all(true);
                 }
@@ -386,7 +408,7 @@ fn events_loop(s: &Social) {
                     let _ = ask(op);
                 }
                 if let Some(toast) = toast {
-                    show(toast, always);
+                    show(toast, always, phone);
                 }
                 redraw();
             }
@@ -405,6 +427,8 @@ struct Taken {
     always: bool,
     /// Requests to make (a list to ask for again).
     then: Vec<Op>,
+    /// The phone's sender and text, when they differ from the card's lines (a crew message).
+    phone: Option<(String, String)>,
 }
 
 /// An event into the model.
@@ -519,11 +543,11 @@ fn pushed(m: &mut Model, p: Push) -> Taken {
             if let Some(f) = m.friends.as_mut().and_then(|l| l.iter_mut().find(|f| f.id == d.get("id").id_text())) {
                 f.state = d.get("state").text();
             }
-            Taken { toast: card(t("social.toast.friend_online"), name), always: false, then: vec![Op::Friends] }
+            Taken { toast: card(t("social.toast.friend_online"), name), always: false, then: vec![Op::Friends], phone: None }
         }
         "invite" => {
             let line = tf("social.invite.row", &[&d.get("from").get("name").text(), &d.get("session").get("name").text()]);
-            Taken { toast: card(t("social.toast.invite"), line), always: false, then: vec![Op::Invites] }
+            Taken { toast: card(t("social.toast.invite"), line), always: false, then: vec![Op::Invites], phone: None }
         }
         "invite_gone" => {
             let id = d.get("id").id_text();
@@ -539,16 +563,17 @@ fn pushed(m: &mut Model, p: Push) -> Taken {
             }
             let tag = d.get("crew").get("tag").text();
             let line = format!("{}: {}", msg.author, cut(&msg.body, 60));
+            let phone = (if tag.is_empty() { msg.author.clone() } else { format!("[{tag}] {}", msg.author) }, msg.body.clone());
             m.messages.insert(0, msg);
             m.messages.truncate(MESSAGES_KEPT);
             let kicker = if tag.is_empty() { t("social.toast.crew") } else { format!("[{tag}] {}", t("social.toast.crew")) };
-            Taken { toast: card(kicker, line), ..Taken::default() }
+            Taken { toast: card(kicker, line), phone: Some(phone), ..Taken::default() }
         }
         "join" => {
             let session = d.get("session_id").text();
             let name = m.accepting.take().unwrap_or(session);
             m.joining.get_or_insert(name);
-            Taken { toast: card(t("social.toast.joining"), t("social.joining.short")), always: true, then: Vec::new() }
+            Taken { toast: card(t("social.toast.joining"), t("social.joining.short")), always: true, ..Taken::default() }
         }
         // `social_offline` comes with the channel's going down; `friend_request`, `achievement`,
         // `notice` and kinds not known yet are kept as notices only.
@@ -617,19 +642,29 @@ fn rfc3339_secs(at: &str) -> Option<u64> {
 // ------------------------------------------------------------------ notices
 
 /// Hands a notice to the notices' thread: dropped when it is full, or when the notices are off
-/// or the overlay is open, unless it is to show `always` (joining).
-fn show(toast: Toast, always: bool) {
-    if !always && (!wanted().is_some_and(|w| w.on && w.toasts) || is_open()) {
+/// or the overlay is open, unless it is to show `always` (joining). `phone`: the phone's sender
+/// and text when they differ from the card's kicker and name.
+fn show(toast: Toast, always: bool, phone: Option<(String, String)>) {
+    if !always && (!wanted().is_some_and(|w| w.on && w.notices != Notices::Off) || is_open()) {
         return;
     }
     if let Some(tx) = TOAST_TX.get() {
-        let _ = tx.try_send(toast);
+        let _ = tx.try_send((toast, phone));
     }
 }
 
-/// The notices' thread: one at a time, never while an achievement's shows.
-fn notices(rx: Receiver<Toast>) {
-    while let Ok(toast) = rx.recv() {
+/// The notices' thread: on the phone as the game's own notice when so chosen (the game's feed
+/// queues them itself), else as our card, one at a time, never while an achievement's shows.
+fn notices(rx: Receiver<Shown>) {
+    while let Ok((toast, phone)) = rx.recv() {
+        if wanted().is_some_and(|w| w.notices == Notices::Phone) {
+            let (from, text) = phone.unwrap_or_else(|| (toast.kicker.clone(), toast.name.clone()));
+            if crate::phone::phone_message(&from, &text, None).is_ok() {
+                tracing::info!("social: notice \"{}\" on the phone", toast.kicker);
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+        }
         let _turn = crate::achievements::NOTICE_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         tracing::info!("social: notice \"{}\"", toast.kicker);
         overlay::toast(Some(look::toast_painter(toast)), ToastAt::TopRight);
@@ -1175,7 +1210,11 @@ fn overlay_keys(now: u8) -> Vec<u8> {
 /// The choices of each setting in the player's language, the one chosen and the default.
 fn choices(key: &str, w: &Wanted) -> (Vec<String>, usize, usize) {
     match key {
-        TOASTS => (vec![t("modmenu.word.off"), t("modmenu.word.on")], usize::from(w.toasts), 1),
+        TOASTS => (
+            vec![t("modmenu.word.off"), t("modmenu.social.toasts.card"), t("modmenu.social.toasts.phone")],
+            NOTICES.iter().position(|(n, _)| *n == w.notices).unwrap_or(0),
+            NOTICES.iter().position(|(n, _)| *n == Notices::Phone).unwrap_or(0),
+        ),
         KEY => {
             let keys = overlay_keys(w.key);
             let names = keys.iter().map(|&k| gameinput::key_name(k)).collect();
@@ -1219,8 +1258,9 @@ pub(crate) fn set_setting(key: &str, text: &str) {
     let Some(at) = list.iter().position(|c| c == text) else { return };
     let kept_as = match key {
         TOASTS => {
-            change(|w| w.toasts = at == 1);
-            if at == 1 { "1" } else { "0" }.to_owned()
+            let (notices, kept) = NOTICES[at.min(NOTICES.len() - 1)];
+            change(|w| w.notices = notices);
+            kept.to_owned()
         }
         KEY => {
             let vk = overlay_keys(w.key)[at];

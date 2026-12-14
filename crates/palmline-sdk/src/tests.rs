@@ -186,6 +186,34 @@ fn entries_an_older_host_lacks_give_unsupported() {
     assert!(new.log_text().contains("key Ok(true)"), "{}", new.log_text());
 }
 
+unsafe extern "C" fn phone_mod(table: *const PlmHostV1, this: PlmModHandle) -> *const PlmModV1 {
+    // SAFETY: passed on as the host gave them.
+    unsafe {
+        __private::entry(table, this, "phone", "0.1.0", |m| {
+            let host = m.host();
+            m.action("send", "Send", move |game| {
+                game.info(&format!("sent {:?}", host.phone_message("Ana", "Ride?", Some(0x45A6_A00E_796D_D897))));
+            })?;
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn phone_messages_reach_a_1_1_host_and_a_1_0_host_says_unsupported() {
+    let mut new = MockHost::new();
+    new.load(phone_mod).unwrap();
+    new.run_action("send").unwrap();
+    assert!(new.log_text().contains("sent Ok(())"), "{}", new.log_text());
+    assert_eq!(new.phone_messages(), vec![("Ana".to_owned(), "Ride?".to_owned(), Some(0x45A6_A00E_796D_D897))]);
+
+    let mut old = MockHost::new().with_table_size(abi::HOST_V1_0_SIZE);
+    old.load(phone_mod).unwrap();
+    old.run_action("send").unwrap();
+    assert!(old.log_text().contains("sent Err(Unsupported)"), "{}", old.log_text());
+    assert!(old.phone_messages().is_empty());
+}
+
 #[test]
 fn a_game_call_outside_the_game_thread_is_refused_by_the_host() {
     unsafe extern "C" fn early_mod(table: *const PlmHostV1, this: PlmModHandle) -> *const PlmModV1 {

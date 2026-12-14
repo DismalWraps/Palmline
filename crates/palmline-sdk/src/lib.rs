@@ -282,6 +282,18 @@ impl Host {
         }
     }
 
+    /// A message in the game's own notice, as the game shows one for a
+    /// named player: who it is from (its title, at most 48 characters shown),
+    /// the text (at most 240) and the game's 64-bit picture hash (`None`: the
+    /// host's default). Queued and shown at a later game tick; any thread.
+    /// [`Error::Busy`] while 16 wait; [`Error::Unsupported`] from a host
+    /// before ABI 1.1 or on a game build where the notice is not known.
+    pub fn phone_message(&self, from: &str, text: &str, picture: Option<u64>) -> Result<()> {
+        let send = entry!(self, phone_message).ok_or(Error::Unsupported)?;
+        // SAFETY: the host's entry, our handle, valid strings (the host copies them).
+        check(unsafe { send(self.handle, text_ptr(from), from.len(), text_ptr(text), text.len(), picture.unwrap_or(0)) })
+    }
+
     /// A setting of `mods\<id>\settings.toml`, `None` when it is not set.
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
         let get = entry!(self, setting_get).ok_or(Error::Unsupported)?;

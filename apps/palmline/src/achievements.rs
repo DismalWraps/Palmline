@@ -85,12 +85,15 @@ const PLACES: [&str; 6] = ["top-right", "top-left", "bottom-right", "bottom-left
 /// The notice's look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Style {
+    /// The game's own notice, as a message on the phone (`crate::phone`); the card when the game's
+    /// notice cannot take it.
+    Phone,
     Card,
     Minimal,
     Off,
 }
 
-const STYLES: [(Style, &str); 3] = [(Style::Card, "card"), (Style::Minimal, "minimal"), (Style::Off, "off")];
+const STYLES: [(Style, &str); 4] = [(Style::Phone, "phone"), (Style::Card, "card"), (Style::Minimal, "minimal"), (Style::Off, "off")];
 
 /// What it runs with now (the menu changes it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +160,7 @@ fn off(value: &str) -> bool {
 /// The settings as the menu's file has them.
 fn read_wanted() -> Wanted {
     let on = kept(ON).as_deref() != Some("0");
-    let style = kept(NOTICE).and_then(|v| STYLES.iter().find(|(_, n)| *n == v).map(|(s, _)| *s)).unwrap_or(Style::Card);
+    let style = kept(NOTICE).and_then(|v| STYLES.iter().find(|(_, n)| *n == v).map(|(s, _)| *s)).unwrap_or(Style::Phone);
     let place = kept(PLACE)
         .and_then(|v| PLACES.iter().position(|p| *p == v))
         .and_then(|i| ToastAt::ALL.get(i).copied())
@@ -327,12 +330,23 @@ fn show(w: &Wanted, toast: Toast, all: bool) {
         std::thread::sleep(Duration::from_millis(1500));
         return;
     }
+    if w.style == Style::Phone && on_phone(&toast) {
+        std::thread::sleep(SHOWN_FOR + TOGETHER);
+        return;
+    }
     let toast = Toast { minimal: w.style == Style::Minimal, ..toast };
     let _turn = NOTICE_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     overlay::toast(Some(look::toast_painter(toast)), w.place);
     std::thread::sleep(SHOWN_FOR);
     overlay::toast(None, w.place);
     std::thread::sleep(TOGETHER);
+}
+
+/// `toast` as the game's own notice on the phone: its kicker over its name and count; false when
+/// the game's notice cannot take it (this build, or its queue full), and the card shows instead.
+fn on_phone(toast: &Toast) -> bool {
+    let text = if toast.line.is_empty() { toast.name.clone() } else { format!("{} \u{b7} {}", toast.name, toast.line) };
+    crate::phone::phone_message(&toast.kicker, &text, None).is_ok()
 }
 
 /// The count's line and the part done, for the progress now.
@@ -1046,7 +1060,8 @@ mod tests {
     #[test]
     fn the_settings_names_and_values_stay_apart() {
         assert_eq!(PLACES.len(), ToastAt::ALL.len());
-        assert_eq!(STYLES.len(), 3);
+        assert_eq!(STYLES.len(), 4);
+        assert_eq!(STYLES[0].0, Style::Phone, "the default is the first choice");
         for vk in list_keys(DEFAULT_KEY) {
             let name = gameinput::key_name(vk);
             assert_eq!(gameinput::key_by_name(&name), Some(vk), "{name}");

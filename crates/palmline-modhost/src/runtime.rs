@@ -107,6 +107,9 @@ pub struct Config {
     pub roles: Roles,
     /// Whether a key (virtual-key code) is down, from the host's input.
     pub key_down: Option<fn(u32) -> bool>,
+    /// A message for the game's own notice (who from, the text, the game's
+    /// picture hash): queued by the caller, an ABI result.
+    pub phone_message: Option<fn(&str, &str, Option<u64>) -> abi::PlmResult>,
     /// A call into a mod longer than this is logged.
     pub slow: Duration,
     /// A call into a mod longer than this turns it off and quarantines it.
@@ -121,6 +124,7 @@ impl Default for Config {
             commands: Vec::new(),
             roles: Roles::default(),
             key_down: None,
+            phone_message: None,
             slow: Duration::from_millis(2),
             hang: Duration::from_secs(5),
         }
@@ -924,6 +928,26 @@ unsafe extern "C" fn host_key_down(this: PlmModHandle, vk: u32, out: *mut u8) ->
     })
 }
 
+unsafe extern "C" fn host_phone_message(
+    this: PlmModHandle,
+    from: *const c_char,
+    from_len: usize,
+    body: *const c_char,
+    body_len: usize,
+    picture: u64,
+) -> PlmResult {
+    guarded(abi::PLM_E_BUSY, || {
+        // SAFETY: the host's own handle.
+        let Some(m) = (unsafe { ctx(this) }) else { return abi::PLM_E_ARGS };
+        let Some(send) = m.shared.config.phone_message else { return abi::PLM_E_UNSUPPORTED };
+        // SAFETY: the mod's strings, copied before this returns.
+        let (Some(from), Some(body)) = (unsafe { text(from, from_len) }, unsafe { text(body, body_len) }) else {
+            return abi::PLM_E_ARGS;
+        };
+        send(from, body, (picture != 0).then_some(picture))
+    })
+}
+
 // ------------------------------------------------------------------ loading
 
 /// Loads a DLL and finds its entry. The module stays loaded for the
@@ -968,7 +992,7 @@ impl Host {
             flags |= abi::PLM_HOST_GAME_API;
         }
         let table = Box::new(PlmHostV1 {
-            size: abi::HOST_V1_0_SIZE as u32,
+            size: abi::HOST_V1_1_SIZE as u32,
             abi_major: abi::ABI_MAJOR,
             abi_minor: abi::ABI_MINOR,
             flags,
@@ -991,6 +1015,7 @@ impl Host {
             entity_position: Some(host_entity_position),
             entity_set_position: Some(host_entity_set_position),
             key_down: Some(host_key_down),
+            phone_message: Some(host_phone_message),
         });
         let role = |hash: Option<u64>| hash.and_then(|h| commands.get(&h).copied());
         let (player_ped, entity_coords) = (role(config.roles.player_ped), role(config.roles.entity_coords));

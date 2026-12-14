@@ -61,6 +61,8 @@ struct State {
     positions: RefCell<HashMap<PlmEntity, PlmVec3>>,
     keys: RefCell<HashSet<u32>>,
     commands: RefCell<HashMap<u64, CommandFn>>,
+    /// Messages for the game's notice; any thread may send them.
+    phone: Mutex<Vec<(String, String, Option<u64>)>>,
 }
 
 /// The mock's state behind a handle.
@@ -386,6 +388,28 @@ unsafe extern "C" fn host_key_down(this: PlmModHandle, vk: u32, out: *mut u8) ->
     abi::PLM_OK
 }
 
+unsafe extern "C" fn host_phone_message(
+    this: PlmModHandle,
+    from: *const c_char,
+    from_len: usize,
+    body: *const c_char,
+    body_len: usize,
+    picture: u64,
+) -> PlmResult {
+    // SAFETY: the mock's own handle.
+    let s = unsafe { state(this) };
+    // SAFETY: the mod's strings.
+    let (Some(from), Some(body)) = (unsafe { text(from, from_len) }, unsafe { text(body, body_len) }) else {
+        return abi::PLM_E_ARGS;
+    };
+    let Ok(mut phone) = s.phone.lock() else { return abi::PLM_E_BUSY };
+    if phone.len() >= 16 {
+        return abi::PLM_E_BUSY;
+    }
+    phone.push((from.to_owned(), body.to_owned(), (picture != 0).then_some(picture)));
+    abi::PLM_OK
+}
+
 /// What the mod said about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModInfo {
@@ -419,7 +443,7 @@ impl MockHost {
         state.player.set(1);
         state.positions.borrow_mut().insert(1, PlmVec3::default());
         let table = Box::new(PlmHostV1 {
-            size: abi::HOST_V1_0_SIZE as u32,
+            size: abi::HOST_V1_1_SIZE as u32,
             abi_major: abi::ABI_MAJOR,
             abi_minor: abi::ABI_MINOR,
             flags: abi::PLM_HOST_GAME_API,
@@ -442,6 +466,7 @@ impl MockHost {
             entity_position: Some(host_entity_position),
             entity_set_position: Some(host_entity_set_position),
             key_down: Some(host_key_down),
+            phone_message: Some(host_phone_message),
         });
         MockHost { state, table, loaded: None }
     }
@@ -600,6 +625,11 @@ impl MockHost {
     /// Every log line, one per line.
     pub fn log_text(&self) -> String {
         self.state.logs.borrow().iter().map(|(_, l)| format!("{l}\n")).collect()
+    }
+
+    /// The messages the mod sent for the game's notice: from, text, picture.
+    pub fn phone_messages(&self) -> Vec<(String, String, Option<u64>)> {
+        self.state.phone.lock().map(|p| p.clone()).unwrap_or_default()
     }
 
     /// The faults the mod reported.

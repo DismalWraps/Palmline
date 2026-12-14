@@ -50,6 +50,7 @@ mod mods;
 mod mp;
 #[cfg(windows)]
 mod nvprofile;
+mod phone;
 mod pieces;
 mod prepare;
 mod radio;

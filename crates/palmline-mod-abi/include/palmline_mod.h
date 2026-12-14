@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
- * palmline_mod.h: the Palmline mod ABI, version 1.0.
+ * palmline_mod.h: the Palmline mod ABI, version 1.1.
  *
  * Copyright (C) 2026 the Palmline contributors.
  *
@@ -27,8 +27,8 @@
  *   - Game calls (cmd_call, player_ped, entity_*, key_down) are valid only
  *     inside a callback the host runs on the game thread: a tick, an event,
  *     an action or a queued task. Elsewhere they return PLM_E_WRONG_THREAD.
- *     log, report_fault, setting_*, store_* and queue may be called from
- *     any thread.
+ *     log, report_fault, setting_*, store_*, queue and phone_message may
+ *     be called from any thread.
  *   - action_register and subscribe may be called during palmline_mod_v1
  *     and inside game-thread callbacks.
  *   - If palmline_mod_v1 returns NULL, the host drops everything the mod
@@ -46,7 +46,7 @@ extern "C" {
 #endif
 
 #define PLM_ABI_MAJOR 1
-#define PLM_ABI_MINOR 0
+#define PLM_ABI_MINOR 1
 
 /* The one export, and its name for GetProcAddress. */
 #define PLM_ENTRY_V1 "palmline_mod_v1"
@@ -121,7 +121,8 @@ typedef void (*PlmActionFn)(void *user);
 typedef void (*PlmTaskFn)(void *user);
 typedef void (*PlmUnloadFn)(void *user);
 
-/* What the host offers. Version 1.0 has every entry below. */
+/* What the host offers. Version 1.0 has every entry up to key_down, 1.1 also
+ * phone_message. */
 typedef struct PlmHostV1 {
     uint32_t size;      /* sizeof(PlmHostV1) as the host built it */
     uint16_t abi_major; /* PLM_ABI_MAJOR of the host */
@@ -173,6 +174,14 @@ typedef struct PlmHostV1 {
 
     /* Input: whether a key (Windows virtual-key code) is down. */
     PlmResult (*key_down)(PlmModHandle self, uint32_t vk, uint8_t *out_down);
+
+    /* 1.1. A message in the game's own notice: who it is from (at most 48
+     * characters shown), the text (at most 240), the game's 64-bit picture
+     * hash (0: the host's default). Queued (at most 16 waiting) and shown at
+     * a later game tick; PLM_E_BUSY when the queue is full, PLM_E_UNSUPPORTED
+     * on a game build where the notice is not known. Any thread. */
+    PlmResult (*phone_message)(PlmModHandle self, const char *from, size_t from_len,
+                               const char *text, size_t text_len, uint64_t picture);
 } PlmHostV1;
 
 /* Whether the host's table reaches the entry `field` (for entries a later

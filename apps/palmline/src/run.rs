@@ -344,6 +344,9 @@ pub fn run(
     // Palmline Social in the game: the launcher's channel, the overlay on its key; after the
     // achievements, whose list is asked for the keys first.
     crate::social::start();
+    // Messages in the game's own notice (Social, achievements, mods): after the trainer,
+    // whose check of the title code it takes.
+    crate::phone::start();
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());

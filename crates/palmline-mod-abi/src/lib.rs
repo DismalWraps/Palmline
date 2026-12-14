@@ -21,7 +21,7 @@ use core::ffi::{c_char, c_void};
 /// The major version of this ABI. A change here is a new export name.
 pub const ABI_MAJOR: u16 = 1;
 /// The minor version of this ABI. Only appended host entries change it.
-pub const ABI_MINOR: u16 = 0;
+pub const ABI_MINOR: u16 = 1;
 
 /// The name of the one export, for `GetProcAddress`.
 pub const ENTRY_V1: &str = "palmline_mod_v1";
@@ -203,6 +203,21 @@ pub struct PlmHostV1 {
         Option<unsafe extern "C" fn(this: PlmModHandle, entity: PlmEntity, pos: *const PlmVec3) -> PlmResult>,
 
     pub key_down: Option<unsafe extern "C" fn(this: PlmModHandle, vk: u32, out_down: *mut u8) -> PlmResult>,
+
+    // 1.1
+    /// A message in the game's own notice: who it is from, the text, the
+    /// game's 64-bit picture hash (0: the host's default). Queued; shown at
+    /// a later game tick. Any thread.
+    pub phone_message: Option<
+        unsafe extern "C" fn(
+            this: PlmModHandle,
+            from: *const c_char,
+            from_len: usize,
+            text: *const c_char,
+            text_len: usize,
+            picture: u64,
+        ) -> PlmResult,
+    >,
 }
 
 /// The most arguments [`PlmHostV1::cmd_call`] takes.
@@ -220,7 +235,9 @@ impl PlmHostV1 {
 }
 
 /// Every entry a host of version 1.0 has: the size its table is at least.
-pub const HOST_V1_0_SIZE: usize = core::mem::size_of::<PlmHostV1>();
+pub const HOST_V1_0_SIZE: usize = 184;
+/// Every entry a host of version 1.1 has ([`PlmHostV1::phone_message`] appended).
+pub const HOST_V1_1_SIZE: usize = core::mem::size_of::<PlmHostV1>();
 
 /// What the mod returns. It stays valid until `on_unload` returns.
 #[repr(C)]
@@ -256,7 +273,8 @@ const _: () = {
     assert!(offset_of!(PlmHostV1, game_blake3) == 32);
     assert!(offset_of!(PlmHostV1, log) == 64);
     assert!(offset_of!(PlmHostV1, key_down) == 176);
-    assert!(size_of::<PlmHostV1>() == 184);
+    assert!(offset_of!(PlmHostV1, phone_message) == HOST_V1_0_SIZE);
+    assert!(size_of::<PlmHostV1>() == 192);
 };
 
 #[cfg(test)]

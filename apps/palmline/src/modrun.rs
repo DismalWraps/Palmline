@@ -105,6 +105,7 @@ pub fn start(blake3_hex: &str, base: usize, size: usize) {
         commands,
         roles,
         key_down: Some(palmline_hle::modules::gameinput::key_held),
+        phone_message: Some(crate::phone::from_mod),
         ..Config::default()
     };
     let mut host = Host::new(config, Arc::new(log));

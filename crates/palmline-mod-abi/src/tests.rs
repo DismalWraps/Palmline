@@ -90,7 +90,7 @@ fn host_table_matches_the_header() {
             size, abi_major, abi_minor, flags, reserved0, palmline_version, palmline_version_len,
             game_blake3, log, report_fault, setting_get, setting_set, store_get, store_put,
             store_remove, action_register, subscribe, queue, cmd_call, player_ped,
-            entity_position, entity_set_position, key_down),
+            entity_position, entity_set_position, key_down, phone_message),
     );
 }
 
@@ -155,11 +155,15 @@ fn has_compares_against_the_size_the_host_gives() {
     // A host of an older minor: its table ends before `key_down`.
     let end_of_key_down = offset_of!(PlmHostV1, key_down) + size_of::<usize>();
     assert_eq!(end_of_key_down, HOST_V1_0_SIZE);
+    // 1.1 appended `phone_message`; a 1.0 host's table does not reach it.
+    let end_of_phone = offset_of!(PlmHostV1, phone_message) + size_of::<usize>();
+    assert_eq!(end_of_phone, HOST_V1_1_SIZE);
     // SAFETY: every field of the table is an integer, a raw pointer or an
     // `Option` of a function pointer, for which all zero bits are valid.
     let mut host: PlmHostV1 = unsafe { core::mem::zeroed() };
     host.size = HOST_V1_0_SIZE as u32;
     assert!(host.has(end_of_key_down));
+    assert!(!host.has(end_of_phone));
     host.size -= 8;
     assert!(!host.has(end_of_key_down));
     assert!(host.has(offset_of!(PlmHostV1, entity_set_position) + size_of::<usize>()));

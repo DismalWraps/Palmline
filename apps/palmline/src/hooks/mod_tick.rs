@@ -157,7 +157,8 @@ fn thread_id() -> u32 {
 /// host's tick, the trainer's queued actions and its probe
 /// (`crate::trainer`), multiplayer (`crate::mp`), the F1 menu's pause
 /// (`super::menu_pause`), the car radio's reading of the game
-/// (`crate::radio`), then the developer switch's calls.
+/// (`crate::radio`), the messages waiting for the game's notice
+/// (`crate::phone`), then the developer switch's calls.
 pub(super) fn after_tick() {
     crate::modrun::tick();
     crate::trainer::tick();
@@ -165,6 +166,7 @@ pub(super) fn after_tick() {
     super::menu_pause::after_tick();
     crate::radio::tick();
     crate::achievements::tick();
+    crate::phone::tick();
     spike();
 }
 

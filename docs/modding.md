@@ -13,6 +13,7 @@ Status of this build:
 | Part | State |
 |---|---|
 | Mod ABI 1.0 (`palmline_mod.h`, `palmline-mod-abi`) | done |
+| Mod ABI 1.1: `phone_message`, a message in the game's own notice (section 5.1) | in the build, to be checked in game |
 | Rust SDK (`palmline-sdk`) with a mock host for tests | done |
 | Example mod `hello` | done, tested against the mock host |
 | Manifests, the licence and source rule, load order with `requires`, `.disabled\`, quarantine | done (`palmline-modhost`) |
@@ -232,7 +233,7 @@ added within it; a change to an existing field raises `format`.
 |---|---|---|
 | `format` | int | `1` |
 | `palmline_version` | string | the runtime's version |
-| `abi` | string | the mod ABI the runtime offers, `"1.0"` |
+| `abi` | string | the mod ABI the runtime offers, `"1.1"` |
 | `sdk_mods_run` | bool | whether the next start runs the SDK mods that are `ready`: `true`, unless `PALMLINE_NO_MODS` is `1` or `sdk` (or not on Windows) |
 | `no_mods` | bool | `PALMLINE_NO_MODS=1` is set: the next start loads no mod |
 | `folders` | array | `{path, role, exists}`; `role` is `package`, `exe` or `user` |
@@ -474,7 +475,7 @@ licence and no source:
 ### 5.1 The ABI (`crates/palmline-mod-abi`)
 
 The C header `crates/palmline-mod-abi/include/palmline_mod.h` and its Rust
-mirror. **ABI 1.0.**
+mirror. **ABI 1.1** (1.0 and one appended entry, `phone_message`).
 
 - **One export:** `const PlmModV1 *palmline_mod_v1(const PlmHostV1 *host, PlmModHandle self);`
   The host calls it once after loading the DLL; the mod returns its info
@@ -491,7 +492,8 @@ mirror. **ABI 1.0.**
   (`PLM_OK` 0, negative `PLM_E_*`).
 - **Threads:** game calls work only inside callbacks the host runs on the game
   thread (tick, events, actions, queued tasks); elsewhere `PLM_E_WRONG_THREAD`.
-  `log`, `report_fault`, settings, storage and `queue` work from any thread.
+  `log`, `report_fault`, settings, storage, `queue` and `phone_message` work
+  from any thread.
 - **Faults:** a mod that reports a fault (the SDK does on a panic) is called
   no more this session, its unload callback included.
 - **v1.0 offers:** log; report_fault; settings (`mods\<id>\settings.toml`);
@@ -501,6 +503,13 @@ mirror. **ABI 1.0.**
   queue; script commands by hash from the host's verified table only;
   the player's ped; entity position get/set; key state.
   Menus, the overlay, mod-to-mod calls and multiplayer come as minor versions.
+- **v1.1 adds:** `phone_message(from, text, picture)`: a message in the
+  game's own notice, the one the game shows for a named player (title, text,
+  picture), not a Palmline overlay. The name is cut to 48 characters, the text
+  to 240; `picture` is the game's 64-bit texture hash, 0 for the default.
+  It is queued (16 at most: `PLM_E_BUSY`) and shown after a later in-game
+  tick; `PLM_E_UNSUPPORTED` on a game build whose notice is not known (only
+  1.0.2.1 is). A mod for 1.0 hosts checks `PLM_HOST_HAS(host, phone_message)`.
 
 ### 5.2 The Rust SDK (`crates/palmline-sdk`)
 
@@ -525,8 +534,8 @@ palmline_sdk::register!(id = "hello", |m| {
   which turns the mod off for the session. Build with `panic = "unwind"` (the
   default).
 - `Host`: `log`/`info`/`warn`/`error`, `setting`/`set_setting`,
-  `store_get`/`store_put`/`store_remove`, `queue`, `palmline_version`,
-  `game_blake3`, `game_api`.
+  `store_get`/`store_put`/`store_remove`, `queue`, `phone_message`,
+  `palmline_version`, `game_blake3`, `game_api`.
 - `Game`: everything of `Host`, plus `player_ped`, `position`, `set_position`,
   `key_down`, `call::<N>(Command(hash), &args)`.
 - `natives`: the title's script commands by name, as `Command` constants
