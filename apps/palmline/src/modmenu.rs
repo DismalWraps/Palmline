@@ -29,7 +29,16 @@
 //!   settings menu draws them full size in its look, turns its tabs, closes
 //!   and pauses the game as on its other tabs; the rest of their keys and
 //!   the mouse's picks come here. A key to bind is taken by the mod keys'
-//!   capture and comes back here as `Hit::Captured`.
+//!   capture and comes back here as `Hit::Captured`. The Mods page lists
+//!   Palmline's own features that work like mods before the mods found
+//!   ([`builtins`]: the car radio, the achievements, Palmline Social, the GPS
+//!   route on the road, the trainer, the mod menu by Raxu), each with its
+//!   switch; the Mod settings page has the car radio's settings
+//!   ([`radio_settings`]), the achievements'
+//!   (`crate::achievements::settings_items`) and Palmline Social's
+//!   (`crate::social::settings_items`) after the GPS line's.
+//!   What they are switched to is kept in the settings menu's own file
+//!   (`palmline_hle::settings::kept`), the GPS line in the settings file.
 //!
 //! The F2 handler runs on the input's poll thread (the keys) and on the
 //! window's thread (the mouse); the F1 pages are called under the settings
@@ -43,12 +52,13 @@
 //! into the settings menu while it holds `MANAGE`.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use palmline_hle::modules::gameinput::modkeys::{self, Chord as KeyChord, Hit};
 use palmline_hle::settings::{self as look, MenuMouse, SheetHit, SheetSize};
 use palmline_modhost::hotkeys::{self, Chord, Hotkeys, Taken};
-use palmline_modhost::menu::{Choice, Effect, Input, Menu, View};
+use palmline_modhost::menu::{Builtin, Choice, Effect, Input, Menu, SettingItem, View};
 
 /// The F2 menu.
 struct App {
@@ -125,6 +135,7 @@ pub fn start() {
         tracing::warn!("mod menu: {p}");
     }
     modkeys::set_slots(slot_keys(&hotkeys));
+    TRAINER_ON.store(palmline_hle::settings::kept(TRAINER_KEY).as_deref() != Some("0"), Ordering::Relaxed);
     let bound: Vec<String> =
         hotkeys.actions.iter().enumerate().filter_map(|(i, a)| a.as_ref().map(|a| format!("{} {a}", hotkeys.keys[i]))).collect();
     *lock(&HOTKEYS) = Some(hotkeys);
@@ -136,8 +147,10 @@ pub fn start() {
         "mod menu: {}, F1 > Mods manages the mods; slots: {}",
         if crate::raxu_menu::loaded() {
             "F2 and RB + D-pad Left are the mod menu by Raxu's (the trainer's pages are shut; PALMLINE_RAXU_MENU=0 gives them back)"
-        } else {
+        } else if TRAINER_ON.load(Ordering::Relaxed) {
             "F2 opens the trainer's pages"
+        } else {
+            "the trainer is off (F1 > Mods), F2 opens nothing"
         },
         if bound.is_empty() { "none bound".to_owned() } else { bound.join(", ") }
     );
@@ -158,9 +171,15 @@ fn choices(scan: &palmline_modhost::Scan) -> Vec<Choice> {
     crate::trainer::hotkey_choices().into_iter().chain(mods).collect()
 }
 
-/// The keys others have: Palmline's own and the game's controls.
+/// The keys others have: Palmline's own (the achievements list's and Palmline Social's keys as
+/// picked) and the game's controls.
 fn taken() -> Vec<Taken> {
     let mut out = hotkeys::palmline_keys();
+    for (vk, by) in [(crate::achievements::key(), "modmenu.builtin.achievements"), (crate::social::key(), "modmenu.builtin.social")] {
+        if let Some(vk) = vk {
+            out.push(Taken { chord: Chord::key(vk), by: t(by), game: false });
+        }
+    }
     for (control, vks) in palmline_hle::modules::gameinput::mouse::bound_keys() {
         for vk in vks.into_iter().filter(|&vk| vk > 0x06) {
             out.push(Taken { chord: Chord::key(vk), by: palmline_core::i18n::format("modmenu.taken.game", &[&format!("{control:?}")]), game: true });
@@ -183,7 +202,7 @@ fn sheet(v: View) -> look::Sheet {
         rows: v
             .rows
             .into_iter()
-            .map(|r| look::SheetRow { label: r.label, value: r.value, dim: r.dim, pending: r.pending, warn: r.warn, place: r.place })
+            .map(|r| look::SheetRow { label: r.label, value: r.value, dim: r.dim, pending: r.pending, warn: r.warn, place: r.place, meter: None })
             .collect(),
         picked: v.picked,
         detail_title: v.detail_title,
@@ -340,6 +359,22 @@ fn carry_out(menu: &mut Menu, effects: Vec<Effect>) -> bool {
                 modkeys::capture_next();
                 None
             }
+            Effect::SetBuiltin { id, on } => set_builtin(&id, on),
+            // The car radio's: at once, kept in the settings menu's file when this call returns.
+            Effect::SetSetting { mod_id, key, value, .. } if mod_id == RADIO => {
+                set_radio(&key, value.as_str().unwrap_or_default());
+                None
+            }
+            // The achievements' likewise.
+            Effect::SetSetting { mod_id, key, value, .. } if mod_id == crate::achievements::ID => {
+                crate::achievements::set_setting(&key, value.as_str().unwrap_or_default());
+                None
+            }
+            // And Palmline Social's.
+            Effect::SetSetting { mod_id, key, value, .. } if mod_id == crate::social::ID => {
+                crate::social::set_setting(&key, value.as_str().unwrap_or_default());
+                None
+            }
             // One of Palmline's own: the settings menu makes the change when this call returns.
             Effect::SetSetting { mod_id, key, value, .. } if mod_id == OWN => {
                 let to = palmline_hle::settings::offered(&key)
@@ -422,11 +457,17 @@ fn on_mouse(a: &mut App, at: (i32, i32), client: (u32, u32), what: MenuMouse) {
     }
 }
 
-/// What the input found, on its poll thread (the mouse: the window's).
-fn on_hit(hit: Hit) {
+/// What the input found, on its poll thread (the mouse, the characters typed: the window's).
+/// The achievements list (`crate::achievements`) is asked first, then Palmline Social's overlay
+/// (`crate::social`): each one's key, and everything while it is open, are its.
+pub(crate) fn on_hit(hit: Hit) {
     // A key to bind: asked by a Mod hotkeys tab of F1 (F2 binds none).
     if let Hit::Captured(c) = hit {
         captured(chord(c));
+        return;
+    }
+    let f2_open = lock(&APP).as_ref().is_some_and(|a| a.open.is_some());
+    if crate::achievements::on_hit(hit, f2_open) || crate::social::on_hit(hit, f2_open) {
         return;
     }
     let mut guard = lock(&APP);
@@ -435,6 +476,8 @@ fn on_hit(hit: Hit) {
         Hit::Menu if a.open.is_some() => close(a),
         // The mod menu by Raxu answers F2 and the pad's chord itself.
         Hit::Menu if crate::raxu_menu::loaded() => {}
+        // The trainer is off (F1 > Mods): F2 opens nothing.
+        Hit::Menu if !TRAINER_ON.load(Ordering::Relaxed) => {}
         Hit::Menu => open(a),
         Hit::Actions(bits) => {
             for input in inputs(bits) {
@@ -452,6 +495,9 @@ fn on_hit(hit: Hit) {
             let i = usize::from(n.saturating_sub(1)).min(hotkeys::SLOTS - 1);
             let Some(bound) = lock(&HOTKEYS).clone() else { return };
             match &bound.actions[i] {
+                Some(action) if !TRAINER_ON.load(Ordering::Relaxed) && action.strip_prefix(palmline_game::trainer::SLOT_PREFIX).is_some_and(|a| a.starts_with(':')) => {
+                    tracing::info!("mod menu: slot {n} ({}): {action} does not run: the trainer is off (F1 > Mods)", bound.keys[i]);
+                }
                 Some(action) => match crate::modrun::queue_slot(action) {
                     Ok(()) => tracing::info!("mod menu: slot {n} ({}): {action} runs at the next in-game tick", bound.keys[i]),
                     Err(e) => tracing::warn!("mod menu: slot {n} ({}): {action} does not run: {e}", bound.keys[i]),
@@ -459,7 +505,8 @@ fn on_hit(hit: Hit) {
                 None => tracing::info!("mod menu: slot {n} ({}) is bound to no action", bound.keys[i]),
             }
         }
-        Hit::Captured(_) => {}
+        // The achievements list's and Social's, which took them above.
+        Hit::Captured(_) | Hit::List | Hit::Social | Hit::Char(_) => {}
     }
 }
 
@@ -486,9 +533,206 @@ fn manage_menu() -> Menu {
         menu.set_running(status);
     }
     let mut settings = own_settings();
+    settings.extend(radio_settings());
+    settings.extend(crate::achievements::settings_items());
+    settings.extend(crate::social::settings_items());
     settings.extend(palmline_modhost::menu::setting_items(&scan, palmline_modhost::runtime::read_settings));
     menu.set_settings(settings);
+    menu.set_builtins(builtins());
     menu
+}
+
+// ------------------------------------------------- Palmline's own features as mods
+
+/// Whether the trainer answers F2 and its slots (`palmline:<action>`): on unless F1 > Mods
+/// turned it off (`trainer = 0` in the settings menu's own file).
+static TRAINER_ON: AtomicBool = AtomicBool::new(true);
+
+/// The trainer's key in the settings menu's own file.
+const TRAINER_KEY: &str = "trainer";
+
+/// The mod menu by Raxu's key in the settings menu's own file (read by `palmline run`, which
+/// sets `PALMLINE_RAXU_MENU` from it).
+const RAXU_KEY: &str = "raxu_menu";
+
+/// The GPS line's mode when it was last on (1 always, 2 at turns): what turning it on brings back.
+static GPS_MODE: AtomicUsize = AtomicUsize::new(1);
+
+/// The "mod" the car radio's settings are of on the Mod settings page.
+const RADIO: &str = "radio";
+
+fn t(key: &str) -> String {
+    palmline_core::i18n::text(key).to_owned()
+}
+
+/// Why a feature's switch is fixed: `var` set outside the menu.
+fn fixed_by(var: &str) -> Option<String> {
+    palmline_hle::settings::fixed_by_env(var).then(|| palmline_core::i18n::format("look.start.fixed_by", &[&var]))
+}
+
+/// Palmline's own features that work like mods, as the Mods page lists them before the mods
+/// found: each one's switch, and whether it takes effect at once.
+fn builtins() -> Vec<Builtin> {
+    let mut out = Vec::new();
+    if let Some(r) = crate::radio::status() {
+        let mut about = vec![t("modmenu.builtin.radio.about")];
+        about.extend(radio_found(&r));
+        let fixed = fixed_by(crate::radio::ON.0).or_else(|| r.root.is_none().then(|| r.why_not.clone().unwrap_or_default()));
+        out.push(Builtin { id: RADIO.into(), name: t("modmenu.builtin.radio"), on: r.wanted.on, live: true, fixed, about });
+    }
+    out.extend(crate::achievements::builtin());
+    out.extend(crate::social::builtin());
+    if let Some(gps) = palmline_hle::settings::offered("gps_line") {
+        if gps.chosen != 0 {
+            GPS_MODE.store(gps.chosen, Ordering::Relaxed);
+        }
+        out.push(Builtin {
+            id: "gps".into(),
+            name: gps.label,
+            on: gps.chosen != 0,
+            live: true,
+            fixed: fixed_by("PALMLINE_GPS_LINE"),
+            about: vec![gps.about, t("modmenu.builtin.settings_there")],
+        });
+    }
+    out.push(Builtin {
+        id: TRAINER_KEY.into(),
+        name: t("modmenu.builtin.trainer"),
+        on: TRAINER_ON.load(Ordering::Relaxed),
+        live: true,
+        fixed: None,
+        about: vec![t("modmenu.builtin.trainer.about")],
+    });
+    let raxu_fixed = fixed_by(crate::raxu_menu::VARIABLE);
+    let raxu_on = match raxu_fixed {
+        Some(_) => std::env::var(crate::raxu_menu::VARIABLE).is_ok_and(|v| v.trim() != "0"),
+        None => palmline_hle::settings::kept(RAXU_KEY).as_deref() != Some("0"),
+    };
+    out.push(Builtin {
+        id: RAXU_KEY.into(),
+        name: t("look.start.raxu_menu.label"),
+        on: raxu_on,
+        live: false,
+        fixed: raxu_fixed,
+        about: vec![t("look.start.raxu_menu.about")],
+    });
+    out
+}
+
+/// What a feature's switch does, from the Mods page: at once, and kept for the next start. A
+/// note when it cannot.
+fn set_builtin(id: &str, on: bool) -> Option<String> {
+    match id {
+        RADIO => crate::radio::set_on(on),
+        crate::achievements::ID => crate::achievements::set_on(on),
+        crate::social::ID => crate::social::set_on(on),
+        "gps" => {
+            palmline_hle::settings::ask_choice("gps_line", if on { GPS_MODE.load(Ordering::Relaxed) } else { 0 });
+            None
+        }
+        TRAINER_KEY => {
+            TRAINER_ON.store(on, Ordering::Relaxed);
+            palmline_hle::settings::ask_kept(TRAINER_KEY, (!on).then_some("0"));
+            tracing::info!("mod menu: the trainer {} (F1 > Mods)", if on { "answers F2 again" } else { "is off: F2 and its slots do nothing" });
+            None
+        }
+        RAXU_KEY => {
+            palmline_hle::settings::ask_kept(RAXU_KEY, (!on).then_some("0"));
+            tracing::info!("mod menu: the mod menu by Raxu {} at the next start (F1 > Mods)", if on { "on" } else { "off" });
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The detail's line of where the radio's stations are and how many were found.
+fn radio_found(r: &crate::radio::Status) -> Option<String> {
+    let root = r.root.as_ref()?;
+    Some(palmline_core::i18n::format("modmenu.radio.found", &[&r.stations, &root.display()]))
+}
+
+/// The volumes offered, 0 to 100 by 5.
+fn volumes() -> Vec<u32> {
+    (0..=20).map(|i| i * 5).collect()
+}
+
+/// How often the DJ may speak, as offered: never, then after 1 to 10 songs.
+const DJ_MOST: u32 = 10;
+
+fn dj_text(every: u32) -> String {
+    match every {
+        0 => t("modmenu.radio.never"),
+        1 => t("modmenu.radio.every_song"),
+        n => palmline_core::i18n::format("modmenu.radio.songs", &[&n]),
+    }
+}
+
+/// Keys offered for the next station: ones the game's keyboard controls leave free (and the
+/// one in use), by the names `controls.ini` gives them.
+fn radio_keys(now: u8) -> Vec<u8> {
+    const OFFERED: [u8; 16] = [0xBE, 0xBC, 0xBD, 0xBB, 0xBF, 0xDE, b'N', b'B', 0x2D, 0x24, 0x23, 0x21, 0x22, 0x6E, 0x6B, 0x6D];
+    let game: Vec<u8> = palmline_hle::modules::gameinput::mouse::bound_keys().into_iter().flat_map(|(_, vks)| vks).collect();
+    let mut keys: Vec<u8> = OFFERED.into_iter().filter(|vk| *vk == now || !game.contains(vk)).collect();
+    if !keys.contains(&now) {
+        keys.insert(0, now);
+    }
+    keys
+}
+
+/// The car radio's settings on the Mod settings page, under its own heading: where the
+/// stations are and how many, the volume, how often the DJ speaks, the key for the next
+/// station, and whether it plays over the game's radio. Each at once; a switch set by its
+/// variable is shown, not changed.
+fn radio_settings() -> Vec<SettingItem> {
+    use palmline_modhost::menu::{own_choice, own_info};
+    let Some(r) = crate::radio::status() else { return Vec::new() };
+    let heading = t("modmenu.builtin.radio");
+    let w = r.wanted;
+    let folder = radio_found(&r).or_else(|| r.why_not.clone()).unwrap_or_default();
+    let mut out = vec![own_info(RADIO, &heading, "radio_folder", t("modmenu.radio.folder"), t("modmenu.radio.folder.about"), folder)];
+    let mut row = |which: (&str, &str), label: &str, choices: Vec<String>, chosen: usize, default: usize| {
+        let (label, about) = (t(&format!("modmenu.radio.{label}")), t(&format!("modmenu.radio.{label}.about")));
+        out.push(match fixed_by(which.0) {
+            Some(why) => own_info(RADIO, &heading, which.1, label, why, choices.get(chosen).cloned().unwrap_or_default()),
+            None => own_choice(RADIO, &heading, which.1, label, about, choices, chosen, default),
+        });
+    };
+    let volumes = volumes();
+    let at = |v: u32| volumes.iter().enumerate().min_by_key(|(_, x)| x.abs_diff(v)).map_or(0, |(i, _)| i);
+    row(crate::radio::VOLUME, "volume", volumes.iter().map(|v| format!("{v}%")).collect(), at(w.volume), at(palmline_radio::VOLUME));
+    let dj: Vec<String> = (0..=DJ_MOST).map(dj_text).collect();
+    row(crate::radio::DJ_EVERY, "dj_every", dj, w.dj_every.min(DJ_MOST) as usize, palmline_radio::DJ_EVERY as usize);
+    let keys = radio_keys(w.key);
+    let default_key = keys.iter().position(|&k| k == crate::radio::DEFAULT_KEY).unwrap_or(0);
+    let chosen_key = keys.iter().position(|&k| k == w.key).unwrap_or(0);
+    let names = keys.iter().map(|&k| palmline_hle::modules::gameinput::key_name(k)).collect();
+    row(crate::radio::KEY, "key", names, chosen_key, default_key);
+    let plays = vec![t("modmenu.radio.game_radio.off"), t("modmenu.radio.game_radio.any")];
+    row(crate::radio::GAME_RADIO, "game_radio", plays, usize::from(w.any), 0);
+    out
+}
+
+/// A car radio setting changed on the Mod settings page to the choice `text`.
+fn set_radio(key: &str, text: &str) {
+    match key {
+        k if k == crate::radio::VOLUME.1 => {
+            if let Ok(v) = text.trim_end_matches('%').parse() {
+                crate::radio::set_volume(v);
+            }
+        }
+        k if k == crate::radio::DJ_EVERY.1 => {
+            if let Some(every) = (0..=DJ_MOST).find(|&n| dj_text(n) == text) {
+                crate::radio::set_dj_every(every);
+            }
+        }
+        k if k == crate::radio::KEY.1 => {
+            if let Some(vk) = palmline_hle::modules::gameinput::key_by_name(text) {
+                crate::radio::set_key(vk);
+            }
+        }
+        k if k == crate::radio::GAME_RADIO.1 => crate::radio::set_any(text == t("modmenu.radio.game_radio.any")),
+        _ => {}
+    }
 }
 
 /// The "mod" Palmline's own settings on the Mod settings page are of.
@@ -573,6 +817,28 @@ mod tests {
         assert!(inputs(0).is_empty());
     }
 
+    /// The radio's choices map back to the values they show: every volume, every DJ count, every
+    /// key offered by its name; the key in use is offered even when the game's controls have it.
+    #[test]
+    fn the_radio_choices_map_back_to_their_values() {
+        for v in volumes() {
+            assert_eq!(format!("{v}%").trim_end_matches('%').parse::<u32>().ok(), Some(v));
+        }
+        assert_eq!(volumes().first(), Some(&0));
+        assert_eq!(volumes().last(), Some(&100));
+        assert!(volumes().contains(&palmline_radio::VOLUME));
+        let texts: Vec<String> = (0..=DJ_MOST).map(dj_text).collect();
+        for (n, text) in texts.iter().enumerate() {
+            assert_eq!(texts.iter().position(|x| x == text), Some(n), "{text} twice");
+        }
+        for vk in radio_keys(crate::radio::DEFAULT_KEY).into_iter().chain([b'W', 0x70]) {
+            let name = palmline_hle::modules::gameinput::key_name(vk);
+            assert_eq!(palmline_hle::modules::gameinput::key_by_name(&name), Some(vk), "{name}");
+        }
+        assert!(radio_keys(b'W').contains(&b'W'), "the key in use");
+        assert!(radio_keys(crate::radio::DEFAULT_KEY).contains(&crate::radio::DEFAULT_KEY));
+    }
+
     #[test]
     fn chords_cross_between_the_two_crates_unchanged() {
         let c = Chord { vk: b'K', alt: false, ctrl: true, shift: true };
@@ -646,8 +912,7 @@ mod tests {
         pages.opened();
         let mods = pages.sheet(0);
         assert_eq!(mods.page, 0);
-        assert!(mods.rows.is_empty());
-        assert_eq!(mods.detail_title, "No mods");
+        assert!(mods.detail.iter().any(|d| d.contains("Palmline\\mods")), "where mods go: {:?}", mods.detail);
         let slots = pages.sheet(1);
         assert_eq!(slots.page, 1);
         assert_eq!(slots.rows.len(), hotkeys::SLOTS, "the nine slots");
@@ -659,6 +924,10 @@ mod tests {
         assert_eq!(pages.sheet(1).picked, 6, "the mouse picks a row");
         pages.press(1, look::BACK);
         assert_eq!(pages.sheet(1).picked, 6, "Esc is F1's: the pages stay as they were");
+        // Palmline's own features first: the radio only once it started, the GPS line's only
+        // with the settings loaded; the trainer and the mod menu by Raxu always.
+        let labels: Vec<&str> = mods.rows.iter().map(|r| r.label.as_str()).collect();
+        assert!(labels.ends_with(&["Trainer (F2)", "Mod menu by Raxu (F2)"]), "{labels:?}");
         let settings = pages.sheet(2);
         assert_eq!(settings.page, 2);
         // No mod declares a setting: Palmline's own (the GPS line's) are there alone.

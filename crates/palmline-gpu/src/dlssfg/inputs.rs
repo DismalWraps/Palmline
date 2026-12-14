@@ -91,7 +91,18 @@ pub(super) struct Inputs {
     pub(super) camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+/// The copies, by frame: the set used last, and the sets. With a present
+/// queue of its own (`crate::slfg::present_queue`) Streamline's frame
+/// generation reads a frame's copies on that queue while the next frame is
+/// drawn on ours, so frames take the two sets in turn and the next frame
+/// writes the set frame generation is not reading. Otherwise the first set
+/// alone, as before.
+static COPIES: Mutex<(usize, [Option<Arc<InputCopies>>; 2])> = Mutex::new((0, [None, None]));
+
+/// How many sets of copies frames take in turn ([`COPIES`]).
+fn copy_sets() -> usize {
+    if crate::slfg::present_queue().is_some() { 2 } else { 1 }
+}
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -143,7 +154,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     if crate::xefg::active() {
         return ring_copies(depth_desc, depth_key, vectors_desc, vectors_key);
     }
-    let mut slot = held(&COPIES);
+    let mut sets = held(&COPIES);
+    let at = (sets.0 + 1) % copy_sets();
+    sets.0 = at;
+    let slot = &mut sets.1[at];
     if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
         return Some(copies.clone());
     }
@@ -367,6 +381,6 @@ pub(super) fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    *held(&COPIES) = (0, [None, None]);
     held(&RING).clear();
 }

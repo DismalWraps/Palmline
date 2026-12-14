@@ -64,6 +64,8 @@ pub struct SheetRow {
     pub warn: bool,
     /// The value's place among its values and how many there are.
     pub place: Option<(usize, usize)>,
+    /// A thin bar under the label of how much is done, 0 to 100 (an achievement's progress).
+    pub meter: Option<u8>,
 }
 
 /// What another menu shows in this look.
@@ -110,7 +112,8 @@ fn pad_hints(hints: &str) -> String {
     let button = |key: &str| match key.trim() {
         "Enter" => "A".to_owned(),
         "Esc" => "B".to_owned(),
-        "Space" => "X".to_owned(),
+        // The German catalog writes the Space key as its own word.
+        "Space" | "Leertaste" => "X".to_owned(),
         "Q/E" => "LB/RB".to_owned(),
         "Q" => "LB".to_owned(),
         "E" => "RB".to_owned(),
@@ -130,6 +133,12 @@ fn pad_hints(hints: &str) -> String {
 fn pad_and_style() -> (bool, Style) {
     let s = state();
     (s.as_ref().is_some_and(|s| s.menu.look.pad), style(s.as_ref()))
+}
+
+/// Whether the last press in the menus came from a pad, so a page can word its own texts for
+/// the pad's buttons as its foot line does.
+pub fn pad_used_last() -> bool {
+    pad_and_style().0
 }
 
 /// The look's picture content of `sheet`, in the settings menu's style, at its full size.
@@ -155,6 +164,7 @@ pub(super) fn view_sized(sheet: &Sheet, style: Style, size: Size, pad: bool) -> 
             place: row.place,
             dim: row.dim,
             pending: row.pending,
+            meter: row.meter,
         }));
     }
     let mut detail = sheet.detail.iter();
@@ -368,6 +378,7 @@ pub(super) mod tests {
         let line = "Up/Down: Auswählen   Enter or Left/Right: An/aus   Space: Standard   Q/E: Seite   Esc: Schließen";
         assert_eq!(pad_hints(line), "Up/Down: Auswählen   A or Left/Right: An/aus   X: Standard   LB/RB: Seite   B: Schließen");
         assert_eq!(pad_hints(""), "");
+        assert_eq!(pad_hints("Enter: Beitreten   Leertaste: Ablehnen"), "A: Beitreten   X: Ablehnen");
         let style = Style { see: 10, text: 1.0, skin: Skin::Game };
         let keys = |pad| {
             let v = view_sized(&vehicles(), style, Size::Compact, pad);

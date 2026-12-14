@@ -230,8 +230,8 @@ pub(super) fn default_text() -> String {
          ; Values: default, a folder's path. Takes effect at the next start. PALMLINE_PIPELINE_CACHE_DIR wins over it.\n\
          pipeline_cache_dir = default\n\
          \n\
-         ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
-         ; or more of installed system RAM and sufficient commit headroom.\n\
+         ; Keep every warmed graphics pipeline resident in system RAM from the menu's hold on (about\n\
+         ; 5 GB more on an RTX 5090, a longer hold). The background keeps them anyway while memory lets.\n\
          ; Values: default (off), off, on. Takes effect at the next start. PALMLINE_KEEP_GRAPHICS_PIPELINES wins.\n\
          keep_graphics_pipelines = default\n",
     );

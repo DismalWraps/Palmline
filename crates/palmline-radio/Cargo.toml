@@ -1,0 +1,31 @@
+[package]
+name = "palmline-radio"
+description = "The car radio: the player's own song folders played as live stations, with DJ clips and jingles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Decodes the songs (MPL-2.0, pure Rust).
+symphonia.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The output: a WASAPI shared-mode render stream on the default device. The
+# same features as `palmline-hle`'s, so nothing more is built.
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+
+[lints]
+workspace = true

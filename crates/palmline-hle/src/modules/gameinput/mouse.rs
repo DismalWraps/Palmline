@@ -652,7 +652,7 @@ pub(crate) const NAMED_KEYS: &[(u8, &str, &[&str])] = &[
     (0xDE, "Quote", &["'"]),
 ];
 
-fn parse_vk(name: &str) -> Option<u8> {
+pub(crate) fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
     if s.len() == 1 {
         let b = s.as_bytes()[0];
@@ -3369,8 +3369,23 @@ fn is_mouse_vk(vk: u8) -> bool {
 }
 
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
-/// (useful in scripted vehicle seats where the game expects normal prompts).
+/// (useful in scripted vehicle seats where the game expects normal prompts),
+/// for the ride it is pressed in ([`on_foot_override`]).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
+
+/// What F5's on-foot mode (`requested`, [`FORCE_ON_FOOT_MODE`]) does with the
+/// seat read now (`read`; `None` out of play): whether keyboard driving and the
+/// flight keys give way to the on-foot bindings now, and whether the request
+/// is kept. It is for the ride it is pressed in: at the wheel (driver or
+/// pilot) it holds, across a pause or the map too; on foot or as a passenger
+/// it ends. It used to hold until F5 came again, unseen, so an F5 pressed for
+/// something else (another tool's key) left W without gas in every car.
+fn on_foot_override(requested: bool, read: Option<crate::vehicle::Seat>) -> (bool, bool) {
+    use crate::vehicle::Seat;
+    let at_wheel = matches!(read, Some(Seat::Driver | Seat::AircraftPilot));
+    let keep = requested && (read.is_none() || at_wheel);
+    (keep && at_wheel, keep)
+}
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
@@ -3853,13 +3868,21 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
-    // Where the player sits, read only when a seat feature is on.
-    let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
-        crate::vehicle::seat()
+    // Where the player sits, read only when a seat feature is on (`None`: out of play).
+    let read = if crate::vehicle::keyboard_driving() || cfg.flight.any() {
+        crate::vehicle::seat_in_play()
     } else {
-        crate::vehicle::Seat::None
+        Some(crate::vehicle::Seat::None)
     };
+    let requested = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
+    let (force_on_foot, keep) = on_foot_override(requested, read);
+    if requested
+        && !keep
+        && FORCE_ON_FOOT_MODE.compare_exchange(true, false, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+    {
+        tracing::info!("mouse: force on-foot mode (F5) ends: the player is not at the wheel");
+    }
+    let seat = if force_on_foot { crate::vehicle::Seat::None } else { read.unwrap_or_default() };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
@@ -4403,6 +4426,56 @@ mod tests {
         assert_eq!(eval_buttons_with_wheel(&b, &[ks(0x20)], 0, true, false, false, true) & A, A);
         // The wheel closed: Q is the radio again.
         assert_eq!(eval_buttons_with_wheel(&b, &[ks(b'Q')], 0, true, false, false, false), LEFT);
+    }
+
+    /// In the Classic PC profile W is the gas (RT) and S the brake (LT) at the
+    /// wheel, not the left stick, though W and S are the flight throttle too.
+    #[test]
+    fn classic_w_and_s_are_gas_and_brake_at_the_wheel() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let drive = |keys: &[KeyState]| {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0, 0.0, 0.0, 0.0);
+            apply_driving_overrides(&b, keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            (lt, rt, ly)
+        };
+        assert_eq!(drive(&[ks(b'W')]), (0.0, 1.0, 0.0));
+        assert_eq!(drive(&[ks(b'S')]), (1.0, 0.0, 0.0));
+        assert_eq!(drive(&[]), (0.0, 0.0, 0.0));
+    }
+
+    /// F5's on-foot mode is for the ride it is pressed in. Pressed on foot (by
+    /// mistake, or for another tool's F5) it used to stay on unseen, and W no
+    /// longer drove any car until F5 was pressed again.
+    #[test]
+    fn f5_on_foot_mode_lasts_only_while_at_the_wheel() {
+        use crate::vehicle::Seat;
+        // Each poll: the seat read (`None`: a pause or the map), and whether
+        // W is the gas then. F5 is pressed before the first poll.
+        let ride = |seats: &[Option<Seat>]| {
+            let mut requested = true;
+            seats
+                .iter()
+                .map(|&read| {
+                    let (applies, keep) = on_foot_override(requested, read);
+                    requested = keep;
+                    !applies && read == Some(Seat::Driver)
+                })
+                .collect::<Vec<bool>>()
+        };
+        // Pressed on foot: nothing changes, the next car drives with W.
+        assert_eq!(ride(&[Some(Seat::None), Some(Seat::Driver)]), [false, true]);
+        // Pressed as a passenger: the same once at the wheel.
+        assert_eq!(ride(&[Some(Seat::Passenger), Some(Seat::Driver)]), [false, true]);
+        // Pressed at the wheel: on-foot keys for this ride, across a pause,
+        // until the player gets out; the next car drives with W again.
+        assert_eq!(
+            ride(&[Some(Seat::Driver), None, Some(Seat::Driver), Some(Seat::None), Some(Seat::Driver)]),
+            [false, false, false, false, true]
+        );
+        // In the pilot's seat it holds as at the wheel, and ends on foot too.
+        let (applies, keep) = on_foot_override(true, Some(Seat::AircraftPilot));
+        assert!(applies && keep);
+        assert_eq!(on_foot_override(false, Some(Seat::Driver)), (false, false));
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.

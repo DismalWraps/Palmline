@@ -33,6 +33,12 @@
 //! copy is committed on its own until copies are let go. So the heaps
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
+//!
+//! **Switch.** `PALMLINE_COPY_SLAB` (`0`/`off`; unset or anything else: on)
+//! turns the placing off, and every owned copy is committed on its own as
+//! before ([`enabled`]). The slabs are on by default; the switch is there to
+//! tell, on a card that loses its device, whether copies placed side by side
+//! in shared heaps have a part in it.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -229,10 +235,20 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     making: false,
 });
 
+/// Whether owned copies are placed in shared heaps (`PALMLINE_COPY_SLAB`,
+/// on unless `0` or `off`). Read once; the log says its state.
+fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "PALMLINE_COPY_SLAB", "owned copies placed in shared heaps")
+}
+
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
-/// commit on its own.
+/// commit on its own (always, with `PALMLINE_COPY_SLAB` off).
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !enabled() {
+        return None;
+    }
     let (look, gone) = SLABS.lock().unwrap_or_else(|e| e.into_inner()).look(size);
     // After the lock: the heap let go may be released here, in the driver.
     drop(gone);

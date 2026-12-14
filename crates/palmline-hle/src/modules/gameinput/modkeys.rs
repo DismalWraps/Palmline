@@ -35,12 +35,25 @@
 //! for the next chord with [`capture_next`], which comes to the handler as
 //! [`Hit::Captured`] whichever menu is open, and is not given to anything
 //! else.
+//!
+//! The achievements list (`apps/palmline` `achievements`) has a key and pad
+//! buttons of its own ([`set_list_keys`]: F10 and RB + D-pad Up unless the
+//! player picked others), reported as [`Hit::List`]; while it is open the app
+//! says so with [`set_menu_open`], as for the F2 menu, so the title gets no
+//! input and the list gets the menu's actions, the mouse and, while
+//! [`set_typing`] asks, the characters typed ([`Hit::Char`]).
+//!
+//! Palmline Social's overlay (`apps/palmline` `social`) likewise has a key
+//! and pad buttons of its own ([`set_social_keys`]: F11 and RB + D-pad Down
+//! unless the player picked others), reported as [`Hit::Social`]. Where the
+//! player gave both the same buttons in part (RB + D-pad Up for the list,
+//! LB + RB + D-pad Up for Social), the chord with more buttons wins.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{KeyState, LEFT as DPAD_LEFT, PADS, PadState, RIGHT_SHOULDER};
+use super::{DOWN as DPAD_DOWN, KeyState, LEFT as DPAD_LEFT, LEFT_SHOULDER, PADS, PadState, RIGHT as DPAD_RIGHT, RIGHT_SHOULDER, UP as DPAD_UP};
 
 /// The mod menu's key: F2.
 pub const MENU_KEY: u8 = 0x71;
@@ -135,7 +148,27 @@ pub enum Hit {
     /// the presenting window's client area (its size `client`)
     /// ([`menu_mouse`]).
     Mouse { at: (i32, i32), client: (u32, u32), what: crate::settings::MenuMouse },
+    /// The achievements list's key or pad buttons ([`set_list_keys`]): it opens or closes.
+    List,
+    /// Palmline Social's overlay's key or pad buttons ([`set_social_keys`]): it opens or closes.
+    Social,
+    /// While the menu is open and typing is asked ([`set_typing`]): a character typed
+    /// (Backspace as `'\u{8}'`).
+    Char(char),
 }
+
+/// The pad buttons the achievements list can open with ([`set_list_keys`]), by their names:
+/// the shoulder buttons held, then the D-pad direction pressed.
+pub const LIST_PADS: [(&str, u32); 3] = [
+    ("RB + D-pad Up", RIGHT_SHOULDER | DPAD_UP),
+    ("RB + D-pad Right", RIGHT_SHOULDER | DPAD_RIGHT),
+    ("LB + RB + D-pad Down", LEFT_SHOULDER | RIGHT_SHOULDER | DPAD_DOWN),
+];
+
+/// The pad buttons Palmline Social's overlay can open with ([`set_social_keys`]), by their
+/// names: the shoulder buttons held, then the D-pad direction pressed.
+pub const SOCIAL_PADS: [(&str, u32); 2] =
+    [("RB + D-pad Down", RIGHT_SHOULDER | DPAD_DOWN), ("LB + RB + D-pad Up", LEFT_SHOULDER | RIGHT_SHOULDER | DPAD_UP)];
 
 /// The keys' state between polls.
 #[derive(Debug)]
@@ -145,6 +178,10 @@ pub(crate) struct Keys {
     /// it is let go, Alt or not.
     held: u16,
     menu_held: bool,
+    /// The achievements list's key was down at the last poll.
+    list_held: bool,
+    /// Palmline Social's key was down at the last poll.
+    social_held: bool,
     /// The next chord pressed is to be bound, not used.
     capture: bool,
     /// The keys down at the last poll (a bit per virtual key).
@@ -157,7 +194,7 @@ fn bit(set: &[u64; 4], vk: u8) -> bool {
 
 impl Keys {
     pub(crate) fn new(slots: [Chord; 9]) -> Keys {
-        Keys { slots, held: 0, menu_held: false, capture: false, before: [0; 4] }
+        Keys { slots, held: 0, menu_held: false, list_held: false, social_held: false, capture: false, before: [0; 4] }
     }
 
     /// One poll: takes the mod keys out of `keys` and says what was pressed.
@@ -194,6 +231,22 @@ impl Keys {
         }
         self.menu_held = f2;
         keys.retain(|k| k.virtual_key != MENU_KEY);
+
+        // The achievements list's key, then Social's (the list's where both are the same).
+        let list_key = LIST_KEY.load(Ordering::Relaxed);
+        let social_key = SOCIAL_KEY.load(Ordering::Relaxed);
+        for (vk, held, hit) in [(list_key, &mut self.list_held, Hit::List), (social_key, &mut self.social_held, Hit::Social)] {
+            if vk != 0 && vk != MENU_KEY && (hit == Hit::List || vk != list_key) {
+                let is_down = down(keys, vk);
+                if is_down && !*held && allowed {
+                    hits.push(hit);
+                }
+                *held = is_down;
+                keys.retain(|k| k.virtual_key != vk);
+            } else {
+                *held = false;
+            }
+        }
 
         for (i, c) in self.slots.iter().enumerate() {
             let flag = 1u16 << i;
@@ -249,6 +302,29 @@ impl PadChord {
         let fire = pressed && buttons & RIGHT_SHOULDER != 0 && allowed;
         self.holding = (self.holding || fire) && left;
         (fire, if self.holding { DPAD_LEFT } else { 0 })
+    }
+}
+
+/// The achievements list's pad buttons ([`LIST_PADS`]): the shoulder buttons held, then the
+/// D-pad direction pressed.
+#[derive(Debug, Default)]
+pub(crate) struct ListChord {
+    before: u32,
+    /// The direction of a chord that fired, still held: kept from the title.
+    holding: u32,
+}
+
+impl ListChord {
+    /// One poll of the pads' buttons as held (unmapped, all pads together) for the chord `chord`
+    /// (0: none). `allowed`: it may fire now. Whether it fired, and the buttons the title is not
+    /// to be given.
+    pub(crate) fn poll(&mut self, buttons: u32, chord: u32, allowed: bool) -> (bool, u32) {
+        let newly = buttons & !self.before;
+        self.before = buttons;
+        let direction = chord & !(LEFT_SHOULDER | RIGHT_SHOULDER);
+        let fire = chord != 0 && allowed && buttons & chord == chord && newly & direction != 0;
+        self.holding = if fire { direction } else { self.holding & buttons };
+        (fire, self.holding)
     }
 }
 
@@ -366,6 +442,16 @@ static KEYS: Mutex<Option<Keys>> = Mutex::new(None);
 static MESSAGES: Mutex<Messages> = Mutex::new(Messages { pad_down: 0, alt_code: false });
 static REPEAT: Mutex<Option<Repeat>> = Mutex::new(None);
 static PAD_CHORD: Mutex<PadChord> = Mutex::new(PadChord { left_before: false, holding: false });
+static LIST_CHORD: Mutex<ListChord> = Mutex::new(ListChord { before: 0, holding: 0 });
+static SOCIAL_CHORD: Mutex<ListChord> = Mutex::new(ListChord { before: 0, holding: 0 });
+/// The achievements list's key (0: none) and pad buttons (0: none) ([`set_list_keys`]).
+static LIST_KEY: AtomicU8 = AtomicU8::new(0);
+static LIST_PAD: AtomicU32 = AtomicU32::new(0);
+/// Palmline Social's key (0: none) and pad buttons (0: none) ([`set_social_keys`]).
+static SOCIAL_KEY: AtomicU8 = AtomicU8::new(0);
+static SOCIAL_PAD: AtomicU32 = AtomicU32::new(0);
+/// The open menu takes the characters typed ([`set_typing`]).
+static TYPING: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// The menu closed with keys or buttons held: the title is given none until
 /// all are let go, so the key that closed it does not reach the game.
@@ -395,6 +481,36 @@ pub fn set_slots(slots: [Chord; 9]) {
     }
 }
 
+/// The achievements list's key (`vk`, 0 none: the game has it) and pad buttons (`pad`, one of
+/// [`LIST_PADS`]' bits, 0 none), reported as [`Hit::List`].
+pub fn set_list_keys(vk: u8, pad: u32) {
+    LIST_KEY.store(vk, Ordering::Relaxed);
+    LIST_PAD.store(pad, Ordering::Relaxed);
+}
+
+/// Palmline Social's overlay's key (`vk`, 0 none: the game has it) and pad buttons (`pad`, one
+/// of [`SOCIAL_PADS`]' bits, 0 none), reported as [`Hit::Social`].
+pub fn set_social_keys(vk: u8, pad: u32) {
+    SOCIAL_KEY.store(vk, Ordering::Relaxed);
+    SOCIAL_PAD.store(pad, Ordering::Relaxed);
+}
+
+/// Of the list's chord and Social's, those that fired this poll: where both did (the player gave
+/// them buttons in common), the one with more buttons alone.
+fn chords_fired(list: (bool, u32), social: (bool, u32)) -> (bool, bool) {
+    match (list.0, social.0) {
+        (true, true) if social.1.count_ones() > list.1.count_ones() => (false, true),
+        (true, true) => (true, false),
+        both => both,
+    }
+}
+
+/// While the menu is open: the characters typed come to the handler ([`Hit::Char`]) and not to
+/// the title (the achievements list's search, Social's chat). Off again when the menu closes.
+pub fn set_typing(on: bool) {
+    TYPING.store(on, Ordering::Release);
+}
+
 /// The app opened or closed the mod menu.
 pub fn set_menu_open(open: bool) {
     if MENU_OPEN.swap(open, Ordering::AcqRel) == open {
@@ -402,6 +518,7 @@ pub fn set_menu_open(open: bool) {
     }
     if !open {
         HOLD_AFTER_CLOSE.store(true, Ordering::Release);
+        TYPING.store(false, Ordering::Release);
         if let Some(k) = lock(&KEYS).as_mut() {
             k.capture = false;
         }
@@ -477,6 +594,13 @@ pub fn chord_active() -> bool {
 /// From the window procedure: true keeps the message from the title and
 /// from Windows' default handling.
 pub fn window_message(message: u32, wparam: usize, lparam: isize) -> bool {
+    // A character typed into the open menu's search: the menu's, never the title's.
+    if message == WM_CHAR && TYPING.load(Ordering::Acquire) && MENU_OPEN.load(Ordering::Acquire) {
+        if let (Some(&handler), Some(c)) = (HANDLER.get(), u32::try_from(wparam).ok().and_then(char::from_u32)) {
+            handler(Hit::Char(c));
+        }
+        return true;
+    }
     lock(&MESSAGES).message(message, wparam, lparam, HANDLER.get().is_some())
 }
 
@@ -505,6 +629,17 @@ pub(super) fn poll(mut keys: Vec<KeyState>, pads: &[Option<PadState>; PADS]) -> 
     if chord {
         hits.push(Hit::Menu);
     }
+    let (list_pad, social_pad) = (LIST_PAD.load(Ordering::Relaxed), SOCIAL_PAD.load(Ordering::Relaxed));
+    let (list, list_hold) = lock(&LIST_CHORD).poll(buttons, list_pad, allowed && !capturing);
+    let (social, social_hold) = lock(&SOCIAL_CHORD).poll(buttons, social_pad, allowed && !capturing);
+    let (list, social) = chords_fired((list, list_pad), (social, social_pad));
+    if list {
+        hits.push(Hit::List);
+    }
+    if social {
+        hits.push(Hit::Social);
+    }
+    let pad_hold = pad_hold | list_hold | social_hold;
     let mut blocked = open || other;
     if open || other {
         // The menu has the keyboard: no slot runs and the settings menu
@@ -550,6 +685,75 @@ mod tests {
     /// The window's lParam for a key with this scan code.
     fn lparam(scan: u32, extended: bool) -> isize {
         ((scan << 16) | (u32::from(extended) << 24)) as isize
+    }
+
+    #[test]
+    fn the_list_key_opens_once_per_press_and_never_reaches_the_title() {
+        set_list_keys(0x79, 0);
+        let mut k = Keys::new(DEFAULT_SLOTS);
+        let mut held = keys(&[0x79, b'W']);
+        assert_eq!(k.filter(&mut held, 0, true), [Hit::List]);
+        assert_eq!(vks(&held), [b'W']);
+        assert!(k.filter(&mut keys(&[0x79]), 0, true).is_empty(), "held: once");
+        k.filter(&mut keys(&[]), 0, true);
+        assert!(k.filter(&mut keys(&[0x79]), 0, false).is_empty(), "not while F1 is open");
+        set_list_keys(0, 0);
+        let mut free = keys(&[0x79]);
+        assert!(Keys::new(DEFAULT_SLOTS).filter(&mut free, 0, true).is_empty());
+        assert_eq!(vks(&free), [0x79], "no key: the game's");
+    }
+
+    #[test]
+    fn the_social_key_opens_once_and_gives_way_to_the_list_on_the_same_key() {
+        // F11 and F12: keys no other test here sets.
+        set_social_keys(0x7A, 0);
+        let mut k = Keys::new(DEFAULT_SLOTS);
+        let mut held = keys(&[0x7A, b'W']);
+        assert_eq!(k.filter(&mut held, 0, true), [Hit::Social]);
+        assert_eq!(vks(&held), [b'W'], "never the title's");
+        assert!(k.filter(&mut keys(&[0x7A]), 0, true).is_empty(), "held: once");
+        k.filter(&mut keys(&[]), 0, true);
+        assert!(k.filter(&mut keys(&[0x7A]), 0, false).is_empty(), "not while F1 is open");
+        set_social_keys(MENU_KEY, 0);
+        assert_eq!(Keys::new(DEFAULT_SLOTS).filter(&mut keys(&[MENU_KEY]), 0, true), [Hit::Menu], "F2 stays F2");
+        set_social_keys(0, 0);
+        let mut free = keys(&[0x7B]);
+        assert!(Keys::new(DEFAULT_SLOTS).filter(&mut free, 0, true).is_empty());
+        assert_eq!(vks(&free), [0x7B], "no key: the game's");
+    }
+
+    #[test]
+    fn of_two_chords_in_one_press_the_one_with_more_buttons_fires() {
+        let (_, list) = LIST_PADS[0];
+        let (name, social) = SOCIAL_PADS[1];
+        assert_eq!(name, "LB + RB + D-pad Up");
+        // LB + RB + D-pad Up is RB + D-pad Up too: both chords fire, Social's alone counts.
+        let (mut a, mut b) = (ListChord::default(), ListChord::default());
+        let press = LEFT_SHOULDER | RIGHT_SHOULDER | DPAD_UP;
+        let (fired_list, fired_social) = (a.poll(press, list, true).0, b.poll(press, social, true).0);
+        assert!(fired_list && fired_social);
+        assert_eq!(chords_fired((fired_list, list), (fired_social, social)), (false, true));
+        assert_eq!(chords_fired((true, LIST_PADS[2].1), (true, SOCIAL_PADS[0].1)), (true, false), "the list's has more");
+        assert_eq!(chords_fired((true, list), (false, social)), (true, false));
+        assert_eq!(chords_fired((false, list), (true, social)), (false, true));
+        assert_eq!(SOCIAL_PADS[0], ("RB + D-pad Down", RIGHT_SHOULDER | DPAD_DOWN));
+        assert!(SOCIAL_PADS.iter().all(|s| LIST_PADS.iter().all(|l| l.1 != s.1)), "never the very same buttons");
+    }
+
+    #[test]
+    fn the_list_chord_fires_on_its_direction_after_the_shoulders_and_holds_it() {
+        let (name, chord) = LIST_PADS[0];
+        assert_eq!(name, "RB + D-pad Up");
+        let mut c = ListChord::default();
+        assert_eq!(c.poll(DPAD_UP, chord, true), (false, 0), "Up alone: the game's");
+        assert_eq!(c.poll(0, chord, true), (false, 0));
+        assert_eq!(c.poll(RIGHT_SHOULDER, chord, true), (false, 0));
+        assert_eq!(c.poll(RIGHT_SHOULDER | DPAD_UP, chord, true), (true, DPAD_UP));
+        assert_eq!(c.poll(RIGHT_SHOULDER | DPAD_UP, chord, true), (false, DPAD_UP), "held: once, kept");
+        assert_eq!(c.poll(RIGHT_SHOULDER, chord, true), (false, 0), "let go");
+        assert_eq!(c.poll(RIGHT_SHOULDER | DPAD_UP, chord, false), (false, 0), "not allowed");
+        let mut off = ListChord::default();
+        assert_eq!(off.poll(RIGHT_SHOULDER | DPAD_UP, 0, true), (false, 0), "no chord");
     }
 
     #[test]

@@ -45,10 +45,11 @@ pub(crate) fn pair(written: u32, read: u32) -> bool {
     CASTS.contains(&(written, read))
 }
 
-/// The formats outside its family a host texture of `format` (the host's),
-/// with resource `flags` and `samples`, is made castable to: those the pair
-/// table pairs with its format, for a texture shaders write (unordered
-/// access) that is no depth texture and has one sample; and the title's own
+/// The formats a host texture of `format` (the host's), with resource
+/// `flags` and `samples`, is made castable to: those the pair table pairs
+/// with its format, for a texture shaders write (unordered access) that is
+/// no depth texture and has one sample; on an AMD card the typed formats of
+/// a typeless sRGB family ([`amd_srgb_casts`]); and the title's own
 /// castable list `title` (`crate::resource::create_committed3`), in the
 /// host's formats.
 pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) -> Vec<u32> {
@@ -59,12 +60,105 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
     } else {
         Vec::new()
     };
+    // A typeless host texture of an sRGB family (`resource::host_desc` makes
+    // sRGB textures shaders write typeless): AMD's RDNA 2 driver turns delta
+    // colour compression off for its sRGB views unless the texture is made
+    // with a castable list naming the family's typed formats, which costs
+    // bandwidth at every draw into it. Only where the host casts (relaxed
+    // format casting), as every castable list here.
+    if samples <= 1 && !srgb_family_members(format).is_empty() && amd_srgb_casts() && casting().is_some() {
+        for &member in srgb_family_members(format) {
+            if !casts.contains(&member) {
+                casts.push(member);
+            }
+        }
+    }
     for f in title.iter().map(|&f| crate::resource::pc_format(f)) {
         if f != 0 && f != format && !casts.contains(&f) {
             casts.push(f);
         }
     }
     casts
+}
+
+/// The typed formats of a typeless sRGB family, for a host texture made
+/// typeless (`crate::resource::host_desc`): the linear and the sRGB format,
+/// and the family's other typed formats where it has them. Empty for a
+/// typed format or a typeless format of another family.
+fn srgb_family_members(format: u32) -> &'static [u32] {
+    match format {
+        // R8G8B8A8_TYPELESS: UNORM, UNORM_SRGB, UINT, SNORM.
+        27 => &[28, 29, 30, 31],
+        // B8G8R8A8_TYPELESS: UNORM (87), UNORM_SRGB (91).
+        90 => &[87, 91],
+        // B8G8R8X8_TYPELESS: UNORM (88), UNORM_SRGB (93).
+        92 => &[88, 93],
+        _ => &[],
+    }
+}
+
+/// `PALMLINE_AMD_SRGB_CASTS` (`0` off; unset or anything else: on for an AMD
+/// card, off on any other whatever it says): typeless sRGB-family host
+/// textures are made with their family's castable list ([`casts_for`]), so
+/// that AMD's driver keeps delta colour compression on their sRGB views (on
+/// an RX 6800 XT a frame's GPU time fell by 0.27 ms at the median, 0.94 ms
+/// on average). NVIDIA and Intel make their textures as before. Known once
+/// the host device is made; asked before, it is off and not kept.
+pub(crate) fn amd_srgb_casts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let Some(host) = crate::host::host() else { return false };
+    *ON.get_or_init(|| {
+        let amd = host.is_amd();
+        let on = srgb_casts_on(amd, std::env::var("PALMLINE_AMD_SRGB_CASTS").ok().as_deref());
+        if amd {
+            tracing::info!(
+                on,
+                "format views: typeless sRGB textures are made castable to their family's formats on AMD, for delta \
+                 colour compression of their sRGB views (PALMLINE_AMD_SRGB_CASTS; 0 turns it off)"
+            );
+        }
+        on
+    })
+}
+
+/// [`amd_srgb_casts`] for whether the host is an AMD card and the variable's
+/// value.
+fn srgb_casts_on(amd: bool, value: Option<&str>) -> bool {
+    amd && !value.is_some_and(|v| v.trim() == "0")
+}
+
+#[cfg(test)]
+mod srgb_cast_tests {
+    use super::{srgb_casts_on, srgb_family_members};
+
+    #[test]
+    fn srgb_family_members_cover_only_typeless_srgb_families() {
+        assert_eq!(srgb_family_members(27), &[28, 29, 30, 31]);
+        assert_eq!(srgb_family_members(90), &[87, 91]);
+        assert_eq!(srgb_family_members(92), &[88, 93]);
+        // Typed formats and other families' typeless formats get nothing.
+        for f in [28u32, 29, 42, 60, 39, 19, 0] {
+            assert!(srgb_family_members(f).is_empty(), "format {f}");
+        }
+        // Every member is of the format's family.
+        for typeless in [27u32, 90, 92] {
+            for &m in srgb_family_members(typeless) {
+                assert_eq!(crate::resource::family(m), typeless, "{m} of {typeless}");
+            }
+        }
+    }
+
+    #[test]
+    fn srgb_casts_are_on_for_amd_only_and_0_turns_them_off() {
+        assert!(srgb_casts_on(true, None));
+        assert!(srgb_casts_on(true, Some("1")));
+        assert!(!srgb_casts_on(true, Some(" 0 ")));
+        assert!(!srgb_casts_on(false, None));
+        assert!(!srgb_casts_on(false, Some("1")));
+    }
 }
 
 /// Counts: since the start unless said.

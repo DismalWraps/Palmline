@@ -684,6 +684,57 @@ thread_local! {
     pub(crate) static REPEATED_TESTS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `PALMLINE_AMD_SPLIT_JOINS` (`0`, `off`, `false` or `no` off, read as
+/// `PALMLINE_REPEATED_TESTS` is; unset or anything else: on for an AMD host, off on any
+/// other, whatever it says): a scalar descriptor that lanes join after skipping a region each on
+/// their own keeps a per-lane, non-uniform handle on an AMD host, instead of the retry that takes
+/// the skip wave-wide (`lower/descriptors.rs` `split_join`). AMD's D3D12 shader compiler
+/// (`amdxc64.dll`) crashed on that widened form, and an RX 9070 XT and RX 7000 cards lost the
+/// device (`0x887A0006`) on entering the world. The per-lane handle is the form `split_join`
+/// already falls back to elsewhere (groups of several console waves, lane pairs, a failed
+/// retry); a lane that skipped the region may then keep the descriptor from before it where the
+/// console's wave holds the region's one. NVIDIA and Intel keep their translations. From VGLALALA/vodka-rdna e48536b and larp-amd pull request 419
+/// (GPL-3.0). Part of the translation: the shader cache keys on it while it is on.
+pub fn amd_split_joins() -> bool {
+    #[cfg(test)]
+    if let Some(on) = AMD_SPLIT_JOINS_TEST.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| repeated_tests_off(std::env::var("PALMLINE_AMD_SPLIT_JOINS").ok().as_deref()));
+    !off && lower::host_is_amd()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' choice for [`amd_split_joins`] on this thread.
+    pub(crate) static AMD_SPLIT_JOINS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `PALMLINE_PLAIN_BRANCHES` (`0`, `off`, `false` or `no` off, read as
+/// `PALMLINE_REPEATED_TESTS` is; unset or anything else: on for an AMD host, off on any other,
+/// whatever it says): a branch on the negation of a condition goes on the condition itself,
+/// its two ways exchanged (`bitcode::opt` `Module::branch_on_plain_conditions`). AMD's D3D12
+/// compiler told the two exact forms apart on an RX 7800 XT (driver of December 2026): the
+/// shadow tile classifier (9991e29feaa26e3e) branched on a negated test, and the scene lost
+/// all its direct sunlight. NVIDIA and Intel keep their translations, so their shader caches
+/// stay valid. Part of the translation: the shader cache keys on it while it is on.
+pub fn plain_branches() -> bool {
+    #[cfg(test)]
+    if let Some(on) = PLAIN_BRANCHES_TEST.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| repeated_tests_off(std::env::var("PALMLINE_PLAIN_BRANCHES").ok().as_deref()));
+    !off && lower::host_is_amd()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' choice for [`plain_branches`] on this thread.
+    pub(crate) static PLAIN_BRANCHES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 #[test]
 fn the_repeated_tests_switch() {

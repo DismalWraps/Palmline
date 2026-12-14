@@ -8,9 +8,12 @@
 //!
 //! A route counts from when the world began, not from the start: loading
 //! takes a different time in every run. The world has begun when draws are
-//! recorded at more than [`WORLD_DRAWS`] a second (menus and loading screens
-//! record a few hundred). Before that slot 0 is what it would be without a
-//! route (`PALMLINE_INPUT_SCRIPT`'s presses get the run past the menus).
+//! recorded at more than [`WORLD_DRAWS`] a second and [`WORLD_DRAWS_A_FRAME`]
+//! a frame (menus and loading screens record a few dozen a frame; at a few
+//! hundred frames a second, as the start screen ran once the start no longer
+//! held it, that alone was over the rate a second, and routes began in the
+//! menu). Before that slot 0 is what it would be without a route
+//! (`PALMLINE_INPUT_SCRIPT`'s presses get the run past the menus).
 //!
 //! It counts in frames: the title's world goes on by the frame, so a route
 //! read by the clock at another frame rate has the figure where the
@@ -44,6 +47,10 @@ use super::{PadState, Source};
 
 /// Draws a second from which the world counts as begun.
 const WORLD_DRAWS: f64 = 1500.0;
+
+/// Draws a frame from which the world counts as begun: its frames drew
+/// 3,000 to 6,000 in the runs of 2026-12-13, the start screen 13.
+const WORLD_DRAWS_A_FRAME: f64 = 300.0;
 
 enum Mode {
     Record(std::io::BufWriter<std::fs::File>, Option<PadState>),
@@ -138,8 +145,8 @@ const WORLD_HELD: Duration = Duration::from_secs(2);
 #[derive(Default)]
 struct World {
     began: Option<(Instant, u64)>,
-    /// The last count of draws and when it was taken.
-    last: Option<(Instant, u64)>,
+    /// The last count of draws, when it was taken and at which frame.
+    last: Option<(Instant, u64, u64)>,
     /// Since when, and from which frame, every count has been at
     /// [`WORLD_DRAWS`] a second or more.
     high: Option<(Instant, u64)>,
@@ -149,29 +156,31 @@ impl World {
     fn look(&mut self) -> Option<(Instant, u64)> {
         if self.began.is_none() {
             let (now, drawn) = (Instant::now(), palmline_gpu::frame::draws_so_far());
-            self.count(now, drawn, palmline_gpu::frame::current);
+            self.count(now, drawn, palmline_gpu::frame::current());
         }
         self.began
     }
 
-    /// One look at the draws so far, `drawn` at `now`; `frame` names the
+    /// One look at the draws so far, `drawn` at `now`; `frame` is the
     /// title's frame. The world begins where the draws rose and stayed up
     /// for [`WORLD_HELD`]: the time and frame of the first count of those.
-    fn count(&mut self, now: Instant, drawn: u64, frame: impl Fn() -> u64) {
-        let Some((then, before)) = self.last else {
-            self.last = Some((now, drawn));
+    fn count(&mut self, now: Instant, drawn: u64, frame: u64) {
+        let Some((then, before, frame_before)) = self.last else {
+            self.last = Some((now, drawn, frame));
             return;
         };
         if now - then < Duration::from_millis(250) {
             return;
         }
-        self.last = Some((now, drawn));
-        let rate = drawn.saturating_sub(before) as f64 / (now - then).as_secs_f64();
-        if rate < WORLD_DRAWS {
+        self.last = Some((now, drawn, frame));
+        let draws = drawn.saturating_sub(before) as f64;
+        let rate = draws / (now - then).as_secs_f64();
+        let a_frame = draws / frame.saturating_sub(frame_before).max(1) as f64;
+        if rate < WORLD_DRAWS || a_frame < WORLD_DRAWS_A_FRAME {
             self.high = None;
             return;
         }
-        let (since, first) = *self.high.get_or_insert_with(|| (then, frame()));
+        let (since, first) = *self.high.get_or_insert((then, frame));
         if now - since >= WORLD_HELD {
             self.began = Some((since, first));
             tracing::info!(draws_a_second = rate as u64, frame = first, "input route: the world has begun");
@@ -388,17 +397,38 @@ mod tests {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut world = World::default();
-        // A menu, a quarter second at 1,609 a second (pm1), then loading.
+        // A menu, a quarter second at 1,609 a second (pm1), then loading;
+        // a frame every 20 ms.
         for (ms, drawn) in [(0, 0), (500, 100), (750, 502), (10_750, 510), (11_000, 540)] {
-            world.count(at(ms), drawn, || ms);
+            world.count(at(ms), drawn, ms / 20);
         }
         assert_eq!(world.began, None);
-        // The world: 5,000 draws a second from 11 s on, held for two seconds.
-        for ms in (11_250..=13_000).step_by(250) {
-            world.count(at(ms), 540 + (ms - 11_000) * 5, || ms);
-            assert_eq!(world.began.is_some(), ms >= 13_000, "{ms}");
+        // The world: 5,000 draws a second from 11 s on (100 a frame at
+        // 50 fps, below a world's frame) and then 4,000 a frame at 30 fps,
+        // held for two seconds.
+        for ms in (11_250..=12_000).step_by(250) {
+            world.count(at(ms), 540 + (ms - 11_000) * 5, ms / 20);
+            assert_eq!(world.began, None, "{ms}");
         }
-        assert_eq!(world.began, Some((at(11_000), 11_250)));
+        let (drawn, frame) = (540 + 1_000 * 5, 12_000 / 20);
+        for ms in (12_250..=14_000).step_by(250) {
+            let frames = (ms - 12_000) * 30 / 1_000;
+            world.count(at(ms), drawn + frames * 4_000, frame + frames);
+            assert_eq!(world.began.is_some(), ms >= 14_000, "{ms}");
+        }
+        assert_eq!(world.began, Some((at(12_000), frame + 7)));
+    }
+
+    #[test]
+    fn a_start_screen_at_hundreds_of_frames_a_second_is_not_the_world() {
+        let start = Instant::now();
+        let mut world = World::default();
+        // 13 draws a frame at 257 frames a second: 3,341 a second.
+        for i in 0..40u64 {
+            let ms = i * 250;
+            world.count(start + Duration::from_millis(ms), ms * 3_341 / 1_000, ms * 257 / 1_000);
+        }
+        assert_eq!(world.began, None);
     }
 
     #[test]

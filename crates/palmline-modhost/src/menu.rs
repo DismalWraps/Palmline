@@ -11,10 +11,14 @@
 //! play pages, each the small panel; with no play page it is one small page
 //! that says where the management pages are ([`Page::ManagedInF1`]).
 //!
-//! - **Mods**: every mod found (`crate::scan`), with what becomes of it at
-//!   the next start. Enter or the arrows turn a mod on or off (moving it out
-//!   of or into `mods\.disabled\`, at the next start); on a quarantined mod
-//!   Enter lets it load again.
+//! - **Mods**: Palmline's own features that work like mods first
+//!   ([`Builtin`]: the car radio, the GPS route, the trainer, the mod menu by
+//!   Raxu; the caller says what each is and carries out its switch,
+//!   [`Effect::SetBuiltin`], at once or for the next start), then every mod
+//!   found (`crate::scan`), with what becomes of it at the next start. Enter
+//!   or the arrows turn a mod on or off (moving it out of or into
+//!   `mods\.disabled\`, at the next start); on a quarantined mod Enter lets
+//!   it load again.
 //! - **Hotkeys**: the nine slots. The arrows pick the action a slot runs
 //!   (none, or any action of the mods that load), Enter binds a new key
 //!   (the next key pressed), Space or X puts the slot's key back to
@@ -23,7 +27,9 @@
 //!   their manifests), by mod. Left/Right changes a value (a switch, the
 //!   next choice, a number by a step within its range), Space puts the
 //!   default back; text is shown, not edited here. A change is written at
-//!   once (`settings.toml`; a running mod reads it from then on).
+//!   once (`settings.toml`; a running mod reads it from then on). The caller
+//!   adds settings of Palmline's own features ([`own_choice`], [`own_info`]:
+//!   a line that only shows, such as the radio's folder).
 //! - **Play pages** (Palmline's trainer: vehicles, the player, clothing,
 //!   the character), the F2 menu's ([`Menu::play`]): the small panel at the
 //!   top left. Their rows and words are the caller's, in the player's
@@ -74,6 +80,8 @@ pub enum Effect {
     SetSetting { mod_id: String, dir: PathBuf, key: String, value: Value },
     /// Run a play page's action (its [`PlayRow::action`]) at the game's next tick.
     Play { action: String },
+    /// Turn Palmline's own feature `id` ([`Builtin::id`]) on or off.
+    SetBuiltin { id: String, on: bool },
 }
 
 /// A page of the menu.
@@ -203,6 +211,21 @@ pub fn own_choice(
         def: SettingDef { key: key.into(), kind: "choice".into(), default: at(default), label, choices, about, min: None, max: None },
     }
 }
+
+/// A line of Palmline's own on the Settings page that only shows `text` (greyed; the arrows
+/// change nothing), under the heading `heading` as the "mod" `id`, with `about` in the detail.
+pub fn own_info(id: &str, heading: &str, key: &str, label: String, about: String, text: String) -> SettingItem {
+    SettingItem {
+        mod_id: id.into(),
+        mod_name: heading.into(),
+        dir: PathBuf::new(),
+        value: Some(Value::String(text)),
+        def: SettingDef { key: key.into(), kind: INFO.into(), default: None, label, choices: Vec::new(), about, min: None, max: None },
+    }
+}
+
+/// The kind of [`own_info`]'s lines.
+const INFO: &str = "info";
 
 pub fn setting_items(scan: &Scan, read: impl Fn(&Path) -> toml::Table) -> Vec<SettingItem> {
     scan.mods
@@ -340,6 +363,24 @@ struct ModRow {
     about: Vec<String>,
 }
 
+/// One of Palmline's own features that works like a mod (the car radio, the GPS route, the
+/// trainer, the mod menu by Raxu), as the Mods page lists it before the mods found. Its words are
+/// the caller's, in the player's language.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Builtin {
+    /// What [`Effect::SetBuiltin`] names it by.
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+    /// A change takes effect at once; else at the next start (and the row is marked).
+    pub live: bool,
+    /// Why it cannot be switched here (a variable set outside the menu, a build without it);
+    /// none when it can.
+    pub fixed: Option<String>,
+    /// The detail's lines.
+    pub about: Vec<String>,
+}
+
 /// The menu's state.
 #[derive(Clone, Debug)]
 pub struct Menu {
@@ -354,6 +395,9 @@ pub struct Menu {
     play: Vec<(Page, PlayPage)>,
     play_title: String,
     play_closes: String,
+    /// Palmline's own features on the Mods page, before `mods`, and whether each was switched
+    /// here for the next start.
+    builtins: Vec<(Builtin, bool)>,
     mods: Vec<ModRow>,
     pub hotkeys: Hotkeys,
     choices: Vec<Choice>,
@@ -441,6 +485,7 @@ impl Menu {
             play: Vec::new(),
             play_title: String::new(),
             play_closes: String::new(),
+            builtins: Vec::new(),
             mods,
             hotkeys,
             choices,
@@ -463,6 +508,11 @@ impl Menu {
     /// The Settings page's rows ([`setting_items`]).
     pub fn set_settings(&mut self, settings: Vec<SettingItem>) {
         self.settings = settings;
+    }
+
+    /// Palmline's own features on the Mods page, before the mods found.
+    pub fn set_builtins(&mut self, builtins: Vec<Builtin>) {
+        self.builtins = builtins.into_iter().map(|b| (b, false)).collect();
     }
 
     /// The F2 menu: the play pages (each a compact page: [`Page::Vehicles`], [`Page::Player`],
@@ -517,7 +567,7 @@ impl Menu {
 
     fn rows(&self) -> usize {
         match self.page() {
-            Page::Mods => self.mods.len(),
+            Page::Mods => self.builtins.len() + self.mods.len(),
             Page::Hotkeys => SLOTS,
             Page::Settings => self.settings.len(),
             p => self.play_page(p).map_or(0, |x| x.rows.len()),
@@ -587,8 +637,35 @@ impl Menu {
         action.map(|action| vec![Effect::Play { action }]).unwrap_or_default()
     }
 
+    /// Enter or the arrows on one of Palmline's own features: on or off, unless it is fixed.
+    fn builtin_input(&mut self, at: usize, input: Input) -> Vec<Effect> {
+        if input == Input::Reset {
+            return Vec::new();
+        }
+        let (b, pending) = &mut self.builtins[at];
+        if let Some(why) = &b.fixed {
+            self.note = Some(why.clone());
+            return Vec::new();
+        }
+        b.on = !b.on;
+        if !b.live {
+            *pending = !*pending;
+        }
+        let said = match (b.on, b.live) {
+            (true, true) => "modmenu.note.on_now",
+            (false, true) => "modmenu.note.off_now",
+            (true, false) => "modmenu.note.on_next",
+            (false, false) => "modmenu.note.off_next",
+        };
+        self.note = Some(tf(said, &[&b.name]));
+        vec![Effect::SetBuiltin { id: b.id.clone(), on: b.on }]
+    }
+
     fn mods_input(&mut self, at: usize, input: Input) -> Vec<Effect> {
-        let m = &mut self.mods[at];
+        if at < self.builtins.len() {
+            return self.builtin_input(at, input);
+        }
+        let m = &mut self.mods[at - self.builtins.len()];
         if m.state == State::Quarantined && input == Input::Confirm {
             m.state = State::Ready;
             m.pending = true;
@@ -733,12 +810,28 @@ impl Menu {
     fn mods_view(&self, v: &mut View) {
         v.hints = hints(&[("Up/Down", PICK), ("Enter or Left/Right", "modmenu.hint.toggle"), ("Q/E", PAGE), ("Esc", CLOSE)]);
         v.legend = t("modmenu.legend.mods").into();
-        if self.mods.is_empty() {
+        if self.mods.is_empty() && self.builtins.is_empty() {
             v.detail_title = t("modmenu.mods.none").into();
             v.detail = vec![t("modmenu.mods.none_text").into()];
             return;
         }
-        v.headings.push((0, t("modmenu.heading.mods").into()));
+        let own = self.builtins.len();
+        if own > 0 {
+            v.headings.push((0, t("modmenu.heading.builtin").into()));
+        }
+        for (b, pending) in &self.builtins {
+            v.rows.push(RowView {
+                label: b.name.clone(),
+                value: t(if b.on { "modmenu.word.on" } else { "modmenu.word.off" }).into(),
+                dim: b.fixed.is_some(),
+                pending: *pending,
+                warn: false,
+                place: None,
+            });
+        }
+        if !self.mods.is_empty() {
+            v.headings.push((own, t("modmenu.heading.mods").into()));
+        }
         for m in &self.mods {
             let toggles = !matches!(m.state, State::Duplicate);
             let (word, warn, _) = mod_word(m, self.run_of(m));
@@ -751,7 +844,20 @@ impl Menu {
                 place: None,
             });
         }
-        let m = &self.mods[self.cursor[0].min(self.mods.len() - 1)];
+        let at = self.cursor[0].min(own + self.mods.len() - 1);
+        if let Some((b, _)) = self.builtins.get(at) {
+            v.detail_title = b.name.clone();
+            let word = t(if b.on { "modmenu.word.on" } else { "modmenu.word.off" });
+            v.detail.push(format!("{}, {word}", t("modmenu.kind.builtin")));
+            v.detail.push(t(if b.live { "modmenu.detail.at_once" } else { "modmenu.detail.next_start" }).into());
+            v.detail.extend(b.fixed.iter().cloned());
+            v.detail.extend(b.about.iter().cloned());
+            if self.mods.is_empty() {
+                v.detail.push(t("modmenu.mods.none_text").into());
+            }
+            return;
+        }
+        let m = &self.mods[at - own];
         v.detail_title = m.name.clone();
         let kind = t(match m.kind {
             Kind::Native => "modmenu.kind.native",
@@ -801,6 +907,9 @@ impl Menu {
             v.detail.push(format!("{} ({})", item.def.key, item.def.kind));
         } else {
             v.detail.push(item.def.about.clone());
+        }
+        if item.def.kind == INFO {
+            return;
         }
         match (item.def.min, item.def.max) {
             (Some(min), Some(max)) => v.detail.push(tf("modmenu.setting.range", &[&min, &max])),
@@ -1226,6 +1335,70 @@ mod tests {
         });
         assert_eq!(items.len(), 1, "only mods that load");
         assert_eq!((items[0].mod_name.as_str(), items[0].value.clone()), ("ON", Some(Value::Integer(3))));
+    }
+
+    fn builtin(id: &str, on: bool, live: bool, fixed: Option<&str>) -> Builtin {
+        Builtin { id: id.into(), name: id.to_uppercase(), on, live, fixed: fixed.map(Into::into), about: vec![format!("about {id}")] }
+    }
+
+    /// Palmline's own features come first on the Mods page, under their own heading; each is
+    /// switched with Enter or the arrows, at once or for the next start (marked), unless it is
+    /// fixed; the mods found follow, switched as before.
+    #[test]
+    fn the_own_features_are_listed_first_and_switched() {
+        let mut m = menu(&[("hello", State::Ready)]);
+        m.set_builtins(vec![builtin("radio", true, true, None), builtin("raxu", true, false, None), builtin("gps", false, true, Some("fixed by X"))]);
+        let v = m.view();
+        assert_eq!(v.headings, [(0, "Built into Palmline".to_owned()), (3, "Mods found, in load order".to_owned())]);
+        let rows: Vec<(&str, &str, bool)> = v.rows.iter().map(|r| (r.label.as_str(), r.value.as_str(), r.dim)).collect();
+        assert_eq!(rows, [("RADIO", "on", false), ("RAXU", "on", false), ("GPS", "off", true), ("hello", "on", false)]);
+        assert_eq!(v.detail_title, "RADIO");
+        assert!(v.detail.iter().any(|d| d == "about radio"), "{:?}", v.detail);
+        // At once: not marked.
+        assert_eq!(m.input(Input::Confirm), [Effect::SetBuiltin { id: "radio".into(), on: false }]);
+        let v = m.view();
+        assert_eq!((v.rows[0].value.as_str(), v.rows[0].pending), ("off", false));
+        assert_eq!(v.note.as_deref(), Some("RADIO is off."));
+        assert!(m.input(Input::Reset).is_empty(), "Space does nothing here");
+        // At the next start: marked, and unmarked when switched back.
+        m.input(Input::Down);
+        assert_eq!(m.input(Input::Left), [Effect::SetBuiltin { id: "raxu".into(), on: false }]);
+        assert!(m.view().rows[1].pending);
+        assert!(m.view().note.unwrap().contains("next start"));
+        m.input(Input::Right);
+        assert!(!m.view().rows[1].pending);
+        // Fixed: says why, changes nothing.
+        m.input(Input::Down);
+        assert!(m.input(Input::Confirm).is_empty());
+        assert_eq!(m.view().note.as_deref(), Some("fixed by X"));
+        assert_eq!(m.view().rows[2].value, "off");
+        // The mod found after them.
+        m.input(Input::Down);
+        assert_eq!(m.view().detail_title, "hello");
+        assert!(matches!(m.input(Input::Confirm)[..], [Effect::SetDisabled { disabled: true, .. }]));
+        assert_eq!(m.view().rows[3].value, "off");
+    }
+
+    /// With no mod found, Palmline's own features are still listed, and the detail says where
+    /// mods go; a line that only shows is greyed and changes nothing.
+    #[test]
+    fn the_own_features_without_mods_and_a_line_that_only_shows() {
+        let mut m = menu(&[]);
+        m.set_builtins(vec![builtin("radio", true, true, None)]);
+        let v = m.view();
+        assert_eq!(v.headings.len(), 1);
+        assert_eq!(v.rows.len(), 1);
+        assert!(v.detail.last().unwrap().contains("mods"), "{:?}", v.detail);
+        let folder = own_info("radio", "Car radio", "radio_folder", "Stations".into(), "Where they are.".into(), "3 in D:\\radio".into());
+        m.set_settings(vec![folder]);
+        m.show_page(2);
+        let v = m.view();
+        assert_eq!((v.rows[0].value.as_str(), v.rows[0].dim), ("3 in D:\\radio", true));
+        assert_eq!(v.detail, ["Where they are."], "no default or choices for a line that only shows");
+        for input in [Input::Left, Input::Right, Input::Confirm, Input::Reset] {
+            assert!(m.input(input).is_empty(), "{input:?}");
+        }
+        assert_eq!(m.view().note, None);
     }
 
     #[test]

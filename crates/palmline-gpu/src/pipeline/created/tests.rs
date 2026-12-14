@@ -278,12 +278,14 @@ fn the_played_list_keeps_its_keys_once() {
 }
 
 #[test]
-fn the_built_in_played_keys_are_keys() {
-    let keys: Vec<String> = BUILT_IN_PLAYED.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
-    assert!(keys.len() > 1000, "{} keys", keys.len());
-    for key in &keys {
-        assert!(key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()), "{key:?}");
+fn the_built_in_played_and_drawn_keys_are_keys() {
+    for list in [BUILT_IN_PLAYED, BUILT_IN_DRAWN] {
+        let keys: Vec<String> = built_in_keys(list).collect();
+        assert!(keys.len() > 1000, "{} keys", keys.len());
+        for key in &keys {
+            assert!(key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()), "{key:?}");
+        }
+        let unique: HashSet<&String> = keys.iter().collect();
+        assert_eq!(unique.len(), keys.len());
     }
-    let unique: HashSet<&String> = keys.iter().collect();
-    assert_eq!(unique.len(), keys.len());
 }

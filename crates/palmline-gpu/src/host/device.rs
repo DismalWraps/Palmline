@@ -931,6 +931,8 @@ pub(super) fn create() -> windows::core::Result<Host> {
                 heap_first_lane = palmline_shader::emit::heap_first_lane_enabled(),
                 rt_hit_guard = palmline_shader::emit::rt_hit_guard(),
                 repeated_tests = palmline_shader::emit::repeated_tests(),
+                amd_split_joins = palmline_shader::emit::amd_split_joins(),
+                plain_branches = palmline_shader::emit::plain_branches(),
                 rdna2,
                 heap_nonuniform = ?palmline_shader::emit::heap_nonuniform_programs()
                     .iter()

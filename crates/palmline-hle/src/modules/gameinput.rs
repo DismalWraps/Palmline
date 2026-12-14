@@ -604,6 +604,18 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
+/// What the keyboard and mouse pressed on the pad at the last poll: the right
+/// and left triggers and the left stick's y (bits of f32).
+static TYPED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+
+/// What the keyboard and mouse pressed on the pad at the last poll, for
+/// diagnostics (the trainer probe's `drive` step): the right trigger (gas at
+/// the wheel), the left trigger (brake), the left stick's y.
+pub fn keyboard_pad() -> (f32, f32, f32) {
+    let [rt, lt, ly] = [0, 1, 2].map(|i| f32::from_bits(TYPED[i].load(Ordering::Relaxed)));
+    (rt, lt, ly)
+}
+
 fn fallback(keys: &[KeyState]) -> PadState {
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
@@ -666,6 +678,56 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         }
     }
     keys.retain(|k| KEYS.iter().all(|&(key, _)| k.virtual_key != key));
+    keys
+}
+
+/// A key of the app's own (`apps/palmline`'s car radio): what a press
+/// calls, set once at the start ([`set_app_key`]), and its virtual key (0:
+/// none, the game has every key), which the menu changes ([`set_app_key_vk`]).
+static APP_PRESS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static APP_VK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Gives the key `vk` to the app (0: none yet): each press calls `press` on
+/// the input's poll thread, unless the settings menu or the mod menu is
+/// open; the title is never given the key. `press` is set once: the first
+/// call's stays.
+pub fn set_app_key(vk: u8, press: fn()) -> bool {
+    let first = APP_PRESS.set(press).is_ok();
+    APP_VK.store(vk, Ordering::Relaxed);
+    first
+}
+
+/// The app's key from now on: `vk`, or none (0), which gives the key back to the game.
+pub fn set_app_key_vk(vk: u8) {
+    APP_VK.store(vk, Ordering::Relaxed);
+}
+
+/// The virtual key a name stands for, as `controls.ini` names keys (`F10`,
+/// `Period` or `.`, `N`, `0x7A`).
+pub fn key_by_name(name: &str) -> Option<u8> {
+    mouse::parse_vk(name)
+}
+
+/// A virtual key's name, as `controls.ini` writes it.
+pub fn key_name(vk: u8) -> String {
+    mouse::vk_name(vk)
+}
+
+fn app_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    use std::sync::atomic::AtomicBool;
+    static HELD: AtomicBool = AtomicBool::new(false);
+    let vk = APP_VK.load(Ordering::Relaxed);
+    let (Some(&press), true) = (APP_PRESS.get(), vk != 0) else { return keys };
+    let held = keys.iter().any(|k| k.virtual_key == vk);
+    if HELD.swap(held, Ordering::Relaxed) != held
+        && held
+        && !crate::settings::is_open()
+        && !modkeys::menu_open()
+        && !modkeys::other_menu_open()
+    {
+        press();
+    }
+    keys.retain(|k| k.virtual_key != vk);
     keys
 }
 
@@ -1203,6 +1265,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = app_key(keys);
         // F2, the pad's RB + D-pad Left and the mod slots' keys (`modkeys`),
         // and the mod menu's input while it (or a mod's own menu) is open.
         note_input_kind(&held, &keys);
@@ -1280,6 +1343,9 @@ impl State {
             mouse::discard_motion();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        for (slot, v) in TYPED.iter().zip([typed.right_trigger, typed.left_trigger, typed.left_y]) {
+            slot.store(v.to_bits(), Ordering::Relaxed);
+        }
         let capture = mapped && mouse::mouse_captured();
         // In pad mode a used pad that is gone leaves the title without a pad
         // until it is back (the title then says the controller is

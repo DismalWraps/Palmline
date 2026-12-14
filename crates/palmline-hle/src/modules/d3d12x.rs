@@ -19,6 +19,7 @@ extern "system" fn create_device(
 ) -> HRESULT {
     palmline_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     palmline_gpu::on_failure(host_gpu_failed);
+    palmline_gpu::on_window_gone(super::lifecycle::window_gone);
     device::create(adapter, parameters, iid, out)
 }
 

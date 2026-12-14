@@ -1233,6 +1233,12 @@ pub struct RecordPool {
     pub records_at: usize,
     pub stride_at: usize,
     pub record: usize,
+    /// In Q the word whose low bits are the head of the pool's free list
+    /// (u64), those bits, and the head's value when no record is free: the
+    /// test the pool's allocator makes before it hands a record out.
+    pub free_at: usize,
+    pub free_mask: u64,
+    pub free_end: u64,
 }
 
 /// TEMPORARY (phone audio): the title's speech functions, detoured in a
@@ -1325,6 +1331,45 @@ impl AudioMixUnlock {
         code[2..].copy_from_slice(&rel.to_le_bytes());
         Some(code)
     }
+}
+
+/// The player's radio, which the car radio (`apps/palmline` `radio`) only
+/// reads: whether the player sits in a vehicle and whether the game's own
+/// radio is on. Facts from tyuthesavage's radio mod (MIT, `asi/src/game.rs`,
+/// fork of c4k3ss's), checked by us in the executable:
+///
+/// - [`Self::object`] is a pointer in `.data` (zero in the file: set at run
+///   time) that the title loads 274 times; the object's first qword is
+///   [`Self::vtable`], in `.rdata`, whose first sixteen entries but one (a
+///   null) point into `.text`, and which its constructor
+///   (`title+0x5A6_F696`) and destructor (`title+0x242_6647`) write into
+///   the object's first qword.
+/// - The object's update (`title+0xAD_8590`, `this` in `rsi`) writes
+///   [`Self::on`] from its radio-on test (`title+0xDC_D060`, which also
+///   reads it back), reads and passes on [`Self::vehicle`], and writes
+///   [`Self::station`] last (`title+0xAD_8828`). Code that loads the global
+///   reads the byte at `+0x1000` (`title+0x451_E3C7`) and the vehicle at
+///   `+0xF90` (four places, e.g. `title+0x8F_7003`).
+///
+/// What a game run has to show: that `on` is 0 while the player has turned
+/// the car radio off (the mod notes it is already 1 getting into a parked
+/// car whose radio has not started yet), and that `vehicle` is the player's
+/// vehicle as driver and as passenger.
+#[derive(Debug, Clone, Copy)]
+pub struct RadioState {
+    /// Offset in the image of the global that holds the radio object (null
+    /// before it is made).
+    pub object: usize,
+    /// Offset in the image of the object's vtable, compared with the
+    /// object's first qword before each read of it.
+    pub vtable: usize,
+    /// In the object: the station playing for the player (a pointer, null
+    /// out of a vehicle and, by the mod's reading, for a passenger).
+    pub station: usize,
+    /// In the object: the radio-on byte (1 on).
+    pub on: usize,
+    /// In the object: the player's vehicle, driver or passenger (null on foot).
+    pub vehicle: usize,
 }
 
 /// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
@@ -1517,6 +1562,7 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub radio_state: Option<RadioState>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     pub depth_of_field: Option<DepthOfField>,
@@ -2283,6 +2329,11 @@ const HOOKS: &[Hooks] = &[Hooks {
             records_at: 16,
             stride_at: 32,
             record: 48,
+            // The allocator `sub_144F3FAD0` (+0x4F3_FAD0) tests the low 17
+            // bits of Q+0x18 against 0x1FFFF and returns 0 when they match.
+            free_at: 0x18,
+            free_mask: 0x1_FFFF,
+            free_end: 0x1_FFFF,
         },
         draw_record_at: 0x60,
         draw_record: 92,
@@ -2316,6 +2367,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    radio_state: Some(RadioState { object: 0xAB5_CDF8, vtable: 0x61D_A110, station: 0xF60, on: 0x1000, vehicle: 0xF90 }),
     spatial_audio_init: Some(SpatialAudioInit {
         // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
         init: Function {

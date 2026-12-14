@@ -37,7 +37,7 @@ tell which piece covers what (shoes alone count as dressed); see `docs/modding.m
 trainer. A change is taken at once. The built-in mod menu by Raxu follows it at once too: its rows
 that take clothes off (yours, a piece, the bodyguards', nearby people's) refuse while it is on.
 
-**Mod menu by Raxu (F2)** (Display → Mods, on by default; its variable, PALMLINE_RAXU_MENU, is in `docs/environment-variables.md`) is Palmline, the
+**Mod menu by Raxu (F2)** (Mods tab, under *Built into Palmline*, on by default; its variable, PALMLINE_RAXU_MENU, is in `docs/environment-variables.md`) is Palmline, the
 in-game mod menu by Raxu, built into the package (see `docs/modding.md`, *The built-in mod menu by
 Raxu*). While it runs, `F2` and the pad's RB + D-pad Left open it and the trainer's F2 menu stays
 shut; turned off, from the next start, `F2` opens the trainer's menu again. The row's text holds
@@ -146,19 +146,56 @@ scale. The classic text panel takes only the right click (back).
 | Picture | output size, frame rate, render scale, the game's own upscaler, image and blur options |
 | Upscaling & Frame Generation | upscaler, its scale, DLSS preset, frame generation and its generator, Reflex, the DLSS folder |
 | Start | console, ray tracing, stand-in light, graphics card, safe mode, skip intro, skip prologue |
-| Display | largest window, panels (performance panel), language, menu (its look, its pause) |
+| Display | largest window, panels (performance panel), language, menu (its look, its pause), content |
 | Controls | profile, mouse, camera, keys and controller, written to the controls file |
 | Memory | the shader heap |
 | Advanced | the untested options |
-| Mods | every mod found, turned on or off for the next start; a quarantined mod let load again |
+| Mods | Palmline's own features that work like mods (car radio, achievements, GPS route, trainer, mod menu by Raxu), each with its switch; then every mod found, turned on or off for the next start; a quarantined mod let load again |
 | Mod hotkeys | the nine hotkey slots: the action each runs and its key (`hotkeys.toml`) |
-| Mod settings | the settings the mods that load declare, written at once |
+| Mod settings | the GPS line's settings, the car radio's (folder, volume, DJ, key, game radio) and the achievements' (notice, its place, chime, volume, list key and controller buttons, the game's count), then the settings the mods that load declare, written at once |
 
 The three Mods tabs are the mod menu's management pages. They work as the other tabs: `Q` / `E`
 turn the tabs, `Esc` closes, the arrows, `Enter` and `Space` act on the row, and the mouse picks,
 clicks and scrolls. While Mod hotkeys waits for a key to bind, the menu takes no other input. They
 are not in the classic panel, and not there when `PALMLINE_MOD_MENU=0`. What each row does is in
 `docs/modding.md`, section 6.
+
+### Palmline's own features on the Mods tab
+
+The Mods tab lists these first, under *Built into Palmline*, then the mods found. `Enter` or the
+arrows switch one; a switch that waits for the next start is marked `*`. A feature whose variable
+is set by hand or by the launcher shows that variable and is not changed here (the variable goes
+first, as with F1's start options).
+
+| Row | Switched | Kept in | Variable that goes first | Off means |
+|---|---|---|---|---|
+| Car radio | at once | `radio = 0` in `menu_style.ini` | PALMLINE_RADIO | its threads end, no sound, nothing shown, `.` goes back to the game; on again reads the radio folder anew |
+| Achievements | at once | `achievements = 0` in `menu_style.ini` | — | no notice, no chime, no list, `F10` goes back to the game; the progress is still kept ([achievements.md](achievements.md)) |
+| Palmline Social | at once | `social = 0` in `menu_style.ini` | — | nothing connects to the launcher, no notices, `F11` goes back to the game ([multiplayer.md](multiplayer.md), *Palmline Social in the game*) |
+| GPS route on the road | at once | `gps_line` in `settings.ini` | PALMLINE_GPS_LINE | the route is not read and not drawn; on again brings back the mode it had (always, at turns) |
+| Trainer (F2) | at once | `trainer = 0` in `menu_style.ini` | — | `F2` opens nothing and the hotkey slots' `palmline:` actions do not run |
+| Mod menu by Raxu (F2) | at the next start | `raxu_menu = 0` in `menu_style.ini` | PALMLINE_RAXU_MENU | not loaded; `F2` opens the trainer's pages again |
+
+The SDK mods (flying cars, the lightbar, open interiors, and any other) are rows of the same tab
+and are switched for the next start, as before. The car radio's settings are on Mod settings,
+under *Car radio*: the radio folder and how many stations it has (shown only), the volume (0 to
+100 by 5), a DJ or jingle never or after every 1 to 10 songs, the key for the next station (keys
+the game's keyboard controls use are not offered), and whether it plays only while the game's
+radio is off or always. Each applies at once, also while a song plays, and is kept in
+`menu_style.ini` (`radio_volume`, `radio_dj_every`, `radio_key`, `radio_game_radio`); a
+PALMLINE_RADIO_* variable goes first, and its row then shows its value and that variable.
+The achievements' settings are on Mod settings under *Achievements*: the progress and where it
+is kept (shown only), the notice (card, minimal, off) and its place (a corner, or the middle of
+the top or the bottom), the chime and its volume, the list's key (`F10` unless another is
+picked) and its controller buttons (RB + D-pad Up unless others are picked), and how many
+achievements the game has (55). Each applies at once and is kept in `menu_style.ini`
+(`achievements_*`); see [achievements.md](achievements.md).
+Palmline Social's are under *Palmline Social*: whether the launcher's Social is reached (shown
+only), the notices (on, off), the overlay's key (`F11` unless another is picked; keys of the
+game's keyboard controls, the car radio and the achievements list are not offered) and its
+controller buttons (RB + D-pad Down, LB + RB + D-pad Up, off). Each applies at once and is kept in
+`menu_style.ini` (`social_toasts`, `social_key`, `social_pad`). The achievements list's key and
+Social's key are counted as taken on the Mod hotkeys tab: a slot bound to either is warned about.
 
 ### Upscaling and frame generation
 

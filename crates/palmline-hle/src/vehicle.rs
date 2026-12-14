@@ -361,14 +361,21 @@ fn in_play(base: usize) -> bool {
 /// Where the local player sits: none on foot, out of play, or when neither
 /// feature is on.
 pub fn seat() -> Seat {
+    seat_in_play().unwrap_or_default()
+}
+
+/// Where the local player sits while the title is in play; `None` out of
+/// play (a front end, a pause, the map) or when no feature reads the seat,
+/// where [`seat`] says `Seat::None` as on foot.
+pub fn seat_in_play() -> Option<Seat> {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
     let seat = if base == 0 || !in_play(base) {
-        Seat::None
+        None
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
         // each pointer checked before it is read through.
-        unsafe {
+        let read = unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
                 Seat::None
@@ -386,9 +393,10 @@ pub fn seat() -> Seat {
                     Some(_) => Seat::Passenger,
                 }
             }
-        }
+        };
+        Some(read)
     };
-    let code = seat as u8;
+    let code = seat.unwrap_or_default() as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, "vehicle controls: seat changed");
     }

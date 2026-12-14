@@ -23,6 +23,7 @@ palmline-game = { path = "crates/palmline-game" }
 palmline-tracy = { path = "crates/palmline-tracy" }
 palmline-modhost = { path = "crates/palmline-modhost" }
 palmline-net = { path = "crates/palmline-net" }
+palmline-radio = { path = "crates/palmline-radio" }
 
 # External crates
 anyhow = "1.0.104"
@@ -49,6 +50,9 @@ opus-pure = "0.2.4"
 # The `palmline` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
+# The car radio's song decoding (MPL-2.0, pure Rust): MP3, FLAC, Ogg/Vorbis,
+# WAV, and AAC in MP4/M4A or ADTS. Pinned to its 0.5 line.
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "wav", "pcm", "aac", "isomp4"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,0 +1,54 @@
+# The sources the pipeline warm manifest's identity follows from (`src/pipeline/manifest.rs`,
+# hashed by `build.rs` through `build/identity.rs`): what decides a title pipeline's
+# translation, its host description and its blob's name. A file changed here makes the next
+# start describe every listed pipeline again; a file that decides them and is missing here
+# leaves the manifest naming blobs of an older build, and those pipelines are made in play.
+# `tests/pipeline_sources.rs` fails while a file these import is neither listed nor named
+# there with the reason it changes no description. If in doubt, list it.
+#
+# Paths relative to this folder; a line ending in `/` takes every file in that folder and
+# below but the ones only tests compile (`tests.rs`, `*_tests.rs`, `*_test.rs`).
+
+[translator]
+# The translator, its rules by hash and its tables of sites.
+../palmline-shader/src/
+
+[pipeline]
+src/bvh.rs
+src/byteviews.rs
+src/descriptor.rs
+src/descriptor/
+src/draw.rs
+src/draw/
+src/formatviews.rs
+src/halves.rs
+src/indirect.rs
+src/nullviews.rs
+src/pipeline.rs
+# The pipeline folder but its makers (`make.rs`, `make/`): when and by whom a pipeline is
+# made and whether it is kept, never what it is described as (tests/pipeline_sources.rs,
+# NOT_DESCRIBING_PARTS). Listed whole, every change of the hold or the workers made the
+# next start describe every listed pipeline again.
+src/pipeline/blobs.rs
+src/pipeline/blobs/
+src/pipeline/created.rs
+src/pipeline/created/
+src/pipeline/host.rs
+src/pipeline/host/
+src/pipeline/known.rs
+src/pipeline/manifest.rs
+src/pipeline/samplers.rs
+src/pipeline/samplers/
+src/pipeline/spent.rs
+src/pipeline/warm.rs
+src/primitive.rs
+src/resource.rs
+src/resource/
+src/root.rs
+src/rootsize.rs
+src/rt.rs
+src/rt/
+src/sampler.rs
+src/shader_cache.rs
+src/shader_replace.rs
+src/signature.rs

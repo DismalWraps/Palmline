@@ -653,7 +653,7 @@ Palmline, as its author's brand. Raxu agreed that it is built in, with credit an
   by SHA-256. A copy of the menu in a mods folder (`palmline.dll` of Raxu's own release) stays
   idle beside the built-in one: of two copies in one process the first loaded runs.
 - **Switch.** On by default. `PALMLINE_RAXU_MENU=0`, or the F1 row *Mod menu by Raxu (F2)*
-  (Display → Mods), leaves it out from the next start; `PALMLINE_NO_MODS=1` too. Log:
+  (F1 > Mods, under *Built into Palmline*), leaves it out from the next start; `PALMLINE_NO_MODS=1` too. Log:
   `raxu menu: ... loaded; F2 or RB + D-pad Left opens it`, or why it was not loaded.
 - **Keys.** While it runs it has our mod menu's keys: **F2** and, on a pad, **RB + D-pad Left**
   (both changeable in its Menu → Keys). The trainer's F2 menu then stays shut (F2 and the chord
@@ -776,7 +776,14 @@ host's own findings on a mod (the Mods tab's problem lines, also in `mods
 list --json`) stay English. While either menu is open the performance panel
 (F3) is hidden; it comes back when they close, if it was on.
 
-- **Mods**: every mod of every mods folder with its state. An SDK mod the
+- **Mods**: first Palmline's own features that work like mods, under
+  *Built into Palmline*: the car radio, the achievements
+  (`docs/achievements.md`), the GPS route on the road, the trainer (F2) and
+  the mod menu by Raxu. Enter or the arrows switch one, at once (the radio,
+  the achievements, the GPS route, the trainer) or for the next start (the
+  mod menu by Raxu, marked `*`); one whose variable is set outside the menu
+  says so and is not changed (`docs/f1-menu.md`, *Palmline's own features on
+  the Mods tab*). Then every mod of every mods folder with its state. An SDK mod the
   running host started shows `running`, `failed` (the detail says why:
   "Stopped this session: ...") or `quarantined` (its fault already put it
   into `quarantine.toml`). Enter turns a mod off or on, which moves it into
@@ -792,7 +799,14 @@ list --json`) stay English. While either menu is open the performance panel
   controls also use is marked with `!` and named; it is a warning, the key
   stays bound. Changes are written to `hotkeys.toml` at once and the slots
   use them at once.
-- **Mod settings**: the `[settings]` the SDK mods that load declare, by mod.
+- **Mod settings**: Palmline's own first (the GPS line's, under *Palmline*;
+  the car radio's, under *Car radio*: its folder and stations, shown only,
+  then volume, DJ or jingle, the key for the next station and whether it
+  plays over the game's radio, each at once; the achievements', under
+  *Achievements*: the progress, the notice and its place, the chime and its
+  volume, the list's key and controller buttons and the game's count, each
+  at once), then
+  the `[settings]` the SDK mods that load declare, by mod.
   Left/Right changes a value (`bool` on and off, the next `choice`, an
   `int` by 1 and a `float` by a twentieth of its range, or 0.1, within
   `min`/`max`), Space puts the default back. A `string` is shown and is

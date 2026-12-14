@@ -237,6 +237,24 @@ fn queue_makes_asked_first_then_compute_then_graphics() {
     assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
 }
 
+#[test]
+fn the_background_lanes_are_only_the_background_workers_and_an_ask_moves_one_up() {
+    let mut queue = Queue::new();
+    let [rest, kept, asked] = [pending("vertex", "rest"), pending("vertex", "kept"), pending("vertex", "asked")];
+    assert_eq!(queue.push_lane(&rest, BACKGROUND, false), Some(true));
+    assert_eq!(queue.push_lane(&kept, BACKGROUND, true), Some(true));
+    assert_eq!(queue.push_lane(&asked, BACKGROUND, false), Some(true));
+    // Queued in the background again changes nothing; a creation the hold
+    // waits for or an ask moves it up, out of the background's reach.
+    assert_eq!(queue.push_lane(&rest, BACKGROUND, true), None);
+    assert_eq!(queue.push(&asked, REQUESTED), Some(false));
+    assert_eq!(drained(&mut queue), ["asked"], "the other workers take none of the background's");
+    let order: Vec<String> =
+        std::iter::from_fn(|| queue.pop_background(1)).map(|p| p.shaders[0].hash.clone()).collect();
+    assert_eq!(order, ["kept", "rest"], "the first lane first, the one moved up passed over");
+    assert_eq!(kept.queue_state.load(Ordering::Relaxed), MAKING);
+}
+
 fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
     Arc::new(Shader {
         stage,
@@ -459,6 +477,32 @@ fn warm_bad_list_expires_with_fingerprint_and_skips_comments() {
         parse_bad_keys(&text, "ffffffffffffffff"),
         HashSet::from([k_legacy, k_bare, "manual-skip-key".to_owned(), k_bad_tag,])
     );
+}
+
+#[test]
+fn a_warm_bad_line_cut_off_mid_write_does_not_swallow_the_next() {
+    let path = std::env::temp_dir().join(format!("palmline-warm-bad-{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let fp = "8899aabbccddeeff";
+    let (cut, listed, after) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+
+    // The first line of a new file has nothing before it.
+    append_line(&path, &strike_line(&listed, fp, "[ps]")).unwrap();
+    let first = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(first, format!("{}\n", strike_line(&listed, fp, "[ps]")));
+
+    // A strike cut off before its line's end, then two entries: each must
+    // stand on a line of its own, not be joined onto the cut comment.
+    std::fs::write(&path, format!("{first}# strike {cut} fp=8899")).unwrap();
+    append_line(&path, &format_bad_entry(&listed, fp, "ended the compiler in two runs")).unwrap();
+    append_line(&path, &format_bad_entry(&after, fp, "ended the compiler in two runs")).unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(parse_bad_keys(&text, fp), HashSet::from([listed.clone(), after]));
+    assert!(has_strike(&text, &listed, fp));
+    assert!(!has_strike(&text, &cut, fp));
+    assert_eq!(text.lines().count(), 4, "no empty line is left between entries: {text:?}");
 }
 
 #[test]
@@ -1142,4 +1186,33 @@ fn a_compiler_fault_is_one_inside_amdxc64_or_a_call_to_null_from_it() {
     assert_eq!(compiler_fault_at(0x10, 0, 0x5000_0000, base, end, unread), None);
     assert_eq!(compiler_fault_at(0, 8, 0x5000_0004, base, end, unread), None);
     assert_eq!(compiler_fault_at(0, 8, 0x8000, base, end, unread), None);
+}
+
+/// A wait whose frame's budget is used up returns without waiting, so a
+/// worker's creation of the pipeline is not counted in play; a wait that
+/// does wait marks it (after larpcity/larp ee38f881, #1844).
+#[test]
+fn only_a_wait_that_waits_marks_the_pipeline_waited_for() {
+    // Frames no other test uses: the budgeted wait's budget is per frame.
+    let frame = u64::MAX - 7;
+    let p = Pending::new(Vec::new(), None);
+    wait_budgeted(&p, frame, Duration::ZERO);
+    assert!(!p.waited.load(Ordering::Relaxed));
+    // A newer frame has a budget of its own: it waits (until the budget
+    // runs out, as nothing makes `p`), and marks it.
+    wait_budgeted(&p, frame + 1, Duration::from_millis(2));
+    assert!(p.waited.load(Ordering::Relaxed));
+}
+
+/// The hold's last line says whether the start reused the blobs on disk.
+#[test]
+fn a_start_says_whether_it_reused_the_blobs() {
+    use super::hold::start_kind;
+    assert!(start_kind(0, 5000, 0).starts_with("reused: every"));
+    assert!(start_kind(0, 0, 0).starts_with("none"));
+    assert!(start_kind(900, 0, 100).starts_with("reused: a quarter"));
+    // A quarter of what was made came from a blob: reused; less: not.
+    assert!(start_kind(100, 0, 300).starts_with("reused"));
+    assert!(start_kind(100, 0, 400).starts_with("not reused"));
+    assert!(start_kind(0, 0, 1).starts_with("not reused"));
 }

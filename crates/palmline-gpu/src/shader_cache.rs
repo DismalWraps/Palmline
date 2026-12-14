@@ -62,83 +62,101 @@ fn build() -> &'static [u8; 32] {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&palmline_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&palmline_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), whether AMD BVH atomic fences are active, and the
-        // switches whose default differs under Wine (`PALMLINE_LOOP_EXIT`,
-        // `PALMLINE_JOIN_EDGES`): their names in `SWITCHES` below see only what
-        // the environment says. Known once the host is made, as it is now.
-        hash.update(&[
-            u8::from(palmline_shader::emit::host_uses_wave32()),
-            u8::from(palmline_shader::emit::bvh_fences_enabled()),
-            u8::from(palmline_shader::emit::heap_first_lane_enabled()),
-            u8::from(palmline_shader::emit::coherent_views_enabled()),
-            u8::from(palmline_shader::emit::loop_exit()),
-            u8::from(palmline_shader::emit::join_edges()),
-        ]);
-        // And whether pixel shaders keep the console's own waterfall loops (Windows
-        // RDNA 1, `PALMLINE_PS_KEEP_WATERFALL`): its default comes from the host, so
-        // the name in `SWITCHES` alone does not tell. Only while on, so other hosts
-        // keep their key.
-        if palmline_shader::emit::ps_keep_waterfall_enabled() {
-            hash.update(b"ps_keep_waterfall");
-        }
-        // And whether functions return from one block (under Wine).
-        hash.update(&[u8::from(palmline_shader::emit::single_return())]);
-        // And whether the host is NVIDIA's, whose graphics stages read user data at rows
-        // the driver cannot know (`palmline_shader::emit::USER_ZERO`): only on one, so the
-        // keys of other hosts stay as they were.
-        if palmline_shader::emit::host_nvidia() {
-            hash.update(b"USER_ZERO\0");
-        }
-        // And the programs whose heap indices are marked non-uniform: their default list
-        // depends on the host (RDNA 2), not only on PALMLINE_HEAP_NONUNIFORM. Nothing
-        // where the list is empty, so other hosts keep their key.
-        for program in palmline_shader::emit::heap_nonuniform_programs() {
-            hash.update(&program.to_le_bytes());
-        }
-        // And the colour scrub and clamp and the mesh programs' exact
-        // counts, as they are with the host's card maker known (they default
-        // by it): each only while on, so the translations cached without
-        // them keep their key.
-        hash.update(&translation_switches_on());
-        // And `PALMLINE_HOST_FLOAT`'s float forms (NVIDIA only): only while on, so the
-        // keys without them stay as they were.
-        let float_bits = palmline_shader::emit::host_float_bits();
-        if float_bits != 0 {
-            hash.update(b"HOST_FLOAT\0");
-            hash.update(&float_bits.to_le_bytes());
-        }
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in palmline_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And `PALMLINE_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
-        // included (the host device is made by now, as for the fences above): nothing when
-        // it takes no program, so the keys of other hosts stay as they were.
-        if let Some(value) = palmline_shader::emit::no_live_quads_key() {
-            hash.update(b"PALMLINE_NO_LIVE_QUADS=");
-            hash.update(value.as_bytes());
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&palmline_shader::emit::shader_opt().to_le_bytes());
+        hash_settings(&mut hash);
         *hash.finalize().as_bytes()
     })
+}
+
+/// The digest of the settings a translation runs with ([`hash_settings`]), without the
+/// translator's sources: the warm manifest's part for them (`crate::pipeline::manifest`).
+/// One function feeds both, so a setting added to the shader cache's key is in the
+/// manifest's identity too, and the two never disagree about what a translation was made
+/// with (after larpcity/larp c01b04f3, #5926).
+pub(crate) fn settings_digest() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"palmline-translation-settings-v1");
+    hash_settings(&mut hash);
+    *hash.finalize().as_bytes()
+}
+
+/// The settings part of [`build`]: everything a translation follows from besides the
+/// translator's sources, as it comes out on this host (read once the host device is made).
+fn hash_settings(hash: &mut blake3::Hasher) {
+    hash.update(&palmline_shader::emit::loop_limit().to_le_bytes());
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&palmline_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&palmline_shader::emit::view_title_limit().to_le_bytes());
+    // And whether the host runs waves of 32 (wave64 programs are made
+    // for them then), whether AMD BVH atomic fences are active, and the
+    // switches whose default differs under Wine (`PALMLINE_LOOP_EXIT`,
+    // `PALMLINE_JOIN_EDGES`): their names in `SWITCHES` below see only what
+    // the environment says. Known once the host is made, as it is now.
+    hash.update(&[
+        u8::from(palmline_shader::emit::host_uses_wave32()),
+        u8::from(palmline_shader::emit::bvh_fences_enabled()),
+        u8::from(palmline_shader::emit::heap_first_lane_enabled()),
+        u8::from(palmline_shader::emit::coherent_views_enabled()),
+        u8::from(palmline_shader::emit::loop_exit()),
+        u8::from(palmline_shader::emit::join_edges()),
+    ]);
+    // And whether pixel shaders keep the console's own waterfall loops (Windows
+    // RDNA 1, `PALMLINE_PS_KEEP_WATERFALL`): its default comes from the host, so
+    // the name in `SWITCHES` alone does not tell. Only while on, so other hosts
+    // keep their key.
+    if palmline_shader::emit::ps_keep_waterfall_enabled() {
+        hash.update(b"ps_keep_waterfall");
+    }
+    // And whether functions return from one block (under Wine).
+    hash.update(&[u8::from(palmline_shader::emit::single_return())]);
+    // And whether the host is NVIDIA's, whose graphics stages read user data at rows
+    // the driver cannot know (`palmline_shader::emit::USER_ZERO`): only on one, so the
+    // keys of other hosts stay as they were.
+    if palmline_shader::emit::host_nvidia() {
+        hash.update(b"USER_ZERO\0");
+    }
+    // And the programs whose heap indices are marked non-uniform: their default list
+    // depends on the host (RDNA 2), not only on PALMLINE_HEAP_NONUNIFORM. Nothing
+    // where the list is empty, so other hosts keep their key.
+    for program in palmline_shader::emit::heap_nonuniform_programs() {
+        hash.update(&program.to_le_bytes());
+    }
+    // And the colour scrub and clamp and the mesh programs' exact
+    // counts, as they are with the host's card maker known (they default
+    // by it): each only while on, so the translations cached without
+    // them keep their key.
+    hash.update(&translation_switches_on());
+    // And `PALMLINE_HOST_FLOAT`'s float forms (NVIDIA only): only while on, so the
+    // keys without them stay as they were.
+    let float_bits = palmline_shader::emit::host_float_bits();
+    if float_bits != 0 {
+        hash.update(b"HOST_FLOAT\0");
+        hash.update(&float_bits.to_le_bytes());
+    }
+    // So are the switches a translation reads: without them here a
+    // run with a translator switch set is served the translations an
+    // earlier run of the same executable cached with the switch unset.
+    for name in palmline_shader::SWITCHES {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
+    // And `PALMLINE_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+    // included (the host device is made by now, as for the fences above): nothing when
+    // it takes no program, so the keys of other hosts stay as they were.
+    if let Some(value) = palmline_shader::emit::no_live_quads_key() {
+        hash.update(b"PALMLINE_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+    // And which clean-up passes ran over the translated code.
+    hash.update(&palmline_shader::emit::shader_opt().to_le_bytes());
 }
 
 /// The key's bytes of the translator switches that default by the host's
@@ -150,8 +168,9 @@ fn build() -> &'static [u8; 32] {
 /// `PALMLINE_RT_HIT_GUARD`,
 /// `PALMLINE_INTEL_WAVE32`,
 /// `PALMLINE_LDS_WAVE_FENCE=coalesced`,
-/// `PALMLINE_TYPED_TABLE_ATOMICS`, and `PALMLINE_REPEATED_TESTS`, on for an
-/// AMD host), each only while it is on: not in
+/// `PALMLINE_TYPED_TABLE_ATOMICS`, `PALMLINE_REPEATED_TESTS`,
+/// `PALMLINE_AMD_SPLIT_JOINS` and `PALMLINE_PLAIN_BRANCHES`, on for an AMD host), each only
+/// while it is on: not in
 /// `palmline_shader::SWITCHES`, whose variables are keyed set or not, as
 /// these are on by default for an Intel adapter.
 fn translation_switches_on() -> Vec<u8> {
@@ -178,6 +197,11 @@ fn translation_switches_on() -> Vec<u8> {
         (palmline_shader::emit::typed_table_atomics(), "PALMLINE_TYPED_TABLE_ATOMICS=1"),
         // (AMD hosts only: the fold of a test made again, `bitcode::opt` `Module::thread`.)
         (palmline_shader::emit::repeated_tests(), "PALMLINE_REPEATED_TESTS=1"),
+        // (AMD hosts only: joined descriptors kept per lane, `lower/descriptors.rs` `split_join`.)
+        (palmline_shader::emit::amd_split_joins(), "PALMLINE_AMD_SPLIT_JOINS=1"),
+        // (AMD hosts only: branches on a negation turned round, `bitcode::opt`
+        // `Module::branch_on_plain_conditions`.)
+        (palmline_shader::emit::plain_branches(), "PALMLINE_PLAIN_BRANCHES=1"),
     ] {
         if on {
             bytes.extend_from_slice(name.as_bytes());

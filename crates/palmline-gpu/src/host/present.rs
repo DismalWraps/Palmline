@@ -260,6 +260,88 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 pub(super) static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// What ends the run when the window the picture is shown in is gone and no
+/// other window of the process takes its place ([`on_window_gone`]): the
+/// runtime's (`palmline-hle` lifecycle: the title suspended as the console
+/// ends it, the pipeline cache saved, the process ended). None: such a run
+/// goes on in a window of the layer's own, as before.
+static ON_WINDOW_GONE: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what ends the run when the window the picture is shown in is gone
+/// for good.
+pub fn on_window_gone(end: fn()) {
+    let _ = ON_WINDOW_GONE.set(end);
+}
+
+/// Since when the window the picture was shown in is destroyed with no other
+/// window of the process to show it in (None: it is not, or one came).
+static LOST_SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// How long the presents wait, after the window shown in was destroyed, for
+/// the title to make another before the run ends. The title replaces its
+/// first window early in a run (#1325, at frame 3), and the new one may not
+/// be visible yet when the old one is found gone.
+const WINDOW_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The frames after which a window lost is no longer the title replacing its
+/// first one ([`WINDOW_GRACE`]).
+const SETTLED_FRAMES: u64 = 300;
+
+/// What a present does about its swap chain once the window it was made for
+/// is gone ([`after_loss`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterLoss {
+    /// Make the swap chain (no window was lost, or the title has one again).
+    Make,
+    /// Show nothing yet: the title may still make its next window.
+    Wait,
+    /// The window is gone for good: the run ends.
+    End,
+}
+
+/// What a present does with no swap chain: `since`, when the window shown
+/// in was found destroyed with none to take its place (cleared once the
+/// title has a window again, `has_window`), and `now`.
+fn after_loss(
+    since: &mut Option<std::time::Instant>,
+    has_window: bool,
+    now: std::time::Instant,
+) -> AfterLoss {
+    let Some(lost) = *since else {
+        return AfterLoss::Make;
+    };
+    if has_window {
+        *since = None;
+        return AfterLoss::Make;
+    }
+    if now.duration_since(lost) < WINDOW_GRACE {
+        AfterLoss::Wait
+    } else {
+        AfterLoss::End
+    }
+}
+
+/// The window the picture was shown in was destroyed and none of the process
+/// took its place within [`WINDOW_GRACE`] (a session change, a close that
+/// reached the title's own procedure, the layer's own window closed): the run
+/// ends through the runtime's ending ([`on_window_gone`]) rather than going on
+/// with a fresh window nobody asked for, or none at all, with the launcher
+/// still saying the game is open. Not through `std::process::exit`, whose DLL
+/// teardown would run while frame generation's threads still use what it tears
+/// down. Asked once; the ending returns at once, and the presents meanwhile
+/// show nothing.
+fn window_gone(end: fn()) {
+    static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tracing::error!(
+        seconds = WINDOW_GRACE.as_secs(),
+        "present: the game window is gone and no other took its place; ending the title"
+    );
+    end();
+}
+
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
@@ -368,6 +450,40 @@ fn present_back_end_transitions(
         let to_present =
             (state != D3D12_RESOURCE_STATE_PRESENT).then_some((state, D3D12_RESOURCE_STATE_PRESENT));
         (None, to_present)
+    }
+}
+
+#[cfg(test)]
+mod window_loss_tests {
+    use super::{AfterLoss, WINDOW_GRACE, after_loss};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn no_window_lost_makes_the_swap_chain() {
+        let mut since = None;
+        assert_eq!(after_loss(&mut since, false, Instant::now()), AfterLoss::Make);
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn a_lost_window_waits_for_the_titles_next_then_ends() {
+        let lost = Instant::now();
+        let mut since = Some(lost);
+        assert_eq!(after_loss(&mut since, false, lost), AfterLoss::Wait);
+        assert_eq!(after_loss(&mut since, false, lost + WINDOW_GRACE - Duration::from_millis(1)), AfterLoss::Wait);
+        assert_eq!(after_loss(&mut since, false, lost + WINDOW_GRACE), AfterLoss::End);
+        // Ended stays ended while no window comes.
+        assert_eq!(after_loss(&mut since, false, lost + WINDOW_GRACE * 2), AfterLoss::End);
+    }
+
+    #[test]
+    fn a_window_the_title_makes_in_time_takes_the_place_of_the_lost_one() {
+        let lost = Instant::now();
+        let mut since = Some(lost);
+        assert_eq!(after_loss(&mut since, false, lost), AfterLoss::Wait);
+        assert_eq!(after_loss(&mut since, true, lost + Duration::from_millis(50)), AfterLoss::Make);
+        assert_eq!(since, None, "a later present makes nothing of the old loss");
+        assert_eq!(after_loss(&mut since, false, lost + WINDOW_GRACE * 2), AfterLoss::Make);
     }
 }
 
@@ -563,6 +679,12 @@ impl Host {
             *presenter = None;
             // Every proxy reference is gone with it; the card has settled.
             crate::xefg::retire("its window was destroyed", std::time::Duration::from_millis(500), idle);
+            // Below, the swap chain is made again only for a window the title has. Not in
+            // the run's first frames: the title replaces its first window there (#1325), and
+            // its next one is made again wherever it is, as before.
+            if ON_WINDOW_GONE.get().is_some() && frame >= SETTLED_FRAMES {
+                *LOST_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+            }
         }
         // Intel's swap chain takes no FP16/scRGB: made again as ours.
         if let Some(p) = presenter.as_ref()
@@ -583,6 +705,22 @@ impl Host {
             crate::xefg::refuse();
         }
         if presenter.is_none() {
+            // After the window shown in was destroyed: not into a window of the layer's
+            // own (`self.presenter` makes one where the title has none), only into the
+            // title's next one, or the run ends.
+            let after = {
+                let mut since = LOST_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+                let has_window = since.is_some() && title_window().is_some();
+                after_loss(&mut since, has_window, std::time::Instant::now())
+            };
+            match (after, ON_WINDOW_GONE.get()) {
+                (AfterLoss::Make, _) | (_, None) => {}
+                (AfterLoss::Wait, Some(_)) => return None,
+                (AfterLoss::End, Some(&end)) => {
+                    window_gone(end);
+                    return None;
+                }
+            }
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
@@ -860,10 +998,41 @@ impl Host {
                 let _zone = palmline_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    // The frame's colour without the interface for DLSS-G. Where
+                    // the interface is no plane of the present: the copy taken in
+                    // front of its composite (`crate::hudless`), resting as a
+                    // copy's destination. Where it is a plane laid over the
+                    // first and the first is copied whole into the back buffer
+                    // (in play the title lays it so, and the composite the
+                    // capture waits for never runs): the first plane itself, in
+                    // the common layout it rests in between the present's reads.
+                    let copied = crate::hudless::presented(&shown.texture);
+                    let hudless = if over.is_empty() {
+                        copied.map(|t| (t, D3D12_RESOURCE_STATE_COPY_DEST))
+                    } else if whole && crate::hudless::wanted() {
+                        Some((shown.texture.clone(), D3D12_RESOURCE_STATE_COMMON))
+                    } else {
+                        None
+                    };
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], hudless);
                 }
                 if intel {
                     crate::xefg::before_present(&p.swap_chain);
+                }
+                // With a present queue of its own (`crate::slfg::present_queue`)
+                // that queue first waits on the card for every list sent to
+                // the frames' queue so far, the present's copy last (sent and
+                // signalled above, under the submission lock), and the swap
+                // chain presents there: the hold Streamline puts on the
+                // presenting queue while frame generation runs then falls on
+                // that queue, not on the next frame's lists.
+                if streamline && let Some(queue) = crate::slfg::present_queue() {
+                    let value = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                    // (A queue and a fence of ours, at a value whose signal
+                    // is on the graphics queue.)
+                    if let Err(e) = queue.Wait(&self.fences[crate::queues::GRAPHICS], value) {
+                        super::fail(format_args!("the present queue could not wait for the frame's copy ({e})"));
+                    }
                 }
                 let result = p.swap_chain.Present(0, present_flags());
                 if intel {

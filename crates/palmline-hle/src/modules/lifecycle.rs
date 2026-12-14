@@ -529,6 +529,14 @@ fn top_level(hwnd: HWND) -> bool {
     style & wm::WS_CHILD == 0
 }
 
+/// The window the picture is shown in is gone for good (`palmline_gpu::on_window_gone`:
+/// destroyed under the swap chain, and no other window of the process took its place): the
+/// title ends as on a close, suspended as the console ends it, with no
+/// `std::process::exit`, whose DLL teardown would run under frame generation's threads.
+pub(crate) fn window_gone() {
+    end_title("window gone", Box::new(|| {}));
+}
+
 /// Set once [`end_title`] began ending the title.
 static ENDING: AtomicBool = AtomicBool::new(false);
 

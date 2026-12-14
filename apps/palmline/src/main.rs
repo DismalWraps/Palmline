@@ -28,6 +28,7 @@ macro_rules! eprintln {
     };
 }
 
+mod achievements;
 mod advisor;
 mod agility;
 mod bridge;
@@ -51,10 +52,12 @@ mod mp;
 mod nvprofile;
 mod pieces;
 mod prepare;
+mod radio;
 mod raxu_data;
 mod raxu_menu;
 mod run;
 mod shader;
+mod social;
 mod subrender;
 #[cfg(windows)]
 mod tdr_cmd;

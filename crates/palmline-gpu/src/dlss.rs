@@ -331,15 +331,57 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. Not before the title's render phases are built
+/// ([`reset_due`]): what is asked waits, and is taken at the first frame
+/// after them.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request != 0 && reset_due(taken, asked_for(), crate::pipeline::render_phases_built()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
         unsafe { (request as *mut u8).write_volatile(1) };
+    }
+}
+
+/// Whether the title's frame reset is to be asked for: it was answered
+/// (`taken`), what is asked differs, and its render phases are built.
+///
+/// The reset runs the title's list of reset callbacks, and some of them
+/// read renderer objects the title only makes on its way to the world.
+/// Asked for in the first seconds of a run, as a yes to the recommended
+/// settings is, the reset read them while they were still null and the
+/// title faulted (0xc0000005, read 0x13 and later 0xc68, seen on an
+/// RX 9070 XT). Waiting for the title's first upscaler context was not
+/// enough; the render phases are built after every one of those objects,
+/// so the request waits for them.
+fn reset_due(taken: u64, asked: u64, phases_built: bool) -> bool {
+    taken != NOT_TAKEN && taken != asked && phases_built
+}
+
+#[cfg(test)]
+mod reset_due_tests {
+    use super::{FSR, NOT_TAKEN, OWN, UPSCALER_SHIFT, reset_due};
+
+    fn of(upscaler: u32, scale: f32) -> u64 {
+        u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
+    }
+
+    #[test]
+    fn a_change_waits_for_the_titles_render_phases() {
+        let (performance, quality) = (of(FSR, 0.5), of(FSR, 2.0 / 3.0));
+        assert!(!reset_due(performance, quality, false));
+        assert!(reset_due(performance, quality, true));
+        assert!(!reset_due(of(OWN, 0.5), of(FSR, 0.5), false));
+        assert!(reset_due(of(OWN, 0.5), of(FSR, 0.5), true));
+    }
+
+    #[test]
+    fn nothing_is_asked_before_the_title_is_answered_or_without_a_change() {
+        let quality = of(FSR, 2.0 / 3.0);
+        assert!(!reset_due(NOT_TAKEN, quality, true));
+        assert!(!reset_due(quality, quality, true));
     }
 }
 
@@ -1924,10 +1966,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            // No NaN or infinity reaches NGX: one spreads through the
+            // temporal history as pink or white blobs that stay for many
+            // frames. The pre-exposure is made sound by the hand-off.
+            let (jitter, scale, frame_ms) = (sound_jitter(jitter), sound_vectors_scale(scale), sound_frame_ms(frame_ms));
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
-            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
-            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+            map.set_f32(c"MV.Scale.X", scale[0]);
+            map.set_f32(c"MV.Scale.Y", scale[1]);
             map.set_i32(c"Reset", i32::from(reset));
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
@@ -1960,8 +2006,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors: title_vectors,
                     render,
                     upscale,
-                    vectors_scale: scale,
-                    jitter,
+                    // As NGX was given them: frame generation's inputs of
+                    // this frame are the upscaler's.
+                    vectors_scale: sound_vectors_scale(scale),
+                    jitter: sound_jitter(jitter),
                     reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
@@ -1989,9 +2037,45 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     code
 }
 
+/// A jitter offset that is not finite is none (0).
+fn sound_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    jitter.map(|v| if v.is_finite() { v } else { 0.0 })
+}
+
+/// A motion vector scale of 0 or not finite is 1 (vectors taken as they
+/// are); a finite negative one is the title's and stays.
+fn sound_vectors_scale(scale: [f32; 2]) -> [f32; 2] {
+    scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
+}
+
+/// A frame time that is negative or not finite is a 60 Hz frame's.
+fn sound_frame_ms(frame_ms: f32) -> f32 {
+    if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GRID, Handoff, History, MAX_TILES, lit_scale, parse_negate_jitter, parse_preset, scaled_size};
+    use super::{sound_frame_ms, sound_jitter, sound_vectors_scale};
+
+    #[test]
+    fn no_nan_or_infinity_reaches_ngx() {
+        assert_eq!(sound_jitter([0.25, -0.5]), [0.25, -0.5]);
+        assert_eq!(sound_jitter([f32::NAN, f32::INFINITY]), [0.0, 0.0]);
+        assert_eq!(sound_vectors_scale([-1.0, -0.5]), [-1.0, -0.5]);
+        assert_eq!(sound_vectors_scale([0.0, -0.0]), [1.0, 1.0]);
+        assert_eq!(sound_vectors_scale([f32::NAN, f32::NEG_INFINITY]), [1.0, 1.0]);
+        assert_eq!(sound_frame_ms(8.3), 8.3);
+        assert_eq!(sound_frame_ms(0.0), 0.0);
+        assert_eq!(sound_frame_ms(-1.0), 16.667);
+        assert_eq!(sound_frame_ms(f32::NAN), 16.667);
+        assert_eq!(sound_frame_ms(f32::INFINITY), 16.667);
+        // The pre-exposure: the last sound one, else 1 (the hand-off).
+        let mut handoff = Handoff::default();
+        assert_eq!(handoff.take([1280, 720], [2560, 1440], false, f32::NAN).pre_exposure, 1.0);
+        assert_eq!(handoff.take([1280, 720], [2560, 1440], false, 2.5).pre_exposure, 2.5);
+        assert_eq!(handoff.take([1280, 720], [2560, 1440], false, f32::INFINITY).pre_exposure, 2.5);
+    }
 
     #[test]
     fn a_size_change_resets_history_on_its_own_dispatch() {

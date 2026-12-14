@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use super::Pending;
-use super::hold::{HOLD, PHASES_DONE, give_input_early, holding_input, progress};
-use super::workers::{QUEUED, start};
+use super::hold::{HOLD, PHASES_DONE, give_input_early, holding_input, progress, warming_up};
+use super::workers::start;
 use super::world_load::{
     HOLD_ENDED_MS, PHASES_HOOKED, in_world_load, keep_world_load, world_load_admits,
 };
@@ -37,7 +37,9 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`PALMLINE_SKIP_PIPELINES`).
+/// shaders is skipped (`PALMLINE_SKIP_PIPELINES`): a graphics pipeline
+/// listed or created before the title's world runs to the background
+/// (`super::background::lane`), the rest to the queue the hold waits for.
 pub(super) fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
@@ -46,7 +48,10 @@ pub(super) fn queue(p: &Arc<Pending>) {
         return;
     }
     if crate::pipeline::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        let before_play = warming_up() || !super::world_load::render_phases_built();
+        let lane =
+            super::background::lane(super::background::on(), p.computes(), p.world.load(Ordering::Relaxed), before_play);
+        start(p, lane);
     }
 }
 
@@ -79,6 +84,17 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
         )
         && world_load_admits(&p)
     {
+        p.world.store(true, Ordering::Relaxed);
+    }
+    // A cold start: every graphics creation of the world's load is made
+    // before the world begins and kept (`super::background::cold_world_load`).
+    if super::background::cold_world_load(
+        super::background::cold(),
+        p.computes(),
+        PHASES_HOOKED.load(Ordering::Acquire),
+        warming_up(),
+        PHASES_DONE.load(Ordering::Relaxed),
+    ) {
         p.world.store(true, Ordering::Relaxed);
     }
     queue(&p);

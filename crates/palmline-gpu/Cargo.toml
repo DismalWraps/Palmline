@@ -33,9 +33,11 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`).
+# D3D12 Memory Allocator (`d3d12ma/`, `build.rs`), and the warm manifest's identity.
 [build-dependencies]
 cc = "1"
+# The warm manifest's digests of the sources (`build/identity.rs`).
+blake3.workspace = true
 
 [dev-dependencies]
 palmline-shader = { workspace = true, features = ["host"] }

@@ -47,7 +47,9 @@
 //! - what is queued: [`creation`] (the title's creations and the listed
 //!   pipelines), [`world_load`] (creations kept for the world's load),
 //!   [`hold`] (the title held at its menu, the progress panel, preload runs)
-//! - the makers: [`workers`] (the queue and its workers), [`priority`]
+//! - the makers: [`workers`] (the queue and its workers), [`background`]
+//!   (what the title does not need before its input, made after it),
+//!   [`priority`]
 //!   (workers raised for a waiting thread), [`leave_out`] (pipelines left
 //!   out by hash or card), [`guard`] (the driver's compiler crashes and
 //!   the warm-bad list)
@@ -64,7 +66,9 @@ use std::time::{Duration, Instant};
 use super::host::{GraphicsState, HostPipeline};
 use super::Shader;
 
+mod background;
 mod claims;
+mod contention;
 mod creation;
 mod guard;
 mod hold;
@@ -88,7 +92,7 @@ pub use residency::configure_graphics_pipeline_residency;
 pub(crate) use waits::{ready, take_waits_in_play, waiting};
 pub(crate) use watchdog::feed_watchdog_at;
 pub(crate) use workers::{memory_cap, total_ram_gib};
-pub(crate) use world_load::render_phases_hooked;
+pub(crate) use world_load::{render_phases_built, render_phases_hooked};
 
 // What this file uses of its parts itself.
 use creation::quad_key;
@@ -98,7 +102,7 @@ use guard::{SKIPPED_BAD, is_bad_key};
 #[cfg(test)]
 use guard::compiler_fault_at;
 #[cfg(test)]
-use guard::{format_bad_entry, has_strike, is_hex, parse_bad_keys, strike_line, warm_fingerprint};
+use guard::{append_line, format_bad_entry, has_strike, is_hex, parse_bad_keys, strike_line, warm_fingerprint};
 #[cfg(test)]
 use hold::{PRELOAD_FLUSH_S, flush_limit_s, flushed, group_digits, preload_asked};
 #[cfg(test)]
@@ -122,13 +126,13 @@ use waits::{made_one, waits_for_all};
 #[cfg(test)]
 use waits::{
     BLOCKED_US, BudgetedWait, LONG_WAIT, budgeted_wait, long_in_play, parse_wait_budget,
-    run_with_frame_budget,
+    run_with_frame_budget, wait_budgeted,
 };
 use watchdog::HEARTBEAT;
 use workers::{NOT_QUEUED, QUEUE};
 #[cfg(test)]
 use workers::{
-    MAKING, Making, QUEUED, Queue, REQUESTED, default_workers_for, hold_workers_for, leaves,
+    BACKGROUND, MAKING, Making, QUEUED, Queue, REQUESTED, default_workers_for, hold_workers_for, leaves,
     parse_raise_in_hold, raised_now, requested_workers,
 };
 use world_load::WORLD_LOAD_KEPT;
@@ -173,6 +177,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// A title thread waited for it (`waits::waiting_for`): its creation
+    /// counts towards the in-play split, whichever thread made it
+    /// (`super::blobs::in_play`).
+    waited: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -210,6 +218,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            waited: AtomicBool::new(false),
             base: None,
         }
     }
@@ -232,6 +241,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            waited: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -341,9 +351,20 @@ impl Pending {
         // world (one run: 925 such reads in 5 s, 7.8 s of waiting, a single
         // 8 KB read 291 ms; the creation from the blob under a millisecond).
         let played = self.played.load(Ordering::Relaxed);
-        let keep_resident =
-            (compute && !defer_compute) || keep_quad || keep_graphics_pipelines() || keep_drawn || world || played;
+        // One a background worker makes while the memory lets it keep them
+        // (`background::keep_next`).
+        let background = background::keeps_here();
+        let keep_resident = (compute && !defer_compute)
+            || keep_quad
+            || keep_graphics_pipelines()
+            || keep_drawn
+            || world
+            || played
+            || background;
         let warming = self.needs_blob_only(keep_resident);
+        // Counted in play when a title thread waited for it, read once it is
+        // made (`waits::waiting_for`).
+        let waited = || self.waited.load(Ordering::Relaxed);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
@@ -359,7 +380,7 @@ impl Pending {
             skip,
             || {
                 forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let (made, passed) = super::blobs::in_play(waited, || super::blobs::unless_on_disk(warming, host));
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
@@ -377,7 +398,7 @@ impl Pending {
             || self.release_if_unasked(keep_resident),
             || {
                 forget_described();
-                let made = host();
+                let made = super::blobs::in_play(waited, host);
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
@@ -403,7 +424,10 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+            if (keep_drawn || keep_quad || world || background)
+                && made.is_some()
+                && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
+            {
                 refresh_drawn_commit_guard();
             }
             if played && !compute {

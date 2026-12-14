@@ -9,9 +9,11 @@ use super::hold::preload_asked;
 
 static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 
-// The resident gameplay run reached about 65 GiB of process private commit.
-// Warn about comparable workloads at startup without imposing a hard limit.
-const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
+// Every graphics pipeline kept (86,358 on an RTX 5090) cost 4.7 GB more of
+// the process's private memory than the default (29.0 GB at its peak against
+// 24.2 GB), about 55 KB each; other drivers may keep more. Warn at startup
+// below this headroom without imposing a hard limit.
+const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 16 << 30;
 
 pub(super) const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 

@@ -100,6 +100,8 @@ pub(super) struct RowView {
     pub(super) dim: bool,
     /// Changed, and taken at the next start: marked `*`.
     pub(super) pending: bool,
+    /// A thin bar under the label of how much is done, 0 to 100 (an achievement's progress).
+    pub(super) meter: Option<u8>,
 }
 
 /// The detail on the right: the row picked.
@@ -470,6 +472,7 @@ pub(super) fn view(s: &State) -> View {
                 label: r.label,
                 dim: r.dim,
                 pending: r.pending,
+                meter: None,
             }));
         }
     }

@@ -12,9 +12,17 @@ publish.workspace = true
 renet = "2.0.1"
 # netcode's UDP connections and packet encryption (MIT OR Apache-2.0, taken under MIT).
 renet_netcode = "2.0.1"
+# netcode's socket-free server and client, for sessions run by a hub
+# (MIT OR Apache-2.0, taken under MIT; already under renet_netcode).
+renetcode = "2.0.0"
 # The session key from a password (CC0-1.0 OR Apache-2.0, taken under CC0-1.0; already in Palmline).
 blake3.workspace = true
 tracing.workspace = true
+
+# The Social channel's named pipe (`social::link`): read only when bytes wait (PeekNamedPipe).
+# The tests' stand-in launcher makes such a pipe (CreateNamedPipeW, ConnectNamedPipe).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
 
 [lints]
 workspace = true

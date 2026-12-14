@@ -177,7 +177,7 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, erase_background, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, on_wine, priority_switch,
+    on_failure, on_frame_thread, on_presenter_message, on_report, on_window_gone, on_wine, priority_switch,
     set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};

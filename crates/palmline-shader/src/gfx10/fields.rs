@@ -703,7 +703,12 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if compare {
+                // GFX10 compares into EXEC write EXEC alone, whatever SDST
+                // holds (as the VOPC form above): decoded from SDST, a VOP3
+                // v_cmpx with another SGPR there named that register.
+                v.dst = Some(if name.starts_with("v_cmpx") {
+                    scalar(EXEC, lanes)
+                } else if compare {
                     scalar(vdst as u8, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)
@@ -886,8 +891,9 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
-fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
+/// coordinates, then LOD/clamp/mip, packed in pairs with `a16` (the
+/// derivatives only in a `_g16` opcode).
+pub(super) fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
     const DIMS: [(u8, u8); 8] = [
@@ -923,9 +929,13 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
-    } else {
-        whole + 2 * derivs + packed
-    }
+    // GFX10.3 (`_g16` opcodes, as the console's) decoupled 16-bit gradients
+    // from `a16`: a plain `image_sample_d` or `image_sample_d_cl` with `a16`
+    // passes 32-bit gradients and 16-bit coordinates and clamp (LLVM's
+    // `getAddrSizeMIMGOp` with `hasG16`). Counted as packed, the
+    // coordinates after the gradients were read from the wrong registers.
+    let g16 = name.ends_with("_g16");
+    let d_words = if g16 { 2 * derivs.div_ceil(2) } else { 2 * derivs };
+    let p_words = if a16 { packed.div_ceil(2) } else { packed };
+    whole + d_words + p_words
 }

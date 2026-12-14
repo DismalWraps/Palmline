@@ -99,6 +99,7 @@ pub(crate) use plane::compile;
 pub(crate) use present::{
     frames_generated, present_flags, presented, shown_client_size, shown_dpi, swap_format,
 };
+pub use present::on_window_gone;
 pub(crate) use retiring::{
     host_ram_ok,
     finished, reap_now, references, retire, retire_release, retired_waiting, started,

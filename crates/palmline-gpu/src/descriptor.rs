@@ -608,6 +608,11 @@ struct Views {
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// Entries of [`Views::ownerless`] the title asked for again since they
+    /// were last at its front: the next time they reach it they go to its
+    /// back instead of being freed, since a view still in use is not the
+    /// oldest.
+    asked_again: std::collections::BTreeSet<u32>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -619,6 +624,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
+    asked_again: std::collections::BTreeSet::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -994,11 +1000,24 @@ impl Views {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
         let fresh = !self.index.contains_key(&view);
         let words = self.entry_made(view);
+        if ownerless && !fresh && cap != 0 {
+            // Asked for again: kept past its turn once. Driving back into a
+            // place seen long ago, the title asks for its views again;
+            // freed as the oldest, their slots read as no view.
+            self.asked_again.insert(words[0]);
+        }
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
+            // Each entry goes back at most once a turn (its mark is taken
+            // then), so this ends within one pass over the entries.
             while cap != 0 && self.ownerless.len() > cap {
                 tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+                let live = self.list.get(i as usize).is_some_and(|e| e.1 == generation);
+                if self.asked_again.remove(&i) && live {
+                    self.ownerless.push_back((i, generation));
+                    continue;
+                }
                 self.free_ownerless(i, generation);
             }
             FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2045,6 +2064,37 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ownerless_view_asked_for_again_outlives_its_turn_once() {
+        use super::{View, Views};
+        let mut v = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            asked_again: std::collections::BTreeSet::new(),
+            shapes: 0,
+        };
+        let view = |n: u64| View::Constant(n << 8, 256);
+        let kept = |v: &Views, n: u64| v.index.contains_key(&view(n));
+        v.entry_kept(view(1), 2);
+        v.entry_kept(view(2), 2);
+        // 1 asked for again: when 3 comes, 2 goes in its place.
+        v.entry_kept(view(1), 2);
+        v.entry_kept(view(3), 2);
+        assert!(kept(&v, 1) && !kept(&v, 2) && kept(&v, 3));
+        // It went behind 3; not asked for again since, it goes at its next turn.
+        v.entry_kept(view(4), 2);
+        assert!(kept(&v, 1) && !kept(&v, 3) && kept(&v, 4));
+        v.entry_kept(view(5), 2);
+        assert!(!kept(&v, 1) && kept(&v, 4) && kept(&v, 5));
+        // Without a cap nothing is marked.
+        let before = v.asked_again.len();
+        v.entry_kept(view(5), 0);
+        assert_eq!(v.asked_again.len(), before);
+    }
+
     #[test]
     fn a_failed_host_heap_make_is_not_kept() {
         // A make that fails is not kept: the cell stays empty, and a write

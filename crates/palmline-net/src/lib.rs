@@ -13,6 +13,12 @@
 //! - [`interp`]: send rates and interpolation buffers.
 //! - [`portmap`]: asking the host's own router for its UDP port (UPnP,
 //!   opt-in for the host).
+//! - [`hub`]: sessions run by a server, the hub: its frames, the launcher's
+//!   bundle, the identity from the ticket, the game's end of the link. No
+//!   player learns another player's address there.
+//! - [`social`]: the game's end of Palmline Social's local channel to the
+//!   launcher (a named pipe, a loopback port or a unix socket), for the
+//!   in-game overlay; the game holds no account token.
 //!
 //! Transport: renet's reliable and unreliable channels over netcode's UDP
 //! connections (both "MIT OR Apache-2.0", taken under MIT). No code, file
@@ -22,14 +28,20 @@
 //! (and, when the host asks for UPnP, the host's own router).
 
 pub mod discovery;
+pub mod hub;
 pub mod interp;
 pub mod portmap;
 pub mod session;
+pub mod social;
+mod transport;
 pub mod wire;
 
 pub use discovery::{Announce, DISCOVERY_PORT, Found, LanResponder, discover};
 pub use interp::{SendClock, Snapshot, SnapshotBuffer};
-pub use session::{Client, DEFAULT_PORT, Host, HostConfig, Identity, JoinConfig, NetError, SessionEvent};
+pub use hub::{Bundle, HubIdentity, HubRole, LinkStats, LobbyType};
+pub use session::{
+    Client, DEFAULT_PORT, Host, HostConfig, HubHostConfig, HubJoinConfig, Identity, Inspector, JoinConfig, NetError, SessionEvent, Verdict,
+};
 pub use wire::{
     Anim, BodyPart, Character, ClaimDenied, Hit, Motion, PROTOCOL_VERSION, PlayerId, PlayerInfo, PlayerState, Reject, RejectReason,
     SessionRules, Shot, VehicleId, VehicleState, WorldState,

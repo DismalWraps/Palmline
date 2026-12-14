@@ -39,6 +39,9 @@
 //!   ([`prepare_host`]); with its own cache a blob holds no driver data.
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
+//! - Since the background build the entries are packed into a few large
+//!   files appended to ([`pack`]); the entry files above are still read
+//!   where no pack has the name, and what is read from them is packed.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -57,6 +60,8 @@ use windows::core::{Error, HRESULT};
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
+#[path = "blobs/pack.rs"]
+mod pack;
 #[cfg(test)]
 #[path = "blobs/tests.rs"]
 mod tests;
@@ -130,6 +135,9 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `PALMLINE_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// The packs in `entries` ([`pack`]), unless switched off
+    /// ([`packs_on`]).
+    packs: Option<pack::Packs>,
 }
 
 /// A pipeline being created under its name ([`Store::board`]): the name
@@ -216,6 +224,7 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
+        let packs = entries.as_deref().filter(|_| packs_on()).map(pack::Packs::open);
         Self {
             entries,
             pending: Arc::default(),
@@ -223,6 +232,7 @@ impl Store {
             landed: Condvar::new(),
             retained: Mutex::default(),
             retained_cap,
+            packs,
         }
     }
 
@@ -251,6 +261,9 @@ impl Store {
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+            return true;
+        }
+        if self.packs.as_ref().is_some_and(|packs| packs.contains(name)) {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
@@ -300,6 +313,14 @@ fn blobs_on() -> bool {
         }
         on
     })
+}
+
+/// Whether the entries are packed ([`pack`]): `PALMLINE_PIPELINE_BLOB_PACKS`
+/// off (`0` or `off`) keeps them in files of their own only. Never in this
+/// crate's tests, which read the entry files ([`pack`] has its own).
+fn packs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !cfg!(test) && blobs_switch(std::env::var("PALMLINE_PIPELINE_BLOB_PACKS").ok().as_deref()))
 }
 
 /// `PALMLINE_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
@@ -574,9 +595,12 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    /// This thread is making a pipeline a title thread waited for
-    /// ([`in_play`]).
-    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last pipeline this thread created ([`pipeline`]): from its blob
+    /// or compiled without one, and the time in the driver's creation call.
+    /// Read by [`in_play`].
+    static LAST_CREATED: std::cell::Cell<Option<(bool, Duration)>> = const { std::cell::Cell::new(None) };
+    /// The same, kept for [`take_last_driver`] (which [`in_play`] does not take).
+    static LAST_DRIVER: std::cell::Cell<Option<(bool, Duration)>> = const { std::cell::Cell::new(None) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -658,33 +682,46 @@ pub(crate) fn wait_written(limit: Duration) -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
-/// Runs `f` counting the pipelines it creates as in play: made by a title
-/// thread that waited for them ([`super::make::wait_for`]).
-pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
-    /// Puts the thread's earlier state back, also if `f` unwinds.
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            IN_PLAY_NOW.with(|now| now.set(self.0));
-        }
+/// Runs `f`, which makes one pipeline, and counts the creation it did (if
+/// any) towards the in-play split when `waited` says, once it is made, that
+/// a title thread waited for it (`super::make` `waiting_for`), whichever
+/// thread made it. Asked after the creation, so a title thread that began
+/// to wait while a worker was already in the driver's call counts too.
+///
+/// Why: only creations made by the waiting title thread itself were
+/// counted, and in play most are made by a worker while a title thread
+/// waits for it, so the count said none were made in play while those
+/// creations caused the longest waits (one 55-minute run: 15 compiles in
+/// play, all by workers, 0 counted; larpcity/larp ee38f881, #1844, Paulo
+/// Santana, GPL-3.0).
+pub(crate) fn in_play<R>(waited: impl FnOnce() -> bool, f: impl FnOnce() -> R) -> R {
+    LAST_CREATED.set(None);
+    let made = f();
+    if let Some((from_blob, driver)) = LAST_CREATED.take()
+        && waited()
+    {
+        let counts = if from_blob {
+            &COUNTS.in_play_from_blob
+        } else {
+            &COUNTS.in_play_compiled
+        };
+        counts.add(driver);
     }
-    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
-    f()
+    made
 }
 
-/// Counts a creation towards the in-play split when this thread is in
-/// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
-fn note_in_play(from_blob: bool, driver: Duration) {
-    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
-        return;
-    }
-    let counts = if from_blob {
-        &COUNTS.in_play_from_blob
-    } else {
-        &COUNTS.in_play_compiled
-    };
-    counts.add(driver);
+/// Notes a creation for [`in_play`]: with its blob or compiled without one,
+/// and the time in the driver's creation call.
+fn note_created(from_blob: bool, driver: Duration) {
+    LAST_CREATED.set(Some((from_blob, driver)));
+    LAST_DRIVER.set(Some((from_blob, driver)));
+}
+
+/// The last creation on this thread since this was last asked: from its
+/// blob or compiled, and the time in the driver's call (`make::contention`,
+/// which times the title's creations against the background's).
+pub(crate) fn take_last_driver() -> Option<(bool, Duration)> {
+    LAST_DRIVER.take()
 }
 
 /// What [`read`] found for a pipeline.
@@ -697,7 +734,8 @@ enum Found {
     Damaged,
 }
 
-/// The entry named `name`: still in the writer's queue, or on disk.
+/// The entry named `name`: still in the writer's queue, in a pack, or in a
+/// file of its own; one found in its file is packed ([`pack`]).
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Found::Blob(blob.clone());
@@ -705,7 +743,9 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = palmline_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
+    let packed = store.packs.as_ref().and_then(|packs| packs.read(name));
+    let from_file = packed.is_none();
+    let bytes = packed.unwrap_or_else(|| std::fs::read(path_of(dir, name)));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
@@ -719,6 +759,15 @@ fn read(store: &Store, name: &str) -> Found {
     };
     COUNTS.read.add(began.elapsed());
     super::spent::add(super::spent::Part::Reading, began.elapsed());
+    // Read from its file of an earlier build: packed for the next start (the
+    // file stays, for the builds that read only those).
+    if from_file
+        && store.packs.is_some()
+        && let Found::Blob(blob) = &found
+    {
+        COUNTS.packed_from_files.fetch_add(1, Relaxed);
+        keep(store, name, blob.clone(), false);
+    }
     found
 }
 
@@ -763,6 +812,10 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
+    /// Entries read from their own file and queued for a pack
+    /// ([`read`]); appends to a pack that failed.
+    packed_from_files: AtomicU64,
+    pack_failed: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
@@ -772,7 +825,8 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
-    /// Creation by a title thread that waited for it ([`in_play`]): with its
+    /// Creation of a pipeline a title thread waited for, by that thread or
+    /// a worker ([`in_play`]): with its
     /// blob, and compiled without one.
     in_play_from_blob: Timed,
     in_play_compiled: Timed,
@@ -788,6 +842,8 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
+    packed_from_files: AtomicU64::new(0),
+    pack_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
@@ -817,6 +873,20 @@ pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
         longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
     };
     (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
+}
+
+/// Creations by kind since the start, for the hold's lines: "compute 2571
+/// made in 7694 s, 119 from their blob in 1 s; graphics ...".
+pub(crate) fn kinds_line() -> String {
+    let s = |t: &Timed| t.0[1].load(Relaxed) as f64 / 1e6;
+    KINDS
+        .iter()
+        .zip(COUNTS.without.iter().zip(&COUNTS.with_blob))
+        .map(|(kind, (made, loaded))| {
+            format!("{kind} {} made in {:.0} s, {} from their blob in {:.0} s", made.n(), s(made), loaded.n(), s(loaded))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Blobs the host refused at creation, by result code.
@@ -928,7 +998,7 @@ fn pipeline_in<T>(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
-                    note_in_play(true, driver);
+                    note_created(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -984,7 +1054,7 @@ fn pipeline_in<T>(
     let pso = pso?;
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
-    note_in_play(false, driver);
+    note_created(false, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -1095,12 +1165,14 @@ fn send(job: Job) -> bool {
                     use windows::Win32::System::Threading::*;
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                // This writer's pack ([`pack::Packs::append`]).
+                let mut out = None;
                 loop {
                     let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
                     let Ok(job) = job else { return };
                     match job {
                         Job::Entry { dir, pending, name, blob, replace } => {
-                            write(&dir, &name, &blob, replace, i);
+                            write(&dir, &name, &blob, replace, i, &mut out);
                             forget(&pending, &name, &blob);
                         }
                         Job::Created => {
@@ -1126,10 +1198,32 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (writer thread `writer`): to a temporary
-/// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool, writer: usize) {
+/// Writes the entry named `name` (writer thread `writer`): appended to the
+/// writer's pack (`out`, [`pack`]) where the entries are packed; else, or if
+/// that fails, to a temporary name beside its file, renamed over it when
+/// whole.
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool, writer: usize, out: &mut Option<pack::Out>) {
     let _zone = palmline_tracy::zone!("pipeline blob: write");
+    if let Some(packs) = store().and_then(|store| store.packs.as_ref()) {
+        if !replace && packs.contains(name) {
+            return;
+        }
+        let began = Instant::now();
+        let packed = packs.append(out, name, blob);
+        COUNTS.write.add(began.elapsed());
+        match packed {
+            Ok(()) => {
+                COUNTS.written.fetch_add(1, Relaxed);
+                COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+                return;
+            }
+            Err(e) => {
+                if COUNTS.pack_failed.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(error = %e, "pipeline blobs: an entry was not packed, it is written to a file of its own");
+                }
+            }
+        }
+    }
     let path = path_of(dir, name);
     if !replace && path.is_file() {
         return;
@@ -1221,6 +1315,8 @@ fn say(at: &str) {
         refused = %refused,
         written = COUNTS.written.load(Relaxed),
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
+        packed_from_files = COUNTS.packed_from_files.load(Relaxed),
+        pack_failed = COUNTS.pack_failed.load(Relaxed),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),

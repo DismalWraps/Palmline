@@ -156,12 +156,15 @@ fn thread_id() -> u32 {
 /// After the title's in-game tick returned, on its update thread: the mod
 /// host's tick, the trainer's queued actions and its probe
 /// (`crate::trainer`), multiplayer (`crate::mp`), the F1 menu's pause
-/// (`super::menu_pause`), then the developer switch's calls.
+/// (`super::menu_pause`), the car radio's reading of the game
+/// (`crate::radio`), then the developer switch's calls.
 pub(super) fn after_tick() {
     crate::modrun::tick();
     crate::trainer::tick();
     crate::mp::tick();
     super::menu_pause::after_tick();
+    crate::radio::tick();
+    crate::achievements::tick();
     spike();
 }
 

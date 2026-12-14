@@ -73,6 +73,14 @@ const DRAWN_FILE: &str = "drawn-pipelines.txt";
 const DRAWN_CAP: usize = 6000;
 /// Sessions an entry of the drawn list stays without being drawn again.
 const DRAWN_AGE: u32 = 10;
+/// The program's own drawn list (`assets/drawn-pipelines.txt`, keys only):
+/// the graphics pipelines the runs it was measured with drew, at the menu,
+/// in the house of the free-roam save and on a drive through the city. Read
+/// with the PC's own ([`drawn`]), so that a first start, with no list of its
+/// own yet, keeps them resident and makes them first
+/// (`make::background::kept_first`). Keys only, the same on every PC
+/// ([`BUILT_IN_PLAYED`]).
+const BUILT_IN_DRAWN: &str = include_str!("../../../../assets/drawn-pipelines.txt");
 /// The keys of the graphics pipelines a draw first asked for in play, a line each.
 const PLAYED_FILE: &str = "played-pipelines.txt";
 /// The program's own [`PLAYED_FILE`] (`assets/played-pipelines.txt`): the
@@ -668,7 +676,7 @@ fn save_played(dir: &Path, played: &Mutex<Option<Played>>) -> io::Result<()> {
 /// in play, with the program's own ([`BUILT_IN_PLAYED`]).
 pub(crate) fn played() -> HashSet<String> {
     let mut keys = super::blobs::dir().map_or_else(HashSet::new, |dir| read_key_file(dir, PLAYED_FILE));
-    keys.extend(BUILT_IN_PLAYED.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned));
+    keys.extend(built_in_keys(BUILT_IN_PLAYED));
     keys
 }
 
@@ -979,11 +987,34 @@ pub(crate) fn quads() -> HashSet<String> {
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for, as
-/// the drawn list keeps them ([`drawn_list`]: aged and capped).
+/// the drawn list keeps them ([`drawn_list`]: aged and capped), with the
+/// program's own ([`BUILT_IN_DRAWN`]).
 pub(crate) fn drawn() -> HashSet<String> {
-    super::blobs::dir()
+    let mut keys: HashSet<String> = super::blobs::dir()
         .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
-        .map_or_else(HashSet::new, |text| drawn_list(&text, DRAWN_CAP, DRAWN_AGE).0.into_iter().map(|(key, _)| key).collect())
+        .map_or_else(HashSet::new, |text| drawn_list(&text, DRAWN_CAP, DRAWN_AGE).0.into_iter().map(|(key, _)| key).collect());
+    keys.extend(built_in_keys(BUILT_IN_DRAWN));
+    keys
+}
+
+/// The drawn pipelines' keys by rank: the PC's list, most recently drawn
+/// first, then the program's own list (`make::background` orders its first
+/// lane by it).
+pub(crate) fn drawn_ranks() -> HashMap<String, usize> {
+    let mine: Vec<String> = super::blobs::dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
+        .map_or_else(Vec::new, |text| drawn_list(&text, DRAWN_CAP, DRAWN_AGE).0.into_iter().map(|(key, _)| key).collect());
+    let mut ranks = HashMap::new();
+    for key in mine.into_iter().chain(built_in_keys(BUILT_IN_DRAWN)) {
+        let next = ranks.len();
+        ranks.entry(key).or_insert(next);
+    }
+    ranks
+}
+
+/// The keys of one of the program's own lists, a key a line.
+fn built_in_keys(list: &'static str) -> impl Iterator<Item = String> {
+    list.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned)
 }
 
 /// Reads the drawn list's `text`: each key with the last session it was

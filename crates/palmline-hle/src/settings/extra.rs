@@ -117,7 +117,8 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("PALMLINE_HAPTICS_GAIN_DB"),
     },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("PALMLINE_MFG_UNLOCKER") },
-    // The built-in mod menu by Raxu (`apps/palmline` `raxu_menu`), loaded at the start.
+    // The built-in mod menu by Raxu (`apps/palmline` `raxu_menu`), loaded at the start. Its row is
+    // on F1 > Mods (`apps/palmline` `modmenu`), with Palmline's other features that work like mods.
     Start { key: "raxu_menu", store: Store::Menu, values: ON_OFF, first: Some("PALMLINE_RAXU_MENU") },
     Start {
         key: "fg_backend",
@@ -310,13 +311,19 @@ fn default_of(o: &Start) -> usize {
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => set_outside(var),
         None => false,
     }
 }
 
 /// The variables `palmline run` set from the menu's file (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Whether `var` is set, and not by `palmline run` from the menu's file: it goes first.
+pub(super) fn set_outside(var: &str) -> bool {
+    std::env::var_os(var).is_some_and(|v| !v.is_empty())
+        && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var)
+}
 
 /// Notes that `var` was set from the menu's file at the start.
 pub fn set_by_menu(var: &'static str) {

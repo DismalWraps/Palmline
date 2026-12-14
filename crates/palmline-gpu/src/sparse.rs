@@ -50,9 +50,12 @@
 //! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
 //! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
 //! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
+//! piece runs with the piece's chunks mapped. An idle chunk's unmapping, of a buffer still
+//! alive, is followed by the same signal: the copy queue goes on writing the buffer's other
+//! chunks, and D3D12 calls a change of a resource's tile mappings while another queue writes
+//! the resource a race (message 1047), as for a mapping. No piece's bytes need that wait: a
+//! chunk is unmapped only when no piece holds it, and one a piece takes after that is mapped
+//! anew, behind the unmapping on the same queue. A copy queued for a piece released since
 //! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
 //! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
@@ -479,7 +482,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
+    // Whether a chunk of the pieces' buffers is among those mapped (module comment), or among
+    // the idle ones unmapped from a buffer still alive: the copy queue goes on writing that
+    // buffer's other chunks, and its writes after this are to wait for the unmapping as for a
+    // mapping (an ended buffer gets no more writes).
     let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
@@ -514,6 +520,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
             back.push(k.tiles);

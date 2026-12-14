@@ -263,7 +263,7 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
         ("blobs-pix", b"legacy PIX blob".as_slice()),
     ];
     for (folder, blob) in legacy_blobs {
-        write(&scratch.0.join(folder), PSO, blob, false, 0);
+        write(&scratch.0.join(folder), PSO, blob, false, 0, &mut None);
     }
 
     let memory = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
@@ -329,7 +329,7 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 
     let incompatible = b"intact blob the test driver will reject";
-    write(a.entries.as_deref().unwrap(), PSO, incompatible, true, 0);
+    write(a.entries.as_deref().unwrap(), PSO, incompatible, true, 0, &mut None);
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Rejected(incompatible), Call::Compiled]);
     await_persistence(&a, BLOB_A);
@@ -353,7 +353,7 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         (true, Some(build), "blobs-pix"),
     ] {
         let legacy = scratch.0.join(folder);
-        write(&legacy, PSO, BLOB_A, false, 0);
+        write(&legacy, PSO, BLOB_A, false, 0, &mut None);
         let store = Store::new(&scratch.0, Scope::Wine { pix, vkd3d }, CAP);
         assert_eq!(store.entries.as_deref(), Some(legacy.as_path()));
         assert!(driver.request(&store, BLOB_A, true));
@@ -547,9 +547,9 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let (before_from_blob, before_compiled) = in_play_counts();
 
     // No entry yet: compiled without one, its blob kept for the next.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     // The kept blob: created from it.
-    in_play(|| driver.request(&store, BLOB_A, false));
+    in_play(|| true, || driver.request(&store, BLOB_A, false));
     driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
 
     let (from_blob, compiled) = in_play_counts();
@@ -558,10 +558,27 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     assert!(compiled.total_ms >= before_compiled.total_ms);
     assert!(from_blob.total_ms >= before_from_blob.total_ms);
 
-    // Outside `in_play` a creation is not counted.
+    // Nobody waited for it: not counted, inside `in_play` or outside.
+    in_play(|| false, || driver.request(&store, BLOB_A, false));
     driver.request(&store, BLOB_A, false);
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
+
+    // A title thread began to wait while the creation was under way (a
+    // worker in the driver's call): asked after it, so counted.
+    let waited = std::cell::Cell::new(false);
+    in_play(
+        || waited.get(),
+        || {
+            let made = driver.request(&store, BLOB_A, false);
+            waited.set(true);
+            made
+        },
+    );
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    let (after_from_blob, after_compiled) = in_play_counts();
+    assert_eq!(after_from_blob.n, from_blob.n + 1);
+    assert_eq!(after_compiled.n, compiled.n);
 }
 
 /// Pins a blob's name on disk, root signature and static sampler places
@@ -613,7 +630,7 @@ fn await_writer(store: &Store) {
 fn device_loss_does_not_retry_a_cached_pso() {
     let scratch = Scratch::new();
     let store = disk(&scratch.0, A);
-    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false, 0);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false, 0, &mut None);
     let bytes = fs::read(entry(&store)).unwrap();
     for code in [
         DXGI_ERROR_DEVICE_REMOVED,
@@ -644,7 +661,7 @@ fn device_loss_does_not_retry_a_cached_pso() {
 fn cached_oom_on_a_healthy_device_retries_without_the_blob_and_keeps_it() {
     let scratch = Scratch::new();
     let store = disk(&scratch.0, A);
-    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false, 0);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false, 0, &mut None);
     let bytes = fs::read(entry(&store)).unwrap();
     let calls = RefCell::new(Vec::new());
     let result = pipeline_in(

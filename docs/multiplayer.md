@@ -26,8 +26,12 @@ launcher MP pages.
 
 - **Every player runs the full game; other players are puppets.** State is
   replicated by snapshots, not lockstep.
-- **One player hosts** (player 0); there is no central server and nothing
-  contacts any online service. The title's own network stays loopback-only.
+- **Two ways to play.** In a **direct session** one player hosts (player 0);
+  nothing contacts any online service, and everyone who joins sees the
+  host's IP address. In a **hub session** (`PALMLINE_MP=hub`, see
+  [hub sessions](#hub-sessions)) a session server runs the session and every
+  game talks only to it: no player learns another player's address. The
+  title's own network stays loopback-only either way.
 - **Authority:** your ped and the vehicle you drive are yours: only you send
   their state, and the host stamps your player id on what it relays (a value
   you put there yourself is ignored). Clock and weather come only from the
@@ -57,7 +61,7 @@ launcher MP pages.
   by UPnP (see "NAT help" below). Hole punching comes later. Windows asks for
   the firewall on the first listen; the launcher only says so.
 
-## Handshake (protocol version 2)
+## Handshake (protocol version 3)
 
 1. netcode connects.
 2. The joining side sends **`Hello`**: `PLMP`, protocol version, Palmline
@@ -68,6 +72,11 @@ launcher MP pages.
    or game build differ, session full, nickname taken, bad request,
    misbehaviour, host closing.
 4. Everyone else gets **`PlayerJoined`**; on leaving, **`PlayerLeft`**.
+
+Version 3 added the player's account number and crew tag to every player's
+info (`PlayerInfo`): 0 and empty in direct sessions; in hub sessions both
+come from the ticket, and the name tag reads `[TAG] Name`. A third reason
+for `Reject`: the join request does not match the ticket.
 
 `Hello` starts with the tag, `PLMP` and the version, and `Reject` is the tag,
 the reason and the host's version, in every protocol version: so two
@@ -170,8 +179,11 @@ Victim-applied, as in co-op layers of other open-world games:
   answer is never longer than the query (no amplification). It is opt-in for
   the host.
 - **Privacy:** only the nickname and character are sent about a player, plus
-  the Palmline version, the game build's hash and the mod ids. Hosting shows
-  your IP address to those who join.
+  the Palmline version, the game build's hash and the mod ids (in hub
+  sessions also the account number and crew tag). **A direct session shows
+  the host's IP address to those who join** (and the host sees theirs); the
+  game logs a warning whenever `PALMLINE_MP=host` or `join:` is used. Hub
+  sessions show no address to anyone.
 - The decoder is fuzzed in its tests (200 000 random and mutated inputs).
 
 ### NAT help: UPnP (`portmap`)
@@ -231,6 +243,49 @@ Joining: `Client::join(JoinConfig { host, identity, password })`, then
 `update(dt)` every frame until `SessionEvent::Joined`. Finding hosts:
 `discover(&[broadcast_target(27651)], Duration::from_millis(500))`.
 
+## Hub sessions
+
+A session the session server ("the hub", `palmline-hub` in the
+`palmline-social` repository) runs. The hub is the session's host: it runs
+this crate's host logic (`Host::start_hub`: no socket and no player of its
+own), so a session holds up to 16 players and no player's upload grows with
+the others. The hub checks movement before it relays it in public lobbies
+(speed per motion and vehicle class, teleports without a reason it knows).
+
+- **The game's end** (`Client::join_hub`, `hub::HubLink`): one UDP socket
+  that only sends to the hub (no listening port, no UPnP, no LAN discovery).
+  It sends `BIND` with its ticket (padded to 300 bytes, so no answer to an
+  unknown sender is larger), waits for `BIND_OK` (retrying for up to 60 s
+  while the session is not open yet), then carries netcode's packets in
+  `DATA` frames. When the hub falls silent for a second it sends `REBIND`,
+  signed with the key from `BIND_OK`, so a changed NAT mapping or network
+  moves the seat without a new ticket. It flushes netcode's packets at most
+  every 10 ms (`hub::FLUSH_EVERY`): renet acknowledges at every flush, and
+  a fast PC's frame rate would otherwise be its datagram rate.
+- **The bundle** (`PALMLINE_MP_TICKET`, base64url, from the launcher): the
+  hub's address, the lobby type, the seat, the player's name and crew tag,
+  the ticket the hub checks (Ed25519, opaque to the game), and netcode's
+  connect token. Its user data, readable only by the hub, carries the
+  account, the session, the lobby and the name: the hub refuses a `Hello`
+  whose name is not the ticket's.
+- **Virtual addresses:** the host logic knows each seat as
+  `[fd50:6c6d::<seat>]:1`; a player's real address stays in the hub.
+- **Lobby types:** public, crew, friends, private. Only public lobbies count
+  for anything global (levels, money, stats); the others keep their own
+  local state. The type is part of the signed ticket.
+- **The lead** (the seat whose ticket opens the session) sends the clock and
+  weather; the hub relays them to the others and takes them from nobody
+  else. The session outlives the lead.
+
+The frames (`hub::Frame`): `DATA` 0x01, `BIND` 0x10, `BIND_OK` 0x11,
+`BIND_ERR` 0x12, `REBIND` 0x13, `PING`/`PONG` 0x20/0x21 (same size),
+`CLOSED` 0x31; `CHALLENGE` 0x40 and `ATTEST` 0x41 are reserved for the build
+check of public lobbies.
+
+Measured with 16 bots in one session (the hub steps it at 60 Hz): driving,
+each player sends about 9 KB/s and gets about 61 KB/s (wire); on foot 5 and
+20 KB/s.
+
 ## Tests
 
 `cargo test -p palmline-net`:
@@ -251,7 +306,74 @@ Joining: `Client::join(JoinConfig { host, identity, password })`, then
   host's claim before a player's, the refused second claim, the old
   identity silent, the id free again after letting go); hits reaching their
   target alone, shots, vitals and deaths heard by all, hits out of range,
-  at oneself or at nobody refused, no hits without PvP.
+  at oneself or at nobody refused, no hits without PvP;
+- **hub sessions** (`tests/hub_loopback.rs`), a stand-in hub in the test:
+  two players join by bundle, see each other with the tickets' names,
+  accounts and crew tags, the host logic sees only virtual addresses, only
+  the lead's clock and weather reach the others; a name other than the
+  ticket's refused; a moved socket taken over by `REBIND`. The frames,
+  bundles and identities have their own unit tests (`hub.rs`). The real hub
+  and its tests (tickets, limits, plausibility, 16 bots) live in the
+  `palmline-social` repository.
+- **the Social channel** (`social.rs` and its parts; `tests/social_channel.rs`):
+  the line codec (JSON both ways, lines split and bounded at 16 KiB, a
+  `join`'s ticket dropped from answers and pushes), the rate limits, the
+  retry interval, the variables (off without them, only this machine
+  reached); against a stand-in launcher over a loopback port, a named pipe
+  (Windows) and a unix socket (unix): hello, friends, an invite pushed,
+  accepted, the join; a wrong key never tried again; a connection that ends
+  made again after the interval; a launcher signed out; no launcher at first,
+  then one.
+
+## Palmline Social in the game
+
+The built-in mod **Palmline Social** (`apps/palmline/src/social.rs`) shows
+the launcher's Social in the game: friends and what they play, invites,
+the active crew's chat and the launcher's notices. The game holds no
+account token and never talks to the server: it talks to the **launcher**
+over a local channel, and the launcher asks the server with its own tokens
+(design of the Social Club, §8.5).
+
+- **Switches.** The launcher passes, in the environment only and only with
+  Social on and a player signed in: `PALMLINE_SOCIAL_PIPE` (Windows: a named
+  pipe of this PC) or `PALMLINE_SOCIAL_ADDR` (Linux: `127.0.0.1:<port>` for
+  the game under Wine or Proton, or a unix socket's path), and
+  `PALMLINE_SOCIAL_KEY`. Without them nothing connects and the overlay says
+  *Social offline*. An address that is not this PC's is refused. The log's
+  `launch` line names these variables without their values, and they are
+  not part of the pipelines' warm manifest.
+- **The channel** (`palmline_net::social`) runs on a thread of its own:
+  connect, `hello` with the key, then requests and the launcher's pushes, one
+  JSON object a line (at most 16 KiB). Gone or refused, it is tried again
+  every 30 s; a wrong key is not tried again in that run. The launcher's
+  limits are kept on the game's side too (10 requests a second, 300 a
+  minute, a crew message every 2 s and 20 a minute, an invite accepted every
+  5 s), and at most 20 requests wait. Nothing of the channel (key, pipe,
+  port) is logged.
+- **The overlay**: `F11`, on a controller **RB + D-pad Down** (both can be
+  changed in F1 > Mod settings). It covers the screen in the F1 menu's
+  look, and the game stands still while it is open, as with F1. Pages
+  (`Q`/`E`, `LB`/`RB`, the arrows Left/Right, or a click): **Friends**
+  (online first, with what they play or the session they are in),
+  **Invites** (`Enter` twice joins, `Space` declines), **Crew chat**
+  (*Write*: `Enter`, type, `Enter` sends; six quick messages for a pad;
+  the newest messages first) and **Notices** (what the launcher pushed).
+  `Esc`, `B`, `F11` or `F2` close it. It does not open over F1, F2 or the
+  achievements list.
+- **Joining** an invite: the overlay sends `invite_accept`; the launcher
+  accepts it with the server, answers, and restarts the game into the
+  session (v1). The overlay and a notice say *joining* meanwhile. The
+  session's ticket that comes with the answer is dropped at once.
+- **Notices** at the top right in the achievements' card look: a friend
+  online, an invite, a crew message. One at a time, never over an
+  achievement's notice; none while the overlay is open; off in F1 > Mod
+  settings. The *joining* notice always shows.
+- Only names and account IDs are shown; no address of any player reaches
+  the game.
+- For developers: a file `social-test.txt` beside `achievements.txt` opens
+  the overlay 30 s (or the number of seconds in the file) after the first
+  in-game tick, turns its pages every 4 s and closes it. Nothing is written.
+  Delete the file afterwards.
 
 ## The game side (phase 1)
 

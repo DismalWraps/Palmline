@@ -4,13 +4,15 @@
 //!
 //! It runs on the title's update thread after the in-game tick (as the
 //! trainer's actions), once a player is there, one step after another
-//! [`GAP`] apart; a step that waits (for the player to do something, or for
-//! the game to answer) goes on after its wait. Every call is logged before
-//! it is made, with its arguments, and again with what it gave back, so a
-//! crash leaves the call it died in as the last line.
+//! [`GAP`] apart (the first `PALMLINE_TRAINER_PROBE_WAIT_S` seconds after
+//! the player is seen, else [`GAP`]); a step that waits (for the player to
+//! do something, or for the game to answer) goes on after its wait. Every
+//! call is logged before it is made, with its arguments, and again with
+//! what it gave back, so a crash leaves the call it died in as the last
+//! line.
 //!
 //! Steps (`p<n>` or the name; `safe` is p0-p3, `cheats` p10-p13,
-//! `lookread` p20-p22, `all` every step, p0-p25; a list
+//! `lookread` p20-p22, `all` every step, p0-p26; a list
 //! with commas, ranges as `p0-p3`; they run in this order whatever the
 //! list's):
 //!
@@ -141,6 +143,16 @@
 //!   the gameplay director's reset (`super::body`), with the reading right
 //!   before and after the call; `PALMLINE_TRAINER_PROBE_SWAP_CAMRESET=0`
 //!   leaves it out. p24 also says the camera's code checks and one reading.
+//!
+//! For runs that test the keyboard's driving (reads only):
+//!
+//! - p26 `drive`: every [`DRIVE_EVERY`] for `PALMLINE_TRAINER_PROBE_DRIVE_S`
+//!   seconds (1 to 600, else 60) one line: the player's speed
+//!   (`GET_ENTITY_SPEED`), place, the seat the input layer reads
+//!   (`palmline_hle::vehicle::seat`), the camera director shown, and what
+//!   the keyboard pressed on the pad (gas RT, brake LT, the left stick's
+//!   y). Keys held by the input script (`PALMLINE_INPUT_SCRIPT`'s `key`
+//!   steps) or by hand show in the speed.
 
 mod gps;
 
@@ -177,6 +189,16 @@ const DROP: f32 = 10.0;
 const LOOK_SHOW: Duration = Duration::from_secs(10);
 const LOOK_KEEP: Duration = Duration::from_secs(15);
 /// How long the swap step reads the body it changed to, once a second.
+/// The wait before the first step once a player is there:
+/// `PALMLINE_TRAINER_PROBE_WAIT_S` (seconds, up to 600; the player can be
+/// there while the world still loads), else [`GAP`].
+fn first_wait() -> Duration {
+    std::env::var("PALMLINE_TRAINER_PROBE_WAIT_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(GAP, |s| Duration::from_secs(s.min(600)))
+}
+
 /// How long p25 keeps the swapped body, in seconds: `PALMLINE_TRAINER_PROBE_SWAP_SHOW` (1 to 120),
 /// else 10.
 fn swap_show() -> u32 {
@@ -212,10 +234,11 @@ pub(crate) enum Step {
     Look,
     SwapRead,
     Swap,
+    Drive,
 }
 
 impl Step {
-    pub(crate) const ALL: [Step; 26] = [
+    pub(crate) const ALL: [Step; 27] = [
         Step::Models,
         Step::Stream,
         Step::Heading,
@@ -242,6 +265,7 @@ impl Step {
         Step::Look,
         Step::SwapRead,
         Step::Swap,
+        Step::Drive,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -272,6 +296,7 @@ impl Step {
             Step::Look => "look",
             Step::SwapRead => "swapread",
             Step::Swap => "swap",
+            Step::Drive => "drive",
         }
     }
 
@@ -470,8 +495,9 @@ impl Probe {
             return;
         };
         if self.next.is_none() {
-            say(format!("a player is there (ped {:#x}:{:#x}); {} in {} s", ped[0], ped[1], step.label(), GAP.as_secs()));
-            self.next = Some(now + GAP);
+            let first = first_wait();
+            say(format!("a player is there (ped {:#x}:{:#x}); {} in {} s", ped[0], ped[1], step.label(), first.as_secs()));
+            self.next = Some(now + first);
             return;
         }
         let mut s = Say { game, say, step, now };
@@ -530,7 +556,33 @@ fn run(step: Step, phase: u32, ped: [u64; 2], m: &mut Memory, s: &mut Say) -> Fl
         Step::Look => look(phase, m, s),
         Step::SwapRead => swap_read(s),
         Step::Swap => swap(phase, m, s),
+        Step::Drive => drive(phase, ped, s),
     }
+}
+
+/// How often p26 reads the player's speed.
+const DRIVE_EVERY: Duration = Duration::from_millis(500);
+
+/// How long p26 reads, in seconds: `PALMLINE_TRAINER_PROBE_DRIVE_S` (1 to 600), else 60.
+fn drive_seconds() -> u32 {
+    std::env::var("PALMLINE_TRAINER_PROBE_DRIVE_S").ok().and_then(|v| v.trim().parse().ok()).map_or(60, |n: u32| n.clamp(1, 600))
+}
+
+/// p26: the player's speed, place and seat, a line every [`DRIVE_EVERY`].
+fn drive(phase: u32, ped: [u64; 2], s: &mut Say) -> Flow {
+    let reads = drive_seconds() * 1000 / DRIVE_EVERY.as_millis() as u32;
+    let speed = s.quiet(c::GET_ENTITY_SPEED, &[ped[0], ped[1]], 1).map(|r| f32::from_bits(r[0] as u32));
+    let at = s.quiet(c::GET_ENTITY_COORDS, &[ped[0], ped[1], 0], 2).map(|r| command::vec3(&r[..2]));
+    let seat = palmline_hle::vehicle::seat();
+    let camera = palmline_hle::vehicle::camera_director();
+    let (rt, lt, ly) = palmline_hle::modules::gameinput::keyboard_pad();
+    let speed = speed.map_or_else(|| "not checked".to_owned(), |v| format!("{v:.2} m/s"));
+    let at = at.map_or_else(|| "not checked".to_owned(), |p| format!("{:.1}, {:.1}, {:.1}", p[0], p[1], p[2]));
+    s.line(format!(
+        "read {}/{reads}: speed {speed}, at {at}, seat {seat:?}, camera {camera}, keys on the pad: RT {rt:.1} LT {lt:.1} left y {ly:.1}",
+        phase + 1
+    ));
+    if phase + 1 >= reads { Flow::Done } else { Flow::Wait(DRIVE_EVERY) }
 }
 
 /// p24: what the swap needs checked and reads, nothing changed.
@@ -1679,7 +1731,7 @@ mod tests {
     #[test]
     fn steps_are_named_by_number_name_range_or_preset_and_run_in_order() {
         assert_eq!(parse_steps("safe"), Ok(vec![Step::Models, Step::Stream, Step::Heading, Step::Wanted]));
-        assert_eq!(parse_steps("all").map(|s| s.len()), Ok(26));
+        assert_eq!(parse_steps("all").map(|s| s.len()), Ok(27));
         assert_eq!(parse_steps("lookread"), Ok(vec![Step::LookModels, Step::LookTables, Step::LookIds]));
         assert_eq!(parse_steps("p23"), Ok(vec![Step::Look]));
         assert_eq!(parse_steps("look"), Ok(vec![Step::Look]));
@@ -1703,8 +1755,10 @@ mod tests {
         assert_eq!(parse_steps("p24"), Ok(vec![Step::SwapRead]));
         assert_eq!(parse_steps("swap"), Ok(vec![Step::Swap]));
         assert!(!parse_steps("safe").unwrap().contains(&Step::Swap));
-        assert!(parse_steps("p26").is_err());
-        assert!(parse_steps("p26").unwrap_err().contains("p0-p25"));
+        assert_eq!(parse_steps("p26"), Ok(vec![Step::Drive]));
+        assert_eq!(parse_steps("drive"), Ok(vec![Step::Drive]));
+        assert!(parse_steps("p27").is_err());
+        assert!(parse_steps("p27").unwrap_err().contains("p0-p26"));
         assert!(parse_steps("fly").unwrap_err().contains("fly"));
         assert!(parse_steps("p3-p1").is_err());
         assert!(parse_steps(" , ").is_err());
@@ -1726,6 +1780,19 @@ mod tests {
             now += every;
         }
         lines
+    }
+
+    #[test]
+    fn the_drive_step_reads_speed_place_and_seat_every_half_second_for_its_time() {
+        let mut game = Fake::with_player();
+        game.answers.insert(c::GET_ENTITY_SPEED, vec![u64::from(12.5f32.to_bits())]);
+        let mut p = Probe::new(vec![Step::Drive]);
+        let lines = drive(&mut p, &mut game, DRIVE_EVERY, 400);
+        let reads: Vec<&String> = lines.iter().filter(|l| l.starts_with("p26 drive: read ")).collect();
+        assert_eq!(reads.len(), 120, "60 s by default");
+        assert!(reads[0].starts_with("p26 drive: read 1/120: speed 12.50 m/s, at 0.0, 0.0, 0.0, seat None"), "{}", reads[0]);
+        assert_eq!(game.called(c::GET_ENTITY_SPEED)[0], vec![0xAAAA, 0x0001_0002]);
+        assert!(p.over());
     }
 
     #[test]

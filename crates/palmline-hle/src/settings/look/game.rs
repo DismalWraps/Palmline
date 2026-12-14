@@ -690,6 +690,14 @@ fn paint_list(c: &mut Canvas, geo: Geo, v: &View) {
                 let room = (end - label_end - geo.s(30.0)).max(geo.s(140.0));
                 let value = c.fitted(&r.value, label_font, room);
                 c.text_right(end, mid, &value, label_font, ink);
+                if let Some(done) = r.meter {
+                    // How much is done: a thin bar under the label, pink on the plum, dark on the band.
+                    let (x0, x1) = (label_x, label_x + geo.s(300.0));
+                    let (b0, b1) = (geo.y(y1 - 8.0), geo.y(y1 - 4.0));
+                    let (track, fill) = if picked { (INK, INK) } else { (WHITE, PINK) };
+                    c.rect(x0, b0, x1, b1, track, if picked { 0.18 } else { 0.16 }, true);
+                    c.rect(x0, b0, x0 + (x1 - x0) * f32::from(done.min(100)) / 100.0, b1, fill, 1.0, true);
+                }
             }
         }
     }

@@ -208,6 +208,9 @@ pub const SET_ENTITY_HEADING: u64 = 0xBA3B_9AE4_30D4_63F9;
 /// Own reading (it stands among the entity getters, beside
 /// [`GET_ENTITY_COORDS`] and [`GET_ENTITY_HEALTH`]). Not yet called in game.
 pub const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
+/// `(handle entity) -> f32`: how fast an entity moves, metres a second
+/// (VISE's `ENTITY::GET_ENTITY_SPEED`; the trainer probe's `drive` step).
+pub const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
 /// `(handle ped, i32 level)`: 0 clears the ped's wanted level (the inner
 /// function 0x2367480 takes its own clear path for 0); a level above the
 /// current one raises it (the NativeDB names it VI_RAISE_PLAYER_WANTED_LEVEL;

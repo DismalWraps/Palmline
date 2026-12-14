@@ -1168,21 +1168,64 @@ extern "system" fn hit_record_built(geometry: usize, record: usize, a3: usize, a
     result
 }
 
+/// Rebuilds of a set's record that waited because the record pool had no
+/// free record ([`record_rebuilt`]), since the start.
+static RECORDS_WAITED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the record pool whose descriptor `pool` points to has no free
+/// record: the head of its free list is the end mark, the allocator's own
+/// test before it hands a record out. False while the pool is not made.
+///
+/// # Safety
+/// `pool` is the title's global for the pool's descriptor, as `r` says.
+unsafe fn record_pool_empty(r: &palmline_game::hooks::RecordPool, pool: usize) -> bool {
+    // SAFETY: by the contract; the descriptor, once made, lives as long as
+    // the title.
+    unsafe {
+        let descriptor: usize = global(pool);
+        descriptor != 0 && load::<u64>(descriptor + r.free_at) & r.free_mask == r.free_end
+    }
+}
+
 /// In place of `gpupool_record48_rebuild_q(set)`: whether it writes a
 /// record is read at entry; then the function, and the record it wrote, by
 /// the index it returns (passed back).
+///
+/// When a record is to be written and the pool has none free, the
+/// function is not called: the pool's allocator would hand back 0 and the
+/// function would write the new record at address 0 (+0x4F3_FC13). A
+/// player's RTX 4080 crashed so 9 times, always in one part of the map,
+/// 2-17 minutes in. The set keeps its record for now; its rebuild word
+/// stays negative, so a later call rebuilds it once a record is freed.
+/// This guard works whether or not the heap is fed, since the detour is
+/// placed either way.
 extern "system" fn record_rebuilt(set: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };
-    if !heapfeed::on() {
-        return original(set);
-    }
     let Some((t, image)) = TABLE.get() else {
         return original(set);
     };
     let r = &t.record_pool;
     // SAFETY: the set the title passed, alive for this call.
     let writes = set != 0 && unsafe { load::<i64>(set + r.rebuild_at) } < 0;
+    // SAFETY: the title's global for the pool's descriptor.
+    if writes && unsafe { record_pool_empty(r, image + r.pool) } {
+        let waited = RECORDS_WAITED.fetch_add(1, Ordering::Relaxed) + 1;
+        if waited.is_power_of_two() {
+            tracing::warn!(
+                waited,
+                "graphics records: the title's 48-byte record pool is empty; a rebuild waits for a freed record \
+                 instead of writing at address 0"
+            );
+        }
+        // What the function returns for a set it does not rebuild: the
+        // index its word holds.
+        // SAFETY: the set, as above.
+        return unsafe { load::<u64>(set + r.rebuild_at) } & r.index_mask;
+    }
+    if !heapfeed::on() {
+        return original(set);
+    }
     let result = original(set);
     if writes {
         // SAFETY: the title's global, the pool's descriptor (read only when
@@ -1570,4 +1613,52 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     }
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::record_pool_empty;
+    use palmline_game::hooks::RecordPool;
+
+    const POOL: RecordPool = RecordPool {
+        rebuild_at: 16,
+        index_mask: 0x3F_FFFF,
+        pool: 0,
+        records_at: 16,
+        stride_at: 32,
+        record: 48,
+        free_at: 0x18,
+        free_mask: 0x1_FFFF,
+        free_end: 0x1_FFFF,
+    };
+
+    /// Whether the pool of a descriptor whose free-list word is `free` is
+    /// empty, read through a global that points to the descriptor (0: none).
+    fn empty_with(free: Option<u64>) -> bool {
+        let mut descriptor = [0u64; 8];
+        let global: [usize; 1] = [match free {
+            Some(word) => {
+                descriptor[3] = word;
+                descriptor.as_ptr() as usize
+            }
+            None => 0,
+        }];
+        // SAFETY: a global that holds 0 or the address of a descriptor of
+        // eight words, both alive for the call.
+        unsafe { record_pool_empty(&POOL, global.as_ptr() as usize) }
+    }
+
+    #[test]
+    fn an_empty_pool_is_its_free_lists_end_mark_in_the_low_bits() {
+        assert!(empty_with(Some(0x1_FFFF)));
+        assert!(empty_with(Some(0xABCD_0000_0001_FFFF)));
+        assert!(!empty_with(Some(0x1_FFFE)));
+        assert!(!empty_with(Some(0x2_0000)));
+        assert!(!empty_with(Some(0)));
+    }
+
+    #[test]
+    fn a_pool_not_made_yet_is_not_empty() {
+        assert!(!empty_with(None));
+    }
 }

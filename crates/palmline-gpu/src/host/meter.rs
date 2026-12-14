@@ -212,10 +212,15 @@ impl Meter {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
             let (waits, waited_ms) = crate::pipeline::take_waits_in_play();
+            // Pipelines made while the title waited for them, since the start:
+            // with the waits beside them, the line says whether a long frame
+            // had a pipeline made in play behind it.
+            let (made_from_blob, made_compiled) = crate::pipeline::made_in_play();
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
                  {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 waits for pipelines in play {waits}, {waited_ms} ms",
+                 waits for pipelines in play {waits}, {waited_ms} ms; pipelines made in play since the start \
+                 {made_from_blob} from their blob, {made_compiled} compiled",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),

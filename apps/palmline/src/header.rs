@@ -8,7 +8,8 @@
 //!
 //! Nothing here names the user or the machine: no computer or account name,
 //! no serial numbers, no addresses. A `PALMLINE_*` variable whose value is a
-//! path is listed by its name alone.
+//! path is listed by its name alone, and so is one whose value is a secret
+//! (the Social channel's key, a session ticket, a password: [`is_secret`]).
 
 use std::path::Path;
 
@@ -131,13 +132,34 @@ fn is_path(value: &str) -> bool {
     value.contains(['\\', '/']) || value.as_bytes().get(1) == Some(&b':')
 }
 
+/// Whether a variable's value is a secret or names a private channel, which a
+/// log the player shares must not show: a key, ticket, password, token or
+/// secret by the end of its name (`PALMLINE_SOCIAL_KEY`, `PALMLINE_MP_TICKET`,
+/// `PALMLINE_MP_PASSWORD`, also a key name such as `PALMLINE_RADIO_KEY`, which
+/// costs nothing), and the Social channel's pipe and address.
+fn is_secret(name: &str) -> bool {
+    const ENDS: [&str; 8] = ["_KEY", "_TICKET", "_PASSWORD", "_PASSWD", "_TOKEN", "_SECRET", "_CREDENTIAL", "_CREDENTIALS"];
+    const NAMES: [&str; 2] = ["PALMLINE_SOCIAL_PIPE", "PALMLINE_SOCIAL_ADDR"];
+    let upper = name.to_ascii_uppercase();
+    ENDS.iter().any(|end| upper.ends_with(end)) || NAMES.contains(&upper.as_str())
+}
+
 /// `launch ...`: the run's options, and the `PALMLINE_*` variables set, by name
-/// and value except where the value is a path.
+/// and value except where the value is a path or a secret ([`is_secret`]):
+/// those by their name alone.
 fn launch_line(options: &str, env: &[(String, String)]) -> String {
     let mut vars: Vec<String> = env
         .iter()
         .filter(|(name, _)| name.starts_with("PALMLINE_"))
-        .map(|(name, value)| if is_path(value) { format!("{name}=<path>") } else { format!("{name}={value}") })
+        .map(|(name, value)| {
+            if is_secret(name) {
+                name.clone()
+            } else if is_path(value) {
+                format!("{name}=<path>")
+            } else {
+                format!("{name}={value}")
+            }
+        })
         .collect();
     vars.sort();
     let vars = if vars.is_empty() { "no PALMLINE_* variable set".to_owned() } else { vars.join(" ") };
@@ -405,6 +427,33 @@ mod tests {
         }
         // No path from the environment, so no user name with it.
         assert!(!lines.join("\n").contains("Somebody"));
+    }
+
+    #[test]
+    fn secrets_are_listed_by_name_only() {
+        let env: Vec<(String, String)> = [
+            ("PALMLINE_SOCIAL_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            ("PALMLINE_SOCIAL_PIPE", r"\\.\pipe\palmline-social-feedfacefeedfacefeedfacefeedface"),
+            ("PALMLINE_SOCIAL_ADDR", "127.0.0.1:41234"),
+            ("PALMLINE_MP_TICKET", "pb1.c2VjcmV0LXRpY2tldA"),
+            ("PALMLINE_MP_PASSWORD", "hunter2"),
+            ("PALMLINE_SOME_TOKEN", "tok-1"),
+            ("PALMLINE_SOME_SECRET", "sec-1"),
+            ("PALMLINE_MP", "hub"),
+        ]
+        .into_iter()
+        .map(|(n, v)| (n.to_owned(), v.to_owned()))
+        .collect();
+        let line = launch_line("no option", &env);
+        assert_eq!(
+            line,
+            "launch         no option; PALMLINE_MP=hub PALMLINE_MP_PASSWORD PALMLINE_MP_TICKET PALMLINE_SOCIAL_ADDR \
+             PALMLINE_SOCIAL_KEY PALMLINE_SOCIAL_PIPE PALMLINE_SOME_SECRET PALMLINE_SOME_TOKEN"
+        );
+        for (_, value) in &env[..7] {
+            assert!(!line.contains(value.as_str()), "{value} shown");
+        }
+        assert!(is_secret("palmline_mp_ticket") && !is_secret("PALMLINE_MP") && !is_secret("PALMLINE_KEYBOARD_DRIVING"));
     }
 
     #[test]

@@ -51,7 +51,7 @@ pub(crate) use formats::{
     DEPTH_FORMATS, SRGB, default_target_view_words, element, family, pc_format, stands_in, target_format,
     texture_layout, view_format,
 };
-pub(crate) use host_texture::HostTexture;
+pub(crate) use host_texture::{HostTexture, subresources_named};
 #[cfg(feature = "diagnostics")]
 pub(crate) use host_texture::HOST_TEXTURES;
 pub(crate) use hosted::{

@@ -490,7 +490,7 @@ impl<'a> Lower<'a> {
     /// console waves; a wave64 program on a host of 32-lane waves, whose
     /// retries are the forms of [`super::emit_forms`] for such programs; lane pairs or each
     /// host wave on its own; a program with an indirect exit, whose per-lane regions are not
-    /// known), or where the retry failed ([`with_split_joins`]), each lane keeps its own
+    /// known; an AMD host, [`crate::emit::amd_split_joins`]), or where the retry failed ([`with_split_joins`]), each lane keeps its own
     /// descriptor and the handle is non-uniform (`NonUniformResourceIndex`).
     fn whole_blocks(&self) -> Option<&[bool]> {
         self.whole_blocks.get_or_init(|| all_lane_blocks(self.x.st)).as_deref()
@@ -509,6 +509,9 @@ impl<'a> Lower<'a> {
             && !(self.x.native.wave64 && host_uses_wave32())
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
+            // Not on an AMD host (`PALMLINE_AMD_SPLIT_JOINS`): AMD's compiler crashed on the
+            // widened form, or the card lost its device on entering the world.
+            && !crate::emit::amd_split_joins()
             && whole.is_some();
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);

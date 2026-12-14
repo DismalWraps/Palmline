@@ -150,6 +150,26 @@ pub(super) fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
     })
 }
 
+/// Appends `line` to the list at `path` as a line of its own, in one write.
+/// A run that ended while it wrote (the guard notes a crash of the driver's
+/// compiler, and the process may go down soon after) can leave the last line
+/// without its end. The next line written would be joined onto it, and
+/// joined onto a strike, which is a comment, an entry would be no entry: the
+/// pipeline that crashed twice would be made again in every later run.
+pub(super) fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut last = *b"\n";
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let before = if last == *b"\n" { "" } else { "\n" };
+    // One write for the line and its end, so a cut can only shorten the
+    // last line, never split an entry from the end it needs.
+    file.write_all(format!("{before}{line}\n").as_bytes())
+}
+
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = keys.get_or_insert_with(|| {
@@ -472,7 +492,6 @@ fn lost(slot: usize) {
     if !known
         && let Some(dir) = crate::pipeline::blobs::dir()
     {
-        use std::io::Write;
         let path = dir.join(WARM_BAD_FILE);
         let fingerprint = warm_fingerprint();
         // These crashes depend on load and do not hit the same pipelines
@@ -486,8 +505,8 @@ fn lost(slot: usize) {
         } else {
             strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
         };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{line}");
+        if let Err(e) = append_line(&path, &line) {
+            tracing::warn!(error = %e, path = %path.display(), "pipelines: the crash could not be noted for later runs");
         }
     }
     let _ = p.made.set(None);
@@ -497,7 +516,13 @@ fn lost(slot: usize) {
     // and worker counts before replacing it, and count its queue slot done.
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
-    finished();
+    // One of the background's counts there, and is replaced by one of its kind.
+    let background = super::workers::is_background_slot(slot);
+    if background {
+        super::background::finished_one();
+    } else {
+        finished();
+    }
     // Each crashed worker stays parked with what the driver allocated for
     // its compile (hundreds of MB), so replacements are bounded: past that
     // the run ends, saying so, rather than growing past the worker cap.
@@ -508,7 +533,7 @@ fn lost(slot: usize) {
              and a pipeline that crashes it in two runs is left out from then on (palmline #208; PALMLINE_COMPILER_GUARD=0: \
              not caught)"
         ));
-    } else if !spawn_worker() {
+    } else if !(if background { super::workers::spawn_background_worker() } else { spawn_worker() }) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }

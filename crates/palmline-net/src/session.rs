@@ -30,17 +30,24 @@
 //!   (netcode: XChaCha20-Poly1305 for the connect token, ChaCha20-Poly1305
 //!   per packet) with a key both sides derive from it; a wrong password
 //!   gets no answer. Without one, packets are plain: for a LAN or a VPN.
+//!   In direct sessions the joining players see the host's address.
+//! - **Hub seat.** [`Host::start_hub`] runs the same session logic inside a
+//!   hub (`crate::hub`): no socket and no player of its own, players known
+//!   by virtual addresses and by the identity of their tickets (account,
+//!   name, crew tag), the lead's clock and weather relayed, an
+//!   [`Inspector`] asked before anything is relayed. [`Client::join_hub`]
+//!   joins such a session with a launcher's bundle.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use renet::{ChannelConfig, ClientId, ConnectionConfig, RenetClient, RenetServer, SendType, ServerEvent};
-use renet_netcode::{
-    ClientAuthentication, ConnectToken, NetcodeClientTransport, NetcodeServerTransport, ServerAuthentication, ServerConfig,
-};
+use renet_netcode::{ClientAuthentication, ConnectToken, NetcodeClientTransport, ServerAuthentication, ServerConfig};
 
 use crate::discovery::{Announce, LanResponder};
+use crate::hub::{self, Bundle, HubIdentity, HubLink, HubRole, LinkStats};
+use crate::transport::{ServerIo, ServerTransport};
 use crate::wire::{
     self, BodyPart, Channel, Character, ClaimDenied, DecodeError, Hello, Hit, Message, PlayerId, PlayerInfo, PlayerState, PROTOCOL_VERSION, Reject,
     RejectReason, SessionRules, Shot, VehicleId, VehicleState, Welcome, WorldState,
@@ -108,6 +115,57 @@ pub struct JoinConfig {
     pub host: SocketAddr,
     pub identity: Identity,
     pub password: Option<String>,
+}
+
+/// A hub session's settings (the hub's side): no player of its own.
+#[derive(Debug, Clone)]
+pub struct HubHostConfig {
+    pub session: u64,
+    /// The session's netcode key (`hub::session_netcode_key`).
+    pub netcode_key: [u8; 32],
+    /// The most players (1 to [`wire::MAX_PLAYERS`]).
+    pub max_players: usize,
+    pub rules: SessionRules,
+}
+
+/// A player's settings for a hub session.
+#[derive(Debug, Clone)]
+pub struct HubJoinConfig {
+    pub bundle: Bundle,
+    /// The nickname is replaced by the ticket's name.
+    pub identity: Identity,
+}
+
+/// What a hub checks before the session relays a player's message
+/// (plausibility: speed, teleports; progress counting).
+pub trait Inspector: Send {
+    /// A message of a joined player, before it is relayed.
+    fn inspect(&mut self, player: PlayerId, message: &Message, now: Instant) -> Verdict;
+    /// A player was taken in.
+    fn joined(&mut self, _info: &PlayerInfo) {}
+    /// A player left or was dropped.
+    fn left(&mut self, _player: PlayerId) {}
+}
+
+/// An inspector's ruling on one message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    Relay,
+    /// Not relayed; the player stays.
+    Drop,
+    /// The player is dropped, and why.
+    Kick(String),
+}
+
+/// The hub's part of a host.
+struct HubSeat {
+    session: u64,
+    /// The lead's connection: its clock and weather go to the others.
+    lead: Option<ClientId>,
+    /// The first player's Palmline version and game build: the others' must match.
+    pinned: Option<(String, [u8; 32])>,
+    /// The tickets' identities, by connection.
+    identities: HashMap<ClientId, HubIdentity>,
 }
 
 /// What happened in a session since the last update.
@@ -260,7 +318,7 @@ struct Peer {
 /// The hosting side of a session. It is a player too (id 0).
 pub struct Host {
     server: RenetServer,
-    transport: NetcodeServerTransport,
+    transport: ServerTransport,
     discovery: Option<LanResponder>,
     config: HostConfig,
     peers: HashMap<ClientId, Peer>,
@@ -276,6 +334,9 @@ pub struct Host {
     pending: Vec<SessionEvent>,
     /// Each player's last place, for the range of hits.
     places: HashMap<PlayerId, [f32; 3]>,
+    /// Set when a hub runs the session.
+    hub: Option<HubSeat>,
+    inspector: Option<Box<dyn Inspector>>,
 }
 
 impl Host {
@@ -301,9 +362,9 @@ impl Host {
             public_addresses,
             authentication,
         };
-        let transport = NetcodeServerTransport::new(server_config, socket)?;
+        let transport = ServerTransport::new(server_config, ServerIo::Udp(socket))?;
         let discovery = config.discovery.map(LanResponder::bind).transpose()?;
-        let me = PlayerInfo { id: PlayerId(0), nickname: config.identity.nickname.clone(), character: config.identity.character };
+        let me = PlayerInfo::new(PlayerId(0), config.identity.nickname.clone(), config.identity.character);
         let mut players = BTreeMap::new();
         players.insert(me.id, (me, None));
         Ok(Host {
@@ -319,7 +380,124 @@ impl Host {
             given_away: HashSet::new(),
             pending: Vec::new(),
             places: HashMap::new(),
+            hub: None,
+            inspector: None,
         })
+    }
+
+    /// Opens a session run by a hub: no socket and no player of its own.
+    /// [`Host::hub_deliver`] brings it its datagrams, [`Host::hub_outgoing`]
+    /// takes what it sends. Players are known by their tickets' identities;
+    /// a `Hello` must carry the ticket's name.
+    pub fn start_hub(config: HubHostConfig) -> Result<Host, NetError> {
+        if !(1..=wire::MAX_PLAYERS).contains(&config.max_players) {
+            return Err(NetError::Config(format!("max_players must be 1 to {}", wire::MAX_PLAYERS)));
+        }
+        let server_config = ServerConfig {
+            current_time: unix_now(),
+            max_clients: config.max_players,
+            protocol_id: NETCODE_PROTOCOL_ID,
+            public_addresses: vec![hub::HUB_MARKER],
+            authentication: ServerAuthentication::Secure { private_key: config.netcode_key },
+        };
+        let transport = ServerTransport::new(server_config, ServerIo::Hub { inbox: Default::default(), outbox: Vec::new() })?;
+        let identity = Identity {
+            nickname: "hub".to_owned(),
+            character: Character::Jason,
+            palmline_version: String::new(),
+            game_blake3: [0; 32],
+            mods: Vec::new(),
+        };
+        Ok(Host {
+            server: RenetServer::new(connection_config()),
+            transport,
+            discovery: None,
+            config: HostConfig {
+                bind: hub::HUB_MARKER,
+                max_players: config.max_players,
+                rules: config.rules,
+                identity,
+                password: None,
+                session_name: format!("hub session {}", config.session),
+                discovery: None,
+            },
+            peers: HashMap::new(),
+            players: BTreeMap::new(),
+            addr: hub::HUB_MARKER,
+            vehicles: BTreeSet::new(),
+            moved: Vec::new(),
+            given_away: HashSet::new(),
+            pending: Vec::new(),
+            places: HashMap::new(),
+            hub: Some(HubSeat { session: config.session, lead: None, pinned: None, identities: HashMap::new() }),
+            inspector: None,
+        })
+    }
+
+    /// Whether a hub runs this session.
+    pub fn is_hub(&self) -> bool {
+        self.hub.is_some()
+    }
+
+    /// Sets what checks the players' messages before they are relayed.
+    pub fn set_inspector(&mut self, inspector: Box<dyn Inspector>) {
+        self.inspector = Some(inspector);
+    }
+
+    /// Hub: a netcode packet of peer `peer`.
+    pub fn hub_deliver(&mut self, peer: u16, packet: &[u8]) {
+        self.transport.deliver(hub::peer_addr(peer), packet);
+    }
+
+    /// Hub: what the session sends, by peer.
+    pub fn hub_outgoing(&mut self) -> Vec<(u16, Vec<u8>)> {
+        self.transport.take_outgoing().into_iter().filter_map(|(addr, bytes)| Some((hub::peer_of(addr)?, bytes))).collect()
+    }
+
+    /// Hub: peer `peer` is gone (silent, kicked, bound elsewhere): its
+    /// connection ends now; `PlayerLeft` follows with the next update.
+    pub fn hub_drop(&mut self, peer: u16) {
+        let client = u64::from(peer);
+        if self.transport.client_addr(client).is_some() {
+            self.transport.disconnect(client, &mut self.server);
+        }
+    }
+
+    /// The player of a connection (in hub sessions the connection is the peer number).
+    pub fn player_of(&self, client: ClientId) -> Option<PlayerId> {
+        match self.peers.get(&client).map(|p| &p.state) {
+            Some(PeerState::Joined(id)) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The connection of a player (`None` for the host itself).
+    pub fn client_of(&self, player: PlayerId) -> Option<ClientId> {
+        self.players.get(&player).and_then(|(_, c)| *c)
+    }
+
+    /// The addresses the session knows its connections by: virtual ones
+    /// (`fd50:6c6d::/96`) in hub sessions.
+    pub fn client_addrs(&self) -> Vec<SocketAddr> {
+        self.transport.client_addrs()
+    }
+
+    /// Hub: takes a new connection's identity from its ticket (the connect
+    /// token's user data): whether it holds (this session, its own seat).
+    fn seat(&mut self, client: ClientId) -> bool {
+        let identity = self.transport.user_data(client).and_then(|d| HubIdentity::from_user_data(&d));
+        let addr_ok = self.transport.client_addr(client).and_then(hub::peer_of).map(u64::from) == Some(client);
+        let Some(seat) = &mut self.hub else { return true };
+        match identity {
+            Some(id) if addr_ok && id.session == seat.session => {
+                if id.role == HubRole::Lead && seat.lead.is_none() {
+                    seat.lead = Some(client);
+                }
+                seat.identities.insert(client, id);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The address the session listens on.
@@ -357,6 +535,9 @@ impl Host {
 
     /// The host's own player state.
     pub fn send_player(&mut self, mut state: PlayerState) {
+        if self.hub.is_some() {
+            return;
+        }
         state.player = PlayerId(0);
         self.places.insert(state.player, state.position);
         self.broadcast(&Message::Player(state), None);
@@ -364,24 +545,36 @@ impl Host {
 
     /// A shot of the host's, to show.
     pub fn send_shot(&mut self, mut shot: Shot) {
+        if self.hub.is_some() {
+            return;
+        }
         shot.shooter = PlayerId(0);
         self.broadcast(&Message::Shot(shot), None);
     }
 
     /// The host hit a player: forwarded when the rules and the range allow.
     pub fn hit(&mut self, target: PlayerId, weapon: u32, damage: u16, part: BodyPart) -> bool {
+        if self.hub.is_some() {
+            return false;
+        }
         let hit = Hit { shooter: PlayerId(0), target, weapon, damage: damage.clamp(1, wire::MAX_DAMAGE), part };
         self.forward_hit(hit, &mut Vec::new())
     }
 
     /// The host's health and armour, when they change.
     pub fn send_vitals(&mut self, health: u16, armour: u16) {
+        if self.hub.is_some() {
+            return;
+        }
         let (health, armour) = (health.min(wire::MAX_HEALTH), armour.min(wire::MAX_HEALTH));
         self.broadcast(&Message::Vitals { player: PlayerId(0), health, armour }, None);
     }
 
     /// The host died, killed by `killer` if a player did it.
     pub fn died(&mut self, killer: Option<PlayerId>, weapon: u32) {
+        if self.hub.is_some() {
+            return;
+        }
         let killer = killer.filter(|k| *k != PlayerId(0) && self.players.contains_key(k));
         self.broadcast(&Message::Died { player: PlayerId(0), killer, weapon }, None);
     }
@@ -408,6 +601,9 @@ impl Host {
 
     /// A vehicle the host drives (dropped for an id it gave away).
     pub fn send_vehicle(&mut self, mut state: VehicleState) {
+        if self.hub.is_some() {
+            return;
+        }
         state.owner = PlayerId(0);
         if !self.given_away.contains(&state.vehicle) && self.track_vehicle((state.owner, state.vehicle), Instant::now()) {
             self.broadcast(&Message::Vehicle(state), None);
@@ -417,7 +613,7 @@ impl Host {
     /// A vehicle of the host's that is gone, or one it gave away whose id
     /// it lets go of (nothing to tell then).
     pub fn vehicle_gone(&mut self, vehicle: VehicleId) {
-        if self.given_away.remove(&vehicle) {
+        if self.given_away.remove(&vehicle) || self.hub.is_some() {
             return;
         }
         if self.vehicles.remove(&(PlayerId(0), vehicle)) {
@@ -429,6 +625,9 @@ impl Host {
     /// `new_id`. Granted at once (the event comes with the next update) or
     /// refused with the reason.
     pub fn claim_vehicle(&mut self, owner: PlayerId, vehicle: VehicleId, new_id: VehicleId) -> Result<(), ClaimDenied> {
+        if self.hub.is_some() {
+            return Err(ClaimDenied::Unknown);
+        }
         if self.given_away.contains(&new_id) {
             return Err(ClaimDenied::IdTaken);
         }
@@ -530,6 +729,9 @@ impl Host {
         let id = self.players.iter().find(|(_, (_, c))| *c == Some(client)).map(|(id, _)| *id)?;
         self.players.remove(&id);
         self.places.remove(&id);
+        if let Some(i) = &mut self.inspector {
+            i.left(id);
+        }
         self.vehicles.retain(|(owner, _)| *owner != id);
         self.broadcast(&Message::PlayerLeft(id), None);
         Some(id)
@@ -547,21 +749,44 @@ impl Host {
         events.push(SessionEvent::Dropped { player, why });
     }
 
-    /// Checks a `Hello`: the player's info, or why not.
-    fn admit(&self, hello: &Hello) -> Result<PlayerId, RejectReason> {
-        if hello.palmline_version != self.config.identity.palmline_version {
-            return Err(RejectReason::PalmlineMismatch);
-        }
-        if hello.game_blake3 != self.config.identity.game_blake3 {
-            return Err(RejectReason::GameMismatch);
-        }
-        if self.players.values().any(|(p, _)| p.nickname.to_lowercase() == hello.nickname.to_lowercase()) {
-            return Err(RejectReason::NicknameTaken);
-        }
+    /// Checks a `Hello`: the player's info, or why not. In hub sessions the
+    /// name must be the ticket's, an account is in at most once, and the
+    /// first player's version and game build are everyone's.
+    fn admit(&self, client: ClientId, hello: &Hello) -> Result<PlayerInfo, RejectReason> {
+        let (account, crew_tag) = match &self.hub {
+            Some(seat) => {
+                let id = seat.identities.get(&client).ok_or(RejectReason::Identity)?;
+                if hello.nickname != id.name || self.players.values().any(|(p, _)| p.account == id.account) {
+                    return Err(RejectReason::Identity);
+                }
+                if let Some((version, game)) = &seat.pinned {
+                    if hello.palmline_version != *version {
+                        return Err(RejectReason::PalmlineMismatch);
+                    }
+                    if hello.game_blake3 != *game {
+                        return Err(RejectReason::GameMismatch);
+                    }
+                }
+                (id.account, id.crew_tag.clone())
+            }
+            None => {
+                if hello.palmline_version != self.config.identity.palmline_version {
+                    return Err(RejectReason::PalmlineMismatch);
+                }
+                if hello.game_blake3 != self.config.identity.game_blake3 {
+                    return Err(RejectReason::GameMismatch);
+                }
+                if self.players.values().any(|(p, _)| p.nickname.to_lowercase() == hello.nickname.to_lowercase()) {
+                    return Err(RejectReason::NicknameTaken);
+                }
+                (0, String::new())
+            }
+        };
         if self.players.len() >= self.config.max_players {
             return Err(RejectReason::Full);
         }
-        (1..wire::MAX_PLAYERS as u8).map(PlayerId).find(|id| !self.players.contains_key(id)).ok_or(RejectReason::Full)
+        let id = (0..wire::MAX_PLAYERS as u8).map(PlayerId).find(|id| !self.players.contains_key(id)).ok_or(RejectReason::Full)?;
+        Ok(PlayerInfo { id, nickname: hello.nickname.clone(), character: hello.character, account, crew_tag })
     }
 
     /// One step: receives, answers, relays, sends. Call it every frame with
@@ -577,8 +802,17 @@ impl Host {
             match event {
                 ServerEvent::ClientConnected { client_id } => {
                     self.peers.insert(client_id, Peer { state: PeerState::AwaitingHello { since: now }, rate: RateWindow::new(now) });
+                    if !self.seat(client_id) {
+                        self.close(client_id, RejectReason::Identity, now);
+                    }
                 }
                 ServerEvent::ClientDisconnected { client_id, .. } => {
+                    if let Some(seat) = &mut self.hub {
+                        seat.identities.remove(&client_id);
+                        if seat.lead == Some(client_id) {
+                            seat.lead = None;
+                        }
+                    }
                     let joined = matches!(self.peers.remove(&client_id).map(|p| p.state), Some(PeerState::Joined(_)));
                     if let Some(id) = self.leave(client_id).filter(|_| joined) {
                         events.push(SessionEvent::PlayerLeft(id));
@@ -640,10 +874,28 @@ impl Host {
                 return;
             }
         };
+        if let (Some(PeerState::Joined(id)), Some(inspector)) = (&state, &mut self.inspector) {
+            match inspector.inspect(*id, &message, now) {
+                Verdict::Relay => {}
+                Verdict::Drop => return,
+                Verdict::Kick(why) => {
+                    self.drop_peer(client, why, now, events);
+                    return;
+                }
+            }
+        }
         match (state, message) {
-            (Some(PeerState::AwaitingHello { .. }), Message::Hello(hello)) => match self.admit(&hello) {
-                Ok(id) => {
-                    let info = PlayerInfo { id, nickname: hello.nickname.clone(), character: hello.character };
+            (Some(PeerState::AwaitingHello { .. }), Message::Hello(hello)) => match self.admit(client, &hello) {
+                Ok(info) => {
+                    let id = info.id;
+                    if let Some(seat) = &mut self.hub
+                        && seat.pinned.is_none()
+                    {
+                        seat.pinned = Some((hello.palmline_version.clone(), hello.game_blake3));
+                    }
+                    if let Some(i) = &mut self.inspector {
+                        i.joined(&info);
+                    }
                     self.broadcast(&Message::PlayerJoined(info.clone()), None);
                     self.players.insert(id, (info.clone(), Some(client)));
                     if let Some(peer) = self.peers.get_mut(&client) {
@@ -703,6 +955,11 @@ impl Host {
                 self.broadcast(&Message::Died { player: id, killer, weapon }, Some(client));
                 events.push(SessionEvent::Died { player: id, killer, weapon });
             }
+            // A hub session's clock and weather come from its lead.
+            (Some(PeerState::Joined(_)), Message::World(w)) if self.hub.as_ref().is_some_and(|s| s.lead == Some(client)) => {
+                self.broadcast(&Message::World(w), Some(client));
+                events.push(SessionEvent::World(w));
+            }
             (_, other) => {
                 let what = format!("{other:?}");
                 let name = what.split(['(', ' ', '{']).next().unwrap_or("message").to_owned();
@@ -720,10 +977,45 @@ enum ClientState {
     Closed,
 }
 
+/// A player's end of the network: its own netcode socket (direct) or the
+/// hub link.
+enum ClientLink {
+    Direct(Box<NetcodeClientTransport>),
+    Hub(Box<HubLink>),
+}
+
+impl ClientLink {
+    fn update(&mut self, dt: Duration, client: &mut RenetClient) -> Result<(), String> {
+        match self {
+            ClientLink::Direct(t) => t.update(dt, client).map_err(|e| e.to_string()),
+            ClientLink::Hub(h) => h.update(dt, client),
+        }
+    }
+
+    fn send_packets(&mut self, client: &mut RenetClient) -> Result<(), String> {
+        match self {
+            ClientLink::Direct(t) => t.send_packets(client).map_err(|e| e.to_string()),
+            ClientLink::Hub(h) => h.send_packets(client),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        match self {
+            ClientLink::Direct(t) => t.disconnect(),
+            ClientLink::Hub(h) => h.disconnect(),
+        }
+    }
+}
+
 /// The joining side of a session.
 pub struct Client {
     client: RenetClient,
-    transport: NetcodeClientTransport,
+    transport: ClientLink,
+    /// How long joining may take (longer through a hub: the session may
+    /// not be open yet).
+    join_timeout: Duration,
+    /// A hub session's lead: its clock and weather go to the others.
+    lead: bool,
     identity: Identity,
     state: ClientState,
     started: Instant,
@@ -758,7 +1050,9 @@ impl Client {
             .map_err(|e| NetError::Config(format!("netcode: {e}")))?;
         Ok(Client {
             client: RenetClient::new(connection_config()),
-            transport,
+            transport: ClientLink::Direct(Box::new(transport)),
+            join_timeout: JOIN_TIMEOUT,
+            lead: false,
             identity: config.identity,
             state: ClientState::Connecting,
             started: Instant::now(),
@@ -766,6 +1060,68 @@ impl Client {
             given_away: HashSet::new(),
             stale: Vec::new(),
         })
+    }
+
+    /// Starts joining a hub session with a launcher's bundle: the game
+    /// talks to the hub only. The ticket's name is the nickname.
+    /// [`Client::update`] reports `Joined`, `Rejected` or `Disconnected`.
+    pub fn join_hub(config: HubJoinConfig) -> Result<Client, NetError> {
+        let mut identity = config.identity;
+        identity.nickname = config.bundle.name.clone();
+        if !wire::valid_nickname(&identity.nickname) {
+            return Err(NetError::Config("the ticket's name must be 1 to 24 characters".to_owned()));
+        }
+        let link = HubLink::new(&config.bundle, unix_now()).map_err(NetError::Config)?;
+        Ok(Client {
+            client: RenetClient::new(connection_config()),
+            transport: ClientLink::Hub(Box::new(link)),
+            join_timeout: hub::BIND_WAIT + JOIN_TIMEOUT,
+            lead: config.bundle.role == HubRole::Lead,
+            identity,
+            state: ClientState::Connecting,
+            started: Instant::now(),
+            rules: SessionRules::default(),
+            given_away: HashSet::new(),
+            stale: Vec::new(),
+        })
+    }
+
+    /// Whether we lead a hub session: our clock and weather go to the others.
+    pub fn is_lead(&self) -> bool {
+        self.lead
+    }
+
+    /// The clock and weather, from a hub session's lead (only once joined).
+    pub fn send_world(&mut self, world: WorldState) {
+        if self.lead && self.player_id().is_some() {
+            self.send(&Message::World(world));
+        }
+    }
+
+    /// The bytes and datagrams of a hub session's link.
+    pub fn link_stats(&self) -> Option<LinkStats> {
+        match &self.transport {
+            ClientLink::Hub(h) => Some(h.stats()),
+            ClientLink::Direct(_) => None,
+        }
+    }
+
+    /// The local address of a hub session's link.
+    pub fn hub_local_addr(&self) -> Option<SocketAddr> {
+        match &self.transport {
+            ClientLink::Hub(h) => h.local_addr().ok(),
+            ClientLink::Direct(_) => None,
+        }
+    }
+
+    /// Moves a hub session's link to a new local port, as a NAT that changed
+    /// its mapping would (for tests of `REBIND`).
+    #[doc(hidden)]
+    pub fn hub_move_socket(&mut self) -> std::io::Result<()> {
+        match &mut self.transport {
+            ClientLink::Hub(h) => h.move_socket(),
+            ClientLink::Direct(_) => Ok(()),
+        }
     }
 
     /// Our player id, once joined.
@@ -889,7 +1245,9 @@ impl Client {
         self.stale.retain(|(_, at)| now.duration_since(*at) < STALE_WINDOW);
         self.client.update(dt);
         if let Err(e) = self.transport.update(dt, &mut self.client) {
+            let hub = matches!(self.transport, ClientLink::Hub(_));
             let why = match self.state {
+                ClientState::Connecting if hub => format!("no connection to the session server: {e}"),
                 ClientState::Connecting => format!("no connection to the host ({e}): wrong address or password, or the port is blocked"),
                 _ => format!("connection lost: {e}"),
             };
@@ -908,7 +1266,7 @@ impl Client {
                 };
                 self.client.send_message(Channel::Control.id(), wire::encode(&Message::Hello(hello)));
                 self.state = ClientState::AwaitingWelcome;
-            } else if self.started.elapsed() > JOIN_TIMEOUT {
+            } else if self.started.elapsed() > self.join_timeout {
                 self.close("no answer from the host: wrong address or password, or the port is blocked".to_owned(), &mut events);
                 return events;
             }

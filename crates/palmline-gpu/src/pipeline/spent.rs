@@ -94,6 +94,52 @@ pub(crate) fn totals() -> [u64; PARTS] {
     TOTAL.each_ref().map(|t| t.load(Relaxed))
 }
 
+/// Processor time (user and kernel) the threads spent in their makings
+/// ([`cpu_timed`]), in microseconds: set against their wall time in the
+/// driver it tells a compile that works from one that waits (for a lock, or
+/// for a processor the title's threads hold).
+static MAKING_CPU_US: AtomicU64 = AtomicU64::new(0);
+
+fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+    ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) / 10
+}
+
+/// This thread's processor time so far (user and kernel), in microseconds.
+pub(crate) fn thread_cpu_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: this thread's pseudo handle and four valid out pointers.
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+    micros(user) + micros(kernel)
+}
+
+/// The process's processor time so far (user and kernel), in microseconds.
+pub(crate) fn process_cpu_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: this process's pseudo handle and four valid out pointers.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    micros(user) + micros(kernel)
+}
+
+/// `f` (a pipeline's making), the processor time it took on this thread
+/// added to the makers' ([`making_cpu_us`]).
+pub(crate) fn cpu_timed<T>(f: impl FnOnce() -> T) -> T {
+    let before = thread_cpu_us();
+    let r = f();
+    MAKING_CPU_US.fetch_add(thread_cpu_us().saturating_sub(before), Relaxed);
+    r
+}
+
+/// The makers' processor time in their makings since the start, microseconds.
+pub(crate) fn making_cpu_us() -> u64 {
+    MAKING_CPU_US.load(Relaxed)
+}
+
 /// The phases' line: each part's seconds since `from` ([`totals`]) and its
 /// share of `busy_us`, the threads' time spent making pipelines (the rest
 /// is said as "other"), largest first.

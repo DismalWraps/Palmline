@@ -80,6 +80,13 @@ pub(crate) fn render_phases_hooked() {
     PHASES_HOOKED.store(true, Ordering::Release);
 }
 
+/// Whether the title's render phases are built ([`super::wait_until_all_made`]
+/// returned), or their build is not hooked in this run and so cannot be
+/// told: then this is true from the start, and nothing waits on it.
+pub(crate) fn render_phases_built() -> bool {
+    !PHASES_HOOKED.load(Ordering::Acquire) || super::hold::PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Whether a creation now falls in the world's load: the render-phase
 /// detour is placed, the hold is over, the phases are not built yet, and
 /// the hold ended less than [`WORLD_LOAD_WINDOW_MS`] ago. Without the

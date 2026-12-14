@@ -2,7 +2,8 @@
 //! menu (`palmline_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! its own, and a short notice of its own ([`toast`]: an achievement) at
+//! one of six places the player picks.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -150,15 +151,57 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and the
+/// short notice's ([`toast`], where [`ToastAt`] says).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Toast = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
+
+/// Where the short notice ([`toast`]) shows: a corner, or the middle of the top or the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastAt {
+    #[default]
+    TopRight = 0,
+    TopLeft = 1,
+    BottomRight = 2,
+    BottomLeft = 3,
+    Top = 4,
+    Bottom = 5,
+}
+
+impl ToastAt {
+    pub const ALL: [ToastAt; 6] =
+        [ToastAt::TopRight, ToastAt::TopLeft, ToastAt::BottomRight, ToastAt::BottomLeft, ToastAt::Top, ToastAt::Bottom];
+
+    fn of(n: u8) -> ToastAt {
+        ToastAt::ALL.get(usize::from(n)).copied().unwrap_or_default()
+    }
+
+    /// The picture's top left corner for a picture `w` x `h` on an output `width` x `height`,
+    /// `inset` from its edges.
+    fn at(self, (width, height): (u32, u32), (w, h): (u32, u32), inset: u32) -> (u32, u32) {
+        let (left, right) = (inset, width.saturating_sub(w + inset));
+        let (top, bottom) = (inset, height.saturating_sub(h + inset));
+        let middle = width.saturating_sub(w) / 2;
+        match self {
+            ToastAt::TopRight => (right, top),
+            ToastAt::TopLeft => (left, top),
+            ToastAt::BottomRight => (right, bottom),
+            ToastAt::BottomLeft => (left, bottom),
+            ToastAt::Top => (middle, top),
+            ToastAt::Bottom => (middle, bottom),
+        }
+    }
+}
+
+/// Where the notice shown last asked to be ([`ToastAt`] as its number).
+static TOAST_AT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -179,7 +222,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -281,6 +324,49 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// The number of the notice shown last ([`notice`]), 0 for none.
+static NOTICE: AtomicU64 = AtomicU64::new(0);
+
+/// Shows a short notice (`Some`: the car radio's station and song) in the
+/// bottom left corner from the next present on, or takes it away (`None`).
+/// It gives way to the benchmark and the pipelines' progress, which show
+/// there too: while one of them shows, no notice is put over it (`false`),
+/// and taking a notice away leaves theirs.
+pub fn notice(panel: Option<Panel>) -> bool {
+    let slot = &SLOTS[Place::Top as usize];
+    let number = || slot.panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(n, _)| *n);
+    let ours = slot.shown.load(Ordering::Acquire).then(number).flatten().map(|n| n == NOTICE.load(Ordering::Acquire));
+    match panel {
+        // Something else shows there.
+        Some(_) if ours == Some(false) => false,
+        Some(panel) => {
+            put(Place::Top, panel);
+            NOTICE.store(number().unwrap_or(0), Ordering::Release);
+            true
+        }
+        None => {
+            if ours == Some(true) {
+                take_away(Place::Top);
+            }
+            true
+        }
+    }
+}
+
+/// Shows a short notice painted by `painter` (an achievement) at `at` from the next present on,
+/// in place of the one shown there, or takes it away (`None`). It has a place of its own: the
+/// car radio's notice, the benchmark and the pipelines' progress stay where they are. Its owner
+/// takes it away after a few seconds; nothing here keeps it longer.
+pub fn toast(painter: Option<Painter>, at: ToastAt) {
+    match painter {
+        Some(painter) => {
+            TOAST_AT.store(at as u8, Ordering::Release);
+            put_content(Place::Toast, Content::Painted(painter));
+        }
+        None => take_away(Place::Toast),
+    }
 }
 
 /// Whether a panel is to be drawn.
@@ -982,7 +1068,8 @@ mod copy {
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{
-        Look, MENUS, PLACES, Panel, Place, SLOTS, Texel, drawn_at, encode, picture, raster, scale, size, squeeze, squeeze_of,
+        Look, MENUS, PLACES, Panel, Place, SLOTS, TOAST_AT, Texel, ToastAt, drawn_at, encode, picture, raster, scale, size,
+        squeeze, squeeze_of,
     };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
@@ -1016,7 +1103,12 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+
+    /// Where the notice is drawn now ([`super::toast`]).
+    fn toast_at() -> ToastAt {
+        ToastAt::of(TOAST_AT.load(std::sync::atomic::Ordering::Acquire))
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1087,7 +1179,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Toast => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1153,6 +1245,7 @@ mod copy {
             Place::Corner => (inset, inset),
             // Bottom left: the pipelines' progress stays out of the picture's middle.
             Place::Top => (inset, height - f.Height - inset),
+            Place::Toast => toast_at().at((width, height), (f.Width, f.Height), inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1195,6 +1288,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
             Place::Top => (inset, height - f.Height - inset),
+            Place::Toast => toast_at().at((width, height), (f.Width, f.Height), inset),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
@@ -1277,6 +1371,23 @@ mod tests {
         assert_eq!(columns(&panel.rows[0]), [0, 27]);
     }
 
+    /// The notice stands `inset` from the edges it is at, or in the middle across.
+    #[test]
+    fn the_notice_is_where_it_was_asked() {
+        use super::ToastAt;
+        let out = (1920, 1080);
+        let pic = (400, 100);
+        assert_eq!(ToastAt::TopRight.at(out, pic, 16), (1504, 16));
+        assert_eq!(ToastAt::TopLeft.at(out, pic, 16), (16, 16));
+        assert_eq!(ToastAt::BottomRight.at(out, pic, 16), (1504, 964));
+        assert_eq!(ToastAt::BottomLeft.at(out, pic, 16), (16, 964));
+        assert_eq!(ToastAt::Top.at(out, pic, 16), (760, 16));
+        assert_eq!(ToastAt::Bottom.at(out, pic, 16), (760, 964));
+        // Larger than the output: at its edge, never past it.
+        assert_eq!(ToastAt::BottomRight.at((300, 80), pic, 16), (0, 0));
+        assert_eq!(ToastAt::of(9), ToastAt::TopRight);
+    }
+
     /// While the F1 or the F2 menu is open the performance panel (the corner) is not drawn, the
     /// menu and the other places are; it comes back when the last menu closes, and only if it
     /// was shown: its own state is not touched.
@@ -1292,6 +1403,7 @@ mod tests {
         assert!(menus_open() && !corner(true), "F1 open: hidden");
         assert!(drawn_at(Place::Middle, true, MENUS.load(Ordering::Acquire)), "the menu itself is drawn");
         assert!(drawn_at(Place::Top, true, MENUS.load(Ordering::Acquire)));
+        assert!(drawn_at(Place::Toast, true, MENUS.load(Ordering::Acquire)), "a notice shows over a menu");
         menu_open(Menu::Mods, true);
         menu_open(Menu::Settings, false);
         assert!(!corner(true), "F2 still open: still hidden");

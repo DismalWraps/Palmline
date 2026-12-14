@@ -6,22 +6,33 @@
 //!
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
-//! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
-//! shader replacements, the driver, the static samplers' places
-//! (`super::samplers`), the host's D3D12 runtime and the environment's
-//! switches. The file holds a hash of all of them ([`Parts`]); a file of
-//! another identity is not read, and the next save writes it anew. A name
+//! sources of the translator and of the pipelines' descriptions (the files
+//! `pipeline-sources.txt` lists, hashed by `build.rs`), this crate's
+//! dependencies, the compiler and the build's configuration, the
+//! translation's settings ([`translation_settings`]), the shader
+//! replacements, the driver and the host's capabilities, the static
+//! samplers' places (`super::samplers`), the host's D3D12 runtime and the
+//! environment's switches. The file holds a digest of each of them and one
+//! of all ([`Parts`]); a file of another identity is not read, the start
+//! says which of them changed, and the next save writes it anew. A name
 //! with this run's own sampler places is never kept ([`note`]). A pipeline
 //! passed over by the manifest still has its blob checked on disk
 //! (`super::blobs::on_disk`), so a missing or deleted blob is made as before.
 //!
-//! The file, `warm-manifest-v1.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), then records of 32 bytes: the title pipeline's key
-//! and its blob's name, 16 bytes each (both are 32 hex digits). A torn last
-//! record is ignored; of two records of one key the later wins. It is written
-//! whole, to a temporary name renamed over it, by whoever saves the list of
-//! creations (`super::blobs::save_created`), when something changed.
+//! Not the executable's hash, which it was keyed by before: every new
+//! `palmline.exe`, one that changed only the audio or the menus included,
+//! threw the manifest away, and its first start described and translated
+//! every listed pipeline again (after larpcity/larp 63302cab, #5928, and
+//! c01b04f3, #5926, ExzoTikStyle, GPL-3.0).
+//!
+//! The file, `warm-manifest-v2.bin` beside the blobs: [`MAGIC`], the
+//! identity (32 bytes), the number of parts (2 bytes), each part as the
+//! length of its name (1 byte), its name and its digest (32 bytes), then
+//! records of 32 bytes: the title pipeline's key and its blob's name, 16
+//! bytes each (both are 32 hex digits). A torn last record is ignored; of
+//! two records of one key the later wins. It is written whole, to a
+//! temporary name renamed over it, by whoever saves the list of creations
+//! (`super::blobs::save_created`), when something changed.
 //!
 //! `PALMLINE_WARM_MANIFEST` (read as `palmline_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -37,19 +48,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"VICMAN01";
+const FILE: &str = "warm-manifest-v2.bin";
+/// The file of the builds that keyed it by the executable's hash.
+const OLD_FILE: &str = "warm-manifest-v1.bin";
+const MAGIC: &[u8; 8] = b"VICMAN02";
 /// The first of the identity's parts: a change of the format or of what a
 /// name follows from changes it.
-const VERSION: &[u8] = b"warm-manifest-v1";
+const VERSION: &[u8] = b"warm-manifest-v2";
 const IDENTITY: usize = 32;
-const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
+/// A part's name and digest, as the file keeps them.
+type Part = (String, [u8; 32]);
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
-/// itself.
-const RUNTIME_ONLY: [&str; 31] = [
+/// itself. (Slices, not arrays of a stated length: a name added is one
+/// line, after larpcity/larp 4b92c07c, mihalij.)
+const RUNTIME_ONLY: &[&str] = &[
     // Whether the driver compiles again in the background, not what it is
     // given.
     "PALMLINE_D3D12_BACKGROUND_OFF",
@@ -74,6 +89,9 @@ const RUNTIME_ONLY: [&str; 31] = [
     "PALMLINE_STACKS_AT_KILL",
     "PALMLINE_TITLE_WATCHDOG",
     "PALMLINE_CARD_WAIT_BOUND_S",
+    // How long a hold with none made waits before the title goes on
+    // (`make::hold` `hold_stuck`): what is made does not change.
+    "PALMLINE_HOLD_STUCK_S",
     // A/B switches of memory, queue order and frame pacing, the menu's
     // input during the warm-up, and the benchmark: none reaches a
     // pipeline's description.
@@ -81,11 +99,53 @@ const RUNTIME_ONLY: [&str; 31] = [
     "PALMLINE_POOL_VIEW_RECLAIM",
     "PALMLINE_COPY_BEHIND_QUEUES",
     "PALMLINE_MENU_INPUT_EARLY",
+    // Which pipelines the hold waits for and which are made in the
+    // background after it (`make::background`): when, not how, they are made.
+    "PALMLINE_PIPELINE_BACKGROUND",
+    "PALMLINE_PIPELINE_BACKGROUND_KEEP",
+    "PALMLINE_PIPELINE_BACKGROUND_YIELD",
+    "PALMLINE_PIPELINE_COLD",
+    // Whether the blobs are packed (`blobs` `pack`): where an entry is
+    // kept, not its name.
+    "PALMLINE_PIPELINE_BLOB_PACKS",
     "PALMLINE_FG_MIDFRAME",
+    // Which queue Streamline's swap chain presents on (`crate::slfg`).
+    "PALMLINE_SL_PRESENT_QUEUE",
+    // How many unused mip levels are kept (`mips` `kept_cap`): a residency
+    // ceiling. A texture is made with the same description at any ceiling,
+    // so no pipeline's description or translation follows from it, and a
+    // change of it must not throw the kept pipelines away.
+    "PALMLINE_KEPT_MIPS_MB",
+    // Whether typeless sRGB textures are made castable to their family's
+    // formats on AMD (`formatviews` `amd_srgb_casts`): how a texture is
+    // made, not a pipeline's description.
+    "PALMLINE_AMD_SRGB_CASTS",
     "PALMLINE_BENCH_SECONDS",
     "PALMLINE_BENCH_DIR",
     "PALMLINE_FILE_LOG",
     "PALMLINE_YIELD",
+    // Whether the title's resources share the alias pool's pages
+    // (`cardmem` `share_pool`): the memory a resource is placed in, not a
+    // pipeline's description (larpcity/larp 47cffcc3, mihalij).
+    "PALMLINE_ALIAS_SHARE",
+    // Frame pacing, the swap chain's buffers, the upscaler's version, the
+    // way small copies and the settle before a sweep are sent, the
+    // shadow buffers' copies on a shared-memory card, the driver's
+    // Anti-Lag and the title's render threads: how frames are sent and
+    // paced, none a pipeline's description (after larpcity/larp's list).
+    "PALMLINE_EVEN_PACING",
+    "PALMLINE_SWAP_BUFFERS",
+    "PALMLINE_FSR_VERSION",
+    "PALMLINE_INLINE_SMALL_COPIES",
+    "PALMLINE_SWEEP_SETTLE",
+    "PALMLINE_UMA_SINGLE_COPY",
+    "PALMLINE_ANTILAG2",
+    "PALMLINE_SUBRENDER_WORKERS",
+    // The route painted on the road (`crate::gps_line`): passes and
+    // pipelines of our own, never the title's.
+    "PALMLINE_GPS_LINE",
+    "PALMLINE_GPS_LINE_COLOUR",
+    "PALMLINE_GPS_LINE_STRENGTH",
 ];
 /// Nor do these: the input mapping and button prompts, the mouse, pad,
 /// DualSense and driving knobs, and the input recordings, all read only in
@@ -99,8 +159,13 @@ const RUNTIME_ONLY: [&str; 31] = [
 /// to a pad, key prompts to PlayStation ones), and every drawn pipeline
 /// was described again: one such switch cost 1764 s of translating
 /// (larpcity/larp ec83def, #5890, Yahia Kemari, GPL-3.0, for the first five
-/// of larp's; the rest are Palmline's own).
-const INPUT_AND_PLAY_ONLY: [&str; 47] = [
+/// of larp's; the rest are Palmline's own). The audio's, the car radio's,
+/// the title's start (videos and prologue skipped) and the mods' switches,
+/// read in `palmline_hle`, `palmline_formats`, `palmline_radio` or
+/// `palmline`, are of the same kind (`PALMLINE_DSP_REVERB` after
+/// larpcity/larp f882d559, #5003, Saurabh Bhoir). None of these is read in
+/// this crate or the translator ([`tests`] checks it).
+const INPUT_AND_PLAY_ONLY: &[&str] = &[
     "PALMLINE_CONTROLS",
     "PALMLINE_CONTROLS_INI",
     "PALMLINE_PROMPTS",
@@ -148,9 +213,89 @@ const INPUT_AND_PLAY_ONLY: [&str; 47] = [
     "PALMLINE_MP_CREATE",
     "PALMLINE_MP_GHOST",
     "PALMLINE_MP_WALK",
+    "PALMLINE_MP",
+    "PALMLINE_MAP_DRAG_INVERT",
+    "PALMLINE_IME_DETACH",
+    "PALMLINE_DSP_REVERB",
+    "PALMLINE_AUDIO_LOCK",
+    "PALMLINE_SILENT_AUDIO",
+    "PALMLINE_VOICE_LOG",
+    "PALMLINE_XMA_DUMP",
+    "PALMLINE_XMA_PRIORITY",
+    "PALMLINE_XMA_REFERENCE",
+    "PALMLINE_XMA_STREAMS",
+    "PALMLINE_RADIO",
+    "PALMLINE_SKIP_BINK",
+    "PALMLINE_SKIP_INTRO",
+    "PALMLINE_SKIP_PROLOGUE",
+    "PALMLINE_NO_MODS",
+    "PALMLINE_MOD_TICK",
+    "PALMLINE_RAXU_MENU",
+    "PALMLINE_NO_ADVISOR",
+    "PALMLINE_MENU_SHOTS",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["PALMLINE_PRELOAD_", "PALMLINE_LOG_"];
+
+/// The settings of the picture, the window and the game that the F1 menu
+/// and the launcher set: the output's size and frame rate, upscalers and
+/// frame generation, the overlay, Reflex, the title's own options (depth of
+/// field, exposure, sharpening, texture detail, first person, the weather
+/// hook) and the layer's own passes after the title's (the indirect light's
+/// stand-in, CPU-visible card memory). A title option that makes the title
+/// create other pipelines gives them other keys, so the manifest needs no
+/// identity for it; none changes how one key is described: none is read by
+/// the translator or in `crate::pipeline` ([`tests`] checks it). In the
+/// identity, a package that set the output's size threw the manifest away
+/// for the next start of a package that did not (2026-12-13).
+const PICTURE_AND_GAME_SETTINGS: &[&str] = &[
+    "PALMLINE_RESOLUTION",
+    "PALMLINE_FRAME_RATE",
+    "PALMLINE_WINDOW_MAX",
+    "PALMLINE_RENDER_SCALE",
+    "PALMLINE_TITLE_UPSCALER",
+    "PALMLINE_UPSCALER",
+    "PALMLINE_UPSCALER_SCALE",
+    "PALMLINE_DLSS_PATH",
+    "PALMLINE_DLSS_PRESET",
+    "PALMLINE_XESS_PATH",
+    "PALMLINE_FRAME_GENERATION",
+    "PALMLINE_FRAME_GENERATOR",
+    "PALMLINE_REFLEX",
+    "PALMLINE_PERF_OVERLAY",
+    "PALMLINE_HUD_SCALE",
+    "PALMLINE_HUD_PLACEMENT",
+    "PALMLINE_LANGUAGE",
+    "PALMLINE_DOF",
+    "PALMLINE_EXPOSURE",
+    "PALMLINE_SHARPENING",
+    "PALMLINE_TEXTURE_DETAIL",
+    "PALMLINE_FIRST_PERSON",
+    "PALMLINE_NO_NUDITY",
+    "PALMLINE_WEATHER_FIX",
+    "PALMLINE_AMBIENT",
+    "PALMLINE_AMBIENT_AIR",
+    "PALMLINE_CVV",
+];
+/// Nor do those with these prefixes: the preload's and the log's, the
+/// overlay panel's look (our own drawing), and the car radio's, the
+/// multiplayer's, the trainer's probes', the title's storage reads' knobs
+/// and the Social channel's (read outside this crate, checked in [`tests`]
+/// for the last five). The Social channel's key and a session's ticket are
+/// new at each launcher start: in the identity they would start a new warm
+/// manifest every time, and their digest would be kept on disk.
+const RUNTIME_ONLY_PREFIXES: &[&str] = &[
+    "PALMLINE_PRELOAD_",
+    "PALMLINE_LOG_",
+    "PALMLINE_PANEL_",
+    "PALMLINE_RADIO_",
+    "PALMLINE_MP_",
+    "PALMLINE_TRAINER_",
+    "PALMLINE_DSTORAGE_",
+    "PALMLINE_SOCIAL_",
+];
+/// The prefixes of [`RUNTIME_ONLY_PREFIXES`] whose variables this crate and
+/// the translator never read.
+#[cfg(test)]
+const PREFIXES_READ_ELSEWHERE: &[&str] = &["PALMLINE_RADIO_", "PALMLINE_MP_", "PALMLINE_TRAINER_", "PALMLINE_DSTORAGE_", "PALMLINE_SOCIAL_"];
 
 /// `PALMLINE_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,6 +353,9 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
+    /// The digests the identity is made of, written into the file so that a
+    /// later start can say which of them changed.
+    parts: Vec<Part>,
     state: Mutex<State>,
 }
 
@@ -227,7 +375,8 @@ fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
 /// the listed pipelines are queued; until then every pipeline is made as
-/// without one). Hashes the executable, on the calling thread.
+/// without one), and says in one line whether it is reused, and when not,
+/// why not.
 pub(crate) fn load() {
     if MANIFEST.get().is_some() {
         return;
@@ -242,29 +391,38 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
-    let Some(identity) = identity_now(dir) else { return };
+    let parts = parts_now(dir).named();
+    let identity = identity_of(&parts);
     let path = dir.join(FILE);
-    let (entries, found) = match std::fs::read(&path) {
+    let (entries, why_not) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            Some(entries) => (Some(entries), String::new()),
+            None => (None, match stored_parts(&bytes) {
+                Some(stored) => format!("changed: {}", changed(&stored, &parts).join(", ")),
+                None => "the file is not one of this format".to_owned(),
+            }),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let old = dir.join(OLD_FILE).is_file();
+            (None, if old { "the file is an older build's, keyed by its executable" } else { "none kept yet" }.to_owned())
+        }
         Err(e) => {
             tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (Entries::new(), "unreadable")
+            (None, "unreadable".to_owned())
         }
     };
+    let reused = entries.is_some();
+    let entries = entries.unwrap_or_default();
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, state: Mutex::new(State { entries, dirty: false }) };
+    let loaded = Loaded { mode, path, identity, parts, state: Mutex::new(State { entries, dirty: false }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
-    if count > 0 {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+    if reused {
+        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: reused, pipelines with a blob on disk are passed over undescribed");
     } else {
-        tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
+        tracing::info!(why = %why_not, ?mode, ms, "pipeline warm manifest: not reused, every listed pipeline is described again this start");
     }
 }
 
@@ -351,7 +509,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
         state.entries.iter().map(|(k, v)| (*k, *v)).collect()
     };
     let count = entries.len();
-    let bytes = encode(&loaded.identity, entries);
+    let bytes = encode(&loaded.identity, &loaded.parts, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
             tracing::debug!(
@@ -369,14 +527,60 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     }
 }
 
-/// The file's entries, if it is a manifest of `identity`.
-fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
-    if bytes.len() < HEADER || &bytes[..MAGIC.len()] != MAGIC || bytes[MAGIC.len()..HEADER] != identity[..] {
+/// The file's parts ([`Part`]) and where its records begin; `None` if it is
+/// not a file of this format or its head is cut short.
+fn head(bytes: &[u8]) -> Option<(Vec<Part>, usize)> {
+    if bytes.get(..MAGIC.len())? != MAGIC {
         return None;
     }
+    let mut at = MAGIC.len() + IDENTITY;
+    let count = u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+    at += 2;
+    let mut parts = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let length = usize::from(*bytes.get(at)?);
+        let name = String::from_utf8_lossy(bytes.get(at + 1..at + 1 + length)?).into_owned();
+        at += 1 + length;
+        let digest: [u8; 32] = bytes.get(at..at + 32)?.try_into().ok()?;
+        at += 32;
+        parts.push((name, digest));
+    }
+    Some((parts, at))
+}
+
+/// The parts a file was written with, to tell which of them changed.
+fn stored_parts(bytes: &[u8]) -> Option<Vec<Part>> {
+    head(bytes).map(|(parts, _)| parts)
+}
+
+/// The names of the parts that differ between `stored` and `now`: changed,
+/// added or gone. A switch is named by its variable.
+fn changed(stored: &[Part], now: &[Part]) -> Vec<String> {
+    let before: HashMap<&str, &[u8; 32]> = stored.iter().map(|(n, d)| (n.as_str(), d)).collect();
+    let after: HashMap<&str, &[u8; 32]> = now.iter().map(|(n, d)| (n.as_str(), d)).collect();
+    let mut names: Vec<String> = now
+        .iter()
+        .filter(|(name, digest)| before.get(name.as_str()) != Some(&digest))
+        .map(|(name, _)| if before.contains_key(name.as_str()) { name.clone() } else { format!("{name} (set)") })
+        .chain(stored.iter().filter(|(name, _)| !after.contains_key(name.as_str())).map(|(name, _)| format!("{name} (unset)")))
+        .collect();
+    if names.is_empty() {
+        // Every part the same and yet another identity: the identity's own
+        // version.
+        names.push("format".to_owned());
+    }
+    names
+}
+
+/// The file's entries, if it is a manifest of `identity`.
+fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
+    if bytes.get(MAGIC.len()..MAGIC.len() + IDENTITY)? != identity {
+        return None;
+    }
+    let (_, records) = head(bytes)?;
     let mut entries = Entries::new();
     // `chunks_exact` leaves a torn last record out.
-    for record in bytes[HEADER..].chunks_exact(RECORD) {
+    for record in bytes[records..].chunks_exact(RECORD) {
         let (key, name) = record.split_at(16);
         if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
             entries.insert(key, name);
@@ -386,11 +590,21 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
 }
 
 /// The file of `entries` (in sorted order, so that one content is one file).
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+/// A part's name is cut to 255 bytes; past 65535 parts the rest are left out
+/// of the file (not of the identity).
+fn encode(identity: &[u8; IDENTITY], parts: &[Part], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
     entries.sort_unstable();
-    let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
+    let mut bytes = Vec::with_capacity(MAGIC.len() + IDENTITY + 2 + parts.len() * 64 + entries.len() * RECORD);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
+    let parts = &parts[..parts.len().min(usize::from(u16::MAX))];
+    bytes.extend_from_slice(&(parts.len() as u16).to_le_bytes());
+    for (name, digest) in parts {
+        let name = &name.as_bytes()[..name.len().min(255)];
+        bytes.push(name.len() as u8);
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(digest);
+    }
     for (key, name) in entries {
         bytes.extend_from_slice(&key);
         bytes.extend_from_slice(&name);
@@ -401,7 +615,7 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -445,11 +659,14 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 struct Parts {
     /// The blobs' folder (adapter, driver and PIX mode, or vkd3d-proton's host).
     dir: Vec<u8>,
-    /// The executable's hash: the translator, the host's description of a
-    /// pipeline and every other compiled part.
-    exe: [u8; 32],
-    /// The translation's settings ([`translation_settings`]); its sources
-    /// are in [`Parts::exe`].
+    /// The digests of the translator's sources and of this crate's sources a
+    /// pipeline's description follows from (`pipeline-sources.txt`, hashed
+    /// by `build.rs`), of this crate's dependencies in `Cargo.lock`, and the
+    /// compiler's version and the build's configuration (features, target,
+    /// profile, opt-level, a digest of the compiler's flags): the same
+    /// sources built otherwise can describe pipelines otherwise.
+    build: Build,
+    /// The translation's settings ([`translation_settings`]).
     translation: [u8; 32],
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
@@ -458,6 +675,10 @@ struct Parts {
     /// (they choose a replacement's variant).
     driver: Option<u32>,
     blackwell: bool,
+    /// The host's capabilities a description or the choice of a pipeline
+    /// reads (`super::host`, `super::make`): mesh shaders, depth bounds, and
+    /// whether the card is AMD's.
+    capabilities: [bool; 3],
     /// What the static samplers' places in a name are this run
     /// (`super::samplers::identity`): the list's, none, or this run's own.
     samplers: &'static [u8],
@@ -467,124 +688,112 @@ struct Parts {
     env: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+/// What [`Parts::build`] holds: the `MANIFEST_*` variables `build.rs` sets.
+#[derive(Clone)]
+struct Build {
+    translator: &'static str,
+    pipeline: &'static str,
+    dependencies: &'static str,
+    rustc: &'static str,
+    config: &'static str,
+}
+
+/// This build's [`Build`].
+const BUILD: Build = Build {
+    translator: env!("MANIFEST_TRANSLATOR_SOURCES"),
+    pipeline: env!("MANIFEST_PIPELINE_SOURCES"),
+    dependencies: env!("MANIFEST_DEPENDENCIES"),
+    rustc: env!("MANIFEST_RUSTC"),
+    config: env!("MANIFEST_BUILD_CONFIG"),
+};
+
+/// The digest of one part's bytes.
+fn digest_of(bytes: &[u8]) -> [u8; 32] {
+    *blake3::hash(bytes).as_bytes()
+}
+
 impl Parts {
-    fn identity(&self) -> [u8; IDENTITY] {
-        let mut hash = blake3::Hasher::new();
-        let mut part = |bytes: &[u8]| {
-            hash.update(&(bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
-        };
-        part(VERSION);
-        part(&self.dir);
-        part(&self.exe);
-        part(&self.translation);
-        part(&[u8::from(self.diagnostics)]);
-        part(&self.replacements);
+    /// Each part's name and digest, in a fixed order: what the file keeps
+    /// to say which of them changed ([`changed`]). A switch is a part of
+    /// its own, named by its variable.
+    fn named(&self) -> Vec<Part> {
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
-        part(&driver);
-        part(self.samplers);
-        for module in &self.modules {
-            part(module);
-        }
-        part(&(self.env.len() as u64).to_le_bytes());
+        let mut parts: Vec<Part> = vec![
+            ("blobs folder".to_owned(), digest_of(&self.dir)),
+            ("translator sources".to_owned(), digest_of(self.build.translator.as_bytes())),
+            ("pipeline sources".to_owned(), digest_of(self.build.pipeline.as_bytes())),
+            ("dependencies".to_owned(), digest_of(self.build.dependencies.as_bytes())),
+            ("compiler".to_owned(), digest_of(self.build.rustc.as_bytes())),
+            ("build configuration".to_owned(), digest_of(self.build.config.as_bytes())),
+            ("translation settings".to_owned(), self.translation),
+            ("diagnostics".to_owned(), digest_of(&[u8::from(self.diagnostics)])),
+            ("shader replacements".to_owned(), self.replacements),
+            ("driver".to_owned(), digest_of(&driver)),
+            ("host capabilities".to_owned(), digest_of(&self.capabilities.map(u8::from))),
+            ("sampler places".to_owned(), digest_of(self.samplers)),
+            ("d3d12.dll".to_owned(), digest_of(&self.modules[0])),
+            ("D3D12Core.dll".to_owned(), digest_of(&self.modules[1])),
+        ];
         for (key, value) in &self.env {
-            part(key);
-            part(value);
+            parts.push((String::from_utf8_lossy(key).into_owned(), digest_of(value)));
         }
-        *hash.finalize().as_bytes()
+        parts
+    }
+
+    #[cfg(test)]
+    fn identity(&self) -> [u8; IDENTITY] {
+        identity_of(&self.named())
     }
 }
 
-/// This run's identity, `None` (no manifest) if the executable cannot be read.
-fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
+/// The identity of `parts`: one digest of all of them, names and order
+/// included.
+fn identity_of(parts: &[Part]) -> [u8; IDENTITY] {
+    let mut hash = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
     };
+    part(VERSION);
+    part(&(parts.len() as u64).to_le_bytes());
+    for (name, digest) in parts {
+        part(name.as_bytes());
+        part(digest);
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// This run's parts.
+fn parts_now(dir: &Path) -> Parts {
     let host = crate::host::host();
-    let parts = Parts {
+    Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        build: BUILD,
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
+        capabilities: [
+            host.is_some_and(|h| h.mesh_shaders()),
+            host.is_some_and(|h| h.depth_bounds()),
+            host.is_some_and(|h| h.is_amd()),
+        ],
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
-    };
-    Some(parts.identity())
+    }
 }
 
-/// The settings a translation runs with, as the shader cache's identity
-/// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`palmline_shader::sources`), its own source,
-/// the loop limit (`palmline_shader::emit::loop_limit`), the view heap's null
-/// slot (`view_heap_limit`) and the end of the title's slots there
-/// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
-/// every switch a translation reads
-/// (`palmline_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
-/// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
-/// An input added to `build` is to be added here.
+/// The settings a translation runs with: the shader cache's own
+/// (`crate::shader_cache::settings_digest`), so a setting added to the
+/// shader cache's key is in the identity too, and the two never disagree.
+/// The translator's sources are in [`Parts::build`].
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(palmline_shader::emit::host_float_bits())
-}
-
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&palmline_shader::emit::loop_limit().to_le_bytes());
-    // The view heap's limits follow from the host's regions, known once
-    // they are probed (as the shader cache's identity probes them).
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&palmline_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&palmline_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(palmline_shader::emit::host_uses_wave32())]);
-    // `PALMLINE_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
-    // under another mode must not be reused.
-    hash.update(&float_bits.to_le_bytes());
-    hash.update(&[u8::from(palmline_shader::emit::host_nvidia())]);
-    if palmline_shader::emit::ps_keep_waterfall_enabled() {
-        hash.update(b"ps_keep_waterfall");
-    }
-    hash.update(&palmline_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(palmline_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in palmline_shader::SWITCHES {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match std::env::var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
-    *hash.finalize().as_bytes()
-}
-
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
+    crate::shader_cache::settings_digest()
 }
 
 /// The loaded module `name`: its path and the bytes of its file, or that it
@@ -684,6 +893,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     (key.starts_with("PALMLINE_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !INPUT_AND_PLAY_ONLY.contains(&key.as_str())
+        && !PICTURE_AND_GAME_SETTINGS.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -704,25 +914,23 @@ mod tests {
     fn parts() -> Parts {
         Parts {
             dir: b"C:/cache/pipelines/blobs-windows-v1-x".to_vec(),
-            exe: [1; 32],
+            build: Build {
+                translator: "t1",
+                pipeline: "p1",
+                dependencies: "d1",
+                rustc: "rustc 1.90.0",
+                config: "features=;target=x86_64-pc-windows-msvc;profile=release",
+            },
             translation: [2; 32],
             diagnostics: false,
             replacements: [3; 32],
             driver: Some(61664),
             blackwell: false,
+            capabilities: [true, true, false],
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"PALMLINE_X".to_vec(), b"1".to_vec())],
         }
-    }
-
-    #[test]
-    fn a_host_float_mode_changes_the_translation_identity() {
-        // `shader_cache::build` hashes the same bits; a warm entry made under
-        // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
     }
 
     #[test]
@@ -756,15 +964,22 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 22] = [
             ("dir", |p| p.dir.push(b'2')),
-            ("exe", |p| p.exe[31] ^= 1),
+            ("translator sources", |p| p.build.translator = "t2"),
+            ("pipeline sources", |p| p.build.pipeline = "p2"),
+            ("dependencies", |p| p.build.dependencies = "d2"),
+            ("compiler", |p| p.build.rustc = "rustc 1.91.0"),
+            ("build configuration", |p| p.build.config = "features=diagnostics;target=x86_64-pc-windows-msvc;profile=release"),
+            ("mesh shaders", |p| p.capabilities[0] = false),
+            ("depth bounds", |p| p.capabilities[1] = false),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
+            ("amd", |p| p.capabilities[2] = true),
             // The static samplers' places: a refused list, or no order kept.
             ("samplers refused", |p| p.samplers = b"this run's places"),
             ("samplers unordered", |p| p.samplers = b"unordered"),
@@ -785,6 +1000,40 @@ mod tests {
         }
     }
 
+    /// A start that does not reuse the manifest says which parts changed:
+    /// by name, a switch by its variable.
+    #[test]
+    fn the_parts_that_changed_are_named() {
+        let base = parts().named();
+        let mut p = parts();
+        p.build.pipeline = "p2";
+        p.env.push((b"PALMLINE_Y".to_vec(), b"1".to_vec()));
+        assert_eq!(changed(&base, &p.named()), ["pipeline sources", "PALMLINE_Y (set)"]);
+        let mut q = parts();
+        q.env.clear();
+        q.driver = Some(1);
+        assert_eq!(changed(&base, &q.named()), ["driver", "PALMLINE_X (unset)"]);
+        assert_eq!(changed(&base, &base), ["format"]);
+        // A rebuild whose listed sources, dependencies, compiler and
+        // configuration are the same keeps the identity: the executable's
+        // other changes are no part of it.
+        let bytes = encode(&parts().identity(), &base, vec![(name(1), name(2))]);
+        assert_eq!(decode(&bytes, &identity_of(&base)).and_then(|e| e.get(&name(1)).copied()), Some(name(2)));
+    }
+
+    /// This build's own parts come from `build.rs`: digests, a compiler and
+    /// a configuration, none of them empty.
+    #[test]
+    fn this_build_names_its_sources() {
+        for digest in [BUILD.translator, BUILD.pipeline, BUILD.dependencies] {
+            assert_eq!(digest.len(), 64, "{digest}");
+            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()), "{digest}");
+        }
+        assert!(BUILD.rustc.contains("rustc"), "{}", BUILD.rustc);
+        assert!(BUILD.config.contains(";profile="), "{}", BUILD.config);
+        assert_eq!(BUILD.config.contains("diagnostics"), cfg!(feature = "diagnostics"), "{}", BUILD.config);
+    }
+
     #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
@@ -802,7 +1051,7 @@ mod tests {
     #[test]
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), &base.named(), vec![(name(1), name(2))]);
         for (key, value) in [("PALMLINE_TRACY_FINE", "1"), ("PALMLINE_TRACY_WAIT", "10")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -820,7 +1069,7 @@ mod tests {
     #[test]
     fn input_mapping_and_prompts_keep_the_warm_manifest() {
         let base = parts();
-        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let bytes = encode(&base.identity(), &base.named(), vec![(name(1), name(2))]);
         for (key, value) in [
             ("PALMLINE_CONTROLS", "mnk"),
             ("PALMLINE_CONTROLS", "pad"),
@@ -835,6 +1084,13 @@ mod tests {
             ("PALMLINE_FPS_MODE", "less"),
             ("PALMLINE_MENU_LOOK", "launcher"),
             ("PALMLINE_MP_NAME", "someone"),
+            ("PALMLINE_MP", "1"),
+            ("PALMLINE_MP_UPNP", "0"),
+            ("PALMLINE_DSP_REVERB", "0"),
+            ("PALMLINE_RADIO", "1"),
+            ("PALMLINE_RADIO_VOLUME", "0.5"),
+            ("PALMLINE_SKIP_INTRO", "1"),
+            ("PALMLINE_NO_MODS", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -871,10 +1127,27 @@ mod tests {
             ("PALMLINE_TITLE_WATCHDOG", "0"),
             ("PALMLINE_CARD_WAIT_BOUND_S", "0"),
             ("PALMLINE_CARD_WAIT_BOUND_S", "60"),
+            ("PALMLINE_FG_MIDFRAME", "1"),
+            ("PALMLINE_FG_MIDFRAME", "0"),
+            ("PALMLINE_KEPT_MIPS_MB", "512"),
+            ("PALMLINE_KEPT_MIPS_MB", "0"),
+            ("PALMLINE_HOLD_STUCK_S", "0"),
+            ("PALMLINE_AMD_SRGB_CASTS", "0"),
+            ("PALMLINE_ALIAS_SHARE", "0"),
+            ("PALMLINE_ALIAS_SHARE", "1"),
+            ("PALMLINE_EVEN_PACING", "1"),
+            ("PALMLINE_SWAP_BUFFERS", "3"),
+            ("PALMLINE_FSR_VERSION", "3.1.4"),
+            ("PALMLINE_SUBRENDER_WORKERS", "2"),
+            ("PALMLINE_GPS_LINE", "0"),
+            ("PALMLINE_PANEL_SCALE", "1.5"),
+            ("PALMLINE_DSTORAGE_WORKERS", "4"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
-        assert_ne!(with(Some(("PALMLINE_RESOLUTION", "3840x2160"))), base);
+        assert_eq!(with(Some(("PALMLINE_RESOLUTION", "3840x2160"))), base);
+        assert_eq!(with(Some(("PALMLINE_FRAME_RATE", "60"))), base);
+        assert_ne!(with(Some(("PALMLINE_SHADER_OPT", "0"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
@@ -887,9 +1160,87 @@ mod tests {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
             assert!(!INPUT_AND_PLAY_ONLY.contains(&input), "{input} is listed as input or play only");
+            assert!(!PICTURE_AND_GAME_SETTINGS.contains(&input), "{input} is listed as a picture or game setting");
         }
-        for knob in RUNTIME_ONLY.iter().chain(&INPUT_AND_PLAY_ONLY) {
+        for knob in RUNTIME_ONLY.iter().chain(INPUT_AND_PLAY_ONLY).chain(PICTURE_AND_GAME_SETTINGS) {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
+        // What is new at each launcher start never starts a new manifest.
+        for each_start in ["PALMLINE_SOCIAL_KEY", "PALMLINE_SOCIAL_PIPE", "PALMLINE_SOCIAL_ADDR", "PALMLINE_MP_TICKET"] {
+            assert!(!affects_blobs(OsStr::new(each_start)), "{each_start}");
+        }
+    }
+
+    /// The picture's and the game's settings are read neither by the
+    /// translator nor where a pipeline is described or made
+    /// (`crate::pipeline`); one that is, now or later, fails here.
+    #[test]
+    fn picture_and_game_settings_are_read_nowhere_a_pipeline_is_described() {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let gpu = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = vec![gpu.join("src/pipeline.rs")];
+        walk(&gpu.join("src/pipeline"), &mut files);
+        walk(&gpu.join("../palmline-shader/src"), &mut files);
+        let mut found = Vec::new();
+        for path in files.iter().filter(|p| !p.ends_with("pipeline/manifest.rs")) {
+            let text = std::fs::read_to_string(path).unwrap();
+            for name in PICTURE_AND_GAME_SETTINGS {
+                if text.contains(&format!("\"{name}\"")) {
+                    found.push(format!("{name} in {}", path.display()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "read where a pipeline is described: {found:?}");
+    }
+
+    /// The input, play, audio and radio switches (and the prefixes read
+    /// elsewhere) are left out of the identity because nothing that makes a
+    /// pipeline reads them: none is named in this crate's sources or the
+    /// translator's. A switch of these lists that one of them reads, now or
+    /// later, fails here and belongs in the identity or in [`RUNTIME_ONLY`]
+    /// with the reason it changes no description.
+    #[test]
+    fn input_and_play_switches_are_read_nowhere_a_pipeline_is_made() {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let gpu = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        walk(&gpu.join("src"), &mut files);
+        walk(&gpu.join("../palmline-shader/src"), &mut files);
+        let mut found = Vec::new();
+        for path in files.iter().filter(|p| !p.ends_with("pipeline/manifest.rs")) {
+            let text = std::fs::read_to_string(path).unwrap();
+            for name in INPUT_AND_PLAY_ONLY {
+                if text.contains(&format!("\"{name}\"")) {
+                    found.push(format!("{name} in {}", path.display()));
+                }
+            }
+            for prefix in PREFIXES_READ_ELSEWHERE {
+                if text.contains(&format!("\"{prefix}")) {
+                    found.push(format!("{prefix}* in {}", path.display()));
+                }
+            }
+        }
+        assert!(found.is_empty(), "read where a pipeline is made: {found:?}");
+        for prefix in PREFIXES_READ_ELSEWHERE {
+            assert!(RUNTIME_ONLY_PREFIXES.contains(prefix), "{prefix}");
         }
     }
 
@@ -901,12 +1252,15 @@ mod tests {
     fn the_file_round_trips_and_reads_safely() {
         let identity = [7u8; IDENTITY];
         let entries = vec![(name(1), name(2)), (name(3), name(4)), (name(5), name(6))];
-        let bytes = encode(&identity, entries.clone());
-        assert_eq!(bytes.len(), HEADER + 3 * RECORD);
+        let named = parts().named();
+        let bytes = encode(&identity, &named, entries.clone());
+        let head = MAGIC.len() + IDENTITY + 2 + named.iter().map(|(n, _)| 1 + n.len() + 32).sum::<usize>();
+        assert_eq!(bytes.len(), head + 3 * RECORD);
+        assert_eq!(stored_parts(&bytes), Some(named.clone()));
         let expected: Entries = entries.iter().copied().collect();
         assert_eq!(decode(&bytes, &identity), Some(expected.clone()));
         // Sorted: one content is one file.
-        assert_eq!(bytes, encode(&identity, entries.iter().rev().copied().collect()));
+        assert_eq!(bytes, encode(&identity, &named, entries.iter().rev().copied().collect()));
 
         // A torn last record is left out.
         let mut torn = bytes.clone();
@@ -918,8 +1272,14 @@ mod tests {
         let mut magic = bytes.clone();
         magic[0] ^= 1;
         assert_eq!(decode(&magic, &identity), None);
-        assert_eq!(decode(&bytes[..HEADER - 1], &identity), None);
-        assert_eq!(decode(&bytes[..HEADER], &identity), Some(Entries::new()));
+        assert_eq!(decode(&bytes[..head - 1], &identity), None);
+        assert_eq!(decode(&bytes[..head], &identity), Some(Entries::new()));
+        // The file of the builds before: another format, not read.
+        let mut old = b"VICMAN01".to_vec();
+        old.extend_from_slice(&identity);
+        old.extend_from_slice(&[1; RECORD]);
+        assert_eq!(decode(&old, &identity), None);
+        assert_eq!(stored_parts(&old), None);
 
         // Of two records of one key, the later wins.
         let mut twice = bytes.clone();

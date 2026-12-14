@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::Pending;
 use super::hold::finished;
 use super::priority::boost_maker;
-use super::waits::{BLOCKED_US, DONE};
+use super::waits::{BLOCKED_US, DONE, waiting_for};
 use super::workers::{MAKING, QUEUE, QUEUED, REQUESTED};
 
 /// The waits past the frame's budget ([`wait_lasting`]) go only to work
@@ -73,11 +73,14 @@ pub(super) fn claim(p: &Pending) -> bool {
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 ///
-/// Its creation is counted towards the in-play split
-/// ([`crate::pipeline::blobs::in_play`]).
+/// Its creation counts towards the in-play split as a worker's does: the
+/// wait that called it marked it waited for first (`waiting_for`,
+/// [`crate::pipeline::blobs::in_play`]).
 pub(super) fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    crate::pipeline::blobs::in_play(|| p.make());
+    let began = super::contention::title_begins();
+    crate::pipeline::spent::cpu_timed(|| p.make());
+    super::contention::title_ends(p, began);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -142,6 +145,7 @@ pub(super) fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     if left.is_zero() {
         return;
     }
+    waiting_for(p);
     let started = Instant::now();
     if !p.computes() && claim(p) {
         make_here(p);

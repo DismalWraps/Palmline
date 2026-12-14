@@ -19,8 +19,8 @@ pub const FOLDER: &str = "mp";
 const DIRS: &[&str] = &["saves", "storage"];
 const FILES: &[&str] = &["settings.ini", "achievements.txt"];
 
-/// Whether `PALMLINE_MP`'s value asks for a session (`host...` or
-/// `join...`): the same words `session::parse_role` takes as off are off.
+/// Whether `PALMLINE_MP`'s value asks for a session (`host...`, `join...`
+/// or `hub`): the same words `session::parse_role` takes as off are off.
 pub fn asked(value: Option<&str>) -> bool {
     let Some(v) = value else { return false };
     let v = v.trim().to_ascii_lowercase();
@@ -103,6 +103,7 @@ mod tests {
         assert!(asked(Some("host")));
         assert!(asked(Some("host:28000")));
         assert!(asked(Some("join:192.168.1.20")));
+        assert!(asked(Some("hub")), "a hub session plays in the sandbox too");
         for off in [None, Some(""), Some("0"), Some("off"), Some(" No "), Some("false")] {
             assert!(!asked(off), "{off:?}");
         }

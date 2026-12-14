@@ -1365,6 +1365,25 @@ mod gpu {
         }
     }
 
+    /// [`per_lane_skip`] on an AMD host ([`super::super::amd_split_joins`]): not taken
+    /// wave-wide, each lane keeps its own descriptor (non-uniform), and the program is still
+    /// translated; with the switch off it is widened as on any other host.
+    #[test]
+    fn a_join_after_a_per_lane_skip_stays_non_uniform_on_an_amd_host() {
+        let was = super::super::AMD_SPLIT_JOINS_TEST.replace(Some(true));
+        let (handles, widened) = handles_of(&per_lane_skip());
+        let (handles64, widened64) = translated(&per_lane_skip64(), 64, true, false);
+        super::super::AMD_SPLIT_JOINS_TEST.set(Some(false));
+        let (handles_off, widened_off) = handles_of(&per_lane_skip());
+        super::super::AMD_SPLIT_JOINS_TEST.set(was);
+        assert_eq!(widened, 0, "{handles:?}");
+        assert!(all_non_uniform(&handles), "{handles:?}");
+        assert_eq!(widened64, 0, "{handles64:?}");
+        assert!(all_non_uniform(&handles64), "{handles64:?}");
+        assert_eq!(widened_off, 1, "{handles_off:?}");
+        assert!(all_uniform(&handles_off), "{handles_off:?}");
+    }
+
     /// A panic inside [`lower::with_split_joins`] (caught, as a compile worker does) leaves the
     /// setting it found: the next program on the thread is widened again, and inside an outer
     /// `with_split_joins` it stays per-lane.

@@ -15,7 +15,14 @@
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
 //!                                 next; 0 0 hands it back to the host
 //!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
+//!         key <key> [<ms>]        a keyboard key down, held <ms> (150), up
+//!         keydown <key> | keyup <key>
 //! ```
+//!
+//! Keys are named as `controls.ini` names them (`W`, `Space`, `F5`,
+//! `0x57`). A scripted key is held as the host's keys are, whether or not
+//! the window has the focus: the keyboard's stand-in pad (`mouse`) and the
+//! title's keyboard see it; the window's own key messages (F5, F6, F8) do not.
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
 //! RIGHT_SHOULDER, LEFT_STICK, RIGHT_STICK (any case). Each step happens
@@ -63,6 +70,10 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    /// A keyboard key (virtual-key code): down, held this long, up.
+    Key(u8, Duration),
+    KeyDown(u8),
+    KeyUp(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +98,9 @@ impl fmt::Display for What {
             What::Up(b) => write!(f, "up {}", button_name(b)),
             What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
             What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            What::Key(vk, held) => write!(f, "key {} {} ms", super::mouse::vk_name(vk), held.as_millis()),
+            What::KeyDown(vk) => write!(f, "keydown {}", super::mouse::vk_name(vk)),
+            What::KeyUp(vk) => write!(f, "keyup {}", super::mouse::vk_name(vk)),
         }
     }
 }
@@ -133,22 +147,33 @@ fn level(word: &str, low: f32) -> Result<f32, String> {
         .ok_or_else(|| format!("`{word}` is not a number from {low} to 1"))
 }
 
+fn key(word: &str) -> Result<u8, String> {
+    super::mouse::parse_vk(word)
+        .filter(|&vk| vk >= 0x08)
+        .ok_or_else(|| format!("unknown key `{word}`"))
+}
+
+fn hold(ms: &str) -> Result<Duration, String> {
+    ms.parse::<u64>()
+        .ok()
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .ok_or_else(|| format!("`{ms}` is no hold in milliseconds"))
+}
+
 fn what(words: &[&str]) -> Result<What, String> {
     Ok(match words {
         ["press", b] => What::Press(button(b)?, PRESS),
-        ["press", b, ms] => {
-            let ms = ms
-                .parse::<u64>()
-                .ok()
-                .filter(|&ms| ms > 0)
-                .ok_or_else(|| format!("`{ms}` is no hold in milliseconds"))?;
-            What::Press(button(b)?, Duration::from_millis(ms))
-        }
+        ["press", b, ms] => What::Press(button(b)?, hold(ms)?),
+        ["key", k] => What::Key(key(k)?, PRESS),
+        ["key", k, ms] => What::Key(key(k)?, hold(ms)?),
+        ["keydown", k] => What::KeyDown(key(k)?),
+        ["keyup", k] => What::KeyUp(key(k)?),
         ["down", b] => What::Down(button(b)?),
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
-        _ => return Err("not a step (press, down, up, stick, trigger)".into()),
+        _ => return Err("not a step (press, down, up, stick, trigger, key, keydown, keyup)".into()),
     })
 }
 
@@ -198,6 +223,9 @@ struct Scripted {
     releases: Vec<(Instant, u32)>,
     sticks: [Option<(f32, f32)>; 2],
     triggers: [Option<f32>; 2],
+    /// Keyboard keys held (virtual-key codes), and when a `key` step lets one go.
+    keys: Vec<u8>,
+    key_releases: Vec<(Instant, u8)>,
 }
 
 impl Scripted {
@@ -210,6 +238,14 @@ impl Scripted {
             let due = at <= now;
             if due {
                 *buttons &= !bit;
+            }
+            !due
+        });
+        let keys = &mut self.keys;
+        self.key_releases.retain(|&(at, vk)| {
+            let due = at <= now;
+            if due {
+                keys.retain(|&k| k != vk);
             }
             !due
         });
@@ -249,8 +285,35 @@ impl Scripted {
                 }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+                What::Key(vk, held) => {
+                    self.key_down(vk);
+                    self.key_releases.push((now + held, vk));
+                }
+                What::KeyDown(vk) => self.key_down(vk),
+                What::KeyUp(vk) => {
+                    self.keys.retain(|&k| k != vk);
+                    self.key_releases.retain(|&(_, k)| k != vk);
+                }
             }
         }
+    }
+
+    /// A key's latest step decides when it goes up, as a button's.
+    fn key_down(&mut self, vk: u8) {
+        if !self.keys.contains(&vk) {
+            self.keys.push(vk);
+        }
+        self.key_releases.retain(|&(_, k)| k != vk);
+    }
+
+    /// The host's keys with the script's held ones added.
+    fn with_keys(&self, mut keys: Vec<super::KeyState>) -> Vec<super::KeyState> {
+        for &vk in &self.keys {
+            if !keys.iter().any(|k| k.virtual_key == vk) {
+                keys.push(super::KeyState { virtual_key: vk, ..Default::default() });
+            }
+        }
+        keys
     }
 
     /// The host pad with the script's state on top.
@@ -281,7 +344,9 @@ impl Source for Scripted {
         Some(self.over(host.unwrap_or_default()))
     }
     fn keys(&mut self) -> Vec<super::KeyState> {
-        self.host.keys()
+        // Slot 0's pad is read first at each poll, which brings the steps up to now.
+        let host = self.host.keys();
+        self.with_keys(host)
     }
     fn rumbler(&self) -> super::Rumbler {
         self.host.rumbler()
@@ -363,6 +428,8 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 releases: Vec::new(),
                 sticks: [None; 2],
                 triggers: [None; 2],
+                keys: Vec::new(),
+                key_releases: Vec::new(),
             })
         }
         Err((line, e)) => {
@@ -399,6 +466,8 @@ mod tests {
             releases: Vec::new(),
             sticks: [None; 2],
             triggers: [None; 2],
+            keys: Vec::new(),
+            key_releases: Vec::new(),
         }
     }
 
@@ -418,5 +487,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         s.advance();
         assert_eq!(s.buttons & B, B);
+    }
+
+    #[test]
+    fn key_steps_hold_keyboard_keys_for_the_keyboard_reading() {
+        let held = |s: &mut Scripted| {
+            s.advance();
+            s.keys().iter().map(|k| k.virtual_key).collect::<Vec<u8>>()
+        };
+        // `key` holds for its time, `keydown` until `keyup`; names as controls.ini's.
+        let mut s = scripted("0s key W 1\n0s keydown Space\n0.05s keyup space\n");
+        assert_eq!(held(&mut s), [b'W', 0x20]);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(held(&mut s).is_empty());
+        let mut s = scripted("0s keydown F5\n");
+        assert_eq!(held(&mut s), [0x74]);
+        assert!(parse("1s key NoSuchKey\n").is_err());
+        assert!(parse("1s key W 0\n").is_err());
     }
 }

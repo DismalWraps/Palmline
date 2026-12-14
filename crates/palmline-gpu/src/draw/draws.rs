@@ -189,17 +189,19 @@ impl State {
             // A piece's address is not memory: its system copy is read
             // (`crate::pieces`).
             let address = from;
-            let from = crate::pieces::readable(from, vertex_len, crate::pieces::Reader::Rects);
+            let (from, piece) = crate::pieces::readable_live(from, vertex_len, crate::pieces::Reader::Rects);
             // No live piece behind a piece's address: nothing to read.
             if crate::pieces::holds(from, 1) {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
                 return false;
             }
             // A piece's system copy lies in the streaming allocator's arena,
-            // whose blocks' pages are decommitted at their release
-            // (`crate::pager`), which nothing orders with the submission
-            // that reads them.
-            let system_copy = from != address;
+            // whose blocks' pages are decommitted or handed to another owner
+            // at their release (`crate::pager`), which nothing orders with the
+            // submission that reads them: the read checks that the piece is
+            // still the one looked up, and holds its release off while it
+            // copies (`crate::pieces::LivePiece::read`).
+            let system_copy = piece.filter(|_| from != address);
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
             list.defer_host_read(from as *const u8, n * 3 * stride, move || {
@@ -209,14 +211,20 @@ impl State {
                 let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
                 // SAFETY: the scratch memory is the list's.
                 let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
-                if system_copy {
-                    // A piece's system copy may be gone by now: copied with
-                    // a read that fails instead of faulting. Gone, the
-                    // vertices are zeros: every vertex the same, triangles
-                    // of no area, nothing drawn (but by a vertex shader
-                    // that places vertices by `SV_VertexID`).
+                if let Some(piece) = system_copy {
+                    // A piece's system copy may be gone by now, or its memory
+                    // another owner's: released or made again, it is not
+                    // read, and still live it is copied with a read that
+                    // fails instead of faulting. Not read, the vertices are
+                    // zeros: every vertex the same, triangles of no area,
+                    // nothing drawn (but by a vertex shader that places
+                    // vertices by `SV_VertexID`).
                     let mut src = vec![0u8; n * 3 * stride];
-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
+                    let len = src.len();
+                    let copied = piece.read(from, len, || {
+                        crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), len)
+                    });
+                    if copied == Some(true) {
                         crate::primitive::expand_rects(&src, dst, stride, &elements);
                     } else {
                         dst.fill(0);

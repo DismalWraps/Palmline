@@ -25,6 +25,8 @@
 //! button, scrolls the list with the wheel or the bar, and goes back with the
 //! right button or a click outside the panel.
 //!
+//! [`toast`] paints a short notice in the game skin's look (an achievement unlocked).
+//!
 //! [`sheet`] draws another menu in this look: the F2 mod menu. [`pages`] are tabs after the
 //! categories whose pages another part of Palmline owns: the mod menu's management pages (Mods,
 //! Mod hotkeys, Mod settings), drawn as the full sheet is.
@@ -35,6 +37,7 @@ mod layout;
 mod paint;
 pub(super) mod pages;
 pub(super) mod sheet;
+pub(super) mod toast;
 mod view;
 
 use std::sync::Arc;
@@ -208,7 +211,6 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.language", &["language"]),
             ("look.section.menu", &["*style", "PALMLINE_MENU_LOOK", "PALMLINE_MENU_PAUSE", "*see", "*text", "*export", "*import"]),
             ("look.section.content", &["PALMLINE_NO_NUDITY"]),
-            ("look.section.mods", &["+raxu_menu"]),
         ],
     ),
     (

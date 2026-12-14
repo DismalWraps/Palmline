@@ -2,10 +2,16 @@
 //! (docs/multiplayer.md), on the transport of `palmline-net`. Off unless a
 //! switch asks; nothing opens a socket otherwise.
 //!
-//! - `PALMLINE_MP=host[:<port>]` hosts a session (peer to peer, one player
-//!   hosts; port 27650), `PALMLINE_MP=join:<address>[:<port>]` joins one;
-//!   `PALMLINE_MP_PASSWORD`, `PALMLINE_MP_NAME` (the nickname);
-//!   `PALMLINE_MP_UPNP=1`: a host asks its own router for its UDP port.
+//! - `PALMLINE_MP=hub` with `PALMLINE_MP_TICKET=<bundle>` (from the
+//!   launcher) joins a session the session server runs: the game talks to
+//!   that server only, and no player learns another's IP address. The
+//!   ticket names the lobby, the seat and the player's name.
+//! - `PALMLINE_MP=host[:<port>]` hosts a direct session (peer to peer, one
+//!   player hosts; port 27650), `PALMLINE_MP=join:<address>[:<port>]` joins
+//!   one, for a LAN or a VPN: there everyone who joins sees the host's IP
+//!   address (the log warns); `PALMLINE_MP_PASSWORD`, `PALMLINE_MP_NAME`
+//!   (the nickname); `PALMLINE_MP_UPNP=1`: a host asks its own router for
+//!   its UDP port.
 //! - Each in-game tick (`hooks::mod_tick::after_tick`, on the update
 //!   thread): the local player read and sent 20 times a second
 //!   (`local`); the host's clock and weather sent once a second, a joined
@@ -162,7 +168,13 @@ pub fn start(blake3_hex: &str, base: usize, size: usize) {
         }
         None => None,
     };
-    let role = match mp.as_deref().map(|v| session::parse_role(v, |name, port| (name, port).to_socket_addrs().ok()?.next())) {
+    let hub = mp.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("hub"));
+    let parsed = if hub {
+        Some(session::hub_role(var("PALMLINE_MP_TICKET").as_deref(), palmline_net::hub::unix_now()).map(Some))
+    } else {
+        mp.as_deref().map(|v| session::parse_role(v, |name, port| (name, port).to_socket_addrs().ok()?.next()))
+    };
+    let role = match parsed {
         Some(Ok(r)) => r,
         Some(Err(e)) => {
             tracing::warn!("multiplayer: PALMLINE_MP: {e}; no session");
@@ -170,6 +182,20 @@ pub fn start(blake3_hex: &str, base: usize, size: usize) {
         }
         None => None,
     };
+    match &role {
+        Some(session::Role::Host { .. }) => tracing::warn!(
+            "multiplayer: a DIRECT session: everyone who joins sees this PC's IP address. Sessions through the session server \
+             (PALMLINE_MP=hub with a ticket from the launcher) keep it hidden"
+        ),
+        Some(session::Role::Join(_)) => tracing::warn!(
+            "multiplayer: a DIRECT join: the host sees this PC's IP address, and this PC the host's. Sessions through the session \
+             server (PALMLINE_MP=hub) keep both hidden"
+        ),
+        Some(session::Role::Hub(_)) if var("PALMLINE_MP_PASSWORD").is_some() => {
+            tracing::warn!("multiplayer: PALMLINE_MP_PASSWORD is left out: a hub session is secured by its ticket")
+        }
+        _ => {}
+    }
     let plan = |role, ghost| Plan {
         role,
         ghost,
@@ -192,6 +218,7 @@ pub fn start(blake3_hex: &str, base: usize, size: usize) {
                 (Some(g), _) => format!("the ghost test ({}) starts", g.name()),
                 (None, Some(session::Role::Host { port })) => format!("hosting on port {port}"),
                 (None, Some(session::Role::Join(a))) => format!("joining {a}"),
+                (None, Some(session::Role::Hub(b))) => format!("joining session {} ({} lobby) through the session server", b.session, b.lobby.name()),
                 (None, None) => String::new(),
             },
             creator.map_or_else(|| "none, remote players are logged (no confirmed ped creation)".to_owned(), |c| format!("made by the UNCONFIRMED candidate {}", c.label()))

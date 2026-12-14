@@ -518,6 +518,40 @@ The multiplayer transport (`crates/palmline-net`) uses renet and
 renet_netcode (Lucas Poffo and contributors, MIT OR Apache-2.0, used under
 MIT).
 
+Car radio (`crates/palmline-radio`, `apps/palmline/src/radio.rs`): our own
+code. Where the game keeps the player's radio object, its vtable, the
+player's vehicle, the radio-on byte and the current station
+(`crates/palmline-game/src/hooks.rs`, `RadioState`) are facts taken from
+c4k3ss's Spotify radio mod (c4k3ss, https://github.com/c4k3ss, MIT, Copyright
+(c) 2026 c4k3ss) as tyuthesavage's Linux fork of it has them
+(https://github.com/tyuthesavage, commit 6f5f68b, `asi/src/game.rs`); no code
+of it is used, and we checked the places in the executable ourselves. Ideas
+taken from geovannisz's spotify-radio-bridge (https://github.com/geovannisz,
+GPL-3.0-or-later, commit 41cd6c2): the ReplayGain track gain from the tags,
+and holding the radio while the game is paused. The radio's libraries:
+symphonia 0.5.5 with its demuxers and decoders (Philip Deljanov and
+contributors, https://github.com/pdeljanov/Symphonia, MPL-2.0, used
+unmodified as a library), and what they use: encoding_rs ((Apache-2.0 OR MIT)
+AND BSD-3-Clause, used under MIT and BSD-3-Clause), bytemuck (Zlib OR
+Apache-2.0 OR MIT, used under MIT), bitflags, core_detect, extended,
+multiversion_no_op, scopeguard and simdutf8 (each MIT, or MIT OR Apache-2.0
+used under MIT). The loudness measurement follows ITU-R BS.1770.
+
+Achievements (`crates/palmline-hle/src/modules/achievements.rs`,
+`apps/palmline/src/achievements.rs`, `docs/achievements.md`): from Local
+Achievements by Kindeeer (Kindeeer, https://github.com/Kindeeer,
+GPL-3.0-or-later, Copyright (C) 2026 Kindeeer, `crates/larp-achievements`):
+the strict JSON reading of the title's progress update with numeric ids and
+the highest value per id, the progress file that is never written over when
+none of its lines reads, the copies of the progress, the names file's format,
+and the notices (their count, the one for all of them) and the list (tabs,
+search, progress, unlock dates), drawn here in Palmline's own menu look. Its
+two chimes (`apps/palmline/assets/achievements/chime.ogg` and `platinum.ogg`,
+synthesised by Kindeeer for that mod, part of its GPL-3.0-or-later repository)
+are bundled, re-encoded from Ogg Opus to Ogg Vorbis. That mod reads the body as
+larpcity/larp #3313 (zorde23) found, and follows larpcity/larp #4686 (Lucy,
+Amzi-01) for the notice, the list and the chime. The rest is our own code.
+
 BCPack streams are decoded by the fast-bcpack crate 0.2.0 (Sergey Aksenov,
 https://github.com/SergeAx/fast-bcpack, MIT OR Apache-2.0, used under MIT;
 `crates/palmline-formats/src/bcpack.rs`), a fork of bcpack-rs by Ahmet
@@ -748,6 +782,181 @@ each fitted to Palmline's code; switches as said):
 - larp (larpcity/larp, GPL-3.0; 45ed524c, #6294, Yahia Kemari): `v_permlane`
   counted among the instructions that need the console's wave size and lane
   order, with its two tests (`crates/palmline-shader/src/emit/lower/setup.rs`).
+
+Ports of 2026-12-13, part l (all GPL-3.0 or GPL-3.0-or-later; each fitted
+to Palmline's code; switches as said):
+- Flint-VI (VexFlint/Flint-VI, GPL-3.0; 57aaa3f6 and 66330d53, Vex): the
+  upscaler's frame reset is asked for only once the title's render phases
+  are built, with its tests (`crates/palmline-gpu/src/dlss.rs`
+  `reset_due`; on every card, no switch).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0; 5134114, ka1qux): FSR frame
+  generation does not call the runtime once the host device is gone, nor
+  make a context for an empty picture (`crates/palmline-gpu/src/fsrfg.rs`;
+  on every card, no switch).
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0; e48536b, VGLALALA, after
+  larp-amd pull request 419): on AMD cards a descriptor joined after a
+  per-lane skip keeps a per-lane handle instead of the wave-wide retry,
+  with its test (`crates/palmline-shader/src/emit/lower/descriptors.rs`
+  `split_join`, `PALMLINE_AMD_SPLIT_JOINS`, on for AMD cards only).
+- LinkoArts-build (linkoovosh/LinkoArts-build, GPL-3.0; e0d44881,
+  linkoovosh; larp pull request 6419): a rebuild of a set's 48-byte
+  graphics record waits while the title's record pool is empty instead of
+  writing at address 0, heap feed on or off, with its tests
+  (`apps/palmline/src/heap_events.rs` `record_rebuilt`, the pool's free
+  list in `crates/palmline-game/src/hooks.rs`; on every card, no switch).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0; df5c08d, ka1qux): an aliasing
+  or unordered access barrier on one of Palmline's own textures (or a
+  depth texture's colour twin) keeps the texture until its list is reset
+  (`crates/palmline-gpu/src/list/barriers.rs` `host_barrier`; on every
+  card, no switch).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0; 0149d09, ka1qux): the copy
+  queue's later writes to a streamed-geometry buffer wait for the
+  unmapping of its idle chunks, as for a mapping
+  (`crates/palmline-gpu/src/sparse.rs` `send`; on every card, no switch).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0; a9bd049, ka1qux): a view
+  without a resource that the title asks for again outlives its turn
+  once before it is freed, with its test
+  (`crates/palmline-gpu/src/descriptor.rs` `Views::entry_kept`; on every
+  card, under `PALMLINE_OWNERLESS_VIEWS`'s cap).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0; f903b8d, ka1qux): a barrier's
+  subresource range names only subresources of its texture, with its test
+  (`crates/palmline-gpu/src/resource/host_texture.rs`
+  `subresources_named`, used by `HostTexture::stated` and the depth
+  twin's copy in `crates/palmline-gpu/src/host/plane.rs`; on every card,
+  no switch).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0; 50eb1f7, ka1qux; the same
+  race as larp pull request 6285, aef59fad, ExzoTikStyle): a rectangle
+  draw's vertices read at submission from a piece's system copy only while
+  that piece is still the one looked up, and the streaming allocator
+  releases a block's pieces before it gives the block back
+  (`crates/palmline-gpu/src/pieces.rs` `LivePiece`,
+  `crates/palmline-gpu/src/draw/draws.rs`, `crates/palmline-gpu/src/pager.rs`
+  `unblock`; on every card, no switch).
+- radeonvi (andbal23/radeonvi, GPL-3.0; 3d1cb91, Andbal23; from
+  freaky-larp 4a7568f and larp pull request 2068): a VOP3 `v_cmpx` is
+  decoded as writing EXEC only, with its test
+  (`crates/palmline-shader/src/gfx10/fields.rs`; on every card, no switch).
+- VIctory-4090 (MrHuangJser/VIctory-4090, GPL-3.0; 7661ac9c, the image
+  address part, MrHuangJser): a plain `image_sample_d` with `a16` takes
+  32-bit gradients, only `_g16` opcodes pack them, in the decoder and the
+  lowering, with its test (`crates/palmline-shader/src/gfx10/fields.rs`
+  `image_addr_dwords`, `crates/palmline-shader/src/emit/lower/image.rs`;
+  on every card, no switch).
+- larp (larpcity/larp, GPL-3.0; 22e84b85, #6448, Yahia Kemari):
+  `PALMLINE_KEPT_MIPS_MB` is a runtime-only switch that keeps the warm
+  pipeline manifest when it changes, with its test rows
+  (`crates/palmline-gpu/src/pipeline/manifest.rs` `RUNTIME_ONLY`).
+- larp-amd (iceboerg00/larp-amd, GPL-3.0; 3b762b7, the hold's watchdog
+  only): a hold for pipelines in which none is made for three minutes
+  ends with a warning and the title goes on, with its tests
+  (`crates/palmline-gpu/src/pipeline/make/hold.rs`,
+  `PALMLINE_HOLD_STUCK_S`, 180 s on every card, `0` off).
+- larp-6800xt (ayphex/larp-6800xt, GPL-3.0; 6922b14, Ayphex): on AMD cards
+  typeless sRGB-family host textures are made castable to their family's
+  typed formats, for delta colour compression of their sRGB views, with
+  its tests (`crates/palmline-gpu/src/formatviews.rs` `casts_for`,
+  `PALMLINE_AMD_SRGB_CASTS`, on for AMD cards only).
+
+Ports of 2026-12-13, part m (pipelines and frame pacing; all GPL-3.0 or
+GPL-3.0-or-later, read in Amelo32/larp, which merges larpcity/larp; each
+fitted to Palmline's code; switches as said):
+- larp (larpcity/larp, GPL-3.0; #5928 63302cab and #5926 c01b04f3,
+  ExzoTikStyle; with 2926453d, mihalij): the pipeline warm manifest is
+  keyed by the sources a translation and a pipeline's description follow
+  from (`crates/palmline-gpu/pipeline-sources.txt`, hashed by
+  `crates/palmline-gpu/build.rs` and `build/identity.rs`), this crate's
+  dependencies in `Cargo.lock`, the compiler and the build's
+  configuration, not by the program file's hash; the translation settings
+  are one function shared with the shader cache
+  (`crates/palmline-gpu/src/shader_cache.rs` `settings_digest`); the file
+  keeps each part's digest so a start says what changed; with the test
+  that keeps the source list honest
+  (`crates/palmline-gpu/tests/pipeline_sources.rs`) (on every card, no
+  new switch; `PALMLINE_WARM_MANIFEST` as before).
+- larp (larpcity/larp, GPL-3.0; 47cffcc3 and 4b92c07c, mihalij; 14621a83,
+  vanya890; f882d559, #5003, Saurabh Bhoir): `PALMLINE_ALIAS_SHARE`, the
+  pacing, present and copy knobs larp lists and `PALMLINE_DSP_REVERB` and
+  `PALMLINE_SUBRENDER_WORKERS` keep the warm manifest, the runtime-only
+  lists are slices, and Palmline's own audio, radio, start, mod and
+  multiplayer switches join them, with a test that none of the input and
+  play switches is read where a pipeline is made
+  (`crates/palmline-gpu/src/pipeline/manifest.rs`; no new switch).
+- larp (larpcity/larp, GPL-3.0; #1844 ee38f881, Paulo Santana; #2993
+  77482fb1, KelboLive; #1552 25aca61e, Lesloo, the idea of the line): a
+  pipeline made while a title thread waited for it counts as made in play
+  whichever thread made it, marked by the waits that do wait; the hold's
+  last line says whether the start reused the blobs on disk; the line of
+  times between presents counts the pipelines made in play, with tests
+  (`crates/palmline-gpu/src/pipeline/blobs.rs` `in_play`,
+  `pipeline/make/waits.rs` `waiting_for`, `pipeline/make/hold.rs`
+  `start_kind`, `crates/palmline-gpu/src/host/meter.rs`; on every card,
+  no switch).
+- larp (larpcity/larp, GPL-3.0; #4355 15e1720e, s3lverd; #6120 75d6c439,
+  Jeff Mitchell): an empty entry of the conversion cache is a miss and is
+  converted again instead of served (`crates/palmline-pipeline/src/cache.rs`
+  `is_usable`; the per-entry sync of #4355 is not taken); a line of
+  `warm-bad.txt` is written in one write on a line of its own, so a line
+  cut off by a run that ended does not swallow the next entry, and a
+  failed write warns (`crates/palmline-gpu/src/pipeline/make/guard.rs`
+  `append_line`), with tests (on every card, no switch).
+- Amelo32/larp (GPL-3.0; 971a0121 on its branch merge-upstream, Amelo32,
+  committed as "local build"): Streamline's swap chain presents on a
+  direct queue of its own, made through the device proxy, which waits
+  on the card for the frames' queue before each present, so frame
+  generation's hold on the presenting queue does not fall on the next
+  frame's lists; frame generation's depth and motion vector copies
+  alternate between two sets meanwhile
+  (`crates/palmline-gpu/src/slfg.rs` `present_queue`,
+  `crates/palmline-gpu/src/host/present.rs`,
+  `crates/palmline-gpu/src/dlssfg/inputs.rs`; NVIDIA with Streamline's
+  frame generation only; `PALMLINE_SL_PRESENT_QUEUE=0` for the frames'
+  queue as before).
+- Amelo32/larp (GPL-3.0; dc9bcafb and 221ed5b3 on its branch
+  merge-upstream, Amelo32, committed as "local build"): Streamline's frame
+  generation is given the frame's colour without the interface, tagged as
+  DLSS-G's `HUDLessColor` where it is the back buffer's size: the capture
+  in front of the interface composite runs while frame generation is
+  asked of Streamline, and where the interface is a plane over the first
+  and the first is copied whole, the first plane is tagged
+  (`crates/palmline-gpu/src/hudless.rs` `wanted`,
+  `crates/palmline-gpu/src/slfg.rs` `before_present`,
+  `crates/palmline-gpu/src/host/present.rs`; with a test; NVIDIA with
+  Streamline's frame generation only; `PALMLINE_FG_HUDLESS=0` leaves it
+  out as for the other frame generations).
+- Amelo32/larp (GPL-3.0; 44bf2309 on its branch merge-upstream, Amelo32,
+  committed as "local build"): with `PALMLINE_CARD_TIMES` the line of
+  presents sent ahead, with the swap chain's Present call times, and the
+  card's clock line are logged at info
+  (`crates/palmline-gpu/src/host/card_clock.rs`; diagnostics only; the
+  counts of sends that waited behind a Present holding the graphics
+  queue's lock are not taken, as Palmline holds no lock at the Present).
+- Amelo32/larp (GPL-3.0; 0e0b19cf, Amelo32, committed as "local build";
+  after Bad3r/larp 029e0ced, GPL-3.0): a jitter, motion vector scale or
+  frame time that is not finite (or a frame time below 0, a scale of 0)
+  never reaches NGX or the frame generation after it; the pre-exposure was
+  already made sound (`crates/palmline-gpu/src/dlss.rs` `sound_jitter`,
+  `sound_vectors_scale`, `sound_frame_ms`; with a test; NVIDIA's DLSS
+  only, no switch).
+
+Ports of 2026-12-13, part v (from skuza-oss/vodka, GPL-3.0-or-later; each
+fitted to Palmline's code; switches as said):
+- vodka (skuza-oss/vodka, GPL-3.0-or-later; 7e28100 and its test 8e08d4f,
+  VGLALALA, after iceboerg00/larp-amd 5414ec2): a branch on the negation of
+  a condition goes on the condition with its ways exchanged, around an AMD
+  compiler fault that cost the shadow tile classifier its sunlight
+  (`crates/palmline-shader/src/emit/bitcode/opt.rs`
+  `Module::branch_on_plain_conditions`, `PALMLINE_PLAIN_BRANCHES`, on for
+  AMD cards only; with tests).
+- vodka (skuza-oss/vodka, GPL-3.0-or-later; 11a5c0c, VGLALALA): a switch
+  that commits owned copies on their own instead of placing them in shared
+  heaps (`crates/palmline-gpu/src/ownedslab.rs`, `PALMLINE_COPY_SLAB`,
+  on by default).
+- vodka (skuza-oss/vodka 0.7.0, ad61e45, GPL-3.0-or-later; after
+  rinsrevenge's #385): a run whose window is destroyed with no other to
+  take its place ends through the title's own ending instead of going on
+  without a window (`crates/palmline-gpu/src/host/present.rs`
+  `on_window_gone`, `crates/palmline-hle/src/modules/lifecycle.rs`
+  `window_gone`; with tests; no switch).
 
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

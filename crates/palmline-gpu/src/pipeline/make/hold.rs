@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use super::claims::WORKERS;
+use super::claims::{BUSY, HERE_NOW, WORKERS};
 use super::creation::{LISTED_QUEUED, QUAD_AT_CREATION, quad_prewarm};
 use super::priority::BOOSTS;
 use super::residency::{
@@ -14,7 +14,7 @@ use super::residency::{
 };
 use super::waits::WAITING;
 use super::watchdog::feeder;
-use super::workers::{HOLD_PEAK, WORKER_NS, say_drained};
+use super::workers::{HOLD_PEAK, QUEUE, WORKER_NS, say_drained};
 use super::world_load::{WORLD_LOAD_KEPT, WORLD_LOAD_MARKED, keep_world_load, note_hold_ended};
 
 /// Whether the title is kept at its menu ([`holding_input`]).
@@ -74,6 +74,55 @@ pub(super) fn give_input_early(hooked: bool) {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+/// [`HOLD_EMPTY`] with the background on (`super::background`): what the
+/// title creates at its menu goes there, not to the queue the hold waits
+/// for, so a second of it empty is enough.
+const HOLD_EMPTY_BACKGROUND: Duration = Duration::from_secs(1);
+
+/// How long the queue is empty before the hold ends.
+fn hold_empty() -> Duration {
+    if super::background::on() { HOLD_EMPTY_BACKGROUND } else { HOLD_EMPTY }
+}
+
+/// With pipelines waiting and none made for this long, the title is held
+/// for them no more ([`progress`], [`wait_until_all_made`]): both waits had
+/// no limit, so anything that kept a pipeline from being made (a worker
+/// that waits for good, a compile that never returns) kept the title at its
+/// menu or its loading screen for good, the count a few short of its end,
+/// with nothing in the log. `PALMLINE_HOLD_STUCK_S=<s>` sets it, `0` waits
+/// with no limit as before. Nothing is stopped: the workers go on, and a
+/// pipeline made later is taken as one made in play.
+const HOLD_STUCK_DEFAULT_S: u64 = 180;
+
+/// [`HOLD_STUCK_DEFAULT_S`] or `PALMLINE_HOLD_STUCK_S`; None: no limit.
+fn hold_stuck() -> Option<Duration> {
+    static LIMIT: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| hold_stuck_from(std::env::var("PALMLINE_HOLD_STUCK_S").ok().as_deref()))
+}
+
+/// [`hold_stuck`] for the variable's value: unset or not a number, the
+/// default; `0`, no limit.
+pub(super) fn hold_stuck_from(value: Option<&str>) -> Option<Duration> {
+    let s = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(HOLD_STUCK_DEFAULT_S);
+    (s != 0).then(|| Duration::from_secs(s))
+}
+
+/// Whether the hold is stuck: pipelines are waiting, none was made for
+/// `still` (since the count of those made last changed), and that is at
+/// least the `limit`.
+pub(super) fn hold_is_stuck(waiting: u64, still: Duration, limit: Option<Duration>) -> bool {
+    waiting > 0 && limit.is_some_and(|limit| still >= limit)
+}
+
+/// None was made for [`hold_stuck`] with some waiting, and none has been
+/// since: the hold and the render-phase wait end ([`progress`]).
+static STUCK: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title went on without the pipelines still waiting ([`STUCK`]).
+pub(super) fn stuck() -> bool {
+    STUCK.load(Ordering::Relaxed)
+}
+
 /// How often the hold says how far it is ([`progress`]).
 const HOLD_PHASES_EVERY: Duration = Duration::from_secs(30);
 
@@ -99,17 +148,53 @@ pub(super) static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
+    // The background's pipelines kept resident once made: the world's first
+    // frames draw with them, so the title waits for them here, on its
+    // loading screen, made by every worker (`super::background`).
+    // On a cold start every one left there (`super::background::cold`).
+    if super::background::on() {
+        if super::background::cold() {
+            let moved = super::workers::promote_all();
+            tracing::info!(
+                moved,
+                waiting = WAITING.load(Ordering::Relaxed),
+                kept_for_the_world = super::world_load::WORLD_LOAD_KEPT.load(Ordering::Relaxed),
+                "pipelines: a cold start; every pipeline the title created is made before the world"
+            );
+        } else {
+            let moved = super::workers::promote_kept();
+            tracing::info!(
+                moved,
+                in_the_background = super::background::waiting(),
+                "pipelines: the background's resident ones not made yet are made before the world"
+            );
+        }
+    }
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    while WAITING.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    let still_waiting = WAITING.load(Ordering::Relaxed);
+    if still_waiting > 0 {
+        tracing::warn!(
+            still_waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built with pipelines still waiting that are not being made \
+             (said by the progress thread, PALMLINE_HOLD_STUCK_S); the title goes on without them"
+        );
+    }
     PHASES_DONE.store(true, Ordering::Relaxed);
+    super::contention::world_began();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
+        cold = super::background::cold(),
+        cpu = %cpu_line(),
+        kinds = %crate::pipeline::blobs::kinds_line(),
+        since_the_hold = %since_the_hold(),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
     if keep_world_load() {
@@ -119,6 +204,24 @@ pub fn wait_until_all_made() {
             "pipelines (PALMLINE_KEEP_WORLD_LOAD): the world's load is over"
         );
     }
+}
+
+/// The parts' totals and the workers' making time when the hold ended
+/// ([`since_the_hold`]).
+static AT_HOLD_END: std::sync::Mutex<Option<([u64; crate::pipeline::spent::PARTS], u64)>> = std::sync::Mutex::new(None);
+
+fn note_hold_end_parts() {
+    let now = (crate::pipeline::spent::totals(), WORKER_NS[1].load(Ordering::Relaxed) / 1000);
+    *AT_HOLD_END.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+}
+
+/// Where the workers' time went since the hold ended (`crate::pipeline::spent`):
+/// on a cold start, the world's load.
+fn since_the_hold() -> String {
+    let Some((from, busy)) = *AT_HOLD_END.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return "the hold has not ended".into();
+    };
+    crate::pipeline::spent::line(from, (WORKER_NS[1].load(Ordering::Relaxed) / 1000).saturating_sub(busy))
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
@@ -143,14 +246,51 @@ pub(super) fn progress() {
     let spawned = std::thread::Builder::new().name("palmline-pipelines-progress".into()).spawn(|| {
         // The batch counts from now ([`batch`]); since when the queue is empty.
         begin_batch();
+        let _ = cpu_line();
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<Batch> = None;
         let began = Instant::now();
         let mut said_at = began;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // All that was made when one was last made, and when that was
+        // ([`hold_stuck`]).
+        let mut still = (FINISHED.load(Ordering::Relaxed), Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            super::background::tick();
+            super::contention::tick();
+            let finished_now = FINISHED.load(Ordering::Relaxed);
+            let waiting_now = WAITING.load(Ordering::Relaxed);
+            if finished_now != still.0 || waiting_now == 0 {
+                still = (finished_now, Instant::now());
+                STUCK.store(false, Ordering::Relaxed);
+            } else if !STUCK.load(Ordering::Relaxed) && hold_is_stuck(waiting_now, still.1.elapsed(), hold_stuck()) {
+                let (lanes, first_compiles) = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).lanes();
+                tracing::warn!(
+                    waiting = waiting_now,
+                    s = still.1.elapsed().as_secs(),
+                    workers_busy = BUSY.load(Ordering::Relaxed),
+                    title_threads_making = HERE_NOW.load(Ordering::Relaxed),
+                    queued_requested_compute_graphics = ?lanes,
+                    first_compiles_in_flight = first_compiles,
+                    held = HOLD.load(Ordering::Relaxed),
+                    "pipelines: none was made for this long with these still waiting; the title is held for them no \
+                     more and goes on (PALMLINE_HOLD_STUCK_S; nothing is stopped, they are taken when made)"
+                );
+                STUCK.store(true, Ordering::Relaxed);
+                super::background::decide_cold();
+                if HOLD.swap(false, Ordering::Relaxed) {
+                    note_hold_ended();
+                    super::background::start();
+                }
+                if shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+            }
+            if STUCK.load(Ordering::Relaxed) {
+                continue;
+            }
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -172,6 +312,20 @@ pub(super) fn progress() {
             let now = batch();
             let (made, of) = (now.finished, now.of);
             let hold = HOLD.load(Ordering::Relaxed);
+            if !hold && AT_PHASES.load(Ordering::Relaxed) && said_at.elapsed() >= HOLD_PHASES_EVERY {
+                // How far the loading screen's wait is (a cold start makes the
+                // world's load there, minutes of it).
+                said_at = Instant::now();
+                tracing::info!(
+                    made,
+                    of,
+                    workers_busy = BUSY.load(Ordering::Relaxed),
+                    title_threads_making = HERE_NOW.load(Ordering::Relaxed),
+                    cpu = %cpu_line(),
+                    kinds = %crate::pipeline::blobs::kinds_line(),
+                    "pipelines: the render phases wait"
+                );
+            }
             if hold && said_at.elapsed() >= HOLD_PHASES_EVERY && made > 0 {
                 // How far the hold is, and where the workers' time went
                 // (`crate::pipeline::spent`): for a run ended before the hold.
@@ -183,30 +337,43 @@ pub(super) fn progress() {
                     loaded_with_blob = crate::pipeline::blobs::LOADED.load(Ordering::Relaxed),
                     waited_for_a_twin = crate::pipeline::blobs::TWINS.load(Ordering::Relaxed),
                     s = began.elapsed().as_secs(),
+                    workers_busy = BUSY.load(Ordering::Relaxed),
+                    title_threads_making = HERE_NOW.load(Ordering::Relaxed),
+                    cpu = %cpu_line(),
+                    kinds = %crate::pipeline::blobs::kinds_line(),
                     "pipelines: holding; phases: {}",
                     crate::pipeline::spent::line([0; crate::pipeline::spent::PARTS], WORKER_NS[1].load(Ordering::Relaxed) / 1000)
                 );
             }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
-                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= hold_empty() {
                     note_hold_ended();
+                    note_hold_end_parts();
+                    super::background::decide_cold();
                     HOLD.store(false, Ordering::Relaxed);
+                    super::background::start();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
                     // made" line: they run past the wall time with workers
                     // side by side.
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+                    let loaded = crate::pipeline::blobs::LOADED.load(Ordering::Relaxed);
+                    let passed_over = crate::pipeline::blobs::PASSED_OVER.load(Ordering::Relaxed);
+                    let compiled = crate::pipeline::blobs::MADE.load(Ordering::Relaxed);
                     tracing::info!(
                         made,
+                        hold_s = format_args!("{:.1}", began.elapsed().as_secs_f64()),
+                        blobs = start_kind(loaded, passed_over, compiled),
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
-                        loaded_with_blob = crate::pipeline::blobs::LOADED.load(Ordering::Relaxed),
-                        skipped_with_blob = crate::pipeline::blobs::PASSED_OVER.load(Ordering::Relaxed),
+                        loaded_with_blob = loaded,
+                        skipped_with_blob = passed_over,
                         kept_for_play = KEPT_PLAYED.load(Ordering::Relaxed),
-                        created_without_blob = crate::pipeline::blobs::MADE.load(Ordering::Relaxed),
+                        created_without_blob = compiled,
                         waited_for_a_twin = crate::pipeline::blobs::TWINS.load(Ordering::Relaxed),
                         manifest_skipped = crate::pipeline::manifest::SKIPPED.load(Ordering::Relaxed),
+                        in_the_background = super::background::waiting(),
                         translating_s = format_args!("{:.1}", secs(&crate::pipeline::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&crate::pipeline::TRANSLATION_NS[1])),
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
@@ -220,6 +387,8 @@ pub(super) fn progress() {
                     // Where the workers' time went (`crate::pipeline::spent`), as `palmline warm` says it.
                     tracing::info!(
                         workers = WORKERS.load(Ordering::Relaxed),
+                        cpu = %cpu_line(),
+                        kinds = %crate::pipeline::blobs::kinds_line(),
                         "pipelines: the hold's phases: {}",
                         crate::pipeline::spent::line(
                             [0; crate::pipeline::spent::PARTS],
@@ -258,7 +427,26 @@ pub(super) fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         note_hold_ended();
         HOLD.store(false, Ordering::Relaxed);
+        super::background::start();
     }
+}
+
+/// The process's processor time since the hold's progress thread began and
+/// the makers' (workers and title threads) in their makings, with the
+/// workers' wall time in them: "process 5129 s (12.7 processors), makers
+/// 4571 s in workers' makings of 6363 s" (a cold start's hold: the driver's
+/// compiles work, they do not wait).
+fn cpu_line() -> String {
+    static START: std::sync::OnceLock<(Instant, u64)> = std::sync::OnceLock::new();
+    let (start, cpu_then) = *START.get_or_init(|| (Instant::now(), crate::pipeline::spent::process_cpu_us()));
+    let process = crate::pipeline::spent::process_cpu_us().saturating_sub(cpu_then) as f64 / 1e6;
+    let makers = crate::pipeline::spent::making_cpu_us() as f64 / 1e6;
+    let busy = WORKER_NS[1].load(Ordering::Relaxed) as f64 / 1e9;
+    let wall = start.elapsed().as_secs_f64().max(1e-3);
+    format!(
+        "process {process:.0} s ({:.1} processors), makers {makers:.0} s in workers' makings of {busy:.0} s",
+        process / wall
+    )
 }
 
 /// Whether the pipelines' progress window is asked for (`PALMLINE_PIPELINE_WINDOW=1`):
@@ -317,6 +505,22 @@ pub(crate) fn batch() -> Batch {
 pub(crate) fn grouped(n: u64) -> String {
     let mark = palmline_core::i18n::text("number.group");
     group_digits(n, if mark == "number.group" { "," } else { mark })
+}
+
+/// What a start did with the pipelines' blobs, for the hold's last line:
+/// whether it reused the blobs an earlier start left (`loaded` from them, or
+/// `passed_over` with them on disk, the warm manifest's included) or
+/// compiled most anew (`compiled`). Reuse once a quarter or more of what
+/// was made came from a blob; a start that made nothing because every
+/// listed pipeline's blob was on disk is the warmest of all (after
+/// larpcity/larp 77482fb1, #2993, KelboLive, GPL-3.0).
+pub(super) fn start_kind(loaded: u64, passed_over: u64, compiled: u64) -> &'static str {
+    match (loaded, compiled) {
+        (0, 0) if passed_over > 0 => "reused: every listed pipeline's blob was on disk, none made",
+        (0, 0) => "none: no pipeline was listed or made",
+        _ if loaded.saturating_mul(3) >= compiled => "reused: a quarter or more were made from their blobs",
+        _ => "not reused: most were compiled anew",
+    }
 }
 
 pub(super) fn group_digits(n: u64, mark: &str) -> String {
@@ -406,4 +610,27 @@ pub(super) fn flush_limit_s(value: Option<&str>) -> u64 {
 /// 1.5 s each, 0.3 s of it making them).
 pub(super) fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
     waited >= limit || queued == 0
+}
+
+#[cfg(test)]
+mod stuck_tests {
+    use super::{hold_is_stuck, hold_stuck_from};
+    use std::time::Duration;
+
+    #[test]
+    fn the_stuck_limit_is_three_minutes_unless_set_and_0_is_none() {
+        assert_eq!(hold_stuck_from(None), Some(Duration::from_secs(180)));
+        assert_eq!(hold_stuck_from(Some("not a number")), Some(Duration::from_secs(180)));
+        assert_eq!(hold_stuck_from(Some(" 600 ")), Some(Duration::from_secs(600)));
+        assert_eq!(hold_stuck_from(Some("0")), None);
+    }
+
+    #[test]
+    fn a_hold_is_stuck_only_with_some_waiting_and_none_made_for_the_limit() {
+        let limit = Some(Duration::from_secs(180));
+        assert!(!hold_is_stuck(5, Duration::from_secs(179), limit));
+        assert!(hold_is_stuck(5, Duration::from_secs(180), limit));
+        assert!(!hold_is_stuck(0, Duration::from_secs(600), limit));
+        assert!(!hold_is_stuck(5, Duration::from_secs(3600), None));
+    }
 }

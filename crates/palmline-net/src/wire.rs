@@ -17,7 +17,9 @@ use std::fmt;
 
 /// The protocol version. Two sides of another version do not play
 /// together; the host says so with [`RejectReason::ProtocolMismatch`].
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Version 3: a player's account and crew tag travel in [`PlayerInfo`]
+/// (hub sessions take them from the ticket's user data).
+pub const PROTOCOL_VERSION: u16 = 3;
 /// The bytes after `Hello`'s tag.
 pub const HELLO_MAGIC: [u8; 4] = *b"PLMP";
 
@@ -31,6 +33,8 @@ pub const MAX_PLAYERS: usize = 16;
 pub const MAX_NICKNAME_CHARS: usize = 24;
 /// The most mods a `Hello` lists, each id at most 64 bytes.
 pub const MAX_MODS: usize = 64;
+/// Crew tags: 0 to 4 ASCII letters or digits.
+pub const MAX_CREW_TAG_CHARS: usize = 4;
 
 /// Map bounds a position must lie in (metres, generous).
 pub const MAP_HALF_EXTENT: f32 = 20_000.0;
@@ -99,6 +103,23 @@ pub struct PlayerInfo {
     pub id: PlayerId,
     pub nickname: String,
     pub character: Character,
+    /// The player's public account number from a hub ticket; 0 in direct
+    /// sessions (no accounts there).
+    pub account: u64,
+    /// The active crew's tag from a hub ticket ("" without one).
+    pub crew_tag: String,
+}
+
+impl PlayerInfo {
+    /// A player without an account (direct sessions).
+    pub fn new(id: PlayerId, nickname: impl Into<String>, character: Character) -> PlayerInfo {
+        PlayerInfo { id, nickname: nickname.into(), character, account: 0, crew_tag: String::new() }
+    }
+
+    /// The name tag: `[TAG] Name` with a crew, else the name.
+    pub fn tag(&self) -> String {
+        if self.crew_tag.is_empty() { self.nickname.clone() } else { format!("[{}] {}", self.crew_tag, self.nickname) }
+    }
 }
 
 /// The rules the host sets; clients honour them (no anti-cheat).
@@ -143,6 +164,9 @@ pub enum RejectReason {
     Misbehaved,
     /// The host ended the session.
     Closing,
+    /// Hub sessions: the join request does not match the ticket (name,
+    /// account, session), or the account is in the session already.
+    Identity,
 }
 
 impl RejectReason {
@@ -156,6 +180,7 @@ impl RejectReason {
             RejectReason::NicknameTaken => 6,
             RejectReason::Misbehaved => 7,
             RejectReason::Closing => 8,
+            RejectReason::Identity => 9,
         }
     }
 
@@ -169,6 +194,7 @@ impl RejectReason {
             6 => RejectReason::NicknameTaken,
             7 => RejectReason::Misbehaved,
             8 => RejectReason::Closing,
+            9 => RejectReason::Identity,
             _ => return None,
         })
     }
@@ -185,6 +211,7 @@ impl fmt::Display for RejectReason {
             RejectReason::NicknameTaken => "the nickname is taken in this session",
             RejectReason::Misbehaved => "the connection broke the protocol's rules",
             RejectReason::Closing => "the host ended the session",
+            RejectReason::Identity => "the join request does not match the session ticket",
         })
     }
 }
@@ -531,6 +558,9 @@ impl Writer {
     fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
     fn f32(&mut self, v: f32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
@@ -573,6 +603,9 @@ impl<'a> Reader<'a> {
     }
     fn u32(&mut self) -> Result<u32, DecodeError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes")))
+    }
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
     }
     /// A finite float.
     fn f32(&mut self, field: &'static str) -> Result<f32, DecodeError> {
@@ -618,6 +651,11 @@ pub fn valid_nickname(name: &str) -> bool {
     (1..=MAX_NICKNAME_CHARS).contains(&n) && name.len() <= 64 && !name.chars().any(char::is_control) && !name.trim().is_empty()
 }
 
+/// Whether a crew tag is acceptable: empty, or 1 to 4 ASCII letters or digits.
+pub fn valid_crew_tag(tag: &str) -> bool {
+    tag.len() <= MAX_CREW_TAG_CHARS && tag.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 fn position_ok(p: &[f32; 3]) -> bool {
     p[0].abs() <= MAP_HALF_EXTENT && p[1].abs() <= MAP_HALF_EXTENT && (MIN_Z..=MAX_Z).contains(&p[2])
 }
@@ -635,6 +673,8 @@ fn player_info(w: &mut Writer, p: &PlayerInfo) {
     w.u8(p.id.0);
     w.str(&p.nickname);
     w.u8(p.character.code());
+    w.u64(p.account);
+    w.str(if valid_crew_tag(&p.crew_tag) { &p.crew_tag } else { "" });
 }
 
 /// A player id within the session's range.
@@ -656,7 +696,12 @@ fn read_player_info(r: &mut Reader<'_>) -> Result<PlayerInfo, DecodeError> {
         return Err(DecodeError::Field("nickname"));
     }
     let character = Character::from_code(r.u8()?).ok_or(DecodeError::Field("character"))?;
-    Ok(PlayerInfo { id, nickname, character })
+    let account = r.u64()?;
+    let crew_tag = r.str(MAX_CREW_TAG_CHARS, "crew_tag")?;
+    if !valid_crew_tag(&crew_tag) {
+        return Err(DecodeError::Field("crew_tag"));
+    }
+    Ok(PlayerInfo { id, nickname, character, account, crew_tag })
 }
 
 /// The bytes of a message.
@@ -1101,12 +1146,12 @@ mod tests {
                 you: PlayerId(1),
                 rules: SessionRules { trainer_allowed: true, pvp: true },
                 players: vec![
-                    PlayerInfo { id: PlayerId(0), nickname: "Host".into(), character: Character::Jason },
-                    PlayerInfo { id: PlayerId(1), nickname: "Möwe".into(), character: Character::Lucia },
+                    PlayerInfo::new(PlayerId(0), "Host", Character::Jason),
+                    PlayerInfo { id: PlayerId(1), nickname: "Möwe".into(), character: Character::Lucia, account: 0x7F00_0000_0000_0001, crew_tag: "PLM".into() },
                 ],
             }),
             Message::Reject(Reject { reason: RejectReason::GameMismatch, host_protocol: PROTOCOL_VERSION }),
-            Message::PlayerJoined(PlayerInfo { id: PlayerId(3), nickname: "Gast".into(), character: Character::Jason }),
+            Message::PlayerJoined(PlayerInfo::new(PlayerId(3), "Gast", Character::Jason)),
             Message::PlayerLeft(PlayerId(3)),
             Message::VehicleGone { owner: PlayerId(1), vehicle: VehicleId(9) },
             Message::VehicleClaim { owner: PlayerId(1), vehicle: VehicleId(9), new_id: VehicleId(3) },

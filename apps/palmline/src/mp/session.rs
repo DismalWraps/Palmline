@@ -12,8 +12,8 @@ use palmline_game::commands as c;
 use palmline_game::models::model_hash;
 use palmline_net::interp::{PLAYER_HZ, WORLD_HZ};
 use palmline_net::{
-    Character, Client, DEFAULT_PORT, Host, HostConfig, Identity, JoinConfig, PlayerId, PlayerInfo, PlayerState, SendClock, SessionEvent,
-    SnapshotBuffer,
+    Bundle, Character, Client, DEFAULT_PORT, Host, HostConfig, HubJoinConfig, HubRole, Identity, JoinConfig, PlayerId, PlayerInfo, PlayerState,
+    SendClock, SessionEvent, SnapshotBuffer,
 };
 
 use super::game::Game;
@@ -27,6 +27,8 @@ use super::world::{self, Applier};
 pub(crate) enum Role {
     Host { port: u16 },
     Join(SocketAddr),
+    /// A session the session server runs, joined with the launcher's ticket.
+    Hub(Box<Bundle>),
 }
 
 /// Everything a session is opened with.
@@ -184,7 +186,11 @@ impl Session {
     fn identity(&self, model: Option<u64>) -> Identity {
         let character = character_of(model);
         let hosting = self.plan.ghost.is_some_and(|g| g != ghost::Mode::Join) || matches!(self.plan.role, Some(Role::Host { .. }));
-        let nickname = self.plan.nickname.clone().unwrap_or_else(|| if hosting { "Host" } else { "Player" }.to_owned());
+        let nickname = match &self.plan.role {
+            // A hub session's name is the ticket's.
+            Some(Role::Hub(b)) if self.plan.ghost.is_none() => b.name.clone(),
+            _ => self.plan.nickname.clone().unwrap_or_else(|| if hosting { "Host" } else { "Player" }.to_owned()),
+        };
         Identity {
             nickname,
             character,
@@ -252,6 +258,18 @@ impl Session {
                         .map_err(|e| e.to_string())?,
                 ))
             }
+            (None, Some(Role::Hub(bundle))) => {
+                say(format!(
+                    "connecting to the session server: session {}, {} lobby, as {:?}{}",
+                    bundle.session,
+                    bundle.lobby.name(),
+                    bundle.name,
+                    if bundle.role == HubRole::Lead { "; this game's clock and weather go to the others" } else { "" }
+                ));
+                Net::Client(Box::new(
+                    Client::join_hub(HubJoinConfig { bundle: (**bundle).clone(), identity: id.clone() }).map_err(|e| e.to_string())?,
+                ))
+            }
             (None, None) => return Err("nothing asked".to_owned()),
         };
         say(format!("puppets: {}", self.puppets.name()));
@@ -311,12 +329,18 @@ impl Session {
         {
             net.send_player(s);
         }
-        if let Net::Host(h) = net
-            && self.world_send.due(dt)
-        {
+        // The host's clock and weather, or a hub session's lead's.
+        let leads = match net {
+            Net::Host(_) => true,
+            Net::Client(c) => c.is_lead(),
+        };
+        if leads && self.world_send.due(dt) {
             self.world_seq += 1;
             if let Some(w) = world::read_world(game, self.world_seq, (t * 1000.0) as u64 as u32) {
-                h.send_world(w);
+                match net {
+                    Net::Host(h) => h.send_world(w),
+                    Net::Client(c) => c.send_world(w),
+                }
             }
         }
         self.drive(game, t, say);
@@ -333,7 +357,7 @@ impl Session {
                 }
             }
             SessionEvent::PlayerJoined(p) => {
-                say(format!("player {} {:?} ({:?}) joined", p.id.0, p.nickname, p.character));
+                say(format!("player {} {:?} ({:?}) joined", p.id.0, p.tag(), p.character));
                 let id = p.id.0;
                 self.remotes.entry(id).or_insert_with(Remote::new).info = Some(p);
             }
@@ -517,6 +541,16 @@ impl Session {
     }
 }
 
+/// `PALMLINE_MP=hub`'s role: the bundle in `PALMLINE_MP_TICKET`, checked
+/// (format, expiry, connect token) at `now` (unix seconds).
+pub(crate) fn hub_role(ticket: Option<&str>, now: u64) -> Result<Role, String> {
+    let text = ticket
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or("PALMLINE_MP=hub needs PALMLINE_MP_TICKET, the session ticket from the launcher")?;
+    Ok(Role::Hub(Box::new(Bundle::from_text(text, now)?)))
+}
+
 /// `PALMLINE_MP`'s value: `host`, `host:<port>`, `join:<address>`
 /// (`<ip>`, `<ip>:<port>`, `[<ipv6>]:<port>` or `<name>[:<port>]`, the port
 /// 27650 when left out); `None` off. `resolve` turns a name into an address.
@@ -576,6 +610,66 @@ mod tests {
         assert!(parse_role("join:other.lan", named).is_err());
         assert!(parse_role("join:", none).is_err());
         assert!(parse_role("serve", none).is_err());
+    }
+
+    fn hub_bundle(expires_in: u64, role: HubRole) -> Bundle {
+        use palmline_net::hub::{self, HubIdentity, LobbyType};
+        let now = hub::unix_now();
+        let identity = HubIdentity {
+            account: 5,
+            session: 9,
+            lobby: LobbyType::Friends,
+            role,
+            avatar: 0,
+            name: "Möwe".into(),
+            crew_tag: String::new(),
+        };
+        let key = hub::session_netcode_key(&[1; 32], 9);
+        Bundle {
+            role,
+            lobby: LobbyType::Friends,
+            mods_allowed: false,
+            // A port nobody listens on: the session keeps asking to be bound.
+            hub: "127.0.0.1:9".into(),
+            session: 9,
+            peer: 1,
+            expires: now + expires_in,
+            name: "Möwe".into(),
+            crew_tag: String::new(),
+            ticket: vec![1; 112],
+            connect_token: hub::connect_token(&key, 1, &identity, Duration::from_secs(now), 600).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_hub_role_reads_the_ticket() {
+        let now = palmline_net::hub::unix_now();
+        assert!(hub_role(None, now).unwrap_err().contains("PALMLINE_MP_TICKET"));
+        assert!(hub_role(Some("  "), now).is_err());
+        assert!(hub_role(Some("not a ticket!"), now).is_err());
+        let b = hub_bundle(600, HubRole::Member);
+        assert_eq!(hub_role(Some(&b.to_text()), now), Ok(Role::Hub(Box::new(b.clone()))));
+        assert!(hub_role(Some(&b.to_text()), b.expires).unwrap_err().contains("expired"));
+    }
+
+    /// A hub session opens with the ticket's name and keeps asking the
+    /// session server to bind it; nothing is created in the game.
+    #[test]
+    fn a_hub_session_opens_with_the_tickets_name() {
+        let mut game = Fake::with_player();
+        let b = hub_bundle(600, HubRole::Lead);
+        let plan = Plan { role: Some(Role::Hub(Box::new(b))), ghost: None, password: None, nickname: Some("Other".into()), blake3: [3; 32], upnp: false };
+        let mut s = Session::new(plan, Box::new(LogOnly));
+        let mut lines = Vec::new();
+        for _ in 0..5 {
+            s.tick(&mut game, Instant::now(), &mut |l| lines.push(l));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lines.iter().any(|l| l.contains("connecting to the session server") && l.contains("Möwe")), "{lines:?}");
+        assert_eq!(s.identity.as_ref().unwrap().nickname, "Möwe");
+        assert!(!s.over, "{lines:?}");
+        s.end(&mut game, &mut |l| lines.push(l));
+        assert!(s.over);
     }
 
     #[test]

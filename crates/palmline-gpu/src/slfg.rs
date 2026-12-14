@@ -161,6 +161,53 @@ static CHECKED_ON: OnceLock<windows::Win32::Foundation::LUID> = OnceLock::new();
 struct Proxies {
     _device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    /// A second direct queue that only presents ([`present_queue`]): the
+    /// swap chain's, so that the queue Streamline holds while frame
+    /// generation runs is not the one the frames are drawn on.
+    present: Option<PresentQueue>,
+}
+
+/// [`Proxies::present`]: the proxy the swap chain is made on, and the native
+/// queue behind it, on which each present waits for the frame's copy.
+struct PresentQueue {
+    proxy: ID3D12CommandQueue,
+    native: ID3D12CommandQueue,
+}
+
+/// `PALMLINE_SL_PRESENT_QUEUE` (on unless `0`): the swap chain presents on a
+/// queue of its own. On D3D12 Streamline holds the queue that presents until
+/// frame generation's work is done (`sl_dlss_g.h`: the mode that holds no
+/// queue of the application's is Vulkan only). With the swap chain on the
+/// queue the frames are drawn on, each frame's first lists waited behind
+/// frame generation, about 5 ms a frame on an RTX 5080 at 4587x1920 with 3x
+/// as measured upstream. `0` keeps the one queue, the way back while the
+/// queue of its own is measured here.
+pub(crate) fn own_present_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::cardmem::on_unless_off("PALMLINE_SL_PRESENT_QUEUE"))
+}
+
+/// The native queue the swap chain presents on, where it is not the host's
+/// graphics queue ([`own_present_queue`]); `None` otherwise, also while the
+/// swap chain is not Streamline's.
+pub(crate) fn present_queue() -> Option<ID3D12CommandQueue> {
+    if !SWAP_CHAIN_PROXIED.load(Acquire) {
+        return None;
+    }
+    PROXIES.get()?.present.as_ref().map(|p| p.native.clone())
+}
+
+/// The native queue behind a proxy queue of Streamline's.
+fn native_queue(sl: &Sl, proxy: &ID3D12CommandQueue) -> Option<ID3D12CommandQueue> {
+    let mut native = std::ptr::null_mut();
+    // SAFETY: a proxy queue; the native one comes back with a reference.
+    let code = unsafe { (sl.get_native_interface)(proxy.as_raw(), &mut native) };
+    if code != 0 || native.is_null() {
+        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code})", abi::result_name(code));
+        return None;
+    }
+    // SAFETY: the reference slGetNativeInterface added.
+    Some(unsafe { ID3D12CommandQueue::from_raw(native) })
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -718,17 +765,26 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             return None;
         }
     };
-    let mut native = std::ptr::null_mut();
-    // SAFETY: a proxy queue; the native one comes back with a reference.
-    let code = unsafe { (sl.get_native_interface)(proxy_queue.as_raw(), &mut native) };
-    if code != 0 || native.is_null() {
-        tracing::warn!("Streamline: no native queue behind the proxy: {} ({code})", abi::result_name(code));
-        return None;
-    }
-    // SAFETY: the reference slGetNativeInterface added.
-    let native = unsafe { ID3D12CommandQueue::from_raw(native) };
+    let native = native_queue(sl, &proxy_queue)?;
     tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
+    // Without a second queue the frames' queue presents, as before: frame
+    // generation still runs, only with the frames' queue held by it.
+    let present = own_present_queue().then(|| {
+        // SAFETY: plain queue creation through the proxy.
+        let proxy = match unsafe { proxy_device.CreateCommandQueue(&desc) } {
+            Ok(q) => q,
+            Err(e) => {
+                tracing::warn!(error = %e, "Streamline: no present queue from the device proxy; the frames' queue presents");
+                return None;
+            }
+        };
+        let native = native_queue(sl, &proxy)?;
+        tracing::info!(
+            "Streamline: the swap chain presents on a queue of its own, so frame generation does not hold the frames' queue (PALMLINE_SL_PRESENT_QUEUE=0: the frames' queue presents)"
+        );
+        Some(PresentQueue { proxy, native })
+    });
+    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue, present: present.flatten() });
     Some(native)
 }
 
@@ -739,7 +795,10 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
         return None;
     }
     let sl = SL.get()?;
-    let queue = PROXIES.get()?.queue.clone();
+    // The present queue's proxy where there is one ([`present_queue`]): the
+    // swap chain presents on the queue it is made on.
+    let proxies = PROXIES.get()?;
+    let queue = proxies.present.as_ref().map_or(&proxies.queue, |p| &p.proxy).clone();
     let mut raw = factory.as_raw();
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
@@ -840,9 +899,13 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
 /// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
+/// generation switched as the layer's setting asks. `hudless`: the frame's
+/// colour without the interface and the state it rests in, tagged as
+/// DLSS-G's `HUDLessColor` where it is the back buffer's size. Without it
+/// DLSS-G has to guess where the interface is and smears it in generated
+/// frames; NVIDIA's guide calls the buffer critical. Call only on a swap
 /// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<(ID3D12Resource, D3D12_RESOURCE_STATES)>) {
     if !live() {
         return;
     }
@@ -878,9 +941,18 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        // DLSS-G reads the colour without the interface at the back buffer's
+        // size; one of another size (bars, a smaller picture) is left out,
+        // and its tag is null, which takes back an earlier frame's.
+        let mut hud = hudless
+            .as_ref()
+            .filter(|(h, _)| hudless_fits(h, size))
+            .map(|(h, at)| abi::Resource::texture(h.as_raw(), at.0 as u32));
+        let hud_ptr = hud.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            abi::ResourceTag::new(hud_ptr, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -903,18 +975,32 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             mvec_scale = ?constants.mvec_scale,
             "Streamline: the first frame with depth and motion vectors tagged"
         );
+        if hud.is_some()
+            && let Some((_, at)) = &hudless
+        {
+            // Its own line: in play the colour without the interface may
+            // come only frames after the first tagged frame.
+            once!(info, size = ?size, state = at.0, "Streamline: the first frame tagged with its colour without the interface (HUDLessColor)");
+        }
         true
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
             .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        // The colour without the interface is read by DLSS-G's work at this
+        // present, as the input copies are: kept with them, so that the
+        // count of frames kept stays what it was.
+        let keep: Box<dyn std::any::Any + Send> = match hudless {
+            Some((h, _)) if tagged => Box::new((f.keep, Hudless(h))),
+            _ => f.keep,
+        };
+        state.kept.push(keep);
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }
@@ -923,6 +1009,23 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+/// The colour without the interface, kept until a later present.
+struct Hudless(#[allow(dead_code)] ID3D12Resource);
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Hudless {}
+
+/// Whether `hudless` is the back buffer's size, as DLSS-G reads it.
+fn hudless_fits(hudless: &ID3D12Resource, size: [u32; 2]) -> bool {
+    // SAFETY: a live resource.
+    let desc = unsafe { hudless.GetDesc() };
+    sizes_match(desc.Width, desc.Height, size)
+}
+
+fn sizes_match(width: u64, height: u32, size: [u32; 2]) -> bool {
+    width == u64::from(size[0]) && height == size[1]
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -1127,6 +1230,15 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hudless_is_tagged_only_at_the_back_buffers_size() {
+        assert!(sizes_match(4587, 1920, [4587, 1920]));
+        assert!(!sizes_match(3440, 1440, [4587, 1920]));
+        assert!(!sizes_match(4587, 1919, [4587, 1920]));
+        // A width past 32 bits is not the back buffer's, whatever its low bits.
+        assert!(!sizes_match(u64::from(u32::MAX) + 4588, 1920, [4587, 1920]));
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {

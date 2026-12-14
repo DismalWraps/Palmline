@@ -896,13 +896,16 @@ impl State {
             ));
             return None;
         }
+        // The buffers whose memory lies in it have their pieces released, and the
+        // ray-tracing structures named in it end, before the block is given back
+        // (decommitted, or free to hand out): a read of a piece's copy made at a
+        // submission holds the pieces' lock (`crate::pieces::LivePiece::read`) and
+        // is waited for here (lock order: this one, then the pieces').
+        crate::pieces::released(address, PAGE << b.order);
+        crate::rt::released(address, PAGE << b.order);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
-        crate::rt::released(address, PAGE << b.order);
         Some(b)
     }
 

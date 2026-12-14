@@ -316,6 +316,9 @@ pub fn run(
     crate::hooks::mod_tick(&hash, image.base(), image.info().size_of_image as usize);
     // F1 pauses the game by its time scale, asked after the in-game tick hooked above.
     crate::hooks::menu_pause(&hash, image.base(), image.info().size_of_image as usize);
+    // The car radio: the player's song folders, heard in a vehicle whose own
+    // radio is off, read after the in-game tick hooked above.
+    crate::radio::start(&hash, image.base(), image.info().size_of_image as usize, &cfg.data_dir);
     // SDK mods (when one is ready), ticked after the in-game tick hooked
     // above; before the menu, which offers their actions.
     crate::modrun::start(&hash, image.base(), image.info().size_of_image as usize);
@@ -335,6 +338,12 @@ pub fn run(
     // off by default): after the trainer, whose check of the title code it takes.
     crate::mp::start(&hash, image.base(), image.info().size_of_image as usize);
     crate::modmenu::start();
+    // The built-in Achievements mod: notices, the list on its key; after the mod menu, whose
+    // input handler hands the list its keys.
+    crate::achievements::start();
+    // Palmline Social in the game: the launcher's channel, the overlay on its key; after the
+    // achievements, whose list is asked for the keys first.
+    crate::social::start();
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());

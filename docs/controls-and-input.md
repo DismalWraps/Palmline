@@ -41,8 +41,10 @@ Stock `palmline` only supported keyboard-as-gamepad buttons with no mouse input.
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 | *(reserved for the F2 menu and the hotkey slots)* | `F2`, `Alt + Num1` … `Alt + Num9` | `RB` + `D-pad Left` (F2) |
 | **Mod menu by Raxu** (built in, on by default; [modding.md](modding.md#the-built-in-mod-menu-by-raxu)) | **`F2`**; `F4` acts on its prompt, `F4` + `1`/`2`/`3` its presets, `Ctrl` + `1`…`9` its row keys | `RB` + `D-pad Left` |
+| **Car radio** (your own songs as stations, [radio.md](radio.md)): next station, then off | **`.`** (`PALMLINE_RADIO_KEY`, or `F1` > Mods > Mod settings) | — |
+| **Achievements list** ([achievements.md](achievements.md)): open and close; the game gets no input and stands still while it is open | **`F10`** (or another in `F1` > Mods > Mod settings) | `RB` + `D-pad Up` (or `RB` + `D-pad Right`, `LB` + `RB` + `D-pad Down`, off) |
 
-`F1` is the settings menu's only key; `F10` is free. `F1` and `F2` (the trainer's F2 menu; the hotkey slots are `Alt + Num1` to `Alt + Num9`, bound in `F1` → Mod hotkeys) are kept for Palmline: the menu refuses them as a binding, and a binding of either in `controls.ini` does not work (the log says so at the start).
+`F1` is the settings menu's only key; `F10` opens the achievements list (another key can be picked for it, and the list can be turned off on `F1` > Mods). `F1` and `F2` (the trainer's F2 menu; the hotkey slots are `Alt + Num1` to `Alt + Num9`, bound in `F1` → Mod hotkeys) are kept for Palmline: the menu refuses them as a binding, and a binding of either in `controls.ini` does not work (the log says so at the start).
 
 ### Controls profiles
 `F1` → Controls starts with a **Controls profile** row. **Classic PC** is the default above and uses the game's **Default** controller scheme. **Modern PC** is the previous built-in layout. Picking a preset replaces the bindings and keeps the mouse options. Editing a binding saves the layout as **Custom**.

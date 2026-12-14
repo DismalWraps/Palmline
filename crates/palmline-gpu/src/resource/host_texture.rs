@@ -7,6 +7,62 @@ use super::{BUFFER, ResourceDesc};
 use super::formats::{DEPTH_FORMATS, SRGB, family, pc_format, target_format};
 use super::twins::DEPTH_UNORDERED;
 
+/// The flattened subresources a barrier's range `sub` names in a texture of
+/// `shape` (mips, slices, planes), none outside it. The range is
+/// `[first mip, mips, first slice, slices, first plane, planes]`, where a
+/// count of `u32::MAX` is all that remain past the first; a mip count of 0
+/// names one subresource, `sub[0]`, by its index (`u32::MAX`: every one).
+/// Summed unchecked, a first mip or slice past 0 with all that remain
+/// wrapped, and the range then named nothing or the wrong subresources; a
+/// single index past the texture went to the host as a copy of a
+/// subresource that does not exist.
+pub(crate) fn subresources_named(sub: [u32; 6], shape: [u32; 3]) -> Vec<u32> {
+    let [mips, slices, planes] = shape;
+    let Some(count) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return Vec::new();
+    };
+    if sub[1] == 0 {
+        return match sub[0] {
+            u32::MAX => (0..count).collect(),
+            index if index < count => vec![index],
+            _ => Vec::new(),
+        };
+    }
+    let end = |first: u32, n: u32, most: u32| first.saturating_add(n).min(most);
+    let (mip_end, slice_end, plane_end) = (end(sub[0], sub[1], mips), end(sub[2], sub[3], slices), end(sub[4], sub[5], planes));
+    let mut named = Vec::new();
+    for plane in sub[4]..plane_end {
+        for slice in sub[2]..slice_end {
+            for mip in sub[0]..mip_end {
+                named.push(mip + slice * mips + plane * mips * slices);
+            }
+        }
+    }
+    named
+}
+
+#[cfg(test)]
+mod subresources_named_tests {
+    use super::subresources_named;
+
+    #[test]
+    fn a_barrier_range_names_only_subresources_of_its_texture() {
+        // 4 mips, 3 slices, 1 plane.
+        let shape = [4, 3, 1];
+        assert_eq!(subresources_named([1, 2, 1, 2, 0, 1], shape), [5, 6, 9, 10]);
+        // All that remain after a first mip or slice past 0.
+        assert_eq!(subresources_named([1, u32::MAX, 0, 1, 0, 1], shape), [1, 2, 3]);
+        assert_eq!(subresources_named([0, 1, 1, u32::MAX, 0, 1], shape), [4, 8]);
+        assert_eq!(subresources_named([3, u32::MAX, 2, u32::MAX, 0, u32::MAX], shape), [11]);
+        // One by its index, inside the texture or not, and every one.
+        assert_eq!(subresources_named([11, 0, 0, 0, 0, 0], shape), [11]);
+        assert!(subresources_named([12, 0, 0, 0, 0, 0], shape).is_empty());
+        assert_eq!(subresources_named([u32::MAX, 0, 0, 0, 0, 0], shape).len(), 12);
+        // A second plane follows the first's subresources.
+        assert_eq!(subresources_named([0, 1, 0, 1, 1, 1], [2, 2, 2]), [4]);
+    }
+}
+
 /// A title texture's host copy and the state it is in. The title's barriers
 /// name console states (looser than the host's), so we transition from this
 /// one. Lists that use the texture hold it until they are reset: the title
@@ -157,23 +213,21 @@ impl HostTexture {
             layouts.each.clear();
             return;
         }
+        // A range that names nothing of the texture changes nothing, and
+        // does not split its one layout into one per subresource.
+        let named = subresources_named(sub, self.shape);
+        if named.is_empty() {
+            return;
+        }
         if layouts.each.is_empty() {
             if layouts.all == layout {
                 return;
             }
             layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
         }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+        for index in named {
+            if let Some(l) = layouts.each.get_mut(index as usize) {
                 *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
             }
         }
         if layouts.each.iter().all(|&l| l == layout) {

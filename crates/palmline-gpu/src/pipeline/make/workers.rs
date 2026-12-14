@@ -1,5 +1,6 @@
 //! The queue of pipelines to make and the workers that make them: how
-//! many, their stacks, their makers' marks, and the line when they run out.
+//! many, their stacks, their makers' marks, and the line when they run out;
+//! the background's lanes and workers (`super::background`).
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -24,13 +25,19 @@ use super::watchdog::FEEDS;
 /// Where a pipeline stands with the makers.
 pub(super) const NOT_QUEUED: u8 = 0;
 
+/// Listed, or created by the title before its world runs, not needed now:
+/// made by the background's workers once the title has its input
+/// (`super::background`). Below [`QUEUED`], so that a creation the hold
+/// waits for or an ask moves it up ([`start`]).
+pub(super) const BACKGROUND: u8 = 1;
+
 /// Listed, or created by the title, and asked for by nothing yet.
-pub(super) const QUEUED: u8 = 1;
+pub(super) const QUEUED: u8 = 2;
 
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-pub(super) const REQUESTED: u8 = 2;
+pub(super) const REQUESTED: u8 = 3;
 
-pub(super) const MAKING: u8 = 3;
+pub(super) const MAKING: u8 = 4;
 
 /// How far into the graphics lane [`Queue::pop`] looks for a pipeline
 /// whose new shaders no other worker is compiling: a material's variants
@@ -52,6 +59,11 @@ pub(super) struct Queue {
     /// Of those, the ones the first pipeline is still being made with, and
     /// by which worker: until that worker pops again ([`Queue::done`]).
     compiling: Vec<(usize, usize)>,
+    /// The background's lanes ([`BACKGROUND`]): the ones kept resident once
+    /// made first (`super::background::kept_first`), then the rest. Only the
+    /// background's workers take from them ([`Queue::pop_background`]).
+    background_kept: VecDeque<Arc<Pending>>,
+    background: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
@@ -62,7 +74,16 @@ impl Queue {
             requested: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
+            background_kept: VecDeque::new(),
+            background: VecDeque::new(),
         }
+    }
+
+    /// How many are queued, by lane (asked for, compute, graphics), and
+    /// how many shaders' first pipelines are being made: for the line of a
+    /// stuck hold (`hold::progress`).
+    pub(super) fn lanes(&self) -> ([usize; 3], usize) {
+        ([self.requested.len(), self.compute_queued.len(), self.queued.len()], self.compiling.len())
     }
 
     /// Worker `worker` made what it popped last (or leaves, or is gone).
@@ -72,13 +93,29 @@ impl Queue {
 
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
+    #[cfg(test)]
     pub(super) fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+        self.push_lane(p, priority, false)
+    }
+
+    /// [`Queue::push`], into the background's first lane if `first` and
+    /// `priority` is [`BACKGROUND`].
+    pub(super) fn push_lane(&mut self, p: &Arc<Pending>, priority: u8, first: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED {
+        if priority == BACKGROUND {
+            // Those with a mesh shader first: the one creation in play that
+            // took 599 ms in the driver was one (bg-new2, 2026-12-13).
+            let lane = if first { &mut self.background_kept } else { &mut self.background };
+            if super::contention::has_mesh(p) {
+                lane.push_front(p.clone());
+            } else {
+                lane.push_back(p.clone());
+            }
+        } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
@@ -86,6 +123,12 @@ impl Queue {
             self.queued.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// Orders the background's first lane by `rank` (lowest first; the
+    /// order they came in where equal).
+    pub(super) fn order_background_kept(&mut self, rank: impl Fn(&Pending) -> (usize, bool)) {
+        self.background_kept.make_contiguous().sort_by_key(|p| rank(p));
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
@@ -102,6 +145,25 @@ impl Queue {
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
             .or_else(|| self.pop_graphics())?;
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.maker.store(worker_id(worker), Ordering::Release);
+        Some(p)
+    }
+
+    /// The next pipeline in the background for worker `worker` (one of the
+    /// background's), its first lane first, marked as being made by it. One
+    /// moved up since ([`start`], [`promote_kept`]) is passed over.
+    pub(super) fn pop_background(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        let in_background = |p: &Arc<Pending>| p.queue_state.load(Ordering::Relaxed) == BACKGROUND;
+        let p = std::iter::from_fn(|| self.background_kept.pop_front())
+            .find(in_background)
+            .or_else(|| std::iter::from_fn(|| self.background.pop_front()).find(in_background))?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -151,8 +213,15 @@ pub(super) static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 
 static AVAILABLE: Condvar = Condvar::new();
 
+/// Signalled when the background's lanes get one ([`BACKGROUND`]): only the
+/// background's workers wait on it.
+static BACKGROUND_AVAILABLE: Condvar = Condvar::new();
+
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
-/// changes and worker claims happen under the same lock.
+/// changes and worker claims happen under the same lock. One queued in the
+/// background ([`BACKGROUND`]) is counted there (`super::background`), not
+/// among those the hold and the render phases wait for ([`WAITING`]), until
+/// a creation the hold waits for or an ask moves it up.
 pub(super) fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
@@ -165,15 +234,86 @@ pub(super) fn start(p: &Arc<Pending>, priority: u8) {
         }
         return;
     }
+    // (Read outside the queue's lock: the first look reads the drawn list.)
+    let first = priority == BACKGROUND && super::background::kept_first(p);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
-        if new {
-            let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
-            PEAK.fetch_max(waiting, Ordering::Relaxed);
-            HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+    if push_counted(&mut queue, p, priority, first) {
+        if priority == BACKGROUND {
+            BACKGROUND_AVAILABLE.notify_one();
+        } else {
+            AVAILABLE.notify_one();
         }
-        AVAILABLE.notify_one();
     }
+}
+
+/// [`Queue::push_lane`] and the counts of what waits: whether it changed
+/// anything.
+fn push_counted(queue: &mut Queue, p: &Arc<Pending>, priority: u8, first: bool) -> bool {
+    let prev = p.queue_state.load(Ordering::Relaxed);
+    if queue.push_lane(p, priority, first).is_none() {
+        return false;
+    }
+    if priority == BACKGROUND {
+        super::background::queued_one();
+        return true;
+    }
+    if prev == BACKGROUND {
+        super::background::left_one();
+    }
+    if prev == NOT_QUEUED || prev == BACKGROUND {
+        let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+        PEAK.fetch_max(waiting, Ordering::Relaxed);
+        HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+    }
+    true
+}
+
+/// Moves what is left of the background's first lane (the pipelines kept
+/// resident once made) to the queue the title waits for: called where the
+/// title builds its render phases, so that its world begins with them made
+/// (`super::hold::wait_until_all_made`). How many it moved.
+pub(super) fn promote_kept() -> u64 {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = std::mem::take(&mut queue.background_kept);
+    let mut moved = 0;
+    for p in kept {
+        if p.queue_state.load(Ordering::Relaxed) == BACKGROUND && push_counted(&mut queue, &p, QUEUED, false) {
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        AVAILABLE.notify_all();
+    }
+    moved
+}
+
+/// Moves every pipeline left in the background's lanes to the queue the
+/// title waits for, on a cold start (`super::background::cold`): called
+/// where the title builds its render phases, so that its world begins with
+/// everything it created made. One with a mesh stage is kept resident once
+/// made (`Pending::world`, under the commit guard): made again from its
+/// blob at its first draw it can take the driver hundreds of milliseconds.
+/// How many it moved.
+pub(super) fn promote_all() -> u64 {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = std::mem::take(&mut queue.background_kept);
+    let rest = std::mem::take(&mut queue.background);
+    let mut moved = 0;
+    for p in kept.into_iter().chain(rest) {
+        if p.queue_state.load(Ordering::Relaxed) != BACKGROUND {
+            continue;
+        }
+        if super::contention::has_mesh(&p) {
+            p.world.store(true, Ordering::Relaxed);
+        }
+        if push_counted(&mut queue, &p, QUEUED, false) {
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        AVAILABLE.notify_all();
+    }
+    moved
 }
 
 fn next(worker: usize) -> Arc<Pending> {
@@ -183,6 +323,17 @@ fn next(worker: usize) -> Arc<Pending> {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// [`next`] for one of the background's workers ([`Queue::pop_background`]).
+fn next_background(worker: usize) -> Arc<Pending> {
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(p) = queue.pop_background(worker) {
+            return p;
+        }
+        queue = BACKGROUND_AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -302,9 +453,18 @@ pub(super) fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
-/// ([`hold_workers_for`]), once the hold is over.
+/// ([`hold_workers_for`]), once the hold is over (`holding` false; on a cold
+/// start not before the world begins, [`hold_workers_stay`]).
 pub(super) fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
+}
+
+/// Whether the workers the hold has past the steady count stay after it:
+/// on a cold start until the render phases are built, as the world's load
+/// then compiles every pipeline the title creates in it
+/// (`super::background::cold_world_load`).
+fn hold_workers_stay() -> bool {
+    super::background::cold() && !super::world_load::render_phases_built()
 }
 
 /// The pipeline workers' stack size, if not the default (2 MiB).
@@ -479,6 +639,106 @@ pub(super) fn spawn_worker() -> bool {
     spawn_worker_slot(None)
 }
 
+/// The slots of the background's workers, a bit each (slots past 63 are
+/// not marked): `lost` replaces one with one of its kind
+/// ([`is_background_slot`]).
+static BACKGROUND_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the worker at `slot` is one of the background's.
+pub(super) fn is_background_slot(slot: usize) -> bool {
+    slot < 64 && BACKGROUND_SLOTS.load(Ordering::Relaxed) & (1 << slot) != 0
+}
+
+/// Sets the calling background worker's priority: normal for a pipeline a
+/// draw asked for, else below normal, as the other workers in play. (At the
+/// lowest the title's threads all but stopped them in its world.)
+fn set_background_priority(normal: bool) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let priority = if normal { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+    // SAFETY: a plain call on our own thread's pseudo handle.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
+/// Starts one of the background's workers (`super::background`): it takes
+/// only from the background's lanes, below normal priority but for a
+/// pipeline a draw asked for (raised as the others are by a thread waiting
+/// for the one it makes, [`super::priority::boost_maker`]), its reads at
+/// background priority, and pauses for memory as the others do.
+pub(super) fn spawn_background_worker() -> bool {
+    let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
+    if slot < 64 {
+        BACKGROUND_SLOTS.fetch_or(1 << slot, Ordering::Relaxed);
+    }
+    let mut builder = std::thread::Builder::new().name(format!("palmline-pipelines-background-{slot}"));
+    if let Some(stack) = worker_stack() {
+        builder = builder.stack_size(stack);
+    }
+    let spawned = builder.spawn(move || {
+        WORKER_SLOT.set(slot);
+        register_worker(slot);
+        let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+        let (lock, mark) = match (PRIORITY_LOCKS.get(slot), BOOSTED.get(slot)) {
+            (Some(lock), Some(mark)) => (lock, mark),
+            _ => (&spare.0, &spare.1),
+        };
+        let mut raised: Option<bool> = None;
+        let mut io_low: Option<bool> = None;
+        loop {
+            // (Its slot is past the first two: it always pauses.)
+            let paused = pauses_for_memory(slot.max(MEMORY_KEEP_WORKERS), memory_left(), pipeline_memory_floor());
+            note_memory_pause(paused);
+            if paused {
+                std::thread::sleep(MEMORY_PAUSE);
+                continue;
+            }
+            // While the title makes or waits for one, its queue has any, or
+            // its world has just begun, no new one is started here.
+            if super::contention::holds_back() {
+                std::thread::sleep(super::contention::LOOK_AGAIN);
+                super::contention::held_back(super::contention::LOOK_AGAIN);
+                continue;
+            }
+            let p = next_background(slot);
+            let asked = p.asked.load(Ordering::Relaxed) != u64::MAX;
+            if boost_on_pop(lock, mark, &p, || {
+                set_background_priority(true);
+                true
+            }) {
+                BOOSTS.fetch_add(1, Ordering::Relaxed);
+            }
+            raised = set_own_priority(lock, mark, raised, asked, set_background_priority);
+            if io_low != Some(!asked) {
+                super::background::set_own_io_priority(!asked);
+                io_low = Some(!asked);
+            }
+            super::background::keep_next(p.computes(), memory_left());
+            BUSY.fetch_add(1, Ordering::Relaxed);
+            super::contention::background_begins();
+            {
+                let _making = Making::new(&p.maker, worker_id(slot));
+                let _compile = Compile::begin(slot, &p);
+                crate::pipeline::spent::cpu_timed(|| p.make());
+            }
+            super::contention::background_ends(&p);
+            BUSY.fetch_sub(1, Ordering::Relaxed);
+            raised = after_made(lock, mark, raised);
+            super::background::made(&p);
+            super::background::finished_one();
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "host pipeline workers: one of the background's not started");
+        false
+    } else {
+        WORKERS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
 fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let mut builder = std::thread::Builder::new().name(format!("palmline-pipelines-{slot}"));
@@ -501,7 +761,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         let mut raised: Option<bool> = None;
         loop {
             if let Some((i, steady)) = hold_role
-                && leaves(i, steady, warming_up())
+                && leaves(i, steady, warming_up() || hold_workers_stay())
             {
                 QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                 WORKERS.fetch_sub(1, Ordering::Relaxed);
@@ -540,7 +800,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
                 // returns: `lost` accounts for what follows for it.
                 let _making = Making::new(&p.maker, worker_id(slot));
                 let _compile = Compile::begin(slot, &p);
-                p.make();
+                crate::pipeline::spent::cpu_timed(|| p.make());
             }
             BUSY.fetch_sub(1, Ordering::Relaxed);
             // Raised by a waiter: only the worker sets itself back, at its

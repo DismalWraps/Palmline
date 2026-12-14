@@ -692,6 +692,14 @@ pub(crate) fn take_waits_in_play() -> (u64, u64) {
     make::take_waits_in_play()
 }
 
+/// Pipelines made since the start while a title thread waited for them
+/// (`blobs::in_play`), by whichever thread: from their blob, and compiled
+/// without one (the host's line of times between presents).
+pub(crate) fn made_in_play() -> (u64, u64) {
+    let (from_blob, compiled) = blobs::in_play_counts();
+    (from_blob.n, compiled.n)
+}
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
@@ -1120,6 +1128,12 @@ pub fn wait_until_all_made() {
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
     make::render_phases_hooked();
+}
+
+/// The title's render phases are built, or their build is not hooked in
+/// this run (`make::render_phases_built`).
+pub(crate) fn render_phases_built() -> bool {
+    make::render_phases_built()
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

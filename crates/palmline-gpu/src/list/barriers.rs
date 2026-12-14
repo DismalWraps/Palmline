@@ -26,10 +26,18 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
     // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
+    // layer's own (an object at a loaded handle) is named as it is, and the
+    // list keeps it until its reset: the barrier names it by its address
+    // only, and the title may release the object before the list runs (an
+    // aliasing barrier's resources most of all), which would leave the card
+    // a barrier on a resource that is gone.
     let host = |r: This| -> Option<This> {
         let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
+        if copy.rest().is_none() {
+            return Some(std::ptr::null());
+        }
+        list.keep(&copy.texture);
+        Some(copy.texture.as_raw().cast_const().cast())
     };
     match b.kind {
         0 => {
@@ -65,7 +73,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
                 match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
+                    Some(twin) => {
+                        // Kept until the list's reset, as the texture
+                        // is above.
+                        list.keep(twin);
+                        twin.as_raw().cast_const().cast()
+                    }
                     None => host(b.first)?,
                 }
             },

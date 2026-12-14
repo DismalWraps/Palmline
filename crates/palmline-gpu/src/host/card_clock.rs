@@ -264,7 +264,7 @@ pub(super) fn presents_ahead_line() {
         return;
     }
     let n = p.presents as f64;
-    tracing::debug!(
+    let text = format!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
          average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
          to the present's flight landing {:.1} ms on average, {:.1} ms the longest ({} landed)",
@@ -277,6 +277,18 @@ pub(super) fn presents_ahead_line() {
         p.land.2 as f64 / 1000.0,
         p.land.0,
     );
+    // With `PALMLINE_CARD_TIMES` at info, beside the card's clock line: the
+    // time the swap chain's Present holds the thread that presents is time
+    // the title sends nothing, which the clock line counts as the card's
+    // idle time while the title had not submitted. A release build drops
+    // debug lines, so without this the two could not be read side by side.
+    // (Palmline presents outside the submission lock, so no send waits
+    // behind a Present here; only the call's own time is counted.)
+    if crate::cardzones::times() {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
@@ -300,14 +312,20 @@ pub(super) fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    tracing::debug!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+    let text = format!(
+        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
          something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
-         the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
-        busy
+         the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms"
     );
+    // Asked for with `PALMLINE_CARD_TIMES`: at info, so that a release
+    // build, which drops debug lines, still says it.
+    if crate::cardzones::times() {
+        tracing::info!("{text}");
+    } else {
+        tracing::debug!("{text}");
+    }
     Some(busy)
 }
 

@@ -40,7 +40,7 @@ pub mod start_file;
 mod switches;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use palmline_game::hooks::SettingsManager;
@@ -55,10 +55,12 @@ pub use menu::{
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
 /// The F2 mod menu, drawn in this menu's look.
 pub use look::sheet::{
-    Sheet, SheetHit, SheetRow, Size as SheetSize, compact_hints, hide as hide_sheet, hit as sheet_hit, show_sized as show_sheet_sized,
+    Sheet, SheetHit, SheetRow, Size as SheetSize, compact_hints, hide as hide_sheet, hit as sheet_hit, pad_used_last, show_sized as show_sheet_sized,
 };
 /// Tabs of this menu that another part of Palmline owns (the mod menu's management pages).
 pub use look::pages::{Pages, set_pages};
+/// A short notice in this menu's look (an achievement unlocked), for `palmline_gpu::overlay::toast`.
+pub use look::toast::{Toast, painter as toast_painter};
 pub use menu::pages_changed;
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -246,8 +248,44 @@ pub fn ask_choice(key: &str, to: usize) {
     }
 }
 
-/// Makes the changes [`ask_choice`] queued (by the settings menu, which holds its state).
+/// The settings file as [`load`] read it: the menu's own file is beside it ([`kept`]).
+static SETTINGS_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Values of the menu's own file the mod pages asked for ([`ask_kept`]), not written yet.
+static ASKED_KEPT: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+
+/// A value of the menu's own file (`menu_style.ini`, where F1 keeps its start options): the
+/// mod pages' switches of Palmline's own features (F1 > Mods) and the car radio's settings.
+/// Takes no lock of the settings menu (the pages are drawn under it): a value asked with
+/// [`ask_kept`] and not written yet is the one given. None before [`load`] or without the key.
+pub fn kept(key: &str) -> Option<String> {
+    if let Some((_, v)) = ASKED_KEPT.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(k, _)| k == key) {
+        return v.clone();
+    }
+    menu_value(SETTINGS_FILE.get()?, key)
+}
+
+/// Asks for `key = value` in the menu's own file (`None`: the key taken out, its default), as
+/// the menu keeps a start option. The pages run under the settings menu's lock: the file is
+/// written when the menu's call into them returns.
+pub fn ask_kept(key: &str, value: Option<&str>) {
+    ASKED_KEPT.lock().unwrap_or_else(|e| e.into_inner()).push((key.to_owned(), value.map(str::to_owned)));
+}
+
+/// Whether the variable `var` was set outside the menu (by hand, by the launcher): it goes
+/// first, and the menu's row for it shows it fixed, as F1's start options do.
+pub fn fixed_by_env(var: &str) -> bool {
+    extra::set_outside(var)
+}
+
+/// Makes the changes [`ask_choice`] and [`ask_kept`] queued (by the settings menu, which holds
+/// its state).
 fn take_asked(s: &mut State) {
+    let kept = std::mem::take(&mut *ASKED_KEPT.lock().unwrap_or_else(|e| e.into_inner()));
+    for (key, value) in kept {
+        menu::set_value(s, &key, value.as_deref());
+        println!("settings       menu: {key} -> {}", value.as_deref().unwrap_or("default"));
+    }
     let asked = std::mem::take(&mut *ASKED_CHOICES.lock().unwrap_or_else(|e| e.into_inner()));
     for (key, to) in asked {
         let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { continue };
@@ -353,12 +391,23 @@ fn set_no_nudity(to: Option<&str>) {
     unsafe { std::env::set_var(switches::NO_NUDITY, if on { "1" } else { "0" }) };
 }
 
-/// Whether the game is to stand still now: the F1 menu is open, its pause is on, and the title
-/// is not being ended (its window closed, the menu's quit or restart). The game's update thread
-/// asks at each in-game tick and asks the game for a time scale of 0 or 1 by it (`apps/palmline`
+/// Whether the game is to stand still now: the F1 menu or a full page of Palmline's own (the
+/// achievements list, [`set_page_open`]) is open, the menu's pause is on, and the title is not
+/// being ended (its window closed, the menu's quit or restart). The game's update thread asks at
+/// each in-game tick and asks the game for a time scale of 0 or 1 by it (`apps/palmline`
 /// `hooks::menu_pause`); nothing here calls the game.
 pub fn pause_wanted() -> bool {
-    menu_open() && menu_pause_on() && !crate::modules::lifecycle::ending()
+    (menu_open() || PAGE_OPEN.load(Ordering::Relaxed)) && menu_pause_on() && !crate::modules::lifecycle::ending()
+}
+
+/// A full page of Palmline's own over the game is open ([`set_page_open`]).
+static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// A full page of Palmline's own over the game (the achievements list, `apps/palmline`
+/// `achievements`) opened or closed: while it is open the game stands still as for the F1 menu
+/// ([`pause_wanted`], with the same switch, "Pause in this menu").
+pub fn set_page_open(open: bool) {
+    PAGE_OPEN.store(open, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1000,6 +1049,7 @@ pub fn load(path: PathBuf) {
         println!("resolution     the title's output size this run: {given}");
     }
     let start = switches::Board::load(&path);
+    let _ = SETTINGS_FILE.set(path.clone());
     *state() = Some(State {
         path,
         file,

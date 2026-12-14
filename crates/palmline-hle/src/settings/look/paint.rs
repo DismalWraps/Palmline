@@ -191,6 +191,13 @@ fn paint_list(c: &mut Canvas, geo: Geo, v: &View, body: Font, small: Font) {
                 let label_room = (right - geo.x(lx0 + 20.0) - geo.s(12.0)).max(geo.s(120.0));
                 let label = c.fitted(&r.label, body, label_room);
                 c.text(geo.x(lx0 + 20.0), mid, &label, body, label_ink);
+                if let Some(done) = r.meter {
+                    // How much is done: a thin bar under the label.
+                    let (x0, x1) = (geo.x(lx0 + 20.0), geo.x(lx0 + 20.0) + label_room.min(geo.s(260.0)));
+                    let (b0, b1) = (geo.y(y1 - 7.0), geo.y(y1 - 4.0));
+                    c.rect(x0, b0, x1, b1, RULE, 1.0, true);
+                    c.rect(x0, b0, x0 + (x1 - x0) * f32::from(done.min(100)) / 100.0, b1, MARK, 1.0, true);
+                }
             }
         }
     }
@@ -363,7 +370,7 @@ pub(super) mod tests {
     /// A view of every kind of line and detail, for the tests and the pictures.
     pub(in super::super) fn sample(ask_reset: bool, skin: Skin) -> View {
         let row = |label: &str, value: &str, place, dim, pending| {
-            Line::Row(RowView { label: label.into(), value: value.into(), place, dim, pending })
+            Line::Row(RowView { label: label.into(), value: value.into(), place, dim, pending, meter: None })
         };
         let mut lines = vec![Line::Heading("Ausgabe".into())];
         lines.push(row("Auflösung", "2560x1440", Some((3, 6)), false, true));

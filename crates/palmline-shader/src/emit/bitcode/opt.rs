@@ -486,6 +486,10 @@ impl Module {
                     changed |= self.retype_float_phis();
                     let pruned = self.prune();
                     changed |= pruned;
+                    // (AMD only, `PALMLINE_PLAIN_BRANCHES`: part of the shader cache's key while on.)
+                    if crate::emit::plain_branches() {
+                        changed |= self.branch_on_plain_conditions();
+                    }
                     if changed {
                         dead_clean = false;
                     }
@@ -732,6 +736,55 @@ impl Module {
             return Some(z);
         }
         self.const_bitcast(v, from, to)
+    }
+
+    /// `x` where `v` is `xor x, true` or `xor true, x` (an i1's negation), else None.
+    fn bool_not(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Bin(Bin::Xor, a, b) = self.insts[i as usize].op else {
+            return None;
+        };
+        if self.int_k(b) == Some((1, 1)) {
+            Some(a)
+        } else if self.int_k(a) == Some((1, 1)) {
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    /// A branch on the negation of a condition goes on the condition itself with its two
+    /// ways exchanged: `br (xor c, true), a, b` becomes `br c, b, a`, and stacked negations
+    /// are peeled one by one. The two forms compute the same for every input, so this is
+    /// exact; it also saves the `xor` where nothing else reads it. It exists for AMD's D3D12
+    /// compiler: on an RX 7800 XT (driver of December 2026) the shadow tile classifier
+    /// (9991e29feaa26e3e) branched on `xor (icmp ne 0, phi), true` once the facts of its
+    /// early exit had turned a `select c, exit, true` into the plain negation, and the scene
+    /// lost all its direct sunlight; branching on the plain condition kept it. Run on AMD
+    /// hosts only ([`crate::emit::plain_branches`]) so the other card makers keep their
+    /// translations and their shader cache. Returns whether a branch changed.
+    fn branch_on_plain_conditions(&mut self) -> bool {
+        let mut changed = false;
+        for b in 0..self.blocks.len() {
+            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+                continue;
+            };
+            // (Both ways the same: `simplify_cfg` makes it a plain jump, the test is moot.)
+            if t == f {
+                continue;
+            }
+            let mut peeled = false;
+            while let Some(x) = self.bool_not(c) {
+                c = x;
+                std::mem::swap(&mut t, &mut f);
+                peeled = true;
+            }
+            if peeled {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// An integer constant's width and value (the bits of that width).
@@ -4493,6 +4546,83 @@ mod thread_tests {
         let (m, [_, body, skip2, _]) = optimised(true, false);
         assert!(matches!(m.blocks[body].term, Some(Term::CondBr(..))));
         assert!(m.reached()[skip2]);
+    }
+
+    /// A branch on `xor c, true` (or, with `twice`, on `xor true, (xor c, true)`) between two
+    /// blocks that each store something else to group memory. Returns the module, the
+    /// plain condition, the negated one, the branch's block and its two ways.
+    fn negated_branch(twice: bool) -> (Module, V, V, [usize; 3]) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_fn = m.function("dx.op.threadId.i32", tid_ty, Some(Attr::ReadNone), false);
+        let [entry, then, other, exit] = [(); 4].map(|_| m.new_block());
+        let (op_tid, zero, one) = (m.i32(93), m.i32(0), m.i32(1));
+        let yes = m.int_const(i1t, 1);
+        let id = m.call(entry, tid_fn, vec![op_tid, zero]);
+        let c = m.cmp(entry, pred::NE, id, zero);
+        let not_c = m.bin(entry, Bin::Xor, c, yes);
+        let cond = if twice { m.bin(entry, Bin::Xor, yes, not_c) } else { not_c };
+        m.terminate(entry, Term::CondBr(cond, then, other));
+        let arr = m.array(4, i32t);
+        let lds = m.global("lds", arr, 3);
+        let at = m.element(then, lds, zero);
+        m.store(then, at, one);
+        m.terminate(then, Term::Br(exit));
+        let at = m.element(other, lds, zero);
+        m.store(other, at, zero);
+        m.terminate(other, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        (m, c, not_c, [entry, then, other])
+    }
+
+    /// `negated_branch(twice)` optimised as on an AMD host or another.
+    fn plain_optimised(twice: bool, amd: bool) -> (Module, V, V, [usize; 3]) {
+        let (mut m, c, not_c, blocks) = negated_branch(twice);
+        crate::emit::PLAIN_BRANCHES_TEST.set(Some(amd));
+        m.optimise(FOLD | DEAD);
+        crate::emit::PLAIN_BRANCHES_TEST.set(None);
+        (m, c, not_c, blocks)
+    }
+
+    #[test]
+    fn a_branch_on_a_negation_goes_on_the_plain_condition_with_its_ways_exchanged() {
+        let (mut m, c, not_c, [entry, then, other]) = negated_branch(false);
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(k, t, f)) if k == c && t == other && f == then
+        ));
+        // Nothing is left to change the second time.
+        assert!(!m.branch_on_plain_conditions());
+        // Both ways the same: left for `simplify_cfg`.
+        m.blocks[entry].term = Some(Term::CondBr(not_c, then, then));
+        assert!(!m.branch_on_plain_conditions());
+    }
+
+    #[test]
+    fn stacked_negations_are_peeled_and_keep_the_ways() {
+        let (mut m, c, _, [entry, then, other]) = negated_branch(true);
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(k, t, f)) if k == c && t == then && f == other
+        ));
+    }
+
+    #[test]
+    fn the_clean_up_branches_on_the_plain_condition_on_amd_only() {
+        let (m, c, _, [entry, then, other]) = plain_optimised(false, true);
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(k, t, f)) if k == c && t == other && f == then
+        ));
+        let (m, _, not_c, [entry, then, other]) = plain_optimised(false, false);
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(k, t, f)) if k == not_c && t == then && f == other
+        ));
     }
 
     #[test]

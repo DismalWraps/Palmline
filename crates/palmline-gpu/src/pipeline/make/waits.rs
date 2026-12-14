@@ -262,6 +262,7 @@ pub(super) fn blocked_ms() -> f64 {
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = palmline_tracy::zone!("pipeline: wait until made");
+    waiting_for(p);
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
@@ -289,6 +290,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let maker = p.maker.load(Ordering::Acquire);
         // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
         // its maker under the same lock): it runs below normal, this thread
         // does not, so it is raised for as long as it makes it.
@@ -308,6 +310,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 );
             }
         }
+        super::contention::title_waited(started.elapsed(), maker);
     }
     let waited = started.elapsed();
     // Where this thread's time went if it made the pipeline (`crate::pipeline::spent`).
@@ -493,6 +496,7 @@ pub(super) fn wait(p: &Pending, frame: u64) {
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
+        waiting_for(p);
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         if !p.computes() && claim(p) {
@@ -505,10 +509,21 @@ pub(super) fn wait(p: &Pending, frame: u64) {
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+pub(super) fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = palmline_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
+        waiting_for(p);
         until_made(p, left);
     });
+}
+
+/// A title thread is about to block on `p` (or make it itself): its
+/// creation counts towards the in-play split, whichever thread makes it
+/// (`crate::pipeline::blobs::in_play`). Set before the wait, so a worker
+/// already in the driver's call counts too; not set by a wait that returns
+/// at once because the frame's budget is used up ([`run_with_frame_budget`]),
+/// which adds nothing to [`BLOCKED_US`] either.
+pub(super) fn waiting_for(p: &Pending) {
+    p.waited.store(true, Ordering::Relaxed);
 }

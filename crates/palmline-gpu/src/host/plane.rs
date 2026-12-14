@@ -472,14 +472,13 @@ pub(super) fn record_twin_copy(
         unsafe {
             if whole {
                 list.CopyResource(to, from);
-            } else if sub[1] == 0 {
-                list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
             } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        let index = mip + slice * mips;
-                        list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
-                    }
+                // The depth plane's subresources (the twin has that plane
+                // alone), none outside the texture: an index past it is an
+                // invalid copy on the host.
+                let plane = [sub[0], sub[1], sub[2], sub[3], 0, 1];
+                for index in crate::resource::subresources_named(plane, [mips, slices, 1]) {
+                    list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
                 }
             }
         }

@@ -17,6 +17,8 @@ palmline-game.workspace = true
 palmline-modhost.workspace = true
 # Multiplayer's transport (`mp`).
 palmline-net.workspace = true
+# The car radio (`radio.rs`).
+palmline-radio.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 palmline-gpu.workspace = true
 mimalloc.workspace = true

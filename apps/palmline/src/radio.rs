@@ -1,0 +1,554 @@
+//! The car radio in the game (`palmline_radio`, `docs/radio.md`): the
+//! player's song folders as stations, heard while the player sits in a
+//! vehicle whose own radio is off.
+//!
+//! - What the game says comes from its radio object
+//!   (`palmline_game::hooks::RadioState`, for the builds the table knows):
+//!   after each in-game tick (`crate::hooks`' tick, on the game's update
+//!   thread) the player's vehicle and the radio-on byte are read, each read
+//!   through [`read`], which asks the address space first; the object is
+//!   taken only while its first qword is the table's vtable. A build
+//!   without the table's entry, or without the in-game tick: one line, and
+//!   the radio stays off (the key then says so on screen). A failed check
+//!   at run time: one line, and nothing plays while it fails.
+//! - The tick itself tells the radio that the game runs: no tick for a
+//!   moment (its pause menu, the map, a loading screen) holds the station.
+//!   So does the F1 menu while it pauses the game.
+//! - The key (`PALMLINE_RADIO_KEY`, `.` unless set) cycles the stations and
+//!   off; it is taken from the game's input (`palmline_hle`'s gameinput).
+//! - What the radio wants shown (the station, the song) is a short panel in
+//!   the bottom left corner (`palmline_gpu::overlay::notice`).
+//! - F1 > Mods (`crate::modmenu`) turns it on and off and changes its
+//!   volume, how often the DJ speaks, its key and whether the game's radio
+//!   silences it, all at once ([`set_on`], [`set_volume`], [`set_dj_every`],
+//!   [`set_key`], [`set_any`]). The menu keeps them in its own file
+//!   (`palmline_hle::settings::kept`: `radio`, `radio_volume`,
+//!   `radio_dj_every`, `radio_key`, `radio_game_radio`); a `PALMLINE_RADIO*`
+//!   variable goes first and fixes its row. Off is the radio dropped: no
+//!   thread, no key (the game has it again), no sound, nothing shown.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use palmline_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use palmline_hle::modules::gameinput;
+use palmline_radio::{Notice, Radio, Settings};
+
+/// The key unless `PALMLINE_RADIO_KEY` names another: `.`, which neither
+/// Palmline's keys nor the game's keyboard controls take (and the station
+/// key of the series' earlier PC game).
+pub(crate) const DEFAULT_KEY: u8 = 0xBE;
+
+/// Each switch's variable and its key in the menu's own file.
+pub(crate) const ON: (&str, &str) = ("PALMLINE_RADIO", "radio");
+pub(crate) const VOLUME: (&str, &str) = ("PALMLINE_RADIO_VOLUME", "radio_volume");
+pub(crate) const DJ_EVERY: (&str, &str) = ("PALMLINE_RADIO_DJ_EVERY", "radio_dj_every");
+pub(crate) const KEY: (&str, &str) = ("PALMLINE_RADIO_KEY", "radio_key");
+pub(crate) const GAME_RADIO: (&str, &str) = ("PALMLINE_RADIO_GAME_RADIO", "radio_game_radio");
+const SWITCHES: [(&str, &str); 5] = [ON, VOLUME, DJ_EVERY, KEY, GAME_RADIO];
+
+/// The radio object's place in this build, made absolute.
+struct Reader {
+    base: usize,
+    object: usize,
+    vtable: usize,
+    station: usize,
+    on: usize,
+    vehicle: usize,
+}
+
+/// What the start found, for the menu and for turning the radio on later.
+struct Setup {
+    /// Where the stations are; none without a data folder.
+    root: Option<PathBuf>,
+    /// Why the radio cannot play in this run (no data folder, a build it does not know).
+    why_not: Option<String>,
+}
+
+/// What the radio runs with now (the menu changes it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Wanted {
+    pub on: bool,
+    pub volume: u32,
+    pub dj_every: u32,
+    pub key: u8,
+    pub any: bool,
+}
+
+static SETUP: OnceLock<Setup> = OnceLock::new();
+static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
+static RADIO: Mutex<Option<Arc<Radio>>> = Mutex::new(None);
+static READER: OnceLock<Reader> = OnceLock::new();
+/// Why the radio does not run in this build, for the key's notice.
+static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+/// The last state logged (bits: vehicle, on, station; 0xFF none yet, 0xFE the check failed).
+static LOGGED: AtomicU8 = AtomicU8::new(0xFF);
+
+fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A switch's value: its variable's, else the menu's own file's.
+fn switch(name: &str) -> Option<String> {
+    if let Some(v) = std::env::var(name).ok().filter(|v| !v.trim().is_empty()) {
+        return Some(v);
+    }
+    let (_, key) = SWITCHES.iter().find(|(var, _)| *var == name)?;
+    palmline_hle::settings::kept(key)
+}
+
+/// The key a name stands for, or the default (said once in the log).
+fn key_of(name: Option<String>) -> u8 {
+    match name {
+        Some(name) => gameinput::key_by_name(&name).unwrap_or_else(|| {
+            tracing::warn!("radio: PALMLINE_RADIO_KEY={name} is no key name; {} is used", gameinput::key_name(DEFAULT_KEY));
+            DEFAULT_KEY
+        }),
+        None => DEFAULT_KEY,
+    }
+}
+
+/// Starts the radio for the build at `base` (`size` bytes mapped), with
+/// stations in `<data_dir>/radio` unless `PALMLINE_RADIO_DIR` names
+/// another folder. Call before the title runs, after the in-game tick's hook
+/// and the settings (`palmline_hle::settings::load`).
+pub fn start(blake3_hex: &str, base: usize, size: usize, data_dir: &Path) {
+    gameinput::set_app_key(0, pressed);
+    // `PALMLINE_RADIO` is read apart: off, the rest is still read for the menu.
+    let settings = Settings::read(|name| if name == ON.0 { None } else { switch(name) }, Some(data_dir));
+    let on = !palmline_radio::off_asked(switch(ON.0).as_deref());
+    let key = key_of(switch(KEY.0));
+    let mut wanted = Wanted { on, volume: palmline_radio::VOLUME, dj_every: palmline_radio::DJ_EVERY, key, any: false };
+    let settings = match settings {
+        Ok(s) => {
+            wanted = Wanted { volume: s.volume, dj_every: s.dj_every, any: s.ignore_game_radio, ..wanted };
+            s
+        }
+        Err(why) => {
+            tracing::info!("radio: {why}");
+            let _ = SETUP.set(Setup { root: None, why_not: Some(why) });
+            *lock(&WANTED) = Some(wanted);
+            return;
+        }
+    };
+    *lock(&WANTED) = Some(wanted);
+    let state = palmline_game::hooks::hooks(blake3_hex)
+        .and_then(|h| h.radio_state)
+        .filter(|r| r.object % 8 == 0 && r.object + 8 <= size && r.vtable + 8 <= size);
+    let why_not = match (state, crate::hooks::ingame_tick_hooked()) {
+        (None, _) => Some("this game build has no radio state in the table"),
+        (_, false) => Some("the in-game tick is not hooked for this build"),
+        _ => None,
+    };
+    let _ = SETUP.set(Setup { root: Some(settings.root.clone()), why_not: why_not.map(str::to_owned) });
+    if let Some(r) = state.filter(|_| why_not.is_none()) {
+        let _ = READER.set(Reader {
+            base,
+            object: base + r.object,
+            vtable: base + r.vtable,
+            station: r.station,
+            on: r.on,
+            vehicle: r.vehicle,
+        });
+    }
+    if !on {
+        tracing::info!("radio: off (PALMLINE_RADIO=0 or F1 > Mods); F1 > Mods turns it on");
+        return;
+    }
+    if let Some(why) = why_not {
+        if palmline_radio::scan::stations(&settings.root).is_empty() {
+            tracing::info!("radio: no stations in {}; nothing plays", settings.root.display());
+            return;
+        }
+        tracing::warn!("radio: off: {why} (the key {} says so on screen)", gameinput::key_name(key));
+        UNAVAILABLE.store(true, Ordering::Release);
+        gameinput::set_app_key_vk(key);
+        return;
+    }
+    if let Err(why) = launch(settings, key) {
+        tracing::info!("radio: {why}; nothing plays");
+    }
+}
+
+/// Starts the radio's threads with `settings`, gives it the key `key` and logs what plays.
+fn launch(settings: Settings, key: u8) -> Result<(), String> {
+    let (dir, dj_every, volume, any) = (settings.root.clone(), settings.dj_every, settings.volume, settings.ignore_game_radio);
+    let radio = Radio::start(settings, notify)?;
+    tracing::info!(
+        "radio: {} stations in {} ({}); {} cycles them and off (now {}); DJ or jingle every {} songs; volume {volume}; heard in a \
+         vehicle {}",
+        radio.names().len(),
+        dir.display(),
+        radio.names().join(", "),
+        gameinput::key_name(key),
+        radio.picked().map_or_else(|| "off".to_owned(), |n| format!("\"{n}\"")),
+        if dj_every == 0 { "never".to_owned() } else { dj_every.to_string() },
+        if any { "whatever the game's radio does (PALMLINE_RADIO_GAME_RADIO=any)" } else { "while the game's own radio is off" },
+    );
+    *lock(&RADIO) = Some(Arc::new(radio));
+    gameinput::set_app_key_vk(key);
+    Ok(())
+}
+
+/// The radio running now, if it does.
+fn running() -> Option<Arc<Radio>> {
+    lock(&RADIO).clone()
+}
+
+/// How often the game's radio object is read: the mixer needs to know
+/// within its 300 ms that the game still ticks, and a vehicle entered is
+/// heard a tenth of a second later at most.
+const READ_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// After each in-game tick, on the game's update thread; reads the game at
+/// most every [`READ_EVERY`]. Nothing while the radio is off.
+pub(crate) fn tick() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let Some(r) = READER.get() else { return };
+    let Some(radio) = running() else { return };
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < READ_EVERY) {
+            return;
+        }
+        *last = Some(now);
+    }
+    let state = game_state(r);
+    let (vehicle, on, _) = state.unwrap_or((false, false, false));
+    radio.game(vehicle, on);
+    radio.hold(palmline_hle::settings::pause_wanted());
+    let code = match state {
+        Some((v, o, s)) => u8::from(v) | u8::from(o) << 1 | u8::from(s) << 2,
+        None => 0xFE,
+    };
+    if LOGGED.swap(code, Ordering::Relaxed) != code {
+        let yes = |b: bool| if b { "yes" } else { "no" };
+        match state {
+            Some((v, o, s)) => tracing::info!(
+                "radio: game state: in a vehicle {}, game radio on {}, game station set {}",
+                yes(v),
+                yes(o),
+                yes(s)
+            ),
+            None => tracing::warn!(
+                "radio: the game's radio object at title+{:#x} is not the expected one (its vtable is not title+{:#x}): \
+                 nothing plays while that lasts",
+                r.object - r.base,
+                r.vtable - r.base
+            ),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ the menu
+
+/// The radio as F1 > Mods shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Status {
+    pub wanted: Wanted,
+    /// Its threads run.
+    pub running: bool,
+    /// Why it cannot play in this run, if so.
+    pub why_not: Option<String>,
+    pub root: Option<PathBuf>,
+    /// The stations in `root` (the running radio's, else as the folder has them now).
+    pub stations: usize,
+}
+
+/// What the menu shows of the radio; none before [`start`].
+pub(crate) fn status() -> Option<Status> {
+    let wanted = (*lock(&WANTED))?;
+    let setup = SETUP.get()?;
+    let radio = running();
+    let stations = match (&radio, &setup.root) {
+        (Some(r), _) => r.names().len(),
+        (None, Some(root)) => palmline_radio::scan::stations(root).len(),
+        (None, None) => 0,
+    };
+    Some(Status { wanted, running: radio.is_some(), why_not: setup.why_not.clone(), root: setup.root.clone(), stations })
+}
+
+/// Changes what the radio runs with by `f`; none before [`start`].
+fn change(f: impl FnOnce(&mut Wanted)) -> Option<Wanted> {
+    let mut guard = lock(&WANTED);
+    let w = guard.as_mut()?;
+    f(w);
+    Some(*w)
+}
+
+/// Turns the radio on or off at once, and keeps it for the next start. Off: the radio is
+/// dropped (its threads end, nothing is shown, the game has its key again). On: it starts again
+/// on a thread of its own (the folder is read anew). A note when it cannot play.
+pub(crate) fn set_on(on: bool) -> Option<String> {
+    let w = change(|w| w.on = on)?;
+    palmline_hle::settings::ask_kept(ON.1, (!on).then_some("0"));
+    if !on {
+        stop();
+        tracing::info!("radio: off (F1 > Mods)");
+        return None;
+    }
+    let setup = SETUP.get()?;
+    let Some(root) = setup.root.clone() else {
+        return setup.why_not.clone();
+    };
+    if running().is_some() {
+        return None;
+    }
+    if palmline_radio::scan::stations(&root).is_empty() {
+        tracing::info!("radio: no stations in {}; nothing plays", root.display());
+        return Some(palmline_core::i18n::format("modmenu.radio.no_stations", &[&root.display()]));
+    }
+    if READER.get().is_none() {
+        // A build it does not know: the key says so, as at the start.
+        UNAVAILABLE.store(true, Ordering::Release);
+        gameinput::set_app_key_vk(w.key);
+        return Some(palmline_core::i18n::text("radio.unavailable").to_owned());
+    }
+    let settings = Settings { root, dj_every: w.dj_every, volume: w.volume, ignore_game_radio: w.any };
+    let spawned = std::thread::Builder::new().name("radio: start".into()).spawn(move || {
+        // Turned off again meanwhile: nothing starts.
+        if !lock(&WANTED).is_some_and(|w| w.on) {
+            return;
+        }
+        match launch(settings, w.key) {
+            Ok(()) if !lock(&WANTED).is_some_and(|w| w.on) => stop(),
+            Ok(()) => {}
+            Err(why) => tracing::info!("radio: {why}; nothing plays"),
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("radio: not started: {e}");
+    }
+    None
+}
+
+/// The radio dropped: its threads end, nothing is shown, the game has its key again.
+fn stop() {
+    gameinput::set_app_key_vk(0);
+    UNAVAILABLE.store(false, Ordering::Release);
+    if lock(&RADIO).take().is_some() {
+        overlay::notice(None);
+    }
+}
+
+/// The volume (0 to 100), at once, kept for the next start.
+pub(crate) fn set_volume(percent: u32) {
+    let percent = percent.min(100);
+    if change(|w| w.volume = percent).is_none() {
+        return;
+    }
+    if let Some(r) = running() {
+        r.set_volume(percent);
+    }
+    let text = percent.to_string();
+    palmline_hle::settings::ask_kept(VOLUME.1, (percent != palmline_radio::VOLUME).then_some(text.as_str()));
+    tracing::info!("radio: volume {percent} (F1 > Mods)");
+}
+
+/// A DJ clip or jingle after this many songs (0 never), from the next song's end on; kept.
+pub(crate) fn set_dj_every(every: u32) {
+    if change(|w| w.dj_every = every).is_none() {
+        return;
+    }
+    if let Some(r) = running() {
+        r.set_dj_every(every);
+    }
+    let text = every.to_string();
+    palmline_hle::settings::ask_kept(DJ_EVERY.1, (every != palmline_radio::DJ_EVERY).then_some(text.as_str()));
+    tracing::info!("radio: DJ or jingle every {every} songs (F1 > Mods)");
+}
+
+/// Whether the radio plays whatever the game's radio does, at once; kept.
+pub(crate) fn set_any(any: bool) {
+    if change(|w| w.any = any).is_none() {
+        return;
+    }
+    if let Some(r) = running() {
+        r.set_ignore_game_radio(any);
+    }
+    palmline_hle::settings::ask_kept(GAME_RADIO.1, any.then_some("any"));
+    tracing::info!("radio: heard in a vehicle {} (F1 > Mods)", if any { "whatever the game's radio does" } else { "while the game's radio is off" });
+}
+
+/// The key for the next station, at once (while the radio runs, or says it cannot); kept.
+pub(crate) fn set_key(vk: u8) {
+    if vk == 0 || change(|w| w.key = vk).is_none() {
+        return;
+    }
+    if running().is_some() || UNAVAILABLE.load(Ordering::Acquire) {
+        gameinput::set_app_key_vk(vk);
+    }
+    let name = gameinput::key_name(vk);
+    palmline_hle::settings::ask_kept(KEY.1, (vk != DEFAULT_KEY).then_some(name.as_str()));
+    tracing::info!("radio: {name} picks the next station (F1 > Mods)");
+}
+
+/// The player's vehicle, the radio-on byte and whether a station plays for
+/// the player; `None` when the object fails its check. No object yet (the
+/// game's start, a loading screen): on foot.
+fn game_state(r: &Reader) -> Option<(bool, bool, bool)> {
+    let object = read::<usize>(r.object)?;
+    if object == 0 {
+        return Some((false, false, false));
+    }
+    if read::<usize>(object)? != r.vtable {
+        return None;
+    }
+    let vehicle = read::<usize>(object + r.vehicle)?;
+    let on = read::<u8>(object + r.on)?;
+    let station = read::<usize>(object + r.station)?;
+    Some((vehicle != 0, on == 1, station != 0))
+}
+
+/// A value at `address`, or `None` where it cannot be read. Nothing below
+/// the first 64 KiB is read.
+///
+/// Read by `ReadProcessMemory` on this process, which fails where the
+/// memory is not readable, and costs a call: `VirtualQuery` (as before)
+/// works out the extent of the region around the address, and in the
+/// title's huge regions that walk took milliseconds a call, several a
+/// frame (the frame rate halved with the radio on).
+fn read<T: Copy>(address: usize) -> Option<T> {
+    if address < 0x1_0000 || address.checked_add(size_of::<T>()).is_none() {
+        return None;
+    }
+    read_here(address)
+}
+
+#[cfg(windows)]
+fn read_here<T: Copy>(address: usize) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut done = 0usize;
+    // SAFETY: copies `size_of::<T>()` bytes of this process into `value`;
+    // the call fails, writing nothing it reports as done, where they cannot
+    // be read.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as *const _, value.as_mut_ptr().cast(), size_of::<T>(), &mut done)
+    };
+    // SAFETY: all its bytes were written; the values read here (addresses,
+    // bytes) are valid for any bit pattern.
+    (ok != 0 && done == size_of::<T>()).then(|| unsafe { value.assume_init() })
+}
+
+#[cfg(not(windows))]
+fn read_here<T: Copy>(_address: usize) -> Option<T> {
+    None
+}
+
+/// The key, on the input's poll thread.
+fn pressed() {
+    if let Some(radio) = running() {
+        radio.cycle();
+    } else if UNAVAILABLE.load(Ordering::Acquire) {
+        overlay::notice(Some(panel(vec![heading(palmline_core::i18n::text("radio.unavailable").to_owned())])));
+        let _ = std::thread::Builder::new().name("radio: notice".into()).spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            overlay::notice(None);
+        });
+    }
+}
+
+/// What the radio wants shown, from its mixer's thread.
+fn notify(notice: Option<&Notice>) {
+    let Some(n) = notice else {
+        overlay::notice(None);
+        return;
+    };
+    let station = |name: &str| heading(palmline_core::i18n::format("radio.station", &[&clip(name)]));
+    let rows = match n {
+        Notice::Picked { station: name, game_radio_on } => {
+            let mut rows = vec![station(name)];
+            if *game_radio_on {
+                rows.push(line(palmline_core::i18n::text("radio.game_radio_on").to_owned(), Tone::Dim));
+            }
+            rows
+        }
+        Notice::Off => vec![heading(palmline_core::i18n::text("radio.off").to_owned())],
+        Notice::Song { station: name, song } => vec![station(name), line(clip(song), Tone::Value)],
+    };
+    overlay::notice(Some(panel(rows)));
+}
+
+/// The narrowest the panel is, and the longest a name or song line shows.
+const COLUMNS: u16 = 24;
+const LONGEST: usize = 52;
+
+fn panel(rows: Vec<Row>) -> Panel {
+    Panel { columns: COLUMNS, rows }.fit(COLUMNS)
+}
+
+fn heading(text: String) -> Row {
+    line(text, Tone::Heading)
+}
+
+fn line(text: String, tone: Tone) -> Row {
+    Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] }
+}
+
+/// `text` cut to [`LONGEST`] columns, with `...` where it was cut.
+fn clip(text: &str) -> String {
+    let width = palmline_core::i18n::char_width;
+    if text.chars().map(width).sum::<usize>() <= LONGEST {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        if used + width(c) > LONGEST - 3 {
+            break;
+        }
+        used += width(c);
+        out.push(c);
+    }
+    out.push_str("...");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_lines_are_cut() {
+        assert_eq!(clip("short"), "short");
+        let long = "x".repeat(80);
+        let cut = clip(&long);
+        assert_eq!(cut.len(), LONGEST);
+        assert!(cut.ends_with("..."));
+    }
+
+    #[test]
+    fn nothing_is_read_below_the_first_64_kib() {
+        assert_eq!(read::<u64>(0), None);
+        assert_eq!(read::<u64>(0x8000), None);
+        let here = 0x1234_5678_9abc_def0u64;
+        assert_eq!(read::<u64>(&here as *const u64 as usize), Some(here));
+    }
+
+    #[test]
+    fn the_default_key_is_the_period() {
+        assert_eq!(gameinput::key_by_name("."), Some(DEFAULT_KEY));
+        assert_eq!(gameinput::key_by_name("Period"), Some(DEFAULT_KEY));
+    }
+
+    /// Every switch has its key in the menu's file, each its own; before the start the menu
+    /// changes nothing.
+    #[test]
+    fn the_switches_and_their_keys_in_the_menus_file() {
+        for (var, key) in SWITCHES {
+            assert!(var.starts_with("PALMLINE_RADIO") && key.starts_with("radio"), "{var} {key}");
+            assert_eq!(SWITCHES.iter().filter(|(_, k)| *k == key).count(), 1, "{key}");
+        }
+        assert_eq!(key_of(None), DEFAULT_KEY);
+        assert_eq!(key_of(Some("N".into())), b'N');
+        assert_eq!(key_of(Some("no such key".into())), DEFAULT_KEY);
+        if SETUP.get().is_none() {
+            assert_eq!(status(), None);
+            assert_eq!(set_on(true), None);
+        }
+    }
+}

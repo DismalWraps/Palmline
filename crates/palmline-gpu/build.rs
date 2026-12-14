@@ -1,7 +1,16 @@
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
 //! `src/texheap.rs`. Only a Windows target has D3D12.
+//!
+//! And hands the pipeline warm manifest (`src/pipeline/manifest.rs`) what its identity takes
+//! from the build (`build/identity.rs`): the digests of the sources `pipeline-sources.txt`
+//! lists, of this crate's dependencies in `Cargo.lock`, the compiler's version and the
+//! build's configuration, as `MANIFEST_*` variables of the compile.
+
+#[path = "build/identity.rs"]
+mod identity;
 
 fn main() {
+    manifest_identity();
     println!("cargo:rerun-if-changed=d3d12ma");
     // The directory line covers files added or removed; these name the files
     // compiled below and the header both of them include, so an edit of one
@@ -25,4 +34,48 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("palmline_d3d12ma");
+}
+
+/// The `MANIFEST_*` variables of the warm manifest's identity (`build/identity.rs`).
+fn manifest_identity() {
+    let crate_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    println!("cargo:rerun-if-changed=pipeline-sources.txt");
+    println!("cargo:rerun-if-changed=build/identity.rs");
+    let list = std::fs::read_to_string(crate_dir.join("pipeline-sources.txt")).expect("pipeline-sources.txt");
+    for (section, var) in [(identity::TRANSLATOR, "MANIFEST_TRANSLATOR_SOURCES"), (identity::PIPELINE, "MANIFEST_PIPELINE_SOURCES")] {
+        let entries = identity::entries(&list, section);
+        // A folder's line has Cargo look at every file in it and below.
+        for entry in &entries {
+            println!("cargo:rerun-if-changed={entry}");
+        }
+        let names = identity::files(&crate_dir, &entries).unwrap_or_else(|e| panic!("pipeline-sources.txt: {e}"));
+        let contents: Vec<Vec<u8>> =
+            names.iter().map(|name| std::fs::read(crate_dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))).collect();
+        let digest = identity::digest(section, names.iter().map(String::as_str).zip(contents.iter().map(Vec::as_slice)));
+        println!("cargo:rustc-env={var}={}", identity::hex(&digest));
+    }
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+    let lock = std::fs::read_to_string(crate_dir.join("../../Cargo.lock")).unwrap_or_default();
+    let dependencies = identity::dependencies(&lock, "palmline-gpu");
+    let digest = identity::digest("dependencies", [("Cargo.lock", dependencies.as_bytes())]);
+    println!("cargo:rustc-env=MANIFEST_DEPENDENCIES={}", identity::hex(&digest));
+    println!("cargo:rerun-if-env-changed=RUSTC");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let version = std::process::Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | "))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=MANIFEST_RUSTC={version}");
+    for var in identity::CONFIG_VARS {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let features: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.to_str().and_then(|k| k.strip_prefix("CARGO_FEATURE_")).map(str::to_ascii_lowercase))
+        .collect();
+    let config = identity::build_config(&features, |name| std::env::var(name).unwrap_or_default());
+    println!("cargo:rustc-env=MANIFEST_BUILD_CONFIG={config}");
 }
