@@ -30,7 +30,7 @@ use super::live::keep_span;
 use super::passes::{MOST_GROUPS, pre_copy_uav_targets, structure_copy_wait, uav_barrier_for};
 use super::pool::{POS, Range, X_COPIED, allocate};
 use super::record::{AsClone, keeps_whole, record};
-use super::structures::{Structure, gone, map, map_read, put};
+use super::structures::{Structure, gone, map, map_read, put_on};
 
 // ---- the hooks ----
 
@@ -404,7 +404,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
-        put(
+        put_on(
+            l,
             m,
             dest,
             Structure {

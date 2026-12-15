@@ -43,6 +43,14 @@ base file's binding declarations with the wide variant. If any installed replace
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
 the entire `target/shader-replace/` tree, including the subdirectories and the binding declarations.
 
+## Rays
+
+Every `TraceRayInline` of a replacement takes its ray through `ray_safe` (`ray_safe.hlsli`, included
+before the source's first line of code): a ray whose origin or direction is no number, infinite or past
+1e10, or whose direction goes nowhere, becomes one of no length that meets nothing. Such a ray divides
+by zero or infinity at every box and can send a card through a whole structure. A new replacement
+that traces does the same; the translator's own queries skip such a ray.
+
 ## Builds for an Intel card
 
 A source that reads a ray query's committed hit has those reads twice: as they were, and under

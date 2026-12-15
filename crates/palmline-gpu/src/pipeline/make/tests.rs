@@ -136,6 +136,16 @@ fn amd_leave_out_defaults_and_switch() {
 }
 
     #[test]
+    fn a_full_world_load_stops_reading_the_commit() {
+        assert!(world_load_reads_commit(0, 1024));
+        assert!(world_load_reads_commit(64, 1024));
+        assert!(!world_load_reads_commit(65, 1024));
+        assert!(!world_load_reads_commit(1024, 1024));
+        assert!(!world_load_reads_commit(256, 256));
+        assert!(world_load_reads_commit(192, 256));
+    }
+
+    #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {
         for cap in [256, 512, 1024] {
             let last = u64::try_from(cap).unwrap() - 1;

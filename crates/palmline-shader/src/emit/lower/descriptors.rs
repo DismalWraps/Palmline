@@ -398,14 +398,30 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        self.handle_unless(site, src, sampler, props, None)
+    }
+
+    /// [`Self::handle`], and with `is_buffer` a handle of the null buffer view of its kind
+    /// ([`crate::emit::shader::null_buffer_slot`]) in place of the descriptor's slot where
+    /// `is_buffer` is false: the check of [`Self::heap_buffer_check`]. Only a descriptor
+    /// loaded from the heap has a slot to swap.
+    pub(super) fn handle_unless(
+        &mut self,
+        site: Site,
+        src: &Source,
+        sampler: bool,
+        props: (u32, u32),
+        is_buffer: Option<V>,
+    ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first, sampler, props);
+                let key = (self.cur, *load, *first, sampler, props, is_buffer.is_some());
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
@@ -481,12 +497,14 @@ impl<'a> Lower<'a> {
                 let per_lane = self.split_join(src);
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (phi, bounded) = self.listed(src, phi, sampler, props);
+                let phi = self.or_null_slot(phi, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, phi, sampler, per_lane, props, bounded))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src);
                 let index = self.select_index(*scc, args, sampler)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, index, sampler, per_lane, props, bounded))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -495,9 +513,52 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let (index, bounded) = self.listed(src, index, sampler, props);
+                let index = self.or_null_slot(index, is_buffer, props)?;
                 Ok(self.heap_handle(self.cur, index, sampler, true, props, bounded))
             }
         }
+    }
+
+    /// `slot`, or where `is_buffer` ([`Self::heap_buffer_check`]) is false the slot of the
+    /// null buffer view a handle of `props` reads ([`crate::emit::shader::null_buffer_slot`]).
+    fn or_null_slot(&mut self, slot: V, is_buffer: Option<V>, props: (u32, u32)) -> Result<V, Why> {
+        let Some(is_buffer) = is_buffer else {
+            return Ok(slot);
+        };
+        let view = crate::emit::shader::NullBuffer::for_handle(props).ok_or("a checked heap handle of no buffer")?;
+        #[cfg(test)]
+        {
+            self.checked_heap_handles += 1;
+        }
+        let null = self.s.m.i32(crate::emit::shader::null_buffer_slot(view));
+        Ok(self.s.m.select(self.cur, is_buffer, slot, null))
+    }
+
+    /// For a buffer access through a view the program picks from the view heap (`src`), with
+    /// [`crate::emit::amd_buffer_slots`]: whether the slot holds a view a buffer access may
+    /// read, in the current block. The host's table of strides gives a slot's word as 0 for a
+    /// texture's view, a ray-tracing structure's, a null one or one being written; read as a
+    /// buffer, the bits of such a descriptor are taken for a buffer's address, and on AMD's
+    /// cards the access can fault at a place no allocation owns and remove the device. The
+    /// access goes through [`Self::handle_unless`] with this, so such a slot reads the null
+    /// buffer view of the handle's kind: loads give 0, stores and atomics do nothing. A
+    /// constant buffer's slot (`VIEW_CONSTANT`) and a buffer view's read as before; the scalar
+    /// loads guard their reads the same way (`scalar.rs`). `None` where there is nothing to
+    /// check: the switch off, no heap pick, or a title heap larger than the host's table of
+    /// strides, whose last entry cannot tell the slots past it.
+    pub(super) fn heap_buffer_check(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        if !crate::emit::amd_buffer_slots() {
+            return Ok(None);
+        }
+        let title_limit = crate::emit::shader::view_title_limit();
+        if title_limit == 0 || title_limit > crate::emit::shader::SLOT_STRIDES_COUNT {
+            return Ok(None);
+        }
+        let Some(word) = self.slot_word(src)? else {
+            return Ok(None);
+        };
+        let zero = self.s.m.i32(0);
+        Ok(Some(self.s.m.cmp(self.cur, pred::NE, word, zero)))
     }
 
     /// For a handle made from the scalar descriptor `src`: whether it can differ between lanes

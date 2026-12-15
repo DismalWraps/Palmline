@@ -107,6 +107,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // How long a hold with none made waits before the title goes on
     // (`make::hold` `hold_stuck`): what is made does not change.
     "PALMLINE_HOLD_STUCK_S",
+    // Ray tracing's test whose rays meet nothing (`rt::setup` `no_hits`): the
+    // layer's own instance pass, made at the start, not the title's pipelines.
+    "PALMLINE_RT_NO_HITS",
+    // When a title view heap that goes is let go (`descriptor` `heap_retired`).
+    "PALMLINE_HEAP_RETIRE",
     // A/B switches of memory, queue order and frame pacing, the menu's
     // input during the warm-up, and the benchmark: none reaches a
     // pipeline's description.

@@ -54,13 +54,24 @@ pub(super) fn world_load_admits(p: &Pending) -> bool {
     }
     let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
     let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+    if world_load_reads_commit(marked, cap) {
         refresh_drawn_commit_guard();
     }
     if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
         return false;
     }
     take_world_load_place(&WORLD_LOAD_MARKED, cap)
+}
+
+/// Whether [`world_load_admits`] reads the commit guard first: at every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached.
+/// Marking stops at the cap, and every cap is a multiple of the stride, so
+/// from then on the count stands still on a multiple and every creation of
+/// the world's load would read the system's commit, one at a time under the
+/// guard's lock: about two minutes of black screen before the world at a cap
+/// of 1024. A full load has nothing left to decide.
+pub(super) fn world_load_reads_commit(marked: u64, cap: usize) -> bool {
+    under_world_load_cap(marked, cap) && marked.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE)
 }
 
 /// Counts one more creation in `marked` if that leaves it within `cap`,

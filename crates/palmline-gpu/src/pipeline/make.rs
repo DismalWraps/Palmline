@@ -178,7 +178,7 @@ use world_load::WORLD_LOAD_KEPT;
 #[cfg(test)]
 use world_load::{
     WORLD_LOAD_WINDOW_MS, in_world_load, parse_keep_world_load,
-    world_load_may_mark,
+    world_load_may_mark, world_load_reads_commit,
 };
 
 /// What a host pipeline is made from, and the host pipeline once made.

@@ -147,7 +147,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// that address replaced by its host structure's, found in the table of (title, host) pairs
 /// sorted by title address, and with the flags byte (+55) cut to the four D3D12 instance flags
 /// (the title's `rt_instance_flags_to_d3d12` can set 0xC0 there, which is no D3D12 flag). An instance whose structure is not there gets mask 0 and no
-/// structure (it stays in its place, so instance indices do not move), and is counted.
+/// structure (it stays in its place, so instance indices do not move), and is counted. An
+/// instance whose transform holds a value that is no number, infinite or past 1e10, or that
+/// flattens it to nothing (a ray goes into an instance by the transform's inverse, and that one
+/// has none), gets mask 0 and the identity: a top level built over one sends rays into boxes
+/// that are no numbers, and cards were reported to stop for good in the passes that trace it.
+/// It keeps its structure, so that an update finds it as the build left it.
+///
+/// With `NO_HITS` defined ([`instances_source`], `PALMLINE_RT_NO_HITS`) every instance gets
+/// mask 0.
 ///
 /// Beside the table, a dword an entry (t2), the pool
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
@@ -172,6 +180,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d3 = uint4(src[sw + 12u], src[sw + 13u], src[sw + 14u], src[sw + 15u]);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
+    // (0x501502F9: 1e10, as the positions' pass has it)
+    bool bad = any((d0 & 0x7FFFFFFFu) > 0x501502F9u) || any((d1 & 0x7FFFFFFFu) > 0x501502F9u)
+        || any((d2 & 0x7FFFFFFFu) > 0x501502F9u);
+    if (!bad) bad = abs(dot(asfloat(d0.xyz), cross(asfloat(d1.xyz), asfloat(d2.xyz)))) < 1e-20;
+    if (bad) {
+        d0 = asuint(float4(1.0, 0.0, 0.0, 0.0));
+        d1 = asuint(float4(0.0, 1.0, 0.0, 0.0));
+        d2 = asuint(float4(0.0, 0.0, 1.0, 0.0));
+        d3.x &= 0x00FFFFFFu;
+    }
+#ifdef NO_HITS
+    d3.x &= 0x00FFFFFFu;
+#endif
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
@@ -207,6 +228,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     arrayb[i] = copy;
 }
 ";
+
+/// [`INSTANCES`], with its `NO_HITS` defined or not.
+pub(super) fn instances_source(no_hits: bool) -> String {
+    format!("{}{INSTANCES}", if no_hits { "#define NO_HITS 1\n" } else { "" })
+}
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry a dispatch,
 /// from the inputs its build reads: vertices at `vbias` bytes into t0 (stride, count, the DXGI

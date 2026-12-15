@@ -55,6 +55,7 @@
 //   one writes, among them v15; the lanes that hit at the first site skip this one
 //   and read the first site's v15 after it.
 
+#include "ray_safe.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _1420;
@@ -422,7 +423,7 @@ void comp_main()
                     {
                         RayDesc _6ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
-                        _1353.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _6ident);
+                        _1353.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, ray_safe(_6ident));
                         bool _1356;
                         do
                         {
@@ -471,7 +472,7 @@ void comp_main()
                     {
                         RayDesc _7ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // Site 1 (console entry 0x6e0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
-                        _1226.TraceRayInline(_39, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 128u, _7ident);
+                        _1226.TraceRayInline(_39, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 128u, ray_safe(_7ident));
                         bool _1231;
                         do
                         {
@@ -519,7 +520,7 @@ void comp_main()
                             {
                                 RayDesc _8ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                                 // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
-                                _1240.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _8ident);
+                                _1240.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, ray_safe(_8ident));
                                 bool _1244;
                                 do
                                 {

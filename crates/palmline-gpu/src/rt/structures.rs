@@ -272,6 +272,37 @@ pub(super) fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     }
 }
 
+/// [`put`] of a structure whose build or copy is recorded on `l`: a top level it takes the
+/// place of keeps what it held, its bottom levels and its bytes' span, until `l` has run
+/// ([`keep_until_run`]).
+pub(super) fn put_on(l: &HostList, m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+    if s.top
+        && let Some(old) = m.get(&at).filter(|old| old.top)
+    {
+        let holds = unless_same(&old.holds, &s.holds);
+        let span = unless_same(&old.span, &s.span);
+        if holds.is_some() || span.is_some() {
+            keep_until_run(l, (holds, span));
+        }
+    }
+    put(m, at, s);
+}
+
+/// `old`, unless it is `new` itself (the same `Arc`).
+pub(super) fn unless_same<T>(old: &Option<Arc<T>>, new: &Option<Arc<T>>) -> Option<Arc<T>> {
+    old.clone().filter(|o| !new.as_ref().is_some_and(|n| Arc::ptr_eq(o, n)))
+}
+
+/// Keeps `kept`, what a top level held before a build or copy over it recorded on `l`, until
+/// `l`'s submission and every submission before it have finished. A list that names the top
+/// level after the new record keeps what the new one holds; run before `l`, it still traces
+/// the bytes of before, whose instances name the bottom levels of before. Let go at the
+/// record, those could lose their memory under that list (their slab ranges another
+/// structure's, their chunks unmapped): a page fault on the card, and the device removed.
+pub(super) fn keep_until_run<T: Clone + Send + 'static>(l: &HostList, kept: T) {
+    l.defer_host(move || crate::host::retire(kept.clone()));
+}
+
 /// Takes the structure mapped at `at` out.
 pub(super) fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
@@ -426,4 +457,23 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     list.keep(&ready.empty.top);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rebuilt_top_level_keeps_only_what_it_no_longer_holds() {
+        let a = Some(Arc::new(1u32));
+        let b = Some(Arc::new(1u32));
+        // The same holds: nothing extra to keep.
+        assert!(unless_same(&a, &a.clone()).is_none());
+        // Other holds (even equal in value): the old ones are kept until the rebuild has run.
+        assert!(unless_same(&a, &b).is_some_and(|k| Arc::ptr_eq(&k, a.as_ref().unwrap())));
+        // The new one holds none: the old ones are kept.
+        assert!(unless_same(&a, &None).is_some());
+        // Nothing held before: nothing to keep.
+        assert!(unless_same::<u32>(&None, &b).is_none());
+    }
 }

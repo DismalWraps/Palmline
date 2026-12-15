@@ -191,6 +191,9 @@ pub(crate) struct Lowered {
     /// For tests: count of `SLOT_STRIDES` rawBufferLoad calls emitted.
     #[cfg(test)]
     pub(super) slot_word_loads_emitted: u32,
+    /// For tests: handles made with the check of `heap_buffer_check`.
+    #[cfg(test)]
+    pub(super) checked_heap_handles: u32,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -1789,7 +1792,9 @@ struct Lower<'a> {
     exports: &'a HashMap<Site, &'a Export>,
     color_outputs: &'a [Option<usize>; 8],
     interps: &'a HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// By block, descriptor load, first register, sampler, properties and whether the
+    /// slot is checked for a buffer view (`heap_buffer_check`).
+    handles: HashMap<(usize, Site, u8, bool, (u32, u32), bool), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -1807,6 +1812,8 @@ struct Lower<'a> {
     slot_word_composites_emitted: u32,
     #[cfg(test)]
     slot_word_loads_emitted: u32,
+    #[cfg(test)]
+    checked_heap_handles: u32,
     /// View shifts (value and proven upper bound in bytes), by
     /// `(block, descriptor load, first, allow_in_heap)`.
     shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,

@@ -126,6 +126,7 @@
 //   component of the normal on the paths where the position reads are not taken (with no copy); what the
 //   console leaves in it there is not read.
 
+#include "ray_safe.hlsli"
 #include "view_heap_layout.hlsli"
 
 static uint _768;
@@ -1012,7 +1013,7 @@ void comp_main()
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, rq_ray);
+                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, ray_safe(rq_ray));
                                                 while (rq.Proceed())
                                                 {
                                                     // The title's stop (console 0x1DFC, v_cmp_le_u32 s68, v36; s68 = cb +0x1AC, _1304): a lane whose count has
@@ -2875,7 +2876,7 @@ void comp_main()
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, rq_ray);
+                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, ray_safe(rq_ray));
                                                     while (rq.Proceed())
                                                     {
                                                         // The title's stop (console 0x540C, v_cmp_le_u32 s68, v34; s68 = cb +0x1AC, _1304): a lane whose count has
@@ -3784,7 +3785,7 @@ void comp_main()
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, rq_ray);
+                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, ray_safe(rq_ray));
                                                                 while (rq.Proceed())
                                                                 {
                                                                     // The title's stop (console 0x6A64, v_cmp_le_u32 s68, v34; s68 = cb +0x1AC, _1304): a lane whose count has
@@ -5627,7 +5628,7 @@ void comp_main()
                                             {
                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, rq_ray);
+                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, ray_safe(rq_ray));
                                                 while (rq.Proceed())
                                                 {
                                                     // The title's stop (console 0x347C, v_cmp_le_u32 s68, v35; s68 = cb +0x1AC, _1304): a lane whose count has
@@ -7411,7 +7412,7 @@ void comp_main()
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, rq_ray);
+                                                    rq.TraceRayInline(scene1, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, ray_safe(rq_ray));
                                                     while (rq.Proceed())
                                                     {
                                                         // The title's stop (console 0x88CC, v_cmp_le_u32 s68, v33; s68 = cb +0x1AC, _1304): a lane whose count has
@@ -8246,7 +8247,7 @@ void comp_main()
                                                             {
                                                                 RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                                 RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, rq_ray);
+                                                                rq.TraceRayInline(scene0, RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, _975, ray_safe(rq_ray));
                                                                 while (rq.Proceed())
                                                                 {
                                                                     // The title's stop (console 0x9E2C, v_cmp_le_u32 s68, v33; s68 = cb +0x1AC, _1304): a lane whose count has
@@ -11135,7 +11136,7 @@ void comp_main()
                                                 {
                                                     RayDesc rq_ray = { rq_o, 0.0f, rq_d, rq_tmax };
                                                     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-                                                    rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, rq_ray);
+                                                    rq.TraceRayInline(scene2, RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 255u, ray_safe(rq_ray));
                                                     while (rq.Proceed())
                                                     {
                                                         // The title's stop (console 0xCA4C, v_cmp_le_u32 s68, v26; s68 = cb +0x1AC, _1304): a lane whose count has

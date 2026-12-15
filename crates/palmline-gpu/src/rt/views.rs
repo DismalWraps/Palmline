@@ -124,27 +124,31 @@ pub(super) fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    {
+    let before = {
         let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
+        s.as_mut().filter(|s| s.built.get(&dest).is_some_and(|b| b.gpu == gpu)).map(|s| {
+            // Built in place: the slots show this buffer already, and keep what it holds now.
+            // What they held before stays until this build has run (`keep_until_run`): a list
+            // that binds the slots from now on keeps only the new bottom levels
+            // (`heap_structures`), and may run before the build.
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
-            }
-            return;
+            shown
+                .filter(|n| n.gpu == gpu)
+                .map(|now| {
+                    let held = std::mem::replace(&mut now.holds, holds.clone());
+                    (held, std::mem::replace(&mut now.span, span.clone()))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    if let Some(before) = before {
+        // (with the slots' lock let go: the list's own is taken here)
+        if !before.is_empty() {
+            super::structures::keep_until_run(l, before);
         }
+        return;
     }
     let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
     l.defer_host(move || {

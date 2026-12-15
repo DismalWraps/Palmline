@@ -601,29 +601,61 @@ impl<'a> Lower<'a> {
     }
 }
 
+/// The bits of the farthest an origin's or direction's coordinate may be from 0 for its ray to
+/// be traced: 1e10, as the host's structures take positions and instance transforms
+/// (`palmline_gpu::rt`). Nothing that is no number or infinite is within it.
+const RAY_REACH_BITS: u32 = 0x5015_02F9;
+
+/// The bits of 1e-20: a direction with no coordinate farther from 0 than this goes nowhere.
+const RAY_STILL_BITS: u32 = 0x1E3C_E508;
+
+/// The bits of an f32 value's magnitude (its sign cleared), as an integer: ordered as the
+/// magnitudes are, NaN above infinity.
+fn emit_abs_bits(s: &mut Shader, block: usize, f: V) -> V {
+    let bits = s.m.cast(block, Cast::Bitcast, f, s.t.i32);
+    let mask = s.m.i32(0x7FFF_FFFF);
+    s.m.bin(block, Bin::And, bits, mask)
+}
+
 /// Whether an f32 value is finite (neither NaN nor +/-Inf), tested in integer arithmetic so a
 /// host compiler's fast-math cannot fold it away.
 fn emit_is_finite_f32(s: &mut Shader, block: usize, f: V) -> V {
-    let bits = s.m.cast(block, Cast::Bitcast, f, s.t.i32);
-    let mask = s.m.i32(0x7FFF_FFFF);
-    let abs = s.m.bin(block, Bin::And, bits, mask);
+    let abs = emit_abs_bits(s, block, f);
     let inf = s.m.i32(0x7F80_0000);
     s.m.cmp(block, pred::IULT, abs, inf)
 }
 
-/// The ray-validity checks in `block`: `tmin`, `origin` and `direction` finite (not NaN, not
-/// infinite) and `max(tmin, 0) <= tmax` (`tmax` may be +Inf or equal `tmin`; NaN or -Inf is
-/// refused). Gives `(valid, max(tmin, 0))`: DXR leaves a ray outside these undefined, and a
-/// driver may walk it forever (ZerefDragnee1l, larpcity/larp 6fe241c).
+/// The ray-validity checks in `block`: `tmin` finite, every coordinate of `origin` and
+/// `direction` within 1e10 of 0 ([`RAY_REACH_BITS`]: not NaN, not infinite), a direction that
+/// goes somewhere (a coordinate past [`RAY_STILL_BITS`]) and `max(tmin, 0) <= tmax` (`tmax`
+/// may be +Inf or equal `tmin`; NaN or -Inf is refused). Gives `(valid, max(tmin, 0))`: DXR
+/// leaves a ray outside these undefined, and a driver may walk it forever (ZerefDragnee1l,
+/// larpcity/larp 6fe241c); a ray that is huge or goes nowhere divides by infinity or zero at
+/// every box and can send a card through a whole structure. Tested in integer arithmetic.
 fn emit_ray_valid(s: &mut Shader, block: usize, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
     let zero = s.m.f32(0);
     let t0 = s.op(block, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[tmin, zero]);
     // Ordered `<=`: refuses NaN / -Inf `tmax`, keeps +Inf `tmax` and `tmin == tmax`.
     let mut valid = s.m.cmp(block, pred::OLE, t0, tmax);
-    for &v in [tmin].iter().chain(&origin).chain(&direction) {
-        let finite = emit_is_finite_f32(s, block, v);
-        valid = s.m.bin(block, Bin::And, valid, finite);
+    let finite = emit_is_finite_f32(s, block, tmin);
+    valid = s.m.bin(block, Bin::And, valid, finite);
+    let reach = s.m.i32(RAY_REACH_BITS + 1);
+    let still = s.m.i32(RAY_STILL_BITS);
+    let mut goes = None;
+    for (k, &v) in origin.iter().chain(&direction).enumerate() {
+        let abs = emit_abs_bits(s, block, v);
+        let within = s.m.cmp(block, pred::IULT, abs, reach);
+        valid = s.m.bin(block, Bin::And, valid, within);
+        if k >= 3 {
+            let moves = s.m.cmp(block, pred::IULT, still, abs);
+            goes = Some(match goes {
+                None => moves,
+                Some(g) => s.m.bin(block, Bin::Or, g, moves),
+            });
+        }
     }
+    let goes = goes.expect("a direction has three coordinates");
+    valid = s.m.bin(block, Bin::And, valid, goes);
     (valid, t0)
 }
 
@@ -666,5 +698,31 @@ mod ray_valid_tests {
                 assert!(!eval_valid(0.01, 10.0, o, bd));
             }
         }
+    }
+
+    #[test]
+    fn rays_past_reach_or_going_nowhere_are_not_traced() {
+        let o = [0.0, 1.0, 2.0];
+        let d = [0.0, 0.0, 1.0];
+        for far in [1.5e10f32, -2.0e10, f32::MAX] {
+            for i in 0..3 {
+                let mut fo = o;
+                fo[i] = far;
+                assert!(!eval_valid(0.01, 10.0, fo, d), "origin {fo:?}");
+                let mut fd = d;
+                fd[i] = far;
+                assert!(!eval_valid(0.01, 10.0, o, fd), "direction {fd:?}");
+            }
+        }
+        // 1e10 itself and anything nearer is within reach.
+        assert!(eval_valid(0.01, 10.0, [1.0e10, -1.0e10, 0.0], d));
+        assert!(eval_valid(0.01, 10.0, [4096.0, -300.0, 12.5], [-0.6, 0.0, 0.8]));
+        // A direction of zero (either sign) or below 1e-20 in every coordinate goes nowhere.
+        assert!(!eval_valid(0.01, 10.0, o, [0.0, 0.0, 0.0]));
+        assert!(!eval_valid(0.01, 10.0, o, [-0.0, 0.0, -0.0]));
+        assert!(!eval_valid(0.01, 10.0, o, [1.0e-21, -1.0e-21, 0.0]));
+        // One coordinate past it is enough, whatever its sign.
+        assert!(eval_valid(0.01, 10.0, o, [0.0, -1.0e-19, 0.0]));
+        assert!(eval_valid(0.01, 10.0, o, [-1.0, 0.0, 0.0]));
     }
 }

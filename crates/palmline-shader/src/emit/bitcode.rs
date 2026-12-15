@@ -3575,7 +3575,7 @@ mod pixel_discard_tests {
 #[cfg(test)]
 impl Module {
     /// Evaluates a straight-line `i1` expression emitted in tests: constants, bitcasts,
-    /// bitwise `And`, `OLE`/`IULT` compares and `dx.op.binary.f32` `FMax` (larpcity/larp
+    /// bitwise `And` and `Or`, `OLE`/`IULT` compares and `dx.op.binary.f32` `FMax` (larpcity/larp
     /// 6fe241c, for the ray-validity test).
     pub(crate) fn eval_i1(&self, value: V) -> bool {
         fn eval_u32(m: &Module, v: V) -> u32 {
@@ -3588,6 +3588,7 @@ impl Module {
                 V::Inst(i) => match &m.insts[i as usize].op {
                     Op::Cast(Cast::Bitcast, inner) => eval_u32(m, *inner),
                     Op::Bin(Bin::And, a, b) => eval_u32(m, *a) & eval_u32(m, *b),
+                    Op::Bin(Bin::Or, a, b) => eval_u32(m, *a) | eval_u32(m, *b),
                     Op::Cmp(p, a, b) => {
                         let (lhs, rhs) = (eval_u32(m, *a), eval_u32(m, *b));
                         let ok = match *p {

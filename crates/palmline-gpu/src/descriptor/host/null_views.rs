@@ -282,6 +282,53 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
     desc
 }
 
+/// The null buffer view `view` at `at` (`HostHeap::null_buffers`): raw, or
+/// typed in R32 of its channels' class; a shader resource view or an
+/// unordered one. None keeps a resource: reads give zeros, stores and
+/// atomics through an unordered one are dropped.
+pub(super) fn null_buffer_of(view: palmline_shader::emit::NullBuffer, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    use palmline_shader::emit::NullChannels;
+    let Some(host) = host() else { return };
+    let format = match view.channels {
+        NullChannels::Raw => None,
+        NullChannels::Unsigned => Some(DXGI_FORMAT_R32_UINT),
+        NullChannels::Signed => Some(DXGI_FORMAT_R32_SINT),
+        NullChannels::Float => Some(DXGI_FORMAT_R32_FLOAT),
+    };
+    // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+    unsafe {
+        if view.unordered {
+            let desc = match format {
+                None => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV { NumElements: 1, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+                    },
+                },
+                Some(format) => D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    ..Default::default()
+                },
+            };
+            host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at);
+        } else {
+            let desc = match format {
+                None => null_buffer_view_desc(),
+                Some(format) => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    ..Default::default()
+                },
+            };
+            host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+        }
+    }
+    crate::shows::wrote(at, None, "null");
+}
+
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
 pub(super) fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {

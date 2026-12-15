@@ -4631,6 +4631,75 @@ pub(super) mod gpu {
         crate::emit::TYPED_TABLE_ATOMICS_TEST.set(was);
     }
 
+    /// With `PALMLINE_AMD_BUFFER_SLOTS` (an AMD host) and a title limit the table of strides
+    /// covers, a load, a store and an atomic through a view picked from the heap each take a
+    /// handle whose slot is the null buffer view of its kind where the slot's word is 0
+    /// (`lower/descriptors.rs` `heap_buffer_check`); with the switch off, through a table's
+    /// view, or with no title limit, none is checked. The DXIL validates either way.
+    #[test]
+    fn heap_buffer_accesses_read_a_null_view_where_the_slot_holds_none_on_amd() {
+        use std::cell::Cell;
+        // s7 = 0 (the heap's high dword), v5 = 1 (the element), v0 = 7, v1 = 3.
+        let checked = |access: fn(u8, bool) -> [u32; 2], heap: bool| -> u32 {
+            let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 129), vop1(0x001, 0, 135), vop1(0x001, 1, 131)];
+            let srsrc = if heap {
+                body.extend(s_load_dwordx4_at(12, 6, 3));
+                12
+            } else {
+                8
+            };
+            // Element v5 of the heap's view; byte 0 of the table's raw view.
+            body.extend(access(srsrc, heap));
+            let n = Cell::new(u32::MAX);
+            build_cs_checked(&body, heap, |_| {}, |l| n.set(l.checked_heap_handles));
+            n.get()
+        };
+        // buffer_load_dword v0, v5; buffer_store_dword v0, v5; buffer_atomic_add v0, v5 glc.
+        let accesses: [(&str, fn(u8, bool) -> [u32; 2]); 3] = [
+            ("load", |s, idx| mubuf(0x0C, 0, 5, s, idx, 0)),
+            ("store", |s, idx| mubuf(0x1C, 0, 5, s, idx, 0)),
+            ("atomic", |s, idx| buffer_atomic(0x32, 0, 5, s, idx, true)),
+        ];
+        let was_switch = crate::emit::AMD_BUFFER_SLOTS_TEST.replace(Some(true));
+        let was_limit = crate::emit::shader::set_test_view_title_limit(Some(1000));
+        for (what, access) in accesses {
+            assert!(checked(access, true) >= 1, "{what} through a heap pick is checked");
+            assert_eq!(checked(access, false), 0, "{what} through a table's view is not");
+        }
+        crate::emit::AMD_BUFFER_SLOTS_TEST.set(Some(false));
+        for (what, access) in accesses {
+            assert_eq!(checked(access, true), 0, "{what} with the switch off");
+        }
+        crate::emit::AMD_BUFFER_SLOTS_TEST.set(Some(true));
+        crate::emit::shader::set_test_view_title_limit(Some(0));
+        assert_eq!(checked(accesses[0].1, true), 0, "no title limit, nothing checked");
+        crate::emit::shader::set_test_view_title_limit(was_limit);
+        crate::emit::AMD_BUFFER_SLOTS_TEST.set(was_switch);
+    }
+
+    /// Each kind of buffer handle has a null view of its own, in a slot of its own past the
+    /// heap view's and the loop report's; a handle of no buffer has none.
+    #[test]
+    fn every_buffer_handle_kind_has_its_null_view() {
+        use super::super::{NULL_BUFFERS, NullBuffer, NullChannels, heap_view_slot, null_buffer_slot};
+        let was = crate::emit::shader::set_test_view_title_limit(Some(1000));
+        let at = |props| NullBuffer::for_handle(props).map(null_buffer_slot);
+        assert_eq!(NullBuffer::for_handle((11, 0)), Some(NullBuffer { unordered: false, channels: NullChannels::Raw }));
+        assert_eq!(
+            NullBuffer::for_handle((10 | 0x1000, 0x104)),
+            Some(NullBuffer { unordered: true, channels: NullChannels::Signed })
+        );
+        assert_eq!(NullBuffer::for_handle((10, 0x409)), Some(NullBuffer { unordered: false, channels: NullChannels::Float }));
+        assert_eq!(NullBuffer::for_handle((10 | 0x1000, 0x405)).map(|v| v.channels), Some(NullChannels::Unsigned));
+        assert_eq!(NullBuffer::for_handle((13, 0x1_0000)), None, "a constant buffer's handle");
+        assert_eq!(NullBuffer::for_handle((2, 0x105)), None, "a texture's handle");
+        assert_eq!(at((11, 0)), Some(heap_view_slot() + 2));
+        let mut slots: Vec<u32> = NULL_BUFFERS.iter().map(|&v| null_buffer_slot(v)).collect();
+        slots.dedup();
+        assert_eq!(slots, (heap_view_slot() + 2..heap_view_slot() + 10).collect::<Vec<_>>());
+        crate::emit::shader::set_test_view_title_limit(was);
+    }
+
 
 
     /// `v_cvt_f16_f32` (to nearest even) through the emitter, on the hardware adapter and

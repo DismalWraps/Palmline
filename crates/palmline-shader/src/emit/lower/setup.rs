@@ -509,6 +509,8 @@ impl<'a> Lower<'a> {
             slot_word_composites_emitted: 0,
             #[cfg(test)]
             slot_word_loads_emitted: 0,
+            #[cfg(test)]
+            checked_heap_handles: 0,
             shifts: HashMap::new(),
             listed_shifts: HashMap::new(),
             constants: HashMap::new(),
@@ -1519,6 +1521,8 @@ impl<'a> Lower<'a> {
             slot_word_composites_emitted: self.slot_word_composites_emitted,
             #[cfg(test)]
             slot_word_loads_emitted: self.slot_word_loads_emitted,
+            #[cfg(test)]
+            checked_heap_handles: self.checked_heap_handles,
             wave_size,
             cmp_samplers,
             root_cbvs,

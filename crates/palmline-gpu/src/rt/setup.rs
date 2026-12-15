@@ -14,7 +14,7 @@ use super::{C, COUNTS_BYTES, C_NO_MEMORY, Copies, CountsHeap, Ready, TIER, count
 use super::misses::{MISSES, make_misses};
 use super::passes::{COPY_ROOT, DECODE_ROOT, INSTANCES_ROOT, POSITIONS_ROOT, TRIANGLES_ROOT, pass};
 use super::pool::{POOL_CHUNK, Pool, pool_bytes, ranges};
-use super::shaders::{COPY, DECODE, INSTANCES, POSITIONS, TRIANGLES};
+use super::shaders::{COPY, DECODE, POSITIONS, TRIANGLES, instances_source};
 
 /// Whether the host traces the title's rays: [`Ready`] is made. Before the title's first
 /// call into the builder, and for the run once it is refused, it does not (the programs that
@@ -119,6 +119,24 @@ pub(super) fn make_ready() -> Result<Ready, Off> {
     })
 }
 
+/// `PALMLINE_RT_NO_HITS=1`: the rays of the title's passes meet nothing, every instance of
+/// every top level masked out. Reflections, bounced light and traced shadows go wrong or away;
+/// the structures are built and the passes run as ever. To tell whether a card that stops in
+/// the passes that trace stops in the tracing, and for a player to get past a place where it
+/// does. Off by default.
+fn no_hits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::on("PALMLINE_RT_NO_HITS");
+        if on {
+            tracing::warn!(
+                "host ray tracing: rays meet nothing (PALMLINE_RT_NO_HITS): a test, the picture is wrong with it"
+            );
+        }
+        on
+    })
+}
+
 /// The pool (in unordered access for good: it is written on some lists and read on others,
 /// on both queues, and no list knows at its recording what state another left it in; a buffer
 /// is promoted to it from the common state at its first use in a list) and its passes. The
@@ -128,7 +146,7 @@ pub(super) fn make_ready() -> Result<Ready, Off> {
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances = pass(device, "instances with their copies", &instances_source(no_hits()), &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {

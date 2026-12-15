@@ -1,6 +1,7 @@
 // On an Intel card under Windows (the build with LARP_COMMITTED_GUARD) this program is the form
 // from before its ray query walks were shared (ffd9788ba9fec033.unshared.hlsli): Intel's compiler crashes
 // making the shared form below.
+#include "ray_safe.hlsli"
 #ifdef LARP_COMMITTED_GUARD
 #include "ffd9788ba9fec033.unshared.hlsli"
 #else
@@ -652,7 +653,7 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -696,7 +697,7 @@ bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -740,7 +741,7 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
+    rq.TraceRayInline(scene1, flags, 0xA0u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -784,7 +785,7 @@ bool trace_near_6(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -828,7 +829,7 @@ bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -872,7 +873,7 @@ bool trace_far_8(float ox, float oy, float oz, float tmin, float dx, float dy, f
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
+    rq.TraceRayInline(scene1, flags, 0xA0u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.
@@ -916,7 +917,7 @@ bool trace_near_8(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
+    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, ray_safe(rq_ray));
     while (rq.Proceed())
     {
         // Bound candidate passes as in the original walk.

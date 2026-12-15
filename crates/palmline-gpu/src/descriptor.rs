@@ -486,17 +486,57 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
-        // On an Intel card under Windows the host descriptor heap is let go
-        // only once the submissions running now have finished
-        // (`crate::host::retire`; MaxiMaster3557's cnf-palmline-arc-b580
-        // `1474ba18`, one of the changes a B580 no longer hung with, #2246).
-        // On every other host it goes with this heap's fields, as before.
-        if crate::host::is_intel()
+        // The host descriptor heap, and what its slots show, is let go only
+        // once the submissions running now have finished
+        // (`crate::host::retire`): one may still have it bound. On an Intel
+        // card under Windows (MaxiMaster3557's cnf-palmline-arc-b580
+        // `1474ba18`, one of the changes a B580 no longer hung with, #2246)
+        // and on an AMD card; elsewhere as `PALMLINE_HEAP_RETIRE` says
+        // ([`heap_retired`]), else it goes with this heap's fields.
+        if heap_retired_now()
             && let Some(Some(host)) = self.host.take()
         {
             crate::host::retire(host);
         }
     }
+}
+
+/// The PCI vendor id of AMD's cards.
+const AMD_VENDOR: u32 = 0x1002;
+
+/// [`heap_retired`] for this run's card and `PALMLINE_HEAP_RETIRE`, read once.
+fn heap_retired_now() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = palmline_core::switch::asked("PALMLINE_HEAP_RETIRE");
+        heap_retired(asked, crate::host::is_intel(), crate::host::host_vendor() == AMD_VENDOR)
+    })
+}
+
+/// Whether a title view heap that goes keeps its host heap until the
+/// submissions running now have finished: `PALMLINE_HEAP_RETIRE` on (`1`)
+/// on every card; off (`0`) on an Intel card under Windows alone, as
+/// before; unset, on an Intel card under Windows and on an AMD card.
+fn heap_retired(asked: Option<bool>, intel: bool, amd: bool) -> bool {
+    match asked {
+        Some(true) => true,
+        Some(false) => intel,
+        None => intel || amd,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_heap_let_go_waits_for_the_card_on_intel_and_amd_unless_asked() {
+    // Unset: Intel and AMD, not another card.
+    assert!(heap_retired(None, true, false));
+    assert!(heap_retired(None, false, true));
+    assert!(!heap_retired(None, false, false));
+    // On: every card.
+    assert!(heap_retired(Some(true), false, false));
+    // Off: Intel alone, as before.
+    assert!(heap_retired(Some(false), true, false));
+    assert!(!heap_retired(Some(false), false, true));
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,

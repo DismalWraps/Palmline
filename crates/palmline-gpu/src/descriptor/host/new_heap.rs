@@ -344,8 +344,17 @@ impl HostHeap {
                  the slots past it stay raw (PALMLINE_TABLE_ATOMICS)"
             );
         }
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && palmline_shader::emit::loop_report() { 2 } else { 1 };
+        // The dynamic slots that are never handed out: the heap view's, the
+        // loop report's, and with `PALMLINE_AMD_BUFFER_SLOTS` the null buffer
+        // views' (`HostHeap::null_buffers`).
+        let null_buffers = !sampler && null_buffers_here(dynamic, dynamic_base);
+        let fixed = if null_buffers {
+            palmline_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW + palmline_shader::emit::NULL_BUFFERS.len() as u32
+        } else if cfg!(feature = "diagnostics") && palmline_shader::emit::loop_report() {
+            2
+        } else {
+            1
+        };
         let mode = mode_from(std::env::var("PALMLINE_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
@@ -408,6 +417,9 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
+        if null_buffers {
+            h.null_buffers();
+        }
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             let strides = h.table_strides.clone();
@@ -466,6 +478,65 @@ impl HostHeap {
     pub(super) fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// Whether a view heap whose dynamic slots are `dynamic` from `dynamic_base`
+/// keeps the null buffer views (`palmline_shader::emit::NULL_BUFFERS`) past
+/// the heap view's: with `PALMLINE_AMD_BUFFER_SLOTS` on, where its first
+/// dynamic slot is the one translated shaders know
+/// (`palmline_shader::emit::heap_view_slot`) and the slots are there.
+fn null_buffers_here(dynamic: u32, dynamic_base: u32) -> bool {
+    if !palmline_shader::emit::amd_buffer_slots() {
+        return false;
+    }
+    let wanted = palmline_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW + palmline_shader::emit::NULL_BUFFERS.len() as u32;
+    let fits = null_buffers_fit(dynamic, dynamic_base, palmline_shader::emit::heap_view_slot(), wanted);
+    if !fits {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                dynamic,
+                dynamic_base,
+                heap_view_slot = palmline_shader::emit::heap_view_slot(),
+                "host view heap: no null buffer views (PALMLINE_AMD_BUFFER_SLOTS) in a heap whose dynamic slots \
+                 are not where translated shaders read them"
+            );
+        });
+    }
+    fits
+}
+
+/// [`null_buffers_here`]'s test: the first dynamic slot at `heap_view_slot`
+/// and `wanted` dynamic slots or more.
+fn null_buffers_fit(dynamic: u32, dynamic_base: u32, heap_view_slot: u32, wanted: u32) -> bool {
+    dynamic_base == heap_view_slot && dynamic >= wanted
+}
+
+impl HostHeap {
+    /// Makes the null buffer views (`palmline_shader::emit::NULL_BUFFERS`) in
+    /// their slots past the heap view's: what a buffer access through a title
+    /// slot that holds no buffer view reads instead
+    /// (`palmline_shader::emit::null_buffer_slot`). The slots are never
+    /// handed out.
+    fn null_buffers(&self) {
+        let first = self.dynamic_base + palmline_shader::emit::NULL_BUFFERS_PAST_HEAP_VIEW;
+        for (k, view) in palmline_shader::emit::NULL_BUFFERS.into_iter().enumerate() {
+            super::null_views::null_buffer_of(view, self.cpu(first + k as u32));
+        }
+        tracing::info!(
+            first,
+            "host view heap: null buffer views for buffer accesses through slots that hold no buffer view \
+             (PALMLINE_AMD_BUFFER_SLOTS)"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn null_buffer_views_only_where_shaders_read_them() {
+    assert!(null_buffers_fit(4096, 1000, 1000, 10));
+    assert!(!null_buffers_fit(4096, 1001, 1000, 10));
+    assert!(!null_buffers_fit(9, 1000, 1000, 10));
 }
 
 /// How many slots from the first `fill_null` makes null: a view heap's

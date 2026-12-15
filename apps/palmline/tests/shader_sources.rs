@@ -162,7 +162,7 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
     front = false;
     count = contribution = geometry = primitive = 0u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline({trace}, rq_ray);
+    rq.TraceRayInline({trace}, ray_safe(rq_ray));
     while (rq.Proceed())
     {{
         if (!(65535u > count))

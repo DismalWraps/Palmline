@@ -156,6 +156,10 @@ impl<'a> Lower<'a> {
         // buffers.)
         let mut index = index;
         let heap_stride = self.slot_stride(src)?;
+        // A slot that holds no buffer view (a texture's, a structure's, a null
+        // one) is not read as a buffer on an AMD host: its descriptor's bits
+        // would be taken for a buffer's address (`heap_buffer_check`).
+        let is_buffer = self.heap_buffer_check(src)?;
         if let Some(stride) = heap_stride
             && let Some(element) = index
             && !typed
@@ -268,7 +272,7 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -338,7 +342,7 @@ impl<'a> Lower<'a> {
             let vals = self.vgprs(inst, d, if op == u32::MAX { 2 } else { 1 })?;
             let (h, coords) = match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => (self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?, [off, iu, iu]),
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -406,7 +410,7 @@ impl<'a> Lower<'a> {
                     let mut ends = Vec::new();
                     for (block, component) in [(on_uint, 0x105), (on_sint, 0x104)] {
                         self.cur = block;
-                        let th = self.handle(site, src, false, (10 | 0x1000, component))?;
+                        let th = self.handle_unless(site, src, false, (10 | 0x1000, component), is_buffer)?;
                         let r = self.buffer_atomic(op, th, [element, iu, iu], &vals);
                         ends.push((r, self.cur));
                         self.s.m.terminate(self.cur, Term::Br(join));
@@ -484,7 +488,7 @@ impl<'a> Lower<'a> {
                 }
                 if scalar_uint {
                     // DXIL requires a full typed-store mask even for a scalar UAV.
-                    args.push(self.handle(site, src, false, (10 | u, 0x105))?);
+                    args.push(self.handle_unless(site, src, false, (10 | u, 0x105), is_buffer)?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
                     (69, "bufferStore.i32")
@@ -492,12 +496,12 @@ impl<'a> Lower<'a> {
                     // Four unsigned integers.
                     self.half_views.insert(place);
                     self.half_accesses += 1;
-                    args.push(self.handle(site, src, false, (10 | u, 0x405))?);
+                    args.push(self.handle_unless(site, src, false, (10 | u, 0x405), is_buffer)?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     args.extend(vals);
                     (69, "bufferStore.i32")
                 } else {
-                    args.push(self.handle(site, src, false, (10 | u, 0x409))?);
+                    args.push(self.handle_unless(site, src, false, (10 | u, 0x409), is_buffer)?);
                     args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                     for x in vals {
                         args.push(self.as_float(x));
@@ -508,7 +512,7 @@ impl<'a> Lower<'a> {
                 match index {
                     Some(_) => return Err("a structured buffer of unknown stride"),
                     None => {
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        args.push(self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?);
                         args.extend([off, iu]);
                     }
                 }
@@ -530,7 +534,7 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -557,7 +561,7 @@ impl<'a> Lower<'a> {
                     self.half_accesses += 1;
                 }
                 let kind = if scalar_uint { 0x105 } else { 0x405 };
-                let h = self.handle(site, src, false, (10 | u, kind))?;
+                let h = self.handle_unless(site, src, false, (10 | u, kind), is_buffer)?;
                 let ret = self.s.t.res_ret_i32;
                 let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
                 if uav && self.s.coherent_views {
@@ -565,7 +569,7 @@ impl<'a> Lower<'a> {
                 }
                 r
             } else {
-                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                let h = self.handle_unless(site, src, false, (10 | u, 0x409), is_buffer)?;
                 let r = self.s.op(
                     c,
                     "bufferLoad.f32",
@@ -584,7 +588,7 @@ impl<'a> Lower<'a> {
             match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let h = self.handle_unless(site, src, false, (11 | u, 0), is_buffer)?;
                     if d16 {
                         let mask = self.s.m.i8(mask_bits);
                         let align = self.s.m.i32(4);

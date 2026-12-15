@@ -190,7 +190,8 @@ fn hash_settings(hash: &mut blake3::Hasher) {
 /// `PALMLINE_INTEL_WAVE32`,
 /// `PALMLINE_LDS_WAVE_FENCE=coalesced`,
 /// `PALMLINE_TYPED_TABLE_ATOMICS`, `PALMLINE_REPEATED_TESTS`,
-/// `PALMLINE_AMD_SPLIT_JOINS` and `PALMLINE_PLAIN_BRANCHES`, on for an AMD host), each only
+/// `PALMLINE_AMD_SPLIT_JOINS`, `PALMLINE_PLAIN_BRANCHES` and `PALMLINE_AMD_BUFFER_SLOTS`, on
+/// for an AMD host), each only
 /// while it is on: not in
 /// `palmline_shader::SWITCHES`, whose variables are keyed set or not, as
 /// these are on by default for an Intel adapter.
@@ -223,6 +224,9 @@ fn translation_switches_on() -> Vec<u8> {
         // (AMD hosts only: branches on a negation turned round, `bitcode::opt`
         // `Module::branch_on_plain_conditions`.)
         (palmline_shader::emit::plain_branches(), "PALMLINE_PLAIN_BRANCHES=1"),
+        // (AMD hosts only: heap-picked buffer accesses through slots that hold no buffer view
+        // read a null view, `lower/descriptors.rs` `heap_buffer_check`.)
+        (palmline_shader::emit::amd_buffer_slots(), "PALMLINE_AMD_BUFFER_SLOTS=1"),
     ] {
         if on {
             bytes.extend_from_slice(name.as_bytes());

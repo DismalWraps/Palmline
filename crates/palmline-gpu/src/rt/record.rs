@@ -30,7 +30,7 @@ use super::passes::count_instances;
 use super::pool::{POS, Range, X_ARRAYS, X_IN_PLACE, allocate, copy_len};
 use super::setup::buffer;
 use super::slabs::Lease;
-use super::structures::{Kept, PostBuild, Refusal, SLOTS, Structure, gone, map, map_read, put};
+use super::structures::{Kept, PostBuild, Refusal, SLOTS, Structure, gone, map, map_read, put_on};
 use super::views::shown_built;
 
 /// Records `jobs` on the host list of the title's list `list`: the decodes and instance
@@ -200,6 +200,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // SAFETY: a live buffer.
         (unsafe { o.GetGPUVirtualAddress() }, 0u64)
     });
+    // Our passes read title memory that the title's shaders may have written just before on
+    // this list (skinned positions, packed indices, instance descriptions), in buffers not
+    // known here: the first of them waits for every earlier write (a barrier on all
+    // resources). A barrier on our own buffers alone lets the card start the pass while those
+    // writes are still running, and the pass then reads a half-written mesh or instance.
+    let mut after_title_writes = false;
+    if call.is_some() || own.is_some() {
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        after_title_writes = true;
+    }
     if jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty()) {
         ready.decode.bind(l);
         passes = true;
@@ -303,8 +314,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array and counts may be written again in place: order writes into
-            // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+            // `ready.copies.pool` and `ready.counts` without a global UAV barrier. The first of
+            // our passes waits for the title's writes as well.
+            if after_title_writes {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+            } else {
+                l.list.ResourceBarrier(&[uav_barrier()]);
+                after_title_writes = true;
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -545,7 +562,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
             let (compacted, updated) = if updating { (prev_compacted, slot) } else { (slot, None) };
-            put(
+            put_on(
+                l,
                 m,
                 job.dest,
                 Structure {

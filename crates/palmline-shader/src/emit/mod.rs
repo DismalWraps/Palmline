@@ -157,6 +157,7 @@ pub use shader::{
     USER_VIEW_ADDRESS, USER_ZERO, USER_VIEW_BIAS, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{NULL_BUFFERS, NULL_BUFFERS_PAST_HEAP_VIEW, NullBuffer, NullChannels, null_buffer_slot};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -766,6 +767,36 @@ pub fn amd_split_joins() -> bool {
 thread_local! {
     /// The tests' choice for [`amd_split_joins`] on this thread.
     pub(crate) static AMD_SPLIT_JOINS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `PALMLINE_AMD_BUFFER_SLOTS` (`0`, `off`, `false` or `no` off, read as
+/// `PALMLINE_REPEATED_TESTS` is; unset or anything else: on for an AMD host, off on any
+/// other, whatever it says): a buffer access through a view the program picks from the view
+/// heap at an index it computes reads the null buffer view of its handle's kind
+/// ([`null_buffer_slot`]) where the host's table of strides gives the slot's word as 0 (a
+/// texture's view, a ray-tracing structure's, a null one or one being written), in place of
+/// the slot (`lower/descriptors.rs` `heap_buffer_check`): loads give 0, stores and atomics do
+/// nothing. AMD's cards can fault reading a texture's descriptor as a buffer's (a `T#`'s
+/// first dword holds its address >> 8) and remove the device; the scalar loads already read
+/// such a slot as 0. A constant buffer's slot (`VIEW_CONSTANT`) reads as before. Off where
+/// the title's heap is larger than the table of strides. The host keeps the null views in
+/// slots past the heap view's while this is on (`palmline-gpu` `descriptor::host`).
+/// NVIDIA and Intel keep their translations. Part of the translation: the shader cache keys
+/// on it while it is on.
+pub fn amd_buffer_slots() -> bool {
+    #[cfg(test)]
+    if let Some(on) = AMD_BUFFER_SLOTS_TEST.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| repeated_tests_off(std::env::var("PALMLINE_AMD_BUFFER_SLOTS").ok().as_deref()));
+    !off && lower::host_is_amd()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' choice for [`amd_buffer_slots`] on this thread.
+    pub(crate) static AMD_BUFFER_SLOTS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `PALMLINE_PLAIN_BRANCHES` (`0`, `off`, `false` or `no` off, read as

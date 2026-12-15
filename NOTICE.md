@@ -965,8 +965,9 @@ fitted to Palmline's code; switches as said):
   (`crates/palmline-gpu/src/list/thin.rs`, `list/thin/adapt.rs`,
   `PALMLINE_DEFER_LISTS`, off by default; with tests).
 
-Further credits (crash, hang and flicker fixes; each fitted to
-Palmline's code; switches as said):
+Further credits (crash, hang and flicker fixes, ray-tracing hangs on AMD
+cards, the world's load and a lock; each fitted to Palmline's code;
+switches as said):
 - JLVI (Alekesiii/JLVI, GPL-3.0-or-later; 0.5.2 and 0.6.1, f2c707c,
   `crates/larp-gpu/src/sparse.rs`): idle chunks of ray tracing's reserved
   buffers are no longer mapped to NULL while their buffer lives, and an
@@ -1000,6 +1001,55 @@ Palmline's code; switches as said):
   branch it has for a missing object
   (`crates/palmline-loader/src/parachute_guard.rs`,
   `PALMLINE_PARACHUTE_GUARD`, off by default; with its test).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0-or-later; 14b3133,
+  `crates/clancy-gpu/src/rt.rs`): a top level rebuilt in place, or replaced
+  by a build or copy, keeps the bottom levels and the span it held until
+  the list of the new record and every submission before it have finished;
+  the first of the layer's decode and instance passes waits behind a
+  barrier on all resources (`crates/palmline-gpu/src/rt/structures.rs`
+  `put_on`, `rt/views.rs`, `rt/record.rs`, `rt/calls.rs`; no switch, a
+  lifetime and ordering fix; with a test).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0-or-later; fda86e8 and 520ef39,
+  `crates/clancy-gpu/src/rt.rs`): the instance pass gives an instance whose
+  transform is no number, infinite, past 1e10 or flattened to nothing
+  mask 0 and the identity, and a test switch masks every instance
+  (`crates/palmline-gpu/src/rt/shaders.rs` `INSTANCES`, `rt/setup.rs`;
+  the guard always on, `PALMLINE_RT_NO_HITS` off by default; with tests).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0-or-later; 34c733f,
+  `crates/clancy-shader/src/emit/rayquery.rs`,
+  `shaders/replace/ray_safe.hlsli`): rays whose origin or direction is past
+  1e10 or whose direction goes nowhere are not traced, in the translator's
+  queries and, through `ray_safe`, in every replacement that traces
+  (`crates/palmline-shader/src/emit/lower/rayquery.rs`,
+  `shaders/replace/ray_safe.hlsli` and the replacements; no switch, a
+  bound; with tests).
+- clancy-larp (ka1qux/clancy-larp, GPL-3.0-or-later; 0c811d1,
+  `crates/clancy-gpu/src/descriptor.rs`, `descriptor/host.rs`): a title
+  view heap let go keeps its host heap until the submissions running have
+  finished, and a slot made null lets go of what it showed last
+  (`crates/palmline-gpu/src/descriptor.rs`, `descriptor/host/slots.rs`;
+  `PALMLINE_HEAP_RETIRE`, unset: Intel and AMD; with a test).
+- ravana (iamsandakelum/ravana, GPL-3.0-or-later; e56304a, the buffer
+  slots form of `crates/ravana-programs/src/lower/descriptor.rs`) and larp
+  (larpcity/larp, GPL-3.0-or-later; PR #6700 by vanya890, typed null views
+  for missing heap buffers, after #4294 by Bruno Magalhães / ExzoTikStyle):
+  on an AMD card a buffer access through a view picked from the view heap
+  reads a null buffer view of its kind where the host's table of strides
+  gives the slot no buffer view (`crates/palmline-shader/src/emit/lower/
+  descriptors.rs`, `lower/buffer.rs`, `emit/shader.rs`; host views in
+  `crates/palmline-gpu/src/descriptor/host/new_heap.rs`, `null_views.rs`;
+  `PALMLINE_AMD_BUFFER_SLOTS`, on for an AMD card; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 8f9c7e96, PR #6845 by
+  gamingwithhomie): the world's load stops reading the commit guard once
+  its cap is reached, and the system's commit is read through
+  `GlobalMemoryStatusEx` (`crates/palmline-gpu/src/pipeline/make/
+  world_load.rs`, `host.rs`; with a test).
+- larp (larpcity/larp, GPL-3.0-or-later; d1393cc2, #1260 by Mae McConigly
+  with vanya890): whether the title's views show a range is read without a
+  lock from a published list of their joined spans, aliases are found
+  through a per-section index of views, and the copy steps' thread-local
+  notes are kept only in diagnostics builds (`crates/palmline-gpu/src/
+  titleviews.rs`, `safecopy.rs`; with tests).
 
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

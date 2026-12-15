@@ -1050,19 +1050,17 @@ mod helper_shader_gpu_tests {
             "TRIANGLES must read structured vertex/index/transform buffers and write transformed vertices",
         );
 
-        // INSTANCES resolves one BLAS title address and counts a missing one.
-        let first_instance = [
-            0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444,
-            0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888,
-            0x9999_9999, 0xAAAA_AAAA, 0xBBBB_BBBB, 0xCCCC_CCCC,
-            0xAB12_3456, 0xF123_4567, 0x5566_7788, 0x1122_3344,
-        ];
-        let second_instance = [
-            0x0101_0101, 0x0202_0202, 0x0303_0303, 0x0404_0404,
-            0x0505_0505, 0x0606_0606, 0x0707_0707, 0x0808_0808,
-            0x0909_0909, 0x0A0A_0A0A, 0x0B0B_0B0B, 0x0C0C_0C0C,
-            0xCD65_4321, 0xA765_4321, 0xEEFF_0011, 0xAABB_CCDD,
-        ];
+        // INSTANCES resolves one BLAS title address and counts a missing one. (Transforms the
+        // pass keeps: finite, within 1e10 and not flattened.)
+        let transform_words = |t: [f32; 12]| t.map(f32::to_bits);
+        let first_transform = transform_words([1.5, 0.0, 0.25, -4096.0, 0.0, 2.0, 0.0, 12.0, 0.0, 0.0, 0.5, 300.0]);
+        let second_transform = transform_words([2.0, 0.0, 0.0, 5.0, 0.0, 3.0, 0.0, 6.0, 0.0, 0.0, 4.0, 7.0]);
+        let mut first_instance = [0u32; 16];
+        first_instance[..12].copy_from_slice(&first_transform);
+        first_instance[12..].copy_from_slice(&[0xAB12_3456, 0xF123_4567, 0x5566_7788, 0x1122_3344]);
+        let mut second_instance = [0u32; 16];
+        second_instance[..12].copy_from_slice(&second_transform);
+        second_instance[12..].copy_from_slice(&[0xCD65_4321, 0xA765_4321, 0xEEFF_0011, 0xAABB_CCDD]);
         let mut instance_words = first_instance.to_vec();
         instance_words.extend_from_slice(&second_instance);
         let instance_src = words_bytes(&instance_words);
@@ -1098,6 +1096,57 @@ mod helper_shader_gpu_tests {
         assert_eq!(instance_out, expected_instances);
         assert_eq!(to_u32s(instance_result[1].clone()), vec![1]);
         assert_eq!(to_u32s(instance_result[2].clone()), vec![0x1234, u32::MAX]);
+
+        // INSTANCES: a transform with a value no structure can take, or one flattened to nothing,
+        // becomes the identity with mask 0, its id, flags and structure kept; a thin one passes.
+        let identity = transform_words([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let good = [1.5f32, 0.0, 0.25, -4096.0, 0.0, 2.0, 0.0, 12.0, 0.0, 0.0, 0.5, 300.0];
+        let scaled = |x: f32, y: f32, z: f32| [x, 0.0, 0.0, 5.0, 0.0, y, 0.0, 6.0, 0.0, 0.0, z, 7.0];
+        let mut cases: Vec<([f32; 12], [u32; 12], u32)> = vec![(good, transform_words(good), 0xFF00_1234)];
+        for (at, bad) in [(0, f32::NAN), (3, f32::INFINITY), (6, f32::NEG_INFINITY), (11, -2.0e10)] {
+            let mut t = good;
+            t[at] = bad;
+            cases.push((t, identity, 0x0000_1234));
+        }
+        cases.push((scaled(1.0, 0.0, 1.0), identity, 0x0000_1234));
+        cases.push((scaled(0.0, 0.0, 0.0), identity, 0x0000_1234));
+        cases.push((scaled(1.0, 1e-5, -1.0), transform_words(scaled(1.0, 1e-5, -1.0)), 0xFF00_1234));
+        let one_instance = |t: [f32; 12]| -> Vec<u8> {
+            let mut words = transform_words(t).to_vec();
+            // (no bottom level named: no table entry is looked up)
+            words.extend_from_slice(&[0xFF00_1234, 0x0300_0056, 0, 0]);
+            words_bytes(&words)
+        };
+        let no_table = words_bytes(&[0, 0, 0, 0]);
+        let no_copies = words_bytes(&[0]);
+        let one_out = vec![0xEE; 16 * 4];
+        let one_array = vec![0xEE; 4];
+        for (given, wanted, word) in cases {
+            let result = run_multi_pass(
+                &instances,
+                &[&one_instance(given), &no_table, &no_copies],
+                &[1, 0, 0, 0],
+                &[&one_out, &misses_initial, &one_array],
+                1,
+            );
+            let out = to_u32s(result[0].clone());
+            assert_eq!(out[..12], wanted, "transform of {given:?}");
+            assert_eq!(out[12..], [word, 0x0300_0056, 0, 0], "fields of {given:?}");
+            assert_eq!(to_u32s(result[1].clone()), vec![0], "no miss counted for {given:?}");
+        }
+        // With rays that meet nothing (`PALMLINE_RT_NO_HITS`), the mask alone goes.
+        let masked = pass(&device, "test instances", &crate::rt::shaders::instances_source(true), &INSTANCES_ROOT)
+            .expect("INSTANCES (no hits) PSO");
+        let result = run_multi_pass(
+            &masked,
+            &[&one_instance(good), &no_table, &no_copies],
+            &[1, 0, 0, 0],
+            &[&one_out, &misses_initial, &one_array],
+            1,
+        );
+        let out = to_u32s(result[0].clone());
+        assert_eq!(out[..12], transform_words(good));
+        assert_eq!(out[12..], [0x0000_1234, 0x0300_0056, 0, 0]);
 
         // COPY reads and writes the same structured UAV without overlapping its ranges.
         let pool_initial = words_bytes(&[
