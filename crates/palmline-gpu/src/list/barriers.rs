@@ -13,7 +13,7 @@ pub(crate) struct Barrier {
     pub(super) kind: u32,
     flags: u32,
     pub(super) first: This,
-    second: u64,
+    pub(super) second: u64,
     pub(super) last: u64,
 }
 

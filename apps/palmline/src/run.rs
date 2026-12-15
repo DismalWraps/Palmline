@@ -306,6 +306,7 @@ pub fn run(
     switches::title_frame_rate(&hash, image.base());
     drop(original);
     palmline_loader::report_crashes();
+    parachute_guard(&hash, image.base());
     palmline_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // TrustNo1's Darner ab62c477: the frame-stall watchdog's break is
     // stepped over instead of ending the game.
@@ -576,6 +577,40 @@ fn pause_hooks_are_not_installed_without_the_dispatcher() {
         Err("slot write failed"),
     );
     assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
+}
+
+/// `PALMLINE_PARACHUTE_GUARD` from its value: on only for an on word (`1`, `on`,
+/// `true`, `yes`); unset, an off word or anything else (said) leaves it off.
+fn parachute_guard_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    palmline_core::switch::asked_in("PALMLINE_PARACHUTE_GUARD", value).unwrap_or(false)
+}
+
+/// The parachute stage's recovery (`palmline_loader::enable_parachute_guard`),
+/// where `PALMLINE_PARACHUTE_GUARD` asks for it: only on the Series X 1.0.2.1
+/// executable whose code at the fault and at the interpreter's dispatch is as
+/// captured. After the crash handlers, before the title runs.
+fn parachute_guard(hash: &str, base: usize) {
+    if !parachute_guard_asked(std::env::var_os("PALMLINE_PARACHUTE_GUARD").as_deref()) {
+        return;
+    }
+    if palmline_loader::enable_parachute_guard(hash, base) {
+        tracing::info!("parachute stage guard enabled (PALMLINE_PARACHUTE_GUARD)");
+    } else {
+        tracing::warn!("PALMLINE_PARACHUTE_GUARD: not available for this title image, left off");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_parachute_guard_is_opt_in() {
+    use std::ffi::OsStr;
+    assert!(!parachute_guard_asked(None));
+    for off in ["", "0", "off", "no", "maybe"] {
+        assert!(!parachute_guard_asked(Some(OsStr::new(off))), "{off:?}");
+    }
+    for on in ["1", "on", " 1 ", "\"1\""] {
+        assert!(parachute_guard_asked(Some(OsStr::new(on))), "{on:?}");
+    }
 }
 
 /// The pipeline worker count `preload_threads` in settings.ini asks for:

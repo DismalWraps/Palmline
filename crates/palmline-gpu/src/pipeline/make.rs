@@ -563,6 +563,12 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
+    /// Whether one of its programs is part of the title's culling chain
+    /// (`crate::cullfirst`); a quad mask variant is not, as its base stands in for it.
+    fn culls(&self) -> bool {
+        self.base.is_none() && self.shaders.iter().any(|s| s.cull)
+    }
+
     /// Its shaders with the title's names for them, from their containers
     /// (diagnostics).
     #[cfg(feature = "diagnostics")]

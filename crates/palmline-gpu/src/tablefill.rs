@@ -298,6 +298,29 @@ pub(crate) fn writes(i: u32) -> u64 {
     PERSISTENT.get().map_or(0, |p| p.writes(i))
 }
 
+/// The device is about to write the view descriptors `[dst, dst + len)`
+/// (bytes): in a rewrite of a global table, each persistent table they meet is
+/// kept from draws until the rewrite ends (`crate::list`'s `thin`).
+pub(crate) fn will_write(dst: u64, len: u64) {
+    if !crate::list::tables_rewriting() {
+        return;
+    }
+    // Read now if no draw has yet: else a run's first rewrite takes no lock.
+    let Some(p) = persistent() else {
+        return;
+    };
+    let end = dst + len;
+    if end <= p.low || dst >= p.high {
+        return;
+    }
+    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
+        if t.end > dst {
+            crate::list::table_writing(t.index);
+        }
+    }
+}
+
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
 pub(crate) fn written(dst: u64, len: u64) {

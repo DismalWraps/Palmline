@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod loop_budget;
 pub mod opt;
 mod pairs;
 
@@ -118,6 +119,9 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// With `init`: the invocation's loop budget, a mutable private scalar (`loop_budget`),
+    /// written by the code: no constant table.
+    loop_budget: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1596,6 +1600,7 @@ impl Module {
             ptr,
             space,
             init: None,
+            loop_budget: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -2699,8 +2704,9 @@ impl Module {
             // [type, address space << 2 | explicit type | constant, init id
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
+            // (the loop budget: an internal global the code writes, HLSL's `static`)
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.loop_budget), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(

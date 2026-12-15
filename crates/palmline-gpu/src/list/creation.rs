@@ -72,11 +72,38 @@ pub(super) fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
-    let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+    if super::thin::on() {
+        let mut list = boxed(kind, pipeline, Made::Front);
+        list.thin.begin(kind, pipeline);
+        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    object::hand_out(LIST, boxed(kind, pipeline, Made::Title), iid, &LIST_IIDS, out)
+}
+
+/// How a list is made ([`boxed`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Made {
+    /// A title's, recording into a host list.
+    Title,
+    /// A title's whose calls are written down (`super::thin`): no host list.
+    Front,
+    /// Ours, that a written-down recording is made on (`super::thin`): a host
+    /// list closed, opened by the recording's first call (a reset).
+    Back,
+}
+
+/// A list of ours for `super::thin` to make recordings on.
+pub(super) fn back_list_boxed(kind: u32) -> Box<List> {
+    boxed(kind, std::ptr::null(), Made::Back)
+}
+
+fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
+    Box::new(List {
+        object: match (crate::device::newer(), made == Made::Front) {
+            (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, false) => Object::new(&LIST_FUNCTIONS),
+            (true, true) => Object::new(&super::NEWER_THIN_FUNCTIONS),
+            (false, true) => Object::new(&super::THIN_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -86,16 +113,20 @@ pub(super) fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(mut list) => {
-                list.mark_title();
-                Some(list)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "command lists: no host command list");
-                None
-            }
-        }),
+        host: match made {
+            Made::Title => crate::host::host().and_then(|h| match h.new_list() {
+                Ok(mut list) => {
+                    list.mark_title();
+                    Some(list)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "command lists: no host command list");
+                    None
+                }
+            }),
+            Made::Front => None,
+            Made::Back => super::recycle::spare_list(),
+        },
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
@@ -107,8 +138,8 @@ pub(super) fn new_list(
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
-    });
-    object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+        thin: super::thin::Front::default(),
+    })
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

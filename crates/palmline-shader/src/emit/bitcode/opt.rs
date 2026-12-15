@@ -2373,6 +2373,8 @@ impl Module {
                     _ => *p,
                 };
                 match base {
+                    // (the loop budget is written: no constant table)
+                    V::Global(g) if self.globals[g as usize].loop_budget => Effect::Reads,
                     V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
                     _ => Effect::Reads,
                 }
@@ -2782,7 +2784,7 @@ impl Module {
     fn in_constant_table(&self, mut p: V) -> bool {
         for _ in 0..=self.insts.len() {
             match p {
-                V::Global(g) => return self.globals[g as usize].init.is_some(),
+                V::Global(g) => return self.globals[g as usize].init.is_some() && !self.globals[g as usize].loop_budget,
                 V::Inst(i) => match &self.insts[i as usize].op {
                     Op::Gep(_, base, _) => p = *base,
                     _ => return false,
@@ -2819,7 +2821,7 @@ impl Module {
         }
         let Some(g) = table else { return false };
         let global = &self.globals[g as usize];
-        if global.init.is_none() {
+        if global.init.is_none() || global.loop_budget {
             return false;
         }
         let mut cur = global.ty;

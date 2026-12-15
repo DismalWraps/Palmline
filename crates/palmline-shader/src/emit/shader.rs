@@ -1029,6 +1029,9 @@ impl Shader {
         if self.try_fold_mesh_wave32() {
             self.m.drop_unused_functions();
         }
+        // (tests: the module as it is written, run by `bitcode::loop_budget::run`)
+        #[cfg(test)]
+        super::bitcode::loop_budget::inspect(&self.m);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

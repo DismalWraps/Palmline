@@ -201,6 +201,9 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+    /// With `PALMLINE_DEFER_LISTS`, of a title's list: its calls written
+    /// down ([`thin`]); it has no host list then.
+    thin: thin::Front,
 }
 
 #[derive(Default)]
@@ -236,6 +239,8 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// pipeline left bound is rested (`crate::mesh_rest`), and the call counts
 /// one unit toward the list cut (`crate::arc::list_cut_units`).
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    // A title list written down: the list of ours, its stream translated so far.
+    let this = thin::for_external(this);
     cut_long(this);
     with_state_marked(this, true, f);
 }
@@ -257,6 +262,7 @@ fn with_state_marked(
     mark_used: bool,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
+    let this = thin::for_external(this);
     let Some(list) = host_list_work(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -309,6 +315,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 
 /// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let this = thin::for_external(this);
     if this.is_null() {
         return None;
     }
@@ -346,6 +353,8 @@ pub(crate) fn with_recording<R>(
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
 ) -> Option<R> {
+    // A title list written down (its table is not one of the two below): the list of ours.
+    let this = if this.is_null() { this } else { thin::for_external(this) };
     if this.is_null() {
         return None;
     }
@@ -385,6 +394,55 @@ impl Detached {
     }
 }
 
+/// Of lists whose calls are written down ([`thin`]).
+static THIN_FUNCTIONS: crate::object::Table<160> = crate::object::Table(thin::table(false));
+static NEWER_THIN_FUNCTIONS: crate::object::Table<160> = crate::object::Table(thin::table(true));
+
+mod thin;
+
+/// Whether list calls are only written down (`PALMLINE_DEFER_LISTS`).
+pub fn thin_on() -> bool {
+    thin::on()
+}
+
+/// A frame the title presented: with `PALMLINE_DEFER_LISTS=auto`, who translates may switch.
+pub(crate) fn thin_frame(now: std::time::Instant) {
+    thin::frame(now);
+}
+
+/// The lists of ours to run in place of the title's of a submission, each translated to its
+/// end (lists not written down as they are).
+pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
+    thin::submitted(lists)
+}
+
+/// Before the title rewrites a global block's table: while the returned guard lives, the tables
+/// it writes are kept from the draws being translated (none without the deferral).
+pub fn thin_drain() -> Option<impl Sized> {
+    thin::drain()
+}
+
+/// Around a draw's reading of persistent table `i`, with calls written down (`thin`).
+pub(crate) fn table_reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    thin::reading(i)
+}
+
+/// Whether this thread rewrites a global table ([`thin_drain`]).
+pub(crate) fn tables_rewriting() -> bool {
+    thin::rewriting()
+}
+
+/// Persistent table `i` is about to be written in a rewrite on this thread.
+pub(crate) fn table_writing(i: u32) {
+    thin::table_writing(i);
+}
+
+/// The list a submission of `this` will name in its place (`thin`): itself, unless its calls
+/// are written down.
+pub(crate) fn submitted_as(this: This) -> This {
+    if thin::on() { thin::submitted_as(this) } else { this }
+}
+
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
 /// nothing returned.
@@ -418,6 +476,7 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            thin: thin::Front::default(),
         })
     }
 

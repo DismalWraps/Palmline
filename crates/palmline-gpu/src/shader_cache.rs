@@ -65,6 +65,13 @@ fn build() -> &'static [u8; 32] {
                 "PALMLINE_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        let budget = palmline_shader::emit::loop_budget::setting();
+        if budget != palmline_shader::emit::loop_budget::Setting::On(palmline_shader::emit::loop_budget::DEFAULT) {
+            tracing::info!(
+                ?budget,
+                "PALMLINE_SHADER_LOOP_BUDGET: the loop passes of a compute invocation are not bounded as by default"
+            );
+        }
         let mut hash = blake3::Hasher::new();
         for source in palmline_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());

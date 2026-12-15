@@ -588,6 +588,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             latch_next: HashMap::new(),
+            budget: None,
+            budget_latches: Vec::new(),
             abort: None,
             rules: crate::emit::by_hash::current(),
             meets: Vec::new(),
@@ -1469,6 +1471,11 @@ impl<'a> Lower<'a> {
             && self.pending_descriptor_phis.is_empty())
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
+        }
+        // A group barrier a lane can reach after a back edge that spends from the loop budget:
+        // lowered again without the budget ([`crate::emit::loop_budget`], its scope).
+        if self.budget_reaches_barrier() {
+            return Err(Stop::Fail(crate::emit::loop_budget::REACHES_BARRIER));
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;

@@ -71,8 +71,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // When worker spawning failed (`!workers()`), `start` already built `p`
         // synchronously; re-check before applying any budget/wait path.
         if p.made.get().is_none() {
+            // (`PALMLINE_CULL_FIRST`) The title's culling chain is waited for however
+            // long it takes, as a lasting pipeline is and past any frame's budget.
+            let cull = p.culls() && crate::cullfirst::on();
             match run_budgeted_wait(
-                p.lasting(),
+                p.lasting() || cull,
                 p.base.is_some(),
                 &p.dropped_frame,
                 frame,
@@ -97,7 +100,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // `dropped_frame` if `p.made` is still empty.
                 }
                 BudgetedWait::DefaultPath => {
-                    if waits_for_all() {
+                    if waits_for_all() || cull {
                         wait_for(p, frame);
                     } else {
                         wait(p, frame);

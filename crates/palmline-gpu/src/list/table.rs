@@ -103,7 +103,7 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
 /// call shapes: `ExecuteIndirect` 0x1e8, bottom-of-pipe writes 0x238/0x240,
 /// waits 0x248/0x250, depth bounds 0x230, shading rate 0x3f0/0x400, syncs
 /// 0x418/0x420, `ResetX` 0x458 (asserts on failure).
-const fn newer_slot(slot: usize) -> usize {
+pub(super) const fn newer_slot(slot: usize) -> usize {
     if slot >= 59 { slot + 2 } else { slot }
 }
 

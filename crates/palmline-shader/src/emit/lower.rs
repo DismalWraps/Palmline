@@ -1075,6 +1075,8 @@ impl UniformJoins {
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = palmline_tracy::zone!("shader: lower");
+    // (the loop budget held back for this program's lowering alone, once it is: below)
+    let _budget = super::loop_budget::lowering();
     let fixed = Fixed::new(parts);
     let exact = lower_with_ieee(parts, &fixed, &fixed.ieee);
     if parts.native.stage != HwStage::Cs
@@ -1130,6 +1132,9 @@ fn lower_with_ieee(parts: &Parts, fixed: &Fixed, ieee: &IeeeUses) -> Result<Lowe
                     });
                 }
             }
+            // A lowering that spent from the loop budget and stopped (a group barrier can follow
+            // it, or anything else, as lane pairs that could not carry it): again, without it.
+            Err(Stop::Fail(_)) if super::loop_budget::spent() && super::loop_budget::hold() => {}
             Err(Stop::Fail(e)) => return Err(e),
         }
     }
@@ -1977,6 +1982,10 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// The invocation's loop budget ([`super::loop_budget`]): its counter, once a counted back
+    /// edge spent from it, and the DXIL blocks that spend from it.
+    budget: Option<V>,
+    budget_latches: Vec<usize>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).

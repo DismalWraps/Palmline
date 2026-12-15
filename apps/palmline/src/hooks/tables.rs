@@ -14,6 +14,29 @@ static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 
 
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// A lock per block (by its number, 64 of them) in place of [`GLOBAL_TABLE_LOCK`]: threads making
+/// different blocks' first binds of a frame do not wait for each other, two threads on one block
+/// still go one at a time (what the lock is for). On the drive route the one lock held the
+/// recording threads about a tenth of the time they ran. `PALMLINE_TABLE_LOCKS=one` brings back the
+/// single lock.
+static GLOBAL_TABLE_BLOCK_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
+
+/// First binds made inside another (the outer bind's function binding a block itself): with a lock
+/// per block such a bind takes no lock of its own, as with the single lock, so it is counted to see
+/// whether that ever happens.
+static GLOBAL_TABLE_NESTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether each block has a lock of its own (`PALMLINE_TABLE_LOCKS`, unset: yes; `one`: the single
+/// lock).
+fn table_locks_per_block() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("PALMLINE_TABLE_LOCKS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("one"));
+        tracing::info!(on, "global tables: a lock per block (PALMLINE_TABLE_LOCKS=one for a single lock)");
+        on
+    })
+}
+
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 thread_local! {
@@ -46,10 +69,21 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if written {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    if GLOBAL_TABLE_INSIDE.get() {
+        let nested = GLOBAL_TABLE_NESTED.fetch_add(1, Ordering::Relaxed) + 1;
+        if nested.is_power_of_two() {
+            tracing::info!(nested, block = index, "global tables: a first bind inside another");
+        }
+        return original(context, block);
+    }
+    // With list calls written down one rewrite runs at a time: it takes the tables' locks in
+    // the order it writes them (`palmline_hle::thin_drain`).
+    let per_block = table_locks_per_block() && !palmline_hle::thin_on();
+    let lock = if per_block { &GLOBAL_TABLE_BLOCK_LOCKS[index % 64] } else { &GLOBAL_TABLE_LOCK };
+    let held = match lock.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -61,13 +95,18 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            lock.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    // Lists written down (`PALMLINE_DEFER_LISTS`): the tables the rewrite writes
+    // are kept from the draws being translated until it ends. Under the lock
+    // above: one rewrite at a time takes the tables' locks.
+    let drained = palmline_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
     drop(held);
     result
 }

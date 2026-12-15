@@ -314,6 +314,10 @@ impl Module {
         }
 
         // what the rewrite cannot carry
+        // (one loop budget at most, `super::loop_budget`: a store to it is carried below)
+        if !self.loop_budget_pairs() {
+            return Err(MEMORY);
+        }
         let mut ballots: HashSet<u32> = HashSet::new();
         // per region (by its head): the instructions in it that read group memory, and that
         // write it; an atomic whose old value nothing uses only writes (a byte or a half of a
@@ -330,6 +334,13 @@ impl Module {
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
+                // (the loop budget's store: carried where the whole wave takes it with one value)
+                if let Some(ok) = self.paired_budget_store(i, head[b].is_some(), &var) {
+                    if ok {
+                        continue;
+                    }
+                    return Err(MEMORY);
+                }
                 if let Some((ptr, reads, writes)) = access(&inst.op) {
                     let group = self.space_of(ptr) == Some(GROUP_SPACE);
                     match (one_wave, group) {
@@ -823,6 +834,8 @@ impl Pairing<'_> {
             });
             differ
         };
+        // (the loop budget: one store of the value both lanes agree on, `paired_budget_store`)
+        let twice = twice && !self.m.loop_budget_store(i);
         self.m.insts[i as usize].op = a;
         out.push(i);
         if twice {

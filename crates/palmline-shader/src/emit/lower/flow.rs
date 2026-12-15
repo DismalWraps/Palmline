@@ -136,6 +136,7 @@ impl<'a> Lower<'a> {
                         let stop = self.s.m.select(self.cur, cond, over, no);
                         self.report_limit(h, stop);
                     }
+                    let ok = self.spend_budget(self.cur, pred::IULT, ok);
                     self.latch_next.insert(taken, next);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
@@ -145,6 +146,7 @@ impl<'a> Lower<'a> {
                         let stopped = self.s.m.select(self.cur, cond, no, stop);
                         self.report_limit(h, stopped);
                     }
+                    let stop = self.spend_budget(self.cur, pred::IUGE, stop);
                     self.latch_next.insert(not_taken, next);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else if back(self, taken) {
@@ -210,6 +212,10 @@ impl<'a> Lower<'a> {
             let stop = if p == pred::IUGE { over } else { self.over_limit(next) };
             self.report_limit(to, stop);
         }
+        // And the invocation's loop budget, shared by its loops ([`crate::emit::loop_budget`]):
+        // where the back edge leaves from (after the loop report's block, which reports the
+        // loop's own limit alone).
+        let over = self.spend_budget(self.cur, p, over);
         self.counters
             .get_mut(&to)
             .expect("header")
@@ -280,6 +286,50 @@ impl<'a> Lower<'a> {
         let limit = self.iteration_limit();
         let over = self.s.m.cmp(c, p, next, limit);
         (over, next)
+    }
+
+    /// A counted back edge leaving from DXIL block `c` spends one pass of the invocation's loop
+    /// budget ([`crate::emit::loop_budget`]): `over` (the loop's own limit compared by `p`,
+    /// IULT: the back edge may be taken, IUGE: it may not) with the budget's say added. A pass
+    /// is taken only while the passes before it are under the budget; the count stops at the
+    /// budget (it never wraps), so every later back edge of any loop is refused too. Only in
+    /// compute programs, and not once the budget is held back for this program.
+    fn spend_budget(&mut self, c: usize, p: u8, over: V) -> V {
+        let Some(budget) = crate::emit::loop_budget::for_program(self.x.native.stage) else {
+            return over;
+        };
+        crate::emit::loop_budget::note_spent();
+        let total = match self.budget {
+            Some(g) => g,
+            None => {
+                let zero = self.s.m.i32(0);
+                let g = self.s.m.loop_budget_global(zero);
+                self.budget = Some(g);
+                g
+            }
+        };
+        let was = self.s.m.load(c, total);
+        let cap = self.s.m.i32(budget);
+        let within = self.s.m.cmp(c, pred::IULT, was, cap);
+        let one = self.s.m.i32(1);
+        let more = self.s.m.bin(c, Bin::Add, was, one);
+        let now = self.s.m.select(c, within, more, was);
+        self.s.m.store(c, total, now);
+        self.budget_latches.push(c);
+        if p == pred::IULT {
+            self.s.m.bin(c, Bin::And, over, within)
+        } else {
+            // (no `xor` of a compare, as in `exit`: a compare of its own)
+            let spent = self.s.m.cmp(c, pred::IUGE, was, cap);
+            self.s.m.bin(c, Bin::Or, over, spent)
+        }
+    }
+
+    /// Whether a group barrier stands in a block a lane can reach from a back edge that spends
+    /// from the budget: a lane the budget stops there would leave its loop, or the program,
+    /// where the rest of its group may still meet at that barrier.
+    pub(super) fn budget_reaches_barrier(&self) -> bool {
+        self.budget.is_some() && self.s.m.barrier_after(&self.budget_latches)
     }
 
     /// The iteration limit of this program's loops, as a constant.

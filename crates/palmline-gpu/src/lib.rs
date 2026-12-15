@@ -58,6 +58,7 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod cullfirst;
 pub mod cardmem;
 mod hostmem;
 pub mod icon;

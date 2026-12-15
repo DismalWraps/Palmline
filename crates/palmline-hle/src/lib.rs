@@ -83,6 +83,7 @@ pub use palmline_gpu::cardmem;
 pub use palmline_gpu::cardzones;
 pub use palmline_gpu::dlss;
 pub use palmline_gpu::dlssfg;
+pub use palmline_gpu::list::{thin_drain, thin_on};
 pub use palmline_gpu::mfg;
 pub use palmline_gpu::ffx;
 pub use palmline_gpu::fsr;

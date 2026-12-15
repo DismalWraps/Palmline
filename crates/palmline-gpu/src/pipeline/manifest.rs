@@ -156,6 +156,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_UMA_SINGLE_COPY",
     "PALMLINE_ANTILAG2",
     "PALMLINE_SUBRENDER_WORKERS",
+    // A lock per block of the title's global tables, or one (`hooks::tables`).
+    "PALMLINE_TABLE_LOCKS",
+    "PALMLINE_DEFER_LISTS",
     // The route painted on the road (`crate::gps_line`): passes and
     // pipelines of our own, never the title's.
     "PALMLINE_GPS_LINE",

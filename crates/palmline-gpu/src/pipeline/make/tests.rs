@@ -612,6 +612,7 @@ fn named_preload_modes_are_memory_capped_but_numeric_overrides_are_not() {
             quad: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            cull: false,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
@@ -662,8 +663,27 @@ fn the_background_lanes_are_only_the_background_workers_and_an_ask_moves_one_up(
             quad: OnceLock::new(),
             unreplaced: OnceLock::new(),
             unreplaced_quad: OnceLock::new(),
+            cull: false,
         })
     }
+
+#[test]
+fn a_pipeline_of_the_culling_chain_waits_past_any_budget() {
+    let named = |stage, container: &[u8]| crate::pipeline::standalone(stage, container);
+    let cull = Pending::new(vec![named("compute", b"g:CS_Tree_BatchCull_0123abcd_Wrapped")], None);
+    let other = Pending::new(vec![named("compute", b"g:CS_Tonemap_0123abcd_Wrapped")], None);
+    let depth = Pending::new(
+        vec![named("vertex", b"VS_Quad_0123abcd_Wrapped"), named("pixel", b"PS_DownsampleMinDepth_0123abcd_Wrapped")],
+        None,
+    );
+    assert!(cull.culls());
+    assert!(depth.culls());
+    assert!(!other.culls());
+    // Taken as lasting by the wait (`ready`): never a budgeted wait or a skip.
+    let budget = Some(Duration::from_millis(8));
+    assert_eq!(budgeted_wait(true, false, NO_DROPPED_FRAME, 5, budget, false), BudgetedWait::DefaultPath);
+    assert_eq!(budgeted_wait(false, false, NO_DROPPED_FRAME, 5, budget, false), BudgetedWait::Wait(budget.unwrap()));
+}
 
 /// What worker `worker` pops, by its shaders' names.
 fn took(queue: &mut Queue, worker: usize) -> String {

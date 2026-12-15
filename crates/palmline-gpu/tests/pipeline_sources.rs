@@ -31,6 +31,7 @@ const NOT_DESCRIBING: &[(&str, &str)] = &[
     ("constcheck", "diagnostics: checks of constant buffers' contents"),
     ("copyback", "copies back to the processor"),
     ("copystat", "copy and allocation counters"),
+    ("cullfirst", "which pipelines a draw waits for and never skips, by their programs' names"),
     ("dlss", "the upscaler's runtime state"),
     ("exposure_barrier", "a barrier between the exposure passes, recorded on lists"),
     ("fence", "fences between queues"),

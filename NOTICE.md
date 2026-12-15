@@ -957,6 +957,49 @@ fitted to Palmline's code; switches as said):
   without a window (`crates/palmline-gpu/src/host/present.rs`
   `on_window_gone`, `crates/palmline-hle/src/modules/lifecycle.rs`
   `window_gone`; with tests; no switch).
+- moistman7/larp (GPL-3.0-or-later; c1456677, 6a598929, fc34fd22, a6d46f63,
+  812b9b22, 534200f2), after vodka 0.5.2 (skuza-oss/vodka) and the thin
+  lists of ReVictory-RDNA3 (VGLALALA, GPL-3.0): list calls written down and
+  translated by threads of ours, with the objects a recording names held
+  until it is translated and the global tables' rewrite locks
+  (`crates/palmline-gpu/src/list/thin.rs`, `list/thin/adapt.rs`,
+  `PALMLINE_DEFER_LISTS`, off by default; with tests).
+
+Further credits (crash, hang and flicker fixes; each fitted to
+Palmline's code; switches as said):
+- JLVI (Alekesiii/JLVI, GPL-3.0-or-later; 0.5.2 and 0.6.1, f2c707c,
+  `crates/larp-gpu/src/sparse.rs`): idle chunks of ray tracing's reserved
+  buffers are no longer mapped to NULL while their buffer lives, and an
+  ended buffer's only once its submissions have finished and some frames
+  have passed (`crates/palmline-gpu/src/sparse.rs` `Defer`,
+  `PALMLINE_RT_DEFER_UNMAP`, `never` by default; with tests). JLVI's
+  diagnostics of the tile operations (`rtdiag.rs`) are not taken.
+- JLVI (Alekesiii/JLVI, GPL-3.0-or-later; f2c707c, after the loop budget
+  of larpcity/larp #3007; `crates/larp-shader/src/emit/loop_budget.rs`,
+  `crates/larp-shader/src/emit/bitcode/loop_budget.rs`): one count of the
+  loop passes per compute invocation, shared by all its loops, on top of
+  each loop's own limit; lane pairs carry it, programs with a group barrier
+  after such a loop are translated without it
+  (`crates/palmline-shader/src/emit/loop_budget.rs`,
+  `crates/palmline-shader/src/emit/bitcode/loop_budget.rs`,
+  `PALMLINE_SHADER_LOOP_BUDGET`, 65536 by default, `0` turns it off; with
+  tests). The way JLVI keeps it out of the shader cache's identity is not
+  taken; the budget is part of the cache key here.
+- MiniXS (Androtim/MiniXS, GPL-3.0-or-later; c540b15, #430,
+  `crates/larp-gpu/src/cullfirst.rs`), after DropItLikeItsHot's
+  `DILIH_CULL_FIRST` (`cullwatch`, GPL-3.0-or-later): the title's culling
+  chain on the card (depth pyramid, count resets, meshlet culling) is known
+  by its programs' names, waited for however long its pipelines take and
+  never skipped by `PALMLINE_SKIP_PIPELINES`
+  (`crates/palmline-gpu/src/cullfirst.rs`, `PALMLINE_CULL_FIRST`, on by
+  default; with tests).
+- skuza-oss/vodka (GPL-3.0-or-later; v0.7.0, ad61e45,
+  `crates/larp-loader/src/parachute_guard.rs` and its call in the crash
+  handler): the parachute stage's one null call of the title's script on
+  the Series X 1.0.2.1 executable is recovered, the script going on in the
+  branch it has for a missing object
+  (`crates/palmline-loader/src/parachute_guard.rs`,
+  `PALMLINE_PARACHUTE_GUARD`, off by default; with its test).
 
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

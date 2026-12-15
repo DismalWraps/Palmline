@@ -71,6 +71,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/alike.rs"),
         include_str!("emit/bary_gs.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/loop_budget.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
@@ -78,6 +79,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
         include_str!("emit/host.rs"),
+        include_str!("emit/loop_budget.rs"),
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/buffer.rs"),
         include_str!("emit/lower/constants.rs"),
@@ -173,6 +175,7 @@ pub const SWITCHES: &[&str] = &[
     "PALMLINE_LOOP_REPORT",
     "PALMLINE_MESH_EDGE_FLAGS",
     "PALMLINE_PS_KEEP_WATERFALL",
+    "PALMLINE_SHADER_LOOP_BUDGET",
     "PALMLINE_SHADER_LOOP_LIMIT",
     "PALMLINE_SHADER_OPT",
 ];

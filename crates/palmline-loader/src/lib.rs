@@ -53,6 +53,7 @@ macro_rules! eprint {
 mod console_insn;
 mod crash;
 mod detour;
+mod parachute_guard;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
@@ -77,6 +78,7 @@ pub use crash::{
 pub use after::call_after;
 #[cfg(windows)]
 pub use console_insn::replace_before_start as replace_console_instructions;
+pub use parachute_guard::enable_parachute_guard;
 pub use detour::{DetourError, MAX_JUMP_STUB, call_site, call_stub, detour, jump_stub, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};

@@ -123,6 +123,7 @@ mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
+pub mod loop_budget;
 mod made;
 mod own_bits;
 mod rect;

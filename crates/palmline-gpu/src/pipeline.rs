@@ -68,6 +68,8 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// The original quad-mask translation, when that variant needs the same fallback.
     unreplaced_quad: OnceLock<Option<Translated>>,
+    /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
+    cull: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,6 +120,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 quad: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 unreplaced_quad: OnceLock::new(),
+                cull: crate::cullfirst::of_container(stage, bytes),
             })
         })
         .clone()
@@ -135,6 +138,7 @@ pub(crate) fn standalone(stage: &'static str, container: &[u8]) -> Arc<Shader> {
         quad: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
+        cull: crate::cullfirst::of_container(stage, container),
     })
 }
 
@@ -172,6 +176,7 @@ pub(crate) fn of_translation(
         quad: OnceLock::from(quad.filter(|_| !replaced).map(|q| known(q, false))),
         unreplaced: OnceLock::from(replaced.then(|| known(original, false))),
         unreplaced_quad: OnceLock::new(),
+        cull: false,
     })
 }
 
@@ -393,6 +398,7 @@ impl Shader {
             quad: OnceLock::new(),
             unreplaced: fallback,
             unreplaced_quad: OnceLock::new(),
+            cull: false,
         })
     }
 
@@ -523,6 +529,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         quad: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
+        cull: false,
     }))
 }
 
@@ -785,6 +792,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
         parse_skip_hashes(&value)
     });
     if hashes.is_empty() {
+        return None;
+    }
+    // (`PALMLINE_CULL_FIRST`) The culling chain is never skipped: draws would read another frame's counts.
+    if shaders.iter().any(|shader| shader.cull) && crate::cullfirst::on() {
         return None;
     }
     shaders
