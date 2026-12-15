@@ -82,6 +82,15 @@ Copy-Item $exe $Out -Force
 $builtD3d12 = Join-Path (Split-Path $exe) 'D3D12'
 New-Item -ItemType Directory -Force $builtD3d12 | Out-Null
 Copy-Item $core $builtD3d12 -Force
+# (The mod menu (F2) and the built-in mods beside it as well: without builtin\raxu-menu\ there
+# F2 opened Palmline's own mod menu instead of the menu by Raxu.)
+$built = Split-Path $exe
+$builtMenu = Join-Path $built 'builtin\raxu-menu'
+New-Item -ItemType Directory -Force $builtMenu | Out-Null
+Copy-Item (Join-Path $Out 'builtin\raxu-menu\*') $builtMenu -Recurse -Force
+$builtMods = Join-Path $built 'mods'
+New-Item -ItemType Directory -Force $builtMods | Out-Null
+Copy-Item (Join-Path $Out 'mods\*') $builtMods -Recurse -Force
 $shaderOut = Join-Path $Out 'shader-replace'
 if (Test-Path $shaderOut) { Remove-Item $shaderOut -Recurse -Force }
 if (Test-Path $shaders) { Copy-Item $shaders $shaderOut -Recurse -Force }
