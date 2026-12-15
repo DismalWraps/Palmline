@@ -11,6 +11,10 @@
 //!   without the table's entry, or without the in-game tick: one line, and
 //!   the radio stays off (the key then says so on screen). A failed check
 //!   at run time: one line, and nothing plays while it fails.
+//! - "Always" (`PALMLINE_RADIO_GAME_RADIO=any`) replaces the game's radio:
+//!   while a station of ours is picked in a vehicle, the game's radio is
+//!   switched off through its own script commands, and on again once ours
+//!   is off ([`Replace`]), on the same thread after the tick.
 //! - The tick itself tells the radio that the game runs: no tick for a
 //!   moment (its pause menu, the map, a loading screen) holds the station.
 //!   So does the F1 menu while it pauses the game.
@@ -19,9 +23,10 @@
 //! - What the radio wants shown (the station, the song) is a short panel in
 //!   the bottom left corner (`palmline_gpu::overlay::notice`).
 //! - F1 > Mods (`crate::modmenu`) turns it on and off and changes its
-//!   volume, how often the DJ speaks, its key and whether the game's radio
-//!   silences it, all at once ([`set_on`], [`set_volume`], [`set_dj_every`],
-//!   [`set_key`], [`set_any`]). The menu keeps them in its own file
+//!   volume, how often the DJ speaks, its key and whether it gives way to
+//!   the game's radio or replaces it, all at once ([`set_on`],
+//!   [`set_volume`], [`set_dj_every`], [`set_key`], [`set_any`]). The menu
+//!   keeps them in its own file
 //!   (`palmline_hle::settings::kept`: `radio`, `radio_volume`,
 //!   `radio_dj_every`, `radio_key`, `radio_game_radio`); a `PALMLINE_RADIO*`
 //!   variable goes first and fixes its row. Off is the radio dropped: no
@@ -151,6 +156,7 @@ pub fn start(blake3_hex: &str, base: usize, size: usize, data_dir: &Path) {
             on: r.on,
             vehicle: r.vehicle,
         });
+        arm_switch(blake3_hex, base, size);
     }
     if !on {
         tracing::info!("radio: off (PALMLINE_RADIO=0 or F1 > Mods); F1 > Mods turns it on");
@@ -184,7 +190,7 @@ fn launch(settings: Settings, key: u8) -> Result<(), String> {
         gameinput::key_name(key),
         radio.picked().map_or_else(|| "off".to_owned(), |n| format!("\"{n}\"")),
         if dj_every == 0 { "never".to_owned() } else { dj_every.to_string() },
-        if any { "whatever the game's radio does (PALMLINE_RADIO_GAME_RADIO=any)" } else { "while the game's own radio is off" },
+        if any { always() } else { "while the game's own radio is off" },
     );
     *lock(&RADIO) = Some(Arc::new(radio));
     gameinput::set_app_key_vk(key);
@@ -202,11 +208,16 @@ fn running() -> Option<Arc<Radio>> {
 const READ_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// After each in-game tick, on the game's update thread; reads the game at
-/// most every [`READ_EVERY`]. Nothing while the radio is off.
+/// most every [`READ_EVERY`]. Nothing while the radio is off, unless the
+/// game's radio is still to be switched on again ([`Replace`]).
 pub(crate) fn tick() {
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let Some(r) = READER.get() else { return };
-    let Some(radio) = running() else { return };
+    let radio = running();
+    let switch = SWITCH.get();
+    if radio.is_none() && (switch.is_none() || lock(&REPLACE).silenced.is_none()) {
+        return;
+    }
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
@@ -216,11 +227,19 @@ pub(crate) fn tick() {
         *last = Some(now);
     }
     let state = game_state(r);
-    let (vehicle, on, _) = state.unwrap_or((false, false, false));
-    radio.game(vehicle, on);
+    if let (Some(switch), Some((vehicle, on, _))) = (switch, state) {
+        let replace = radio.as_ref().is_some_and(|r| r.ignore_game_radio() && r.picked().is_some());
+        let turn = lock(&REPLACE).step(replace, vehicle, on);
+        if let Some(turn) = turn {
+            turn_game_radio(switch, turn);
+        }
+    }
+    let Some(radio) = radio else { return };
+    let (vehicle, on, _) = state.unwrap_or((0, false, false));
+    radio.game(vehicle != 0, on);
     radio.hold(palmline_hle::settings::pause_wanted());
     let code = match state {
-        Some((v, o, s)) => u8::from(v) | u8::from(o) << 1 | u8::from(s) << 2,
+        Some((v, o, s)) => u8::from(v != 0) | u8::from(o) << 1 | u8::from(s) << 2,
         None => 0xFE,
     };
     if LOGGED.swap(code, Ordering::Relaxed) != code {
@@ -228,7 +247,7 @@ pub(crate) fn tick() {
         match state {
             Some((v, o, s)) => tracing::info!(
                 "radio: game state: in a vehicle {}, game radio on {}, game station set {}",
-                yes(v),
+                yes(v != 0),
                 yes(o),
                 yes(s)
             ),
@@ -360,7 +379,7 @@ pub(crate) fn set_dj_every(every: u32) {
     tracing::info!("radio: DJ or jingle every {every} songs (F1 > Mods)");
 }
 
-/// Whether the radio plays whatever the game's radio does, at once; kept.
+/// Whether the radio replaces the game's radio ("always"), at once; kept.
 pub(crate) fn set_any(any: bool) {
     if change(|w| w.any = any).is_none() {
         return;
@@ -369,7 +388,16 @@ pub(crate) fn set_any(any: bool) {
         r.set_ignore_game_radio(any);
     }
     palmline_hle::settings::ask_kept(GAME_RADIO.1, any.then_some("any"));
-    tracing::info!("radio: heard in a vehicle {} (F1 > Mods)", if any { "whatever the game's radio does" } else { "while the game's radio is off" });
+    tracing::info!("radio: heard in a vehicle {} (F1 > Mods)", if any { always() } else { "while the game's radio is off" });
+}
+
+/// What "always" does in this run, for the log.
+fn always() -> &'static str {
+    if SWITCH.get().is_some() {
+        "in place of the game's radio, which is switched off meanwhile (PALMLINE_RADIO_GAME_RADIO=any)"
+    } else {
+        "beside the game's radio, whatever it does (PALMLINE_RADIO_GAME_RADIO=any; its switch is not proven in this build)"
+    }
 }
 
 /// The key for the next station, at once (while the radio runs, or says it cannot); kept.
@@ -385,13 +413,13 @@ pub(crate) fn set_key(vk: u8) {
     tracing::info!("radio: {name} picks the next station (F1 > Mods)");
 }
 
-/// The player's vehicle, the radio-on byte and whether a station plays for
-/// the player; `None` when the object fails its check. No object yet (the
-/// game's start, a loading screen): on foot.
-fn game_state(r: &Reader) -> Option<(bool, bool, bool)> {
+/// The player's vehicle (its address, 0 on foot), the radio-on byte and
+/// whether a station plays for the player; `None` when the object fails its
+/// check. No object yet (the game's start, a loading screen): on foot.
+fn game_state(r: &Reader) -> Option<(usize, bool, bool)> {
     let object = read::<usize>(r.object)?;
     if object == 0 {
-        return Some((false, false, false));
+        return Some((0, false, false));
     }
     if read::<usize>(object)? != r.vtable {
         return None;
@@ -399,7 +427,110 @@ fn game_state(r: &Reader) -> Option<(bool, bool, bool)> {
     let vehicle = read::<usize>(object + r.vehicle)?;
     let on = read::<u8>(object + r.on)?;
     let station = read::<usize>(object + r.station)?;
-    Some((vehicle != 0, on == 1, station != 0))
+    Some((vehicle, on == 1, station != 0))
+}
+
+// ------------------------------------------------- "always": in place of the game's radio
+
+/// The game's own script commands that switch the player's vehicle radio
+/// off and on again (one bool slot each, 0 as the game passes it; on
+/// answers a bool). The game's race script calls them so: off when the
+/// race's station is "off", on otherwise; both act on the radio of the
+/// vehicle the radio object names ([`Reader::vehicle`]). Names and hashes
+/// from VISE's native table, what they do from OpenRage's reading of the
+/// executable (NOTICE.md); a handler is taken only once the running image
+/// proves it (`crate::hooks::catalog_proven`).
+const TURN_PLAYER_RADIO_OFF: u64 = 0xCCF4_C8D9_84F8_8D22;
+const TURN_PLAYER_RADIO_ON: u64 = 0x5F75_7FE3_CEA9_DC72;
+
+/// The proven handlers of [`TURN_PLAYER_RADIO_OFF`] and [`TURN_PLAYER_RADIO_ON`].
+struct Switch {
+    off: usize,
+    on: usize,
+}
+
+static SWITCH: OnceLock<Switch> = OnceLock::new();
+static REPLACE: Mutex<Replace> = Mutex::new(Replace { silenced: None, was_on: false });
+
+/// Takes the game's radio switch from the commands the image at `base`
+/// proves; without both, "always" plays beside the game's radio (said once).
+fn arm_switch(blake3_hex: &str, base: usize, size: usize) {
+    let (proven, _) = crate::hooks::catalog_proven(blake3_hex, base, size);
+    let at = |hash: u64| proven.iter().find(|&&(h, _)| h == hash).map(|&(_, address)| address);
+    match (at(TURN_PLAYER_RADIO_OFF), at(TURN_PLAYER_RADIO_ON)) {
+        (Some(off), Some(on)) => {
+            let _ = SWITCH.set(Switch { off, on });
+        }
+        _ => tracing::warn!(
+            "radio: the game's commands that switch its radio are not proven in this build: with \"always\" \
+             (PALMLINE_RADIO_GAME_RADIO=any) the station plays beside the game's radio, not in its place"
+        ),
+    }
+}
+
+/// What to ask of the game's radio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Off,
+    On,
+}
+
+/// "Always" (`PALMLINE_RADIO_GAME_RADIO=any`) replaces the game's radio:
+/// while a station of ours is picked and the player sits in a vehicle, the
+/// game's radio is switched off whenever it comes on; once ours is off
+/// again (the key's "off", F1 > Mods, the other mode), the radio of the
+/// vehicle we switched off is switched on again, as the game had it, now or
+/// when the player is back in that vehicle. A vehicle whose radio was off
+/// already is left as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Replace {
+    /// The vehicle (its address) whose radio we switched off and not yet on again.
+    silenced: Option<usize>,
+    /// The game's radio was on at the reading before.
+    was_on: bool,
+}
+
+impl Replace {
+    /// One reading of the game: `replace` (a station of ours is picked with
+    /// "always"), the player's `vehicle` (0 on foot) and its radio-on byte.
+    /// The game's radio is switched off when it was on in a vehicle not
+    /// switched yet, or came on again; a switch that changes nothing is not
+    /// asked again until the radio comes on anew.
+    fn step(&mut self, replace: bool, vehicle: usize, on: bool) -> Option<Turn> {
+        let came_on = on && !self.was_on;
+        self.was_on = on;
+        if vehicle == 0 {
+            return None;
+        }
+        if replace {
+            if on && (came_on || self.silenced != Some(vehicle)) {
+                self.silenced = Some(vehicle);
+                return Some(Turn::Off);
+            }
+            return None;
+        }
+        if self.silenced == Some(vehicle) {
+            self.silenced = None;
+            // Switched on meanwhile (the player, the game): nothing to give back.
+            return (!on).then_some(Turn::On);
+        }
+        None
+    }
+}
+
+/// Asks the game's radio `turn`, on the update thread after the in-game tick.
+fn turn_game_radio(switch: &Switch, turn: Turn) {
+    let (handler, results, what) = match turn {
+        Turn::Off => (switch.off, 0, "off, our station plays in its place"),
+        Turn::On => (switch.on, 1, "on again, as the game had it"),
+    };
+    // SAFETY: a handler the running image proved by its hash, given the one
+    // bool slot it reads (0, as the game's own script passes it), on the
+    // title's update thread right after its in-game tick.
+    match unsafe { palmline_modhost::command::call(handler, &[0], results) } {
+        Ok(_) => tracing::info!("radio: the game's radio switched {what}"),
+        Err(e) => tracing::warn!("radio: the game's radio was not switched ({e:?})"),
+    }
 }
 
 /// A value at `address`, or `None` where it cannot be read. Nothing below
@@ -527,6 +658,62 @@ mod tests {
         assert_eq!(read::<u64>(0x8000), None);
         let here = 0x1234_5678_9abc_def0u64;
         assert_eq!(read::<u64>(&here as *const u64 as usize), Some(here));
+    }
+
+    fn fresh() -> Replace {
+        Replace { silenced: None, was_on: false }
+    }
+
+    /// "Always": the game's radio goes off while ours plays in a vehicle,
+    /// and on again when ours is off, in that vehicle.
+    #[test]
+    fn always_switches_the_game_radio_off_and_back_on() {
+        let (car, mut r) = (0x1000usize, fresh());
+        assert_eq!(r.step(true, 0, false), None, "on foot: nothing");
+        assert_eq!(r.step(true, car, true), Some(Turn::Off), "in, the game's radio on: off");
+        assert_eq!(r.step(true, car, true), None, "a switch that changed nothing is not asked again");
+        assert_eq!(r.step(true, car, false), None);
+        assert_eq!(r.step(true, car, true), Some(Turn::Off), "on again (the player, the game): off again");
+        assert_eq!(r.step(true, car, false), None);
+        assert_eq!(r.step(false, car, false), Some(Turn::On), "ours off: the game's back");
+        assert_eq!(r.step(false, car, true), None);
+        assert_eq!(r, Replace { silenced: None, was_on: true });
+    }
+
+    /// A vehicle whose radio was off stays off, whatever ours does.
+    #[test]
+    fn a_game_radio_that_was_off_is_left_off() {
+        let (car, mut r) = (0x1000usize, fresh());
+        assert_eq!(r.step(true, car, false), None);
+        assert_eq!(r.step(false, car, false), None);
+        assert_eq!(r.silenced, None);
+    }
+
+    /// Ours turned off on foot: the vehicle switched off gets its radio back
+    /// when the player is in it again; another vehicle is not touched.
+    #[test]
+    fn the_radio_comes_back_in_the_vehicle_it_was_taken_from() {
+        let (car, other, mut r) = (0x1000usize, 0x2000usize, fresh());
+        assert_eq!(r.step(true, car, true), Some(Turn::Off));
+        assert_eq!(r.step(true, 0, false), None, "out");
+        assert_eq!(r.step(false, 0, false), None, "ours off on foot");
+        assert_eq!(r.step(false, other, true), None, "another vehicle, its radio on: left as it is");
+        assert_eq!(r.step(false, 0, false), None);
+        assert_eq!(r.step(false, car, false), Some(Turn::On), "back in: on again");
+        // The default mode never switches anything.
+        let mut d = fresh();
+        assert!([(car, true), (car, false), (0, false), (other, true)].iter().all(|&(v, on)| d.step(false, v, on).is_none()));
+    }
+
+    /// Switched on meanwhile by the player: nothing to give back.
+    #[test]
+    fn a_radio_switched_on_meanwhile_is_not_switched_again() {
+        let (car, mut r) = (0x1000usize, fresh());
+        assert_eq!(r.step(true, car, true), Some(Turn::Off));
+        assert_eq!(r.step(true, car, false), None);
+        // Ours goes off in the very reading the game's radio is on again.
+        assert_eq!(r.step(false, car, true), None);
+        assert_eq!(r.silenced, None);
     }
 
     #[test]

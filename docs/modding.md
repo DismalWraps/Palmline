@@ -775,10 +775,11 @@ Palmline, as its author's brand. Raxu agreed that it is built in, with credit an
   or bring one from a garage, variant and livery names are missing, and its undress refuses
   everyone (it undresses only models that list marks as adults) while its protection of story
   characters from "Kill everyone near" and the aim actions does not know them.
-- **Character page of the runtime.** Player → Character → *Looks and models (palmline runtime)* shows the
+- **Character page of the runtime.** Player → Character → *Swap characters (palmline runtime)* shows the
   trainer's character rows (the F2 menu's Character page, see *Trainer pages* below) in the
   runtime's language, one row per player and action: "Lucia: swap with <character>", "Jason:
-  swap with <character>", "Lucia looks like <character>", then the look's and the model's undo.
+  swap with <character>", then the model's undo. (Lucia in another character's look is no row
+  any more since 2026-12-16: the swap is the one way.)
   Left / Right step through the characters (a slider, as the menu's own), Enter runs the one
   shown (log: `bridge: <id> with <model> queued` or `refused`, then the trainer's lines). A
   player's rows run while the player plays that character; the other's are greyed with why. The
@@ -870,7 +871,7 @@ list --json`) stay English. While either menu is open the performance panel
 - **Mod settings**: Palmline's own first (the GPS line's, under *Palmline*;
   the car radio's, under *Car radio*: its folder and stations, shown only,
   then volume, DJ or jingle, the key for the next station and whether it
-  plays over the game's radio, each at once; the achievements', under
+  replaces the game's radio, each at once; the achievements', under
   *Achievements*: the progress, the notice and its place, the chime and its
   volume, the list's key and controller buttons and the game's count, each
   at once), then
@@ -980,7 +981,6 @@ as equal).
 | Clothing | take off all clothes | runs: the outfit worn is taken off and remembered, and the game then dresses the player in its base outfit, the underwear (seen in game, 2026-12-10); single items are never taken off by it, for the body's own parts (head, torso and arms, legs) are items too; where taking the outfit off leaves nothing worn, it was the base outfit and goes back on at once; greyed while "no nudity" is on; a run with a top worn is still to be tried |
 | Clothing | put the clothes back on | runs: what the trainer took off, back on (at once, or once its asset is streamed); not yet tried in game |
 | Clothing | one row per piece worn (`Item 1a2b3c4d`, `Outfit ...`) | runs: Enter takes it off, or puts it back when the trainer took it off; the list is the last reading, taken when F2 opens (the first time: close and open again); the names are not read yet, the game's hash is shown; not yet tried in game |
-| Character | Lucia looks like Mandy, Mona Lisa, Vicki or Stefanie: one of that model's own outfits on Lucia, who shares her body (Enter again: the model's next outfit); "Lucia: own look back". Vicki's and Stefanie's (added 2026-12-11) are not yet tried in game; their outfits, like Mona Lisa's, may not fit | runs: Lucia's outfit comes off as "clothes off" takes it, then the model's outfit goes on; what she wore is kept for the undo, which takes the other outfit off and puts hers back. Mandy's 9 outfits were found, made and streamed by the read steps (p20 to p22); Mona Lisa's are of another clothing set and may not fit. Putting one on is not yet seen by a player |
 | Character | Lucia or Jason swapped with each other or with Mandy, Mona Lisa, Vicki, Stefanie, Cal, Brian or Dre'Quan ("Lucia: swap with Mandy"); "Lucia: own model back", "Jason: own model back". A player's rows run while the player plays that character at heart (the own model while swapped); the other player's are greyed with why. The five added 2026-12-11 (`cs_vicki`, `cs_stefanie`, `cs_cal`, `cs_brian_heder`, `cs_drequan`) are not yet tried in game | runs, experimental, a swap both ways with nothing left standing (2026-12-12; not yet tried in game): a new ped of the model asked is made in the player's place and heading by the game's spawn queue, `CHANGE_PLAYER_PED(0, ped, 0, 0, 0)` makes it the player, the gameplay camera's director is reset (the title's function at RVA `0x3DDC240`), and only once the player's ped reads back as the new one (ped global and `PLAYER_PED_ID`) is the former player ped deleted (`DELETE_ENTITY`). Then the player's entity pool is walked for peds of the model asked (as Raxu's menu walks it, `peds_near`); the nearest within 50 m (a mission's Mandy, say) is made anew with the player's former model in its place and heading, and the old one is deleted; with none near, nothing else is made. The undo does the same back to the own model. A model that is not in memory (`HAS_MODEL_LOADED`) is first asked for (`REQUEST_MODEL`) and waited for up to 10 s, and let go once the swap is done. Not in a vehicle; do not save while swapped; deleting a mission's character may break that mission. Log: `trainer: body: ...` (`the change is read back (the player is ...): the former ped ... is deleted`, `... ped(s) of ... in the pool; the nearest, ..., gets the player's model`, `the ped ... of the player's former model stands in the place of ..., which is deleted`) |
 | Character | Lucia with Jason's, Cal's, Brian's or Dre'Quan's model | greyed: another body; the true change of the model is built for Jason only |
 

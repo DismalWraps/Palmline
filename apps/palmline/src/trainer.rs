@@ -713,7 +713,7 @@ pub(crate) fn character_action(row: &str, choice: &str, base: Option<u64>) -> Re
 /// [`character_action`] with the characters offered.
 fn character_action_in(row: &str, choice: &str, base: Option<u64>, offered: &[palmline_game::models::Character]) -> Result<Action, String> {
     use palmline_game::models::{STORY_MODELS, model_hash};
-    use palmline_game::trainer::{Body, LOOK_BODY, Look};
+    use palmline_game::trainer::Body;
     let unknown = || palmline_core::i18n::format("trainer.error.unknown", &[&row]);
     let only_for = |model: &str, who: &str| match base {
         Some(b) if b != model_hash(model) => Err(palmline_core::i18n::format("trainer.why.other_body", &[&who])),
@@ -722,16 +722,8 @@ fn character_action_in(row: &str, choice: &str, base: Option<u64>, offered: &[pa
     // A story character the game's files named, offered now (never a player's).
     let found = |choice: &str| offered.iter().find(|c| !c.known && !c.player && c.model == choice);
     match row {
-        "look_undo" => Ok(Action::LookUndo),
+        // (Lucia in another character's look is no row any more: the swap is the one way.)
         "body_undo" => Ok(Action::BodyUndo),
-        "look_lucia" => {
-            let who = STORY_MODELS.iter().find(|m| m.model == LOOK_BODY).map_or(LOOK_BODY, |m| m.who);
-            only_for(LOOK_BODY, who)?;
-            Look::of_model(choice)
-                .map(Action::Look)
-                .or_else(|| found(choice).map(|c| Action::LookModel(model_hash(&c.model))))
-                .ok_or_else(|| palmline_core::i18n::format("trainer.error.unknown", &[&choice]))
-        }
         _ => {
             let player = match row.strip_prefix("swap_").and_then(|who| Action::parse(&format!("body_{who}"))) {
                 Some(Action::Body(b)) => b,
@@ -1254,8 +1246,7 @@ pub(crate) mod tests {
         assert_eq!(act("swap_lucia", "cs_bert", lucia), Ok(Action::BodyModel(bert)));
         assert_eq!(act("swap_jason", "cs_bert", jason), Ok(Action::BodyModel(bert)));
         assert!(act("swap_jason", "cs_bert", lucia).is_err(), "Jason's row while Lucia plays");
-        assert_eq!(act("look_lucia", "cs_bert", lucia), Ok(Action::LookModel(bert)));
-        assert!(act("look_lucia", "cs_bert", jason).is_err());
+        assert!(act("look_lucia", "cs_bert", lucia).is_err(), "no looks any more");
         assert_eq!(act("swap_lucia", "cs_lucia", lucia), Ok(Action::BodyModel(model_hash("cs_lucia"))), "another model of hers");
         // Not offered: a child's model, one not found, a player's model by another name.
         for choice in ["cs_kid", "cs_wyman", "CS_BERT", "player_story000_00"] {

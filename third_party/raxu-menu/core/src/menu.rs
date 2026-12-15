@@ -267,7 +267,7 @@ const SECTIONS: [(&str, &str, &[usize]); 29] = [
     ("Player", "Health, armor; proofs, movement, character, police", &[26, 29, 51, TOGGLE + 16, 28, TOGGLE + 3, TOGGLE + 38, TOGGLE + 1, SUB + 13, SUB + 27, SUB + 4, SUB + 7]),
     ("Weapons", "All weapons, ammo, reload, aim, bullets", &[49, 27, TOGGLE, AIM_ROW, TOGGLE + 53, TOGGLE + 24, TOGGLE + 37, TOGGLE + 10]),
     ("Vehicles", "Spawn, your cars, tuning, looks, controls", &[2, 10, 3, 40, 4, 11, SUB + 15, SUB + 16, SUB + 17, SUB + 18]),
-    ("Character", "Swap and looks (palmline), switch Jason / Lucia, undress, take over someone near you", &[RUNTIME_ROW, 76, 60, 77, 78]),
+    ("Character", "Swap characters (palmline), switch Jason / Lucia, undress, take over someone near you", &[RUNTIME_ROW, 76, 60, 77, 78]),
     ("People", "Spawn people and enemies, copy someone, saved people, bodyguards, clothes, nearby", &[64, 45, 46, 44, 88, 89, 63, SUB + 19, SUB + 24, 54]),
     ("World", "Weather, time, traffic, people, props, ESP, riot", &[41, TOGGLE + 22, 31, TOGGLE + 46, TOGGLE + 15, TOGGLE + 14, SLOW_ROW, SUB + 20, SUB + 5, SUB + 21, 55, 56, TOGGLE + 40, TOGGLE + 41, 74]),
     ("Police", "Wanted level, heat, suspect stars", &[23, 24, 87, 25, TOGGLE + 9, TOGGLE + 17, 52, TOGGLE + 26]),
@@ -364,9 +364,9 @@ const TAXI: usize = EXTRA + 9;
 const PAD_OPEN_ROW: usize = EXTRA + 10;
 /// The palmline runtime's character page (`crate::bridge`), offered only inside that runtime.
 const RUNTIME_ROW: usize = EXTRA + 11;
-const MORE: [&str; 12] = ["Stop the car", "Menu colour", "Menu size", "Profile", "Profile", "Profile", "Slow motion speed", "Launch the car", "Aim action", "Taxi to the waypoint", "Open the menu on controller", "Looks and models (palmline runtime)"];
+const MORE: [&str; 12] = ["Stop the car", "Menu colour", "Menu size", "Profile", "Profile", "Profile", "Slow motion speed", "Launch the car", "Aim action", "Taxi to the waypoint", "Open the menu on controller", "Swap characters (palmline runtime)"];
 const PROFILE_HELP: &str = "Enter: switch everything to this profile (empty: save what is on now); Right: save over it";
-const MORE_HELP: [&str; 12] = ["The car you are in stops dead", "Colours of this menu: Left / Right (saved)", "Size of this menu: Left / Right (saved)", PROFILE_HELP, PROFILE_HELP, PROFILE_HELP, "How slow Slow motion goes: Left / Right (saved)", "The car you are in flies up and forward", "Left / Right: what a shot does to whoever or whatever you aim at (story characters are spared)", "Sit in a car: the person picked in World > People takes the wheel and drives you to the map waypoint", "Left / Right: the buttons that open and close the menu on a controller, RB held first (saved)", "Lucia or Jason swapped with another story character, Lucia in the look of a woman of the story, and back (Left / Right: the character): rows of the palmline runtime this menu runs in"];
+const MORE_HELP: [&str; 12] = ["The car you are in stops dead", "Colours of this menu: Left / Right (saved)", "Size of this menu: Left / Right (saved)", PROFILE_HELP, PROFILE_HELP, PROFILE_HELP, "How slow Slow motion goes: Left / Right (saved)", "The car you are in flies up and forward", "Left / Right: what a shot does to whoever or whatever you aim at (story characters are spared)", "Sit in a car: the person picked in World > People takes the wheel and drives you to the map waypoint", "Left / Right: the buttons that open and close the menu on a controller, RB held first (saved)", "Lucia or Jason swapped with another story character, and back (Left / Right: the character): rows of the palmline runtime this menu runs in"];
 
 /// Steps a menu look setting (colour or size) by one and says what it is now.
 fn step_look(i: usize, fwd: bool) -> String {

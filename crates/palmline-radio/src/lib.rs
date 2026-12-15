@@ -65,7 +65,8 @@ pub struct Settings {
     pub dj_every: u32,
     /// 0 to 100.
     pub volume: u32,
-    /// Play in any vehicle, whatever the game's own radio does.
+    /// Play in any vehicle, whatever the game's own radio does ("always";
+    /// the app then switches the game's radio off meanwhile, to replace it).
     pub ignore_game_radio: bool,
 }
 

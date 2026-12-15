@@ -530,7 +530,15 @@ player's vehicle, the radio-on byte and the current station
 c4k3ss's Spotify radio mod (c4k3ss, https://github.com/c4k3ss, MIT, Copyright
 (c) 2026 c4k3ss) as tyuthesavage's Linux fork of it has them
 (https://github.com/tyuthesavage, commit 6f5f68b, `asi/src/game.rs`); no code
-of it is used, and we checked the places in the executable ourselves. Ideas
+of it is used, and we checked the places in the executable ourselves. The
+two script commands with which "always" switches the game's radio off and on
+again (`radio.rs`, `TURN_PLAYER_RADIO_OFF` / `_ON`) are named, with hash, by
+VISE's native table (letilav0/VISE, MIT, `profiles/natives.1.0.2.1.json`; its
+licence below), and what they do and how the game's own scripts call them is
+OpenRage's reading of the executable (openragee/openrage, MIT, Copyright (c)
+2026 OpenRage contributors, commit 5f5c0d5,
+its merged table of native names); facts only, the
+handlers are proven by their hash in the running image. Ideas
 taken from geovannisz's spotify-radio-bridge (https://github.com/geovannisz,
 GPL-3.0-or-later, commit 41cd6c2): the ReplayGain track gain from the tags,
 and holding the radio while the game is paused. The radio's libraries:

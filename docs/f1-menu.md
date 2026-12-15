@@ -181,7 +181,7 @@ and are switched for the next start, as before. The car radio's settings are on 
 under *Car radio*: the radio folder and how many stations it has (shown only), the volume (0 to
 100 by 5), a DJ or jingle never or after every 1 to 10 songs, the key for the next station (keys
 the game's keyboard controls use are not offered), and whether it plays only while the game's
-radio is off or always. Each applies at once, also while a song plays, and is kept in
+radio is off or always (then it replaces the game's radio, which is switched off meanwhile). Each applies at once, also while a song plays, and is kept in
 `menu_style.ini` (`radio_volume`, `radio_dj_every`, `radio_key`, `radio_game_radio`); a
 PALMLINE_RADIO_* variable goes first, and its row then shows its value and that variable.
 The achievements' settings are on Mod settings under *Achievements*: the progress and where it

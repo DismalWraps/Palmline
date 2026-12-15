@@ -1,6 +1,6 @@
 # Car radio: your own songs as stations
 
-Palmline can play your own music in the game like a radio station: put songs in a folder, get into a vehicle, switch the game's own radio off, and your station plays, with DJ announcements and jingles between songs if you add some.
+Palmline can play your own music in the game like a radio station: put songs in a folder, get into a vehicle, switch the game's own radio off (or set the radio to play always, and it replaces the game's radio), and your station plays, with DJ announcements and jingles between songs if you add some.
 
 ## Folders
 
@@ -34,13 +34,13 @@ Without a radio folder, or with no songs in it, nothing changes in the game; the
 
 - **Like a live station.** Each station keeps running while you are not listening. When you tune in, it is where it would be had it played all along: you join a song in the middle. Songs come in a shuffled order and none repeats until all have played. Songs crossfade (about 2 seconds).
 - **DJ and jingles.** After every 2 songs (`PALMLINE_RADIO_DJ_EVERY`) one DJ announcement plays over the next song's start, or a jingle between the songs when the station has no `_dj` folder. A station with both takes turns.
-- **When it plays.** Only while you sit in a vehicle (driving or as a passenger) with the game's own radio switched off. It fades out and pauses with the game's pause menu, the map, a loading screen, and the F1 menu when that pauses the game; it fades out when you leave the vehicle or turn the game's radio on, and the station runs on meanwhile.
+- **When it plays.** By default only while you sit in a vehicle (driving or as a passenger) with the game's own radio switched off. Set to play **always** (`F1` > Mod settings, or `PALMLINE_RADIO_GAME_RADIO=any`), it replaces the game's radio: while a station of yours is picked in a vehicle, the game's radio is switched off whenever it comes on (also when you pick a station on the game's radio wheel), and when you switch your radio off (`.` to off, `F1` > Mods, or back to the default), the game's radio comes back on as the game had it; if you had left the vehicle meanwhile, it comes back when you get into that vehicle again. A vehicle whose radio was off stays off. It fades out and pauses with the game's pause menu, the map, a loading screen, and the F1 menu when that pauses the game; it fades out when you leave the vehicle or turn the game's radio on, and the station runs on meanwhile.
 - **Same loudness.** Every song is brought to about the same loudness: from its ReplayGain tag when it has one, otherwise measured once in the background (the first start with many new songs takes a while for that; songs play meanwhile, some a little louder or softer). The results are kept in `.gains.tsv` in the radio folder.
 - **Sound output.** The radio plays on Windows' default sound output, beside the game's own sound, and follows a change of the default device.
 
 ## The key
 
-**`.`** (the period key) picks the next station: station 1, station 2, ..., off, station 1 again. The station's name shows for a few seconds in the bottom left corner, and the song's title (from its tags, else its file name) whenever a new song begins. With the game's radio on, the name shows with a reminder to switch the game's radio off.
+**`.`** (the period key) picks the next station: station 1, station 2, ..., off, station 1 again. The station's name shows for a few seconds in the bottom left corner, and the song's title (from its tags, else its file name) whenever a new song begins. In the default mode with the game's radio on, the name shows with a reminder to switch the game's radio off.
 
 The key is taken from the game while the radio runs, and does nothing while the F1 or F2 menu is open. Set another with `PALMLINE_RADIO_KEY` (key names as in `controls.ini`: `F10`, `N`, `Period`, `0xBE`). The controller has no radio button.
 
@@ -58,7 +58,7 @@ Its settings are on `F1` > **Mod settings**, under *Car radio*:
 | Volume | 0 % to 100 % by 5 | 70 % |
 | DJ or jingle | never, after every song, every 2 to 10 songs | every 2 songs |
 | Next station key | `.` and other keys the game's keyboard controls leave free | `.` |
-| Plays | while the game's radio is off, always | while the game's radio is off |
+| Plays | while the game's radio is off, always (replaces the game's radio) | while the game's radio is off |
 
 Each change applies at once (a new DJ count from the next song on) and is kept in the menu's own file, `menu_style.ini` beside `settings.ini` (`radio`, `radio_volume`, `radio_dj_every`, `radio_key`, `radio_game_radio`). A variable below goes first: its row then shows its value and the variable, and is not changed in the menu.
 
@@ -71,7 +71,7 @@ Each change applies at once (a new DJ count from the next song on) and is kept i
 | `PALMLINE_RADIO_KEY` | a key name | `.` | The key that picks the next station. |
 | `PALMLINE_RADIO_DJ_EVERY` | `0` to `100` | `2` | A DJ announcement or jingle after this many songs; `0` never. |
 | `PALMLINE_RADIO_VOLUME` | `0` to `100` | `70` | The radio's volume. |
-| `PALMLINE_RADIO_GAME_RADIO` | `off`, `any` | `off` | `any` plays your station in any vehicle, whatever the game's own radio does (switch that off yourself). |
+| `PALMLINE_RADIO_GAME_RADIO` | `off`, `any` | `off` | `any` ("always") replaces the game's radio: your station plays in any vehicle and the game's radio is switched off meanwhile, and on again once yours is off. |
 
 These go first over the F1 menu's choices. To set one with the bundled launchers, add it after the cleanup block in `Palmline\bin\launch.ps1`, e.g. `$env:PALMLINE_RADIO_VOLUME = '50'`; for all but the folder the F1 menu is the simpler way.
 
@@ -83,4 +83,4 @@ These go first over the F1 menu's choices. To set one with the bundled launchers
 
 ## In the log
 
-`radio: N stations in ...` at the start, `radio: game state: ...` when you get in or out of a vehicle or switch the game's radio, `radio: "<station>": <song>` for each song, and `radio: playing on "<device>"` when the sound output opens.
+`radio: N stations in ...` at the start, `radio: game state: ...` when you get in or out of a vehicle or switch the game's radio, `radio: the game's radio switched off ...` / `... on again ...` when "always" replaces it, `radio: "<station>": <song>` for each song, and `radio: playing on "<device>"` when the sound output opens.

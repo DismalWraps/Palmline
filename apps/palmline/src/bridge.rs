@@ -273,7 +273,7 @@ mod tests {
     fn only_the_character_rows_run_with_a_model_the_row_offers() {
         use crate::trainer::character_action as act;
         use palmline_game::models::model_hash;
-        use palmline_game::trainer::{Action, Body, Look};
+        use palmline_game::trainer::{Action, Body};
         let lucia = Some(model_hash("player_story000_00"));
         let jason = Some(model_hash("player_story000_01"));
         assert_eq!(act("swap_lucia", "cs_mandy", lucia), Ok(Action::Body(Body::Mandy)));
@@ -282,10 +282,8 @@ mod tests {
         assert!(act("swap_jason", "cs_mandy", lucia).is_err(), "Jason's row while Lucia plays");
         assert!(act("swap_lucia", "player_story000_00", lucia).is_err(), "not with herself");
         assert!(act("swap_lucia", "cs_nobody", lucia).is_err());
-        assert_eq!(act("look_lucia", "cs_vicki", lucia), Ok(Action::Look(Look::Vicki)));
-        assert!(act("look_lucia", "cs_vicki", jason).is_err());
-        assert!(act("look_lucia", "cs_cal", lucia).is_err(), "not a look");
-        assert_eq!(act("look_undo", "", lucia), Ok(Action::LookUndo));
+        assert!(act("look_lucia", "cs_vicki", lucia).is_err(), "no looks any more");
+        assert!(act("look_undo", "", lucia).is_err());
         assert_eq!(act("body_undo", "", jason), Ok(Action::BodyUndo));
         for id in ["heal", "god_mode", "clothes_off", "spawn_sanchez", "body_mandy", "look_mandy", "swap_mandy", "swap_", ""] {
             assert!(act(id, "cs_mandy", None).is_err(), "{id}");
@@ -327,7 +325,7 @@ mod tests {
             assert_eq!(((*b).rows)(buf.as_mut_ptr(), buf.len()), n);
             let text = String::from_utf8(buf).unwrap();
             let rows: Vec<&str> = text.lines().skip(1).collect();
-            assert_eq!(rows.len(), 5, "{text}");
+            assert_eq!(rows.len(), 3, "{text}");
             assert!(rows.iter().all(|l| l.starts_with('\t')), "unarmed: every row greyed\n{text}");
             // No frame counted in a test.
             assert_eq!(((*b).fps)(), 0.0);

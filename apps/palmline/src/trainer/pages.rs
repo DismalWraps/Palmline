@@ -213,9 +213,8 @@ fn row_of(
 }
 
 /// The character rows: each player swapped with each other story model (a
-/// true change of the model both ways, [`Body`]), Lucia in the looks of the
-/// story's women (their own outfits on her body; Enter again: the next
-/// outfit), then the undos. A player's rows run while the player plays that
+/// true change of the model both ways, [`Body`]), then the undos. (Lucia in
+/// another character's look is no row any more: the swap is the one way.) A player's rows run while the player plays that
 /// character at heart; the other's are greyed with why.
 pub(crate) fn character_rows(missing: &dyn Fn(Feature) -> Option<Missing>, now: &Now) -> Vec<PlayRow> {
     let mut rows = Vec::new();
@@ -230,26 +229,9 @@ pub(crate) fn character_rows(missing: &dyn Fn(Feature) -> Option<Missing>, now: 
             }
             rows.push(r);
         }
-        if who.model != LOOK_BODY {
-            continue;
-        }
-        for look in Look::ALL {
-            let other = story(look.model()).map_or(look.model(), |m| m.who);
-            let about = vec![fmt("trainer.detail.look", &[&other]), fmt("trainer.detail.model", &[&look.model()])];
-            let label = fmt("trainer.row.look_of", &[&who.who, &other]);
-            let mut r = row_of(who, label, Feature::ModelSwap, Action::Look(look), about, missing, now);
-            if let Some((_, i, n)) = now.look.filter(|&(m, i, n)| r.action.is_some() && m == model_hash(look.model()) && i < n) {
-                r.value = fmt("trainer.value.look_outfit", &[&(i + 1), &n]);
-            }
-            rows.push(r);
-        }
     }
     for who in STORY_MODELS.iter().filter(|m| m.player) {
         let model = fmt("trainer.detail.model", &[&who.model]);
-        if who.model == LOOK_BODY {
-            let about = vec![t("trainer.detail.look_undo").to_owned(), model.clone()];
-            rows.push(row_of(who, fmt("trainer.row.look_undo", &[&who.who]), Feature::ModelUndo, Action::LookUndo, about, missing, now));
-        }
         let about = vec![t("trainer.detail.body_undo").to_owned(), model];
         rows.push(row_of(who, fmt("trainer.row.model_undo", &[&who.who]), Feature::BodyUndo, Action::BodyUndo, about, missing, now));
     }
@@ -260,7 +242,7 @@ pub(crate) fn character_rows(missing: &dyn Fn(Feature) -> Option<Missing>, now: 
 /// one per player's swap and for the looks, each with the models to pick.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BridgeRow {
-    /// What runs it: `swap_<player>`, `look_lucia`, `look_undo`,
+    /// What runs it: `swap_<player>`,
     /// `body_undo`; `None`: greyed, its detail starts with why.
     pub id: Option<String>,
     /// Its label; `{0}` stands for the character picked (in the detail too).
@@ -303,8 +285,7 @@ fn bridge_row(
 }
 
 /// The character page for the bridge: "<player>: swap with <model>" per
-/// player, "Lucia looks like <model>", each with its models to pick, then
-/// the look's and the swap's undo; once the character played is read, only
+/// player, with its models to pick, then the swap's undo; once the character played is read, only
 /// the rows of that one (and the swap's undo). The models: `list`
 /// (`palmline_game::models::characters`), the story characters named by
 /// hand first. A swap offers every one but the player; the look its women
@@ -330,23 +311,6 @@ pub(crate) fn bridge_rows(missing: &dyn Fn(Feature) -> Option<Missing>, now: &No
         let id = Action::Body(me).id().replacen("body_", "swap_", 1);
         let label = fmt("trainer.row.model_of", &[&who.who, &"{0}"]);
         out.push(bridge_row(id, label, Feature::BodySwap, Some(who), about("trainer.detail.body"), choices, missing, now));
-    }
-    if let Some(lucia) = story(LOOK_BODY).filter(|l| shown(l)) {
-        let value = |model: &str| match now.look {
-            Some((m, i, n)) if m == model_hash(model) && i < n => fmt("trainer.value.look_outfit", &[&(i + 1), &n]),
-            _ => String::new(),
-        };
-        let mut choices: Vec<(String, String, String)> =
-            Look::ALL.iter().map(|l| (l.model().to_owned(), story(l.model()).map_or(l.model(), |m| m.who).to_owned(), value(l.model()))).collect();
-        choices.extend(
-            list.iter()
-                .filter(|c| !c.known && !c.player && !now.no_outfits.contains(&model_hash(&c.model)))
-                .map(|c| (c.model.clone(), c.who.clone(), value(&c.model))),
-        );
-        let label = fmt("trainer.row.look_of", &[&lucia.who, &"{0}"]);
-        out.push(bridge_row("look_lucia".into(), label, Feature::ModelSwap, Some(lucia), vec![fmt("trainer.detail.look", &[&"{0}"])], choices, missing, now));
-        let label = fmt("trainer.row.look_undo", &[&lucia.who]);
-        out.push(bridge_row("look_undo".into(), label, Feature::ModelUndo, Some(lucia), about("trainer.detail.look_undo"), Vec::new(), missing, now));
     }
     let base = now.player.and_then(|p| STORY_MODELS.iter().find(|m| m.player && model_hash(m.model) == p)).map_or_else(players_who, |m| m.who.to_owned());
     let label = fmt("trainer.row.model_undo", &[&base]);
@@ -432,6 +396,8 @@ pub(crate) fn hotkey_choices() -> Vec<Choice> {
 fn choices(missing: &dyn Fn(Feature) -> Option<Missing>) -> Vec<Choice> {
     Action::all()
         .into_iter()
+        // (No looks: Lucia in another character's look is offered nowhere; the swap is the one way.)
+        .filter(|a| !matches!(a, Action::Look(_) | Action::LookUndo))
         .filter(|a| missing(a.feature()).is_none())
         .map(|a| {
             let label = match a {
@@ -543,21 +509,19 @@ mod tests {
         assert_eq!(clothing.len(), 3, "before a reading: one row that says so");
         assert!(clothing[2].detail.iter().any(|d| d == t("trainer.why.not_read")));
         let character = rows(&pages, Page::Character);
-        assert_eq!(character.len(), 2 * 8 + 4 + 3, "two players with eight other models each, Lucia's looks, three undos");
+        assert_eq!(character.len(), 2 * 8 + 2, "two players with eight other models each, two undos (no looks)");
         let model_of = |a: &str, b: &str| fmt("trainer.row.model_of", &[&a, &b]);
-        let look_of = |b: &str| fmt("trainer.row.look_of", &[&"Lucia", &b]);
         let mut live_rows: Vec<String> = ["Jason", "Mandy", "Mona Lisa", "Vicki", "Stefanie", "Cal", "Brian", "Dre'Quan"].iter().map(|b| model_of("Lucia", b)).collect();
-        live_rows.extend(["Mandy", "Mona Lisa", "Vicki", "Stefanie"].iter().map(|b| look_of(b)));
         live_rows.extend(["Lucia", "Mandy", "Mona Lisa", "Vicki", "Stefanie", "Cal", "Brian", "Dre'Quan"].iter().map(|b| model_of("Jason", b)));
-        live_rows.extend([fmt("trainer.row.look_undo", &[&"Lucia"]), fmt("trainer.row.model_undo", &[&"Lucia"]), fmt("trainer.row.model_undo", &[&"Jason"])]);
+        live_rows.extend([fmt("trainer.row.model_undo", &[&"Lucia"]), fmt("trainer.row.model_undo", &[&"Jason"])]);
         assert_eq!(live_labels(character), live_rows, "before the player is read, every row runs");
         let actions: Vec<&str> = character.iter().filter_map(|r| r.action.as_deref()).collect();
         assert_eq!(
             actions,
             [
                 "body_jason", "body_mandy", "body_monalisa", "body_vicki", "body_stefanie", "body_cal", "body_brian", "body_drequan",
-                "look_mandy", "look_monalisa", "look_vicki", "look_stefanie", "body_lucia", "body_mandy", "body_monalisa", "body_vicki",
-                "body_stefanie", "body_cal", "body_brian", "body_drequan", "look_undo", "body_undo", "body_undo"
+                "body_lucia", "body_mandy", "body_monalisa", "body_vicki",
+                "body_stefanie", "body_cal", "body_brian", "body_drequan", "body_undo", "body_undo"
             ]
         );
         assert!(character.iter().filter(|r| r.action.as_deref().is_some_and(|a| a.starts_with("body_"))).all(|r| r.detail.iter().any(|d| d == t("trainer.detail.body")) || r.detail.iter().any(|d| d == t("trainer.detail.body_undo"))));
@@ -572,7 +536,7 @@ mod tests {
         let (jason, lucia): (Vec<&PlayRow>, Vec<&PlayRow>) = character.iter().partition(|r| r.label.contains("Jason") && !r.label.starts_with("Lucia"));
         assert_eq!(jason.len(), 8 + 1);
         assert!(jason.iter().all(|r| r.action.is_some()), "{jason:#?}");
-        assert_eq!(lucia.len(), 8 + 4 + 2);
+        assert_eq!(lucia.len(), 8 + 1);
         let why = fmt("trainer.why.other_body", &[&"Lucia"]);
         assert!(lucia.iter().all(|r| r.action.is_none() && r.detail[1] == why), "{lucia:#?}");
         // Swapped from Lucia into Mandy: Lucia's rows run, Mandy's shows on.
@@ -588,22 +552,19 @@ mod tests {
         let now = Now { player: Some(model_hash("player_story000_00")), look: Some((model_hash("cs_vicki"), 0, 3)), ..Now::default() };
         let page = bridge_rows(&live, &now, &characters([]));
         let ids: Vec<Option<&str>> = page.iter().map(|r| r.id.as_deref()).collect();
-        assert_eq!(ids, [Some("swap_lucia"), Some("look_lucia"), Some("look_undo"), Some("body_undo")], "no row of Jason while Lucia plays");
+        assert_eq!(ids, [Some("swap_lucia"), Some("body_undo")], "no row of Jason while Lucia plays, no look");
         assert_eq!(page[0].label, fmt("trainer.row.model_of", &[&"Lucia", &"{0}"]));
         assert!(page[0].label.contains("{0}"));
         let names: Vec<&str> = page[0].choices.iter().map(|c| c.1.as_str()).collect();
         assert_eq!(names, ["Jason", "Mandy", "Mona Lisa", "Vicki", "Stefanie", "Cal", "Brian", "Dre'Quan"]);
         assert_eq!(page[0].choices[0].0, "player_story000_01");
-        let looks: Vec<(&str, &str)> = page[1].choices.iter().map(|c| (c.0.as_str(), c.2.as_str())).collect();
-        assert_eq!(looks, [("cs_mandy", ""), ("cs_monalisa", ""), ("cs_vicki", fmt("trainer.value.look_outfit", &[&1, &3]).as_str()), ("cs_stefanie", "")]);
-        assert!(page[1].detail[0].contains("{0}"), "the look's detail names the one picked");
-        assert_eq!(page[3].label, fmt("trainer.row.model_undo", &[&"Lucia"]));
+        assert_eq!(page[1].label, fmt("trainer.row.model_undo", &[&"Lucia"]));
         let jason = Now { player: Some(model_hash("player_story000_01")), ..Now::default() };
         let ids: Vec<Option<String>> = bridge_rows(&live, &jason, &characters([])).into_iter().map(|r| r.id).collect();
         assert_eq!(ids, [Some("swap_jason".to_owned()), Some("body_undo".to_owned())], "Jason: his swap and the undo, no look of Lucia");
         let unread = bridge_rows(&live, &Now::default(), &characters([]));
         assert!(unread.iter().all(|r| r.id.is_some()));
-        assert_eq!(unread[4].label, fmt("trainer.row.model_undo", &[&"Lucia/Jason"]));
+        assert_eq!(unread[2].label, fmt("trainer.row.model_undo", &[&"Lucia/Jason"]));
         let none = bridge_rows(&|_| Some(Missing::NoTick), &Now::default(), &characters([]));
         assert!(none.iter().all(|r| r.id.is_none() && r.detail[0] == t("trainer.why.title")));
     }
@@ -618,12 +579,10 @@ mod tests {
         let names = |r: &BridgeRow| r.choices.iter().map(|c| c.1.clone()).collect::<Vec<_>>();
         assert_eq!(names(&page[0]), ["Jason", "Mandy", "Mona Lisa", "Vicki", "Stefanie", "Cal", "Brian", "Dre'Quan", "Bert", "Wyman"]);
         assert_eq!(page[0].choices[8], ("cs_bert".to_owned(), "Bert".to_owned(), t("trainer.value.on").to_owned()), "the body played shows on");
-        assert_eq!(names(&page[1]), ["Mandy", "Mona Lisa", "Vicki", "Stefanie", "Bert", "Wyman"], "the looks: the women, then those found");
-        let now = Now { player: Some(lucia), look: Some((model_hash("cs_wyman"), 1, 2)), no_outfits: vec![bert], ..Now::default() };
+        assert_eq!(page.len(), 2, "the swap and its undo, no look");
+        let now = Now { player: Some(lucia), no_outfits: vec![bert], ..Now::default() };
         let page = bridge_rows(&live, &now, &found);
-        let looks: Vec<(&str, &str)> = page[1].choices.iter().map(|c| (c.0.as_str(), c.2.as_str())).collect();
-        assert_eq!(&looks[4..], [("cs_wyman", fmt("trainer.value.look_outfit", &[&2, &2]).as_str())], "Bert had no outfits");
-        assert_eq!(names(&page[0]).len(), 10, "the swap still offers Bert");
+        assert_eq!(names(&page[0]).len(), 10, "the swap offers Bert whatever his outfits");
         // Every choice fits the bridge's text: no tab, line break, `;` or `=`.
         for r in &page {
             for (m, n, _) in &r.choices {
@@ -633,23 +592,18 @@ mod tests {
     }
 
     #[test]
-    fn the_look_on_shows_its_outfit_and_without_its_code_the_looks_are_greyed() {
+    fn no_look_rows_are_offered_and_the_swap_needs_no_look_code() {
         let now = Now { look: Some((model_hash("cs_mandy"), 1, 9)), ..Now::default() };
         let (_, _, pages) = build(&live, &now);
         let character = rows(&pages, Page::Character);
-        let mandy = character.iter().find(|r| r.action.as_deref() == Some("look_mandy")).unwrap();
-        assert_eq!(mandy.value, fmt("trainer.value.look_outfit", &[&2, &9]));
-        let mona = character.iter().find(|r| r.action.as_deref() == Some("look_monalisa")).unwrap();
-        assert_eq!(mona.value, "");
+        assert!(character.iter().all(|r| !r.action.as_deref().is_some_and(|a| a.starts_with("look_"))), "no look rows: {character:#?}");
+        assert!(bridge_rows(&live, &now, &characters([])).iter().all(|r| !r.id.as_deref().is_some_and(|i| i.starts_with("look_"))));
         let no_table = |f: Feature| match f {
             Feature::ModelSwap | Feature::ModelUndo => Some(Missing::Failed("model outfit table")),
             other => live(other),
         };
         let (_, _, pages) = build(&no_table, &now);
         let character = rows(&pages, Page::Character);
-        let looks: Vec<&PlayRow> = character.iter().filter(|r| Look::ALL.iter().any(|l| r.label == fmt("trainer.row.look_of", &[&"Lucia", &STORY_MODELS.iter().find(|m| m.model == l.model()).unwrap().who]))).collect();
-        assert_eq!(looks.len(), 4);
-        assert!(looks.iter().all(|r| r.action.is_none() && r.detail[1].contains("model outfit table")), "{character:#?}");
         assert!(character.iter().any(|r| r.action.as_deref() == Some("body_mandy")), "the true swap does not need the look's code");
     }
 
@@ -774,9 +728,9 @@ mod tests {
     #[test]
     fn the_slots_are_offered_the_live_actions_as_palmline_actions() {
         let c = choices(&live);
-        // The ten actions without a payload, the looks and the bodies.
-        assert_eq!(c.len(), CHEAT_VEHICLES.len() + 10 + Look::ALL.len() + Body::ALL.len());
-        assert_eq!(c.len(), CHEAT_VEHICLES.len() + 23);
+        // The nine actions without a payload and the bodies (no looks).
+        assert_eq!(c.len(), CHEAT_VEHICLES.len() + 9 + Body::ALL.len());
+        assert_eq!(c.len(), CHEAT_VEHICLES.len() + 18);
         for choice in &c {
             assert!(palmline_modhost::hotkeys::valid_action(&choice.key), "{}", choice.key);
             assert!(choice.key.starts_with("palmline:"));
@@ -786,8 +740,7 @@ mod tests {
         assert!(c.iter().any(|x| x.key == "palmline:spawn_comet" && x.label.contains("Comet")));
         assert!(c.iter().any(|x| x.key == "palmline:god_mode"));
         assert!(c.iter().any(|x| x.key == "palmline:refresh_vehicles"));
-        assert!(c.iter().any(|x| x.key == "palmline:look_mandy" && x.label.contains("Mandy")));
-        assert!(c.iter().any(|x| x.key == "palmline:look_undo"));
+        assert!(c.iter().all(|x| !x.key.starts_with("palmline:look_")), "no looks");
         assert!(c.iter().any(|x| x.key == "palmline:body_mandy" && x.label.contains("Jason") && x.label.contains("Mandy")));
         assert!(c.iter().any(|x| x.key == "palmline:body_undo" && x.label.contains("Jason")));
         assert_eq!(choices(&commands_only).len(), CHEAT_VEHICLES.len() + 2, "the vehicles, clear wanted, the list read again");

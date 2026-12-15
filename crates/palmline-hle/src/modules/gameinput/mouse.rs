@@ -4161,6 +4161,52 @@ fn is_lean_key(vk: u8) -> bool {
     matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
 }
 
+/// What the radio key held at the wheel is for, decided when its press began:
+/// see [`radio_hold_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RadioPress {
+    /// Not held (or not at the wheel).
+    None = 0,
+    /// The radio: D-pad Left for as long as it is held, wheel open or not.
+    Radio = 1,
+    /// Pressed with a radial wheel open or the LB key held: the wheel's page
+    /// switch (its on-foot action) for as long as it is held.
+    PageSwitch = 2,
+}
+
+impl RadioPress {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Radio,
+            2 => Self::PageSwitch,
+            _ => Self::None,
+        }
+    }
+}
+
+static RADIO_PRESS: AtomicU8 = AtomicU8::new(RadioPress::None as u8);
+
+/// One poll of the radio key at the wheel (`driving`).
+///
+/// Holding the radio key (Classic PC: Q) at the wheel holds D-pad Left, which
+/// opens the title's radio / vehicle wheel for as long as it is held. That
+/// wheel is the same HUD component (`hud_quick_select`) as the weapon wheel,
+/// so once it showed, [`eval_buttons_with_wheel`] gave Q back its on-foot
+/// action (cover, RB) for the weapon wheel's page switch: D-pad Left was let
+/// go and the menu only flashed. Now a press keeps what it began as: one that
+/// began with no radial wheel open and no LB key held is the radio's until it
+/// is let go or the player leaves the wheel, one that began with the weapon
+/// wheel open (Tab, or any wheel) stays its page switch.
+fn radio_hold_step(was: RadioPress, driving: bool, radio_held: bool, wheel_open: bool, lb_held: bool) -> RadioPress {
+    match was {
+        _ if !driving || !radio_held => RadioPress::None,
+        RadioPress::None if wheel_open || lb_held => RadioPress::PageSwitch,
+        RadioPress::None => RadioPress::Radio,
+        held => held,
+    }
+}
+
 /// A key (or mouse button) bound to LB, the weapon / item wheel, is held.
 fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
     cfg.buttons
@@ -4200,7 +4246,8 @@ fn eval_buttons_with_wheel(
     // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
     // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
     // otherwise turn into D-pad Left, so Tab + Q could not switch panels on a bike or in a car.
-    // The same while the title's radial wheel is open (`wheel_open`), however it was opened.
+    // The same while the title's radial wheel is open (`wheel_open`), however it was opened,
+    // except for the radio key held since before it opened (`mnk_pad`, `radio_hold_step`).
     let in_vehicle = driving && !wheel_open && !lb_key_held(cfg, keys, mb);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
@@ -5040,10 +5087,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     if !driving {
         WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false, false);
     }
+    // The radio key held since before the wheel opened keeps it open (`radio_hold_step`).
+    let radio_press = radio_hold_step(
+        RadioPress::from_u8(RADIO_PRESS.load(Ordering::Relaxed)),
+        driving && !flying,
+        any_bound_vk_held(keys, mb, &cfg.radio_vks),
+        wheel_open,
+        lb_key_held(&cfg, keys, mb),
+    );
+    RADIO_PRESS.store(radio_press as u8, Ordering::Relaxed);
+    // The wheel as the horn / radio / headlights keys see it: a radio press
+    // keeps D-pad Left, a page switch keeps RB, both until let go.
+    let wheel_for_keys = match radio_press {
+        RadioPress::Radio => false,
+        RadioPress::PageSwitch => true,
+        RadioPress::None => wheel_open,
+    };
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons_with_wheel(&cfg, keys, mb, driving_seat, cinematic, direct_active, wheel_open)
+        eval_buttons_with_wheel(&cfg, keys, mb, driving_seat, cinematic, direct_active, wheel_for_keys)
     };
 
     let wheel = wheel_press();
@@ -5866,6 +5929,44 @@ mod tests {
         assert_eq!(eval_buttons_with_wheel(&b, &[ks(0x20)], 0, Seat::Driver, false, false, true) & A, A);
         // The wheel closed: Q is the radio again.
         assert_eq!(eval_buttons_with_wheel(&b, &[ks(b'Q')], 0, Seat::Driver, false, false, false), LEFT);
+    }
+
+    /// Q held at the wheel opens the radio / vehicle wheel (D-pad Left held);
+    /// that wheel showing must not turn the held Q into cover (RB), which let
+    /// D-pad Left go and closed the menu at once.
+    #[test]
+    fn the_radio_key_held_keeps_the_radio_wheel_open() {
+        let mut b = default_bindings();
+        b.radio_vks = vec![b'Q'];
+        // Poll by poll, as `mnk_pad` does: the wheel shows from the second poll on.
+        let (mut press, mut pads) = (RadioPress::None, Vec::new());
+        for wheel_open in [false, true, true, true] {
+            press = radio_hold_step(press, true, true, wheel_open, false);
+            assert_eq!(press, RadioPress::Radio);
+            pads.push(eval_buttons_with_wheel(&b, &[ks(b'Q')], 0, Seat::Driver, false, false, false));
+        }
+        assert_eq!(pads, vec![LEFT; 4], "D-pad Left stays held, never RB");
+        // Let go: the press ends, and the next one with no wheel open is the radio's again.
+        assert_eq!(radio_hold_step(press, true, false, true, false), RadioPress::None);
+        assert_eq!(radio_hold_step(RadioPress::None, true, true, false, false), RadioPress::Radio);
+        // Leaving the wheel ends it too.
+        assert_eq!(radio_hold_step(RadioPress::Radio, false, true, true, false), RadioPress::None);
+        // The state survives its atomic.
+        for p in [RadioPress::None, RadioPress::Radio, RadioPress::PageSwitch] {
+            assert_eq!(RadioPress::from_u8(p as u8), p);
+        }
+    }
+
+    /// Tab + Q, or Q pressed while any radial wheel is already open, is still
+    /// the weapon wheel's page switch (RB), also if the wheel reads closed for a poll.
+    #[test]
+    fn q_pressed_with_the_wheel_open_or_tab_held_is_still_the_page_switch() {
+        let mut b = default_bindings();
+        b.radio_vks = vec![b'Q'];
+        assert_eq!(radio_hold_step(RadioPress::None, true, true, true, false), RadioPress::PageSwitch);
+        assert_eq!(radio_hold_step(RadioPress::None, true, true, false, true), RadioPress::PageSwitch, "Tab held when Q went down");
+        assert_eq!(radio_hold_step(RadioPress::PageSwitch, true, true, false, false), RadioPress::PageSwitch);
+        assert_eq!(eval_buttons_with_wheel(&b, &[ks(b'Q')], 0, Seat::Driver, false, false, true), RIGHT_SHOULDER);
     }
 
     /// In the Classic PC profile W is the gas (RT) and S the brake (LT) at the
