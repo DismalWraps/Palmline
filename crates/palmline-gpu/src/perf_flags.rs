@@ -41,6 +41,16 @@ pub(crate) fn opt_view_mirror() -> bool {
     env_bool(&ON, "PALMLINE_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
 
+/// `PALMLINE_CARD_COPY_GROUP` (on by default): the copies on the card one
+/// draw's or dispatch's bind records into the list's constants buffer share
+/// one leading barrier pair and one trailing transition
+/// (`HostList::card_group`) instead of three barrier calls per copy.
+#[inline]
+pub(crate) fn card_copy_group() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "PALMLINE_CARD_COPY_GROUP", "card constant copies share their barriers per bind")
+}
+
 #[inline]
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

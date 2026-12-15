@@ -187,6 +187,16 @@ pub enum Generator {
 impl Generator {
     const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
 
+    /// The size the generator's context is made for: MVFG scatters one key
+    /// per texel of the motion vectors, so it takes their grid; the vendors'
+    /// contexts take the depth's (the render size).
+    fn input_size(self, render: [u32; 2], vectors_size: [u32; 2]) -> [u32; 2] {
+        match self {
+            Generator::Mvfg => vectors_size,
+            Generator::Dlss | Generator::Fsr | Generator::Ditto => render,
+        }
+    }
+
     fn index(self) -> usize {
         self as usize
     }

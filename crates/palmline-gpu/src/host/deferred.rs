@@ -295,7 +295,88 @@ impl Drop for Deferred {
     }
 }
 
+/// No bind open: each copy on the card into the list's constants buffer
+/// records its own barriers ([`HostList::card_constants_at`]).
+pub(super) const CARD_GROUP_NONE: u8 = 0;
+/// A bind open ([`HostList::card_group`]), no copy recorded in it yet.
+pub(super) const CARD_GROUP_OPEN: u8 = 1;
+/// A bind open with a copy recorded: the buffer is still a copy's
+/// destination, its transition to the read states owed at the bind's end.
+pub(super) const CARD_GROUP_PENDING: u8 = 2;
+
+/// Every read state a shader's view of the list's constants buffer takes:
+/// a constant buffer (a root view) and a raw view (a table's constants).
+const CARD_CONSTANTS_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
+);
+
+/// The barriers a copy on the card into the list's constants buffer records,
+/// by the bind's state `group` and whether the buffer is in the read states
+/// (`readable`): (the transition to a copy's destination first, the
+/// unordered-access barrier first, the transition back to the read states
+/// after the copy).
+///
+/// In a bind (`CARD_GROUP_OPEN`), the first copy records the leading pair
+/// and owes the trailing transition to the bind's end; later copies of the
+/// same bind (`CARD_GROUP_PENDING`) record none: nothing between them in a
+/// bind runs a shader or reads the buffer, and copies into other bytes of
+/// a copy's destination need no barrier between them.
+pub(super) const fn card_copy_barriers(group: u8, readable: bool) -> (bool, bool, bool) {
+    match group {
+        CARD_GROUP_PENDING => (false, false, false),
+        CARD_GROUP_OPEN => (readable, true, false),
+        _ => (readable, true, true),
+    }
+}
+
+/// The bind of one draw or dispatch ([`HostList::card_group`]): when it ends,
+/// the list's constants buffer goes back to the read states if a copy of the
+/// bind left it a copy's destination.
+pub(crate) struct CardGroup<'a>(Option<&'a HostList>);
+
+impl Drop for CardGroup<'_> {
+    fn drop(&mut self) {
+        if let Some(list) = self.0 {
+            list.card_group_close();
+        }
+    }
+}
+
 impl HostList {
+    /// Opens the bind of a draw or dispatch for the copies on the card into
+    /// the list's constants buffer (`PALMLINE_CARD_COPY_GROUP`, on by
+    /// default): they share one leading barrier pair, and the buffer's
+    /// transition back to the read states is recorded once when the returned
+    /// guard drops, before the draw or dispatch. Nested, the outer guard
+    /// closes it.
+    pub(crate) fn card_group(&self) -> CardGroup<'_> {
+        if !crate::perf_flags::card_copy_group() {
+            return CardGroup(None);
+        }
+        let opened = self
+            .card_group
+            .compare_exchange(CARD_GROUP_NONE, CARD_GROUP_OPEN, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+        CardGroup(opened.then_some(self))
+    }
+
+    /// The end of a bind: the transition the bind's copies owe, recorded.
+    fn card_group_close(&self) {
+        if self.card_group.swap(CARD_GROUP_NONE, Ordering::Relaxed) != CARD_GROUP_PENDING {
+            return;
+        }
+        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buffer, _, readable)) = c.as_mut() {
+            // SAFETY: an open list (the bind's) and a live buffer.
+            unsafe {
+                self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, CARD_CONSTANTS_READ)]);
+            }
+            *readable = true;
+        }
+    }
+
     pub(super) fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -366,23 +447,37 @@ impl HostList {
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let constants = CARD_CONSTANTS_READ;
+        let group = self.card_group.load(Ordering::Relaxed);
+        let (lead_transition, lead_uav, trail) = card_copy_barriers(group, *readable);
+        // What shaders of this list wrote to the copy before, first.
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            if group == CARD_GROUP_NONE {
+                if lead_transition {
+                    self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+                self.list.ResourceBarrier(&[uav]);
+            } else if lead_transition {
+                // One call for the pair.
+                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST), uav]);
+            } else if lead_uav {
+                self.list.ResourceBarrier(&[uav]);
             }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
+            if trail {
+                self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+                *readable = true;
+            } else {
+                // A copy's destination until the bind ends (`card_group_close`).
+                *readable = false;
+                self.card_group.store(CARD_GROUP_PENDING, Ordering::Relaxed);
+            }
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
                 address as usize,
@@ -891,5 +986,23 @@ impl HostList {
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         had_deferred
+    }
+}
+
+#[cfg(test)]
+mod card_group_tests {
+    use super::*;
+
+    #[test]
+    fn a_bind_records_one_leading_pair_and_owes_one_trailing_transition() {
+        // Outside a bind: every copy its own barriers, as before.
+        assert_eq!(card_copy_barriers(CARD_GROUP_NONE, false), (false, true, true));
+        assert_eq!(card_copy_barriers(CARD_GROUP_NONE, true), (true, true, true));
+        // The bind's first copy: the leading pair, the trailing transition owed.
+        assert_eq!(card_copy_barriers(CARD_GROUP_OPEN, true), (true, true, false));
+        assert_eq!(card_copy_barriers(CARD_GROUP_OPEN, false), (false, true, false));
+        // Its later copies: none.
+        assert_eq!(card_copy_barriers(CARD_GROUP_PENDING, false), (false, false, false));
+        assert_eq!(card_copy_barriers(CARD_GROUP_PENDING, true), (false, false, false));
     }
 }

@@ -87,13 +87,9 @@ pub(super) fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Opti
                 made.generator.name()
             );
         }
-        Of::Mvfg(context) => tracing::info!(
-            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-            render = format_args!("{}x{}", render[0], render[1]),
-            card_memory_mb = context.memory / (1 << 20),
-            generated_each = generated_each(),
-            "MVFG frame generation: context made"
-        ),
+        // MVFG may make its depth at its first generation: its memory is
+        // said once the list is recorded (`super::frames`).
+        Of::Mvfg(_) => {}
     }
     Some(Feature { of, made_for: made })
 }

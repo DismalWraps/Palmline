@@ -29,7 +29,11 @@
 //!   default back; text is shown, not edited here. A change is written at
 //!   once (`settings.toml`; a running mod reads it from then on). The caller
 //!   adds settings of Palmline's own features ([`own_choice`], [`own_info`]:
-//!   a line that only shows, such as the radio's folder).
+//!   a line that only shows, such as the radio's folder) and those of the
+//!   mods of the BBC mod ABI ([`crate::bbc`]: kept in the mods' own files);
+//!   a setting says when a change takes effect where that is not at once
+//!   from the file ([`Applies`]), and one taken at the next start is marked
+//!   once changed.
 //! - **Play pages** (Palmline's trainer: vehicles, the player, clothing,
 //!   the character), the F2 menu's ([`Menu::play`]): the small panel at the
 //!   top left. Their rows and words are the caller's, in the player's
@@ -176,12 +180,36 @@ pub struct SettingItem {
     pub def: SettingDef,
     /// The value in its `settings.toml`; `None`: the default.
     pub value: Option<Value>,
+    /// When a change takes effect, if the page is to say so.
+    pub applies: Applies,
+    /// The value as read when the page was made: a row of [`Applies::NextStart`] whose value
+    /// differs from it is marked.
+    pub read: Option<Value>,
+}
+
+/// When a change of a setting takes effect, as the page says it (in the detail; a row that takes
+/// it at the next start is marked once changed, as on the Mods page).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Applies {
+    /// Nothing said: the SDK mods' settings (a running mod reads a change from then on, as the
+    /// page's legend says) and Palmline's own.
+    #[default]
+    Unsaid,
+    /// At once.
+    AtOnce,
+    /// At the next start.
+    NextStart,
 }
 
 impl SettingItem {
     /// The value in force: the file's, else the default.
     fn current(&self) -> Option<&Value> {
         self.value.as_ref().or(self.def.default.as_ref())
+    }
+
+    /// Changed here, and taken at the next start: marked.
+    fn pending(&self) -> bool {
+        self.applies == Applies::NextStart && self.current() != self.read.as_ref().or(self.def.default.as_ref())
     }
 }
 
@@ -208,6 +236,8 @@ pub fn own_choice(
         mod_name: heading.into(),
         dir: PathBuf::new(),
         value: at(chosen),
+        read: at(chosen),
+        applies: Applies::Unsaid,
         def: SettingDef { key: key.into(), kind: "choice".into(), default: at(default), label, choices, about, min: None, max: None },
     }
 }
@@ -219,7 +249,9 @@ pub fn own_info(id: &str, heading: &str, key: &str, label: String, about: String
         mod_id: id.into(),
         mod_name: heading.into(),
         dir: PathBuf::new(),
+        read: Some(Value::String(text.clone())),
         value: Some(Value::String(text)),
+        applies: Applies::Unsaid,
         def: SettingDef { key: key.into(), kind: INFO.into(), default: None, label, choices: Vec::new(), about, min: None, max: None },
     }
 }
@@ -240,6 +272,8 @@ pub fn setting_items(scan: &Scan, read: impl Fn(&Path) -> toml::Table) -> Vec<Se
                 dir: m.path.clone(),
                 def: def.clone(),
                 value: file.get(&def.key).cloned(),
+                applies: Applies::Unsaid,
+                read: file.get(&def.key).cloned(),
             })
         })
         .collect()
@@ -706,7 +740,8 @@ impl Menu {
         }
         item.value = Some(value.clone());
         let label = if item.def.label.is_empty() { item.def.key.clone() } else { item.def.label.clone() };
-        self.note = Some(tf("modmenu.note.setting", &[&item.mod_name, &label, &shown(Some(&value))]));
+        let said = if item.applies == Applies::NextStart { "modmenu.note.setting_next" } else { "modmenu.note.setting" };
+        self.note = Some(tf(said, &[&item.mod_name, &label, &shown(Some(&value))]));
         vec![Effect::SetSetting { mod_id: item.mod_id.clone(), dir: item.dir.clone(), key: item.def.key.clone(), value }]
     }
 
@@ -878,6 +913,9 @@ impl Menu {
     fn settings_view(&self, v: &mut View) {
         v.hints = hints(&[("Up/Down", PICK), ("Left/Right", "modmenu.hint.change"), ("Space", DEFAULT), ("Q/E", PAGE), ("Esc", CLOSE)]);
         v.legend = t("modmenu.legend.settings").into();
+        if self.settings.iter().any(|i| i.applies == Applies::NextStart) {
+            v.legend = format!("{}   {}", v.legend, t("modmenu.legend.mods"));
+        }
         if self.settings.is_empty() {
             v.detail_title = t("modmenu.settings.none").into();
             v.detail = vec![t("modmenu.settings.none_text").into()];
@@ -896,7 +934,7 @@ impl Menu {
                 label: if item.def.label.is_empty() { item.def.key.clone() } else { item.def.label.clone() },
                 value: shown(now),
                 dim: stepped(&item.def, now, true).is_none(),
-                pending: false,
+                pending: item.pending(),
                 warn: false,
                 place,
             });
@@ -921,6 +959,11 @@ impl Menu {
             v.detail.push(tf("modmenu.setting.choices", &[&item.def.choices.join(", ")]));
         }
         v.detail.push(tf("modmenu.setting.default", &[&shown(item.def.default.as_ref())]));
+        match item.applies {
+            Applies::Unsaid => {}
+            Applies::AtOnce => v.detail.push(t("modmenu.setting.at_once").into()),
+            Applies::NextStart => v.detail.push(t("modmenu.setting.next_start").into()),
+        }
         if item.def.kind == "string" {
             v.detail.push(t("modmenu.note.text_setting").into());
         }
@@ -1268,7 +1311,40 @@ mod tests {
     }
 
     fn item(def: SettingDef, value: Option<Value>) -> SettingItem {
-        SettingItem { mod_id: "hello".into(), mod_name: "Hello".into(), dir: "mods\\hello".into(), def, value }
+        SettingItem { mod_id: "hello".into(), mod_name: "Hello".into(), dir: "mods\\hello".into(), def, read: value.clone(), value, applies: Applies::Unsaid }
+    }
+
+    /// A setting taken at the next start is marked once changed (and unmarked when changed back),
+    /// one taken at once is not; the detail says which, the note says the next start, the legend
+    /// what the mark means.
+    #[test]
+    fn a_setting_taken_at_the_next_start_is_marked_once_changed_and_says_when() {
+        let mut m = menu(&[]);
+        let later = SettingItem { applies: Applies::NextStart, ..item(def("main", "bool", Value::Boolean(true)), None) };
+        let now = SettingItem { applies: Applies::AtOnce, ..item(def("preset", "bool", Value::Boolean(false)), None) };
+        m.set_settings(vec![later, now]);
+        m.input(Input::PrevPage);
+        let v = m.view();
+        assert!(v.rows.iter().all(|r| !r.pending));
+        assert!(v.detail.contains(&t("modmenu.setting.next_start").to_owned()), "{:?}", v.detail);
+        assert!(v.legend.contains(t("modmenu.legend.mods")));
+        m.input(Input::Right);
+        let v = m.view();
+        assert!(v.rows[0].pending, "changed, for the next start");
+        assert!(v.note.unwrap().contains("next start"));
+        m.input(Input::Right);
+        assert!(!m.view().rows[0].pending, "back as it was read");
+        m.input(Input::Down);
+        assert!(m.view().detail.contains(&t("modmenu.setting.at_once").to_owned()));
+        m.input(Input::Right);
+        assert!(!m.view().rows[1].pending, "taken at once: no mark");
+        // The SDK mods' settings say nothing of it, and their legend is as it was.
+        let mut sdk = menu(&[]);
+        sdk.set_settings(vec![item(def("noclip", "bool", Value::Boolean(false)), None)]);
+        sdk.input(Input::PrevPage);
+        let v = sdk.view();
+        assert_eq!(v.legend, t("modmenu.legend.settings"));
+        assert!(!v.detail.iter().any(|d| d == t("modmenu.setting.at_once") || d == t("modmenu.setting.next_start")));
     }
 
     #[test]

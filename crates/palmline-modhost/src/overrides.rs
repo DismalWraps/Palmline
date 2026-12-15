@@ -17,7 +17,8 @@
 //!
 //! Every mods folder Palmline loads mods from counts (`default_folders`); an
 //! earlier folder wins over a later one, and within a folder the first in
-//! name order. A folder holding `mod.toml` is an SDK mod, not a mount, and
+//! name order. A folder holding `mod.toml` is an SDK mod, not a mount, nor
+//! is `bbc` (the data of BBC mod ABI mods, `crate::BBC_DATA_DIR`), and
 //! names starting with `.` (`.disabled`) are skipped.
 //!
 //! Matching is ASCII case-insensitive and blind to `/` against `\`, as the
@@ -130,7 +131,7 @@ impl Index {
                     Kind::Dir => {}
                     Kind::File | Kind::Other => continue,
                 }
-                if path.join(crate::MANIFEST_FILE).is_file() {
+                if path.join(crate::MANIFEST_FILE).is_file() || name.eq_ignore_ascii_case(crate::BBC_DATA_DIR) {
                     continue;
                 }
                 if name.eq_ignore_ascii_case(STREAM_DIR) {

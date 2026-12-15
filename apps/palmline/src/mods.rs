@@ -8,6 +8,8 @@
 //! - Built-in `mods\` loader: loads every `.dll` / `.asi` in `<palmline-root>\mods`, `<exe-dir>\mods`,
 //!   and `%LOCALAPPDATA%\palmline\mods` (deduplicated by filename). Set `PALMLINE_NO_MODS=1` to disable,
 //!   `PALMLINE_NO_MODS=sdk` to leave out only SDK mods (`mods\<id>\mod.toml`, run by `crate::modrun`).
+//!   A DLL that exports `bbc_mod_init` (the BBC mod ABI) is started by Palmline before the title runs
+//!   (`crate::bbc_mods`).
 //!   The `.asi` files beside `ViceHook.dll` are left to ViceHook, which loads them itself,
 //!   once it has loaded; if it fails to load, palmline loads them as without it.
 //! - A `winmm.dll` proxy beside `palmline.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
@@ -506,7 +508,7 @@ pub fn load_mods() {
     }
     let folders = scan.legacy_load_lists();
 
-    load_folders(folders, load_library, |event| match event {
+    load_folders(folders, crate::bbc_mods::load, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");

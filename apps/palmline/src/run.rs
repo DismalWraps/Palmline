@@ -325,7 +325,7 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
+    crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -462,6 +462,10 @@ pub fn run(
     if found > 0 {
         println!("console code   {replaced} of {found} insertq/extrq replaced by calls to native code");
     }
+    // Third-party mods of the BBC mod ABI (`bbc_mod_init`), where their own
+    // loaders start them: after all of Palmline's setup and hooks, before the
+    // title's first instruction.
+    crate::bbc_mods::init_all(image.base(), palmline_loader::title_tls_index());
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);

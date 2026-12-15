@@ -1740,11 +1740,12 @@ mod lazy_touch_and_submit_tests {
 
     #[test]
     fn sparse_tile_mappings_wait_only_before_unmaps() {
-        let operations = |unmaps| {
+        let operations = |unmaps, maps_behind_copies| {
             let calls = std::cell::RefCell::new(Vec::new());
             let record = |name| calls.borrow_mut().push(name);
             Host::send_tile_mappings(
                 unmaps,
+                maps_behind_copies,
                 || record("wait for copies"),
                 || record("order graphics after compute"),
                 || record("mark graphics send"),
@@ -1752,13 +1753,20 @@ mod lazy_touch_and_submit_tests {
             );
             calls.into_inner()
         };
+        for maps_behind_copies in [false, true] {
+            assert_eq!(
+                operations(true, maps_behind_copies),
+                ["wait for copies", "order graphics after compute", "update tile mappings"]
+            );
+        }
         assert_eq!(
-            operations(true),
-            ["wait for copies", "order graphics after compute", "update tile mappings"]
-        );
-        assert_eq!(
-            operations(false),
+            operations(false, false),
             ["mark graphics send", "update tile mappings"]
+        );
+        // Off NVIDIA new mappings go behind the copy queue's writes too.
+        assert_eq!(
+            operations(false, true),
+            ["wait for copies", "mark graphics send", "update tile mappings"]
         );
     }
 
@@ -2329,6 +2337,7 @@ pub(crate) mod pix_test_support {
             card_budget: OnceLock::new(),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
+            card_group: std::sync::atomic::AtomicU8::new(0),
             card_reads: Mutex::default(),
             rt_read: std::sync::atomic::AtomicBool::new(false),
             rt_write: std::sync::atomic::AtomicBool::new(false),

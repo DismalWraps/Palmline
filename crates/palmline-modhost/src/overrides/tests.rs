@@ -185,6 +185,19 @@ fn an_empty_or_missing_folder_gives_an_empty_index() {
 }
 
 #[test]
+fn the_data_folder_of_bbc_mods_is_no_mount() {
+    let s = Scratch::new("bbc");
+    let mods = s.dir("mods");
+    s.file("mods/bbc_mods.dll");
+    s.file("mods/bbc/mods.ini");
+    s.file("mods/BBC/intimacy/packs/one/pack.json");
+    let index = Index::scan(&[mods]);
+    assert!(index.is_empty());
+    assert!(index.mounts().is_empty());
+    assert_eq!(index.skipped.total(), 0);
+}
+
+#[test]
 fn paths_too_long_for_the_title_are_left_out() {
     let s = Scratch::new("long");
     let mods = s.dir("mods");

@@ -29,6 +29,11 @@ commands only from a table the host verified for the game build, entity
 handles that carry a generation, per-mod settings and storage) follow the
 work of an anonymous modder, with their consent.
 
+The BBC mod ABI's names and calling convention (`bbc_mod_init(base,
+tls_index)`, called once before the title runs; `apps/palmline/src/bbc_mods.rs`)
+are those of VISF and BBC Mod Manager by fxceless (GPL-3.0-or-later); no code
+of theirs is in this repository.
+
 The hashes of the title's script commands in
 `crates/palmline-game/src/commands.rs` (build 1.0.2.1) are facts taken from
 two GPL-3.0 projects, or read by us from the game executable; the handlers'
@@ -966,8 +971,9 @@ fitted to Palmline's code; switches as said):
   `PALMLINE_DEFER_LISTS`, off by default; with tests).
 
 Further credits (crash, hang and flicker fixes, ray-tracing hangs on AMD
-cards, the world's load and a lock; each fitted to Palmline's code;
-switches as said):
+cards, the world's load and a lock, memory, audio, saves, pad rumble, the
+HUD on ultrawide screens and frame generation; each fitted to Palmline's
+code; switches as said):
 - JLVI (Alekesiii/JLVI, GPL-3.0-or-later; 0.5.2 and 0.6.1, f2c707c,
   `crates/larp-gpu/src/sparse.rs`): idle chunks of ray tracing's reserved
   buffers are no longer mapped to NULL while their buffer lives, and an
@@ -1050,6 +1056,115 @@ switches as said):
   through a per-section index of views, and the copy steps' thread-local
   notes are kept only in diagnostics builds (`crates/palmline-gpu/src/
   titleviews.rs`, `safecopy.rs`; with tests).
+- neovi (Dracu0/neovi, GPL-3.0-or-later; 8a7160c by Dracu0, the
+  card-copy barrier coalescing of `crates/larp-gpu/src/host.rs`,
+  `barriers.rs`): the copies of a bind's constants into a list's buffer on
+  the card share one leading barrier pair and one transition back to the
+  read states at the bind's end (`crates/palmline-gpu/src/host/deferred.rs`,
+  `draw/bind.rs`; `PALMLINE_CARD_COPY_GROUP`, on by default; with a test).
+- larp (larpcity/larp, GPL-3.0-or-later; 0eae07b8, #1955 by HolyRoses,
+  adapted from the audio work of DavidDsz and LionelDerBoven in #763 and
+  #1143): APU streams and XMA voice buffers are kept across activations
+  and reused, with the decoder history and converter state reset
+  (`crates/palmline-hle/src/modules/apu.rs`, `modules/audio.rs`; with
+  tests).
+- yotikz (Kosko4578/yotikz, GPL-3.0-or-later; 0846d64, the `tiles_send`
+  part of `crates/yotikz-gpu/src/host.rs`): off NVIDIA, new tile mappings
+  of reserved buffers go behind the copy queue's writes sent so far
+  (`crates/palmline-gpu/src/host/submit.rs`; no switch; with a test).
+- larp (larpcity/larp, GPL-3.0-or-later; 25f5fdf8, PR #6886 by
+  ExzoTikStyle): a creation of the world's load takes its place to keep
+  under the queue lock a worker lets a made pipeline go under, so one that
+  comes while a worker makes the pipeline for its blob keeps it; a
+  pipeline not made or let go gives its place back, one that cannot be
+  made takes none (`crates/palmline-gpu/src/pipeline/make.rs`,
+  `make/world_load.rs`, `make/creation.rs`, `make/guard.rs`; no switch,
+  under `PALMLINE_KEEP_WORLD_LOAD`; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 82638cdb, PR #6889 by
+  ExzoTikStyle): a copy into a texture's readback buffer holds its source
+  texture until the submission it was sent with has run, and a released
+  texture's queued first copy is taken out before its host copy is retired
+  (`crates/palmline-gpu/src/copyback.rs`, `copyback/buffers.rs`,
+  `resource/creation.rs`; no switch; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 1867825f, PR #6885 by
+  ExzoTikStyle): a recording thread that ends gives its unused staging
+  slots back and ends its set of views; the sweep keeps only weak
+  references to the threads' own and prunes those gone
+  (`crates/palmline-gpu/src/descriptor/stage.rs`; no switch; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 34e3c363, PR #6911 by
+  ExzoTikStyle): on a discrete card the PC's memory shared with the card
+  is read with the card's own; with it in its last twentieth and the
+  card's use at three quarters, copies of title memory stop going to the
+  card (one may still cross into four fifths), the empty texture heaps
+  kept drop to the least and the streaming pressure counts it
+  (`crates/palmline-gpu/src/cardmem.rs`; no switch; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; ed28be4c, PR #6894 by
+  gamingwithhomie, after skuza-oss/vodka bc10254 by skuzadev): a DLSS
+  feature's render size is held to its output and never below the
+  dispatch's render size (`crates/palmline-gpu/src/dlss.rs`; no switch;
+  with a test). The pre-exposure guard of the same PR was in Palmline
+  already.
+- larp (larpcity/larp, GPL-3.0-or-later; 3297eaff, PR #6870 by Logan):
+  on an ultrawide picture the HUD's radar group ends at the round
+  background of the health badge, so the badge and its heart stay with
+  the health bar (`crates/palmline-gpu/src/draw/fixed.rs`; with the HUD at the edges or
+  scaled; with a test).
+- larp (larpcity/larp, GPL-3.0-or-later; 411f3c98, PR #6901 by
+  ExzoTikStyle): late partial MEM_COMMIT inside 64 KiB XMem placeholders,
+  checked against the allocation, rolled back in reverse order on failure
+  with the Win32 error kept (`crates/palmline-hle/src/modules/xmem.rs`;
+  no switch; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; a447411c, PR #6905 by
+  ExzoTikStyle): XGameSave blob reads are bounded to the opened size and
+  refuse blobs that change length meanwhile
+  (`crates/palmline-hle/src/modules/xgamesave.rs`; no switch; with
+  tests).
+- larp (larpcity/larp, GPL-3.0-or-later; d48a918f, PR #6906 by
+  ExzoTikStyle): XMA quantisation step boundary and early end of stream
+  (`crates/palmline-formats/src/xma.rs`; no switch; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 4a1da8f8, PR #6861 by
+  ExzoTikStyle): pad haptics resume after a reconnect and refuse stale
+  mixer frames (`crates/palmline-hle/src/modules/gameinput/haptics.rs`;
+  under PALMLINE_DS_HAPTICS as before; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 5584e09d, PR #6857 by Logan):
+  the screen-edge radar keeps 16:9 proportions on ultrawide outputs
+  (`crates/palmline-gpu/src/hud_layout.rs`; with the HUD's screen-edge
+  setting as before; with tests).
+- DarlingLucia (Praisser/DarlingLucia, GPL-3.0-or-later; a969fd3, the
+  idea of `crates/larp-gpu/src/pipeline/manifest.rs`'s longer lists): 14
+  more runtime-only switches, the HDR setting and the console setting
+  are left out of the warm pipeline manifest's identity, only those
+  Palmline has and none a pipeline's description reads
+  (`crates/palmline-gpu/src/pipeline/manifest.rs`; with a test).
+- larp (larpcity/larp, GPL-3.0-or-later; e6a95615, PR #6887 by
+  ExzoTikStyle): ray tracing structure builds choose an update or a full
+  build, the bytes written and the source from the structure standing at
+  recording time, under the map's lock; a full build that outgrew its
+  reserved span but fits the title's range takes a larger span once; an
+  update reuses its source's decoded indices only while that exact cache
+  still stands, else decodes its own; refused builds end their structure
+  in call order so an earlier update keeps its source and compacted size,
+  and builds of one level are recorded together so instance tables see
+  preceding removals; empty packed geometries are not decoded and point
+  at a live buffer (`crates/palmline-gpu/src/rt/record.rs`, `rt/calls.rs`,
+  `rt/blocks.rs`, `rt/inputs.rs`, `rt/passes.rs`; no switch; with
+  tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 4096bfc2, PR #6863 by
+  ExzoTikStyle): MVFG sized from the motion grid with a depth scaling
+  pass, replaced history pairs retired after their list
+  (`crates/palmline-gpu/src/mvfg.rs`, `crates/palmline-gpu/src/dlssfg.rs`,
+  `dlssfg/frames.rs`, `dlssfg/inputs.rs`, `dlssfg/streamline.rs`,
+  `dlssfg/features.rs`; with MVFG frame generation as before; with
+  tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 7137b9c9, PR #6869 by
+  ExzoTikStyle): swap chain changes wait until Streamline has switched
+  frame generation off (`crates/palmline-gpu/src/slfg.rs`,
+  `crates/palmline-gpu/src/host/present.rs`; with DLSS frame generation
+  as before; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 20145f43, PR #6860 by
+  ExzoTikStyle): partial sub-render hook installation is reported to the
+  runner (`apps/palmline/src/subrender.rs`, `apps/palmline/src/run.rs`;
+  under PALMLINE_SUBRENDER_WORKERS as before).
 
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

@@ -48,6 +48,11 @@
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
 //! virtual functions, whose layout is checked at start ([`Layout`]).
+//!
+//! DLSS is given the title's colour, depth, motion vectors and exposure; its
+//! reactive and transparency and composition masks are made for FSR and go
+//! to DLSS only where `PALMLINE_DLSS_REACTIVE` asks ([`BiasMask`]), as its
+//! bias-current-colour mask.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -552,6 +557,10 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_F`: the last convolutional model, the only
+/// preset NVIDIA's DLSS programming guide (310.4, section 3.15) says reads the
+/// bias-current-colour mask.
+const PRESET_F: u32 = 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the first transformer model, asked
 /// by default on RTX 20/30, whose tensor cores have no FP8 math: there K runs
 /// faster than M.
@@ -939,6 +948,7 @@ pub(crate) struct Ngx {
     pub(crate) layout: Layout,
     preset: u32,
     negate_jitter: bool,
+    bias_mask: BiasMask,
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -1269,6 +1279,14 @@ pub fn prepare() -> Result<String, String> {
         (false, _) => "default",
     };
     let negate_jitter = parse_negate_jitter(std::env::var("PALMLINE_DLSS_JITTER").ok().as_deref());
+    let bias_mask = parse_bias_mask(std::env::var("PALMLINE_DLSS_REACTIVE").ok().as_deref());
+    if bias_mask != BiasMask::Off && preset != PRESET_F {
+        tracing::warn!(
+            preset = preset_name(preset),
+            "PALMLINE_DLSS_REACTIVE: NVIDIA's DLSS programming guide (310.4, section 3.15) says only preset F reads \
+             the bias-current-colour mask; this preset may leave it unread"
+        );
+    }
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -1279,14 +1297,67 @@ pub fn prepare() -> Result<String, String> {
         layout,
         preset,
         negate_jitter,
+        bias_mask,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
-        if negate_jitter { ", jitter negated (PALMLINE_DLSS_JITTER=negate)" } else { "" }
+        if negate_jitter { ", jitter negated (PALMLINE_DLSS_JITTER=negate)" } else { "" },
+        match bias_mask.name() {
+            Some(mask) => format!(", the title's {mask} as the bias-current-colour mask (PALMLINE_DLSS_REACTIVE)"),
+            None => String::new(),
+        }
     ))
+}
+
+/// Which of the title's FidelityFX masks DLSS is given as its bias-current-colour
+/// mask (`DLSS.Input.Bias.Current.Color.Mask`, `PALMLINE_DLSS_REACTIVE`): none (the
+/// default), the reactive mask, or the transparency and composition mask. The
+/// reactive mask says what the bias mask says ("trust this frame's colour here");
+/// NGX's own transparency mask input is marked unused in its header, so the
+/// composition mask can only go in as the bias mask too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BiasMask {
+    Off,
+    Reactive,
+    Transparency,
+}
+
+impl BiasMask {
+    /// Where the mask is in the title's dispatch (`ffxDispatchDescUpscale`: an
+    /// `FfxApiResource` of 0x30 bytes each from 0x18, the reactive mask fifth, the
+    /// transparency and composition mask sixth).
+    fn offset(self) -> Option<usize> {
+        match self {
+            BiasMask::Off => None,
+            BiasMask::Reactive => Some(0x18 + 0x30 * 4),
+            BiasMask::Transparency => Some(0x18 + 0x30 * 5),
+        }
+    }
+
+    /// The mask's name, for the log.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            BiasMask::Off => None,
+            BiasMask::Reactive => Some("reactive mask"),
+            BiasMask::Transparency => Some("transparency and composition mask"),
+        }
+    }
+}
+
+/// `PALMLINE_DLSS_REACTIVE`: `reactive` or an on word for the reactive mask,
+/// `transparency` for the transparency and composition mask; off when unset,
+/// blank, an off word or any other value (said once, by [`palmline_core::switch`]).
+fn parse_bias_mask(value: Option<&str>) -> BiasMask {
+    const WORDS: [&str; 10] = ["reactive", "transparency", "1", "on", "true", "yes", "0", "off", "false", "no"];
+    let value = value.map(|v| std::ffi::OsStr::new(v.trim().trim_matches('"')));
+    match palmline_core::switch::word_in("PALMLINE_DLSS_REACTIVE", value, &WORDS) {
+        Some("transparency") => BiasMask::Transparency,
+        Some("reactive" | "1" | "on" | "true" | "yes") => BiasMask::Reactive,
+        _ => BiasMask::Off,
+    }
 }
 
 /// `PALMLINE_DLSS_JITTER=negate`, as [`palmline_core::switch::word`] reads it.
@@ -1972,6 +2043,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return code;
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    // The title's mask `PALMLINE_DLSS_REACTIVE` asks for, if any.
+    let bias_named = ngx.bias_mask.offset().map(resource);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -1998,8 +2071,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // Made readable as the other inputs are (non-pixel shader resource);
+        // the title's masks are of its render size, from the texture's corner.
+        let bias = bias_named.and_then(|r| input_resource(list, r));
+        if let Some(mask) = ngx.bias_mask.name() {
+            said_bias_mask(mask, bias, bias_named.is_some_and(|r| !r.is_null()), render);
+        }
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -2065,6 +2144,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            if ngx.bias_mask != BiasMask::Off {
+                // Null where this dispatch has none: the map keeps what it was given last.
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias.map_or(std::ptr::null_mut(), ID3D12Resource::as_raw));
+                map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.X", 0);
+                map.set_u32(c"DLSS.Input.Bias.Current.Color.Subrect.Base.Y", 0);
+                if bias.is_some() {
+                    BIAS_BOUND.fetch_add(1, Relaxed);
+                }
+            }
             // No NaN or infinity reaches NGX: one spreads through the
             // temporal history as pink or white blobs that stay for many
             // frames. The pre-exposure is made sound by the hand-off.
@@ -2136,6 +2224,41 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     code
 }
 
+/// Evaluations given the title's bias-current-colour mask (`PALMLINE_DLSS_REACTIVE`).
+static BIAS_BOUND: AtomicU64 = AtomicU64::new(0);
+
+/// Says once that the mask `PALMLINE_DLSS_REACTIVE` asks for is bound, with its
+/// size and format, and once that a dispatch had none (`named`: the title named
+/// one, which has no host copy).
+fn said_bias_mask(mask: &str, bound: Option<&ID3D12Resource>, named: bool, render: [u32; 2]) {
+    static BOUND: AtomicBool = AtomicBool::new(false);
+    static MISSING: AtomicBool = AtomicBool::new(false);
+    match bound {
+        Some(texture) if !BOUND.swap(true, Relaxed) => {
+            // SAFETY: a live host resource.
+            let desc = unsafe { texture.GetDesc() };
+            tracing::info!(
+                mask,
+                size = format_args!("{}x{}", desc.Width, desc.Height),
+                format = desc.Format.0,
+                render = format_args!("{}x{}", render[0], render[1]),
+                state = "non-pixel shader resource",
+                subrect_base = "0,0",
+                "DLSS: the title's mask is bound as DLSS.Input.Bias.Current.Color.Mask (PALMLINE_DLSS_REACTIVE; said once)"
+            );
+        }
+        None if !MISSING.swap(true, Relaxed) => {
+            tracing::warn!(
+                mask,
+                named,
+                "DLSS: PALMLINE_DLSS_REACTIVE asks for a mask this dispatch does not have (none named, or no host \
+                 copy): DLSS is given none there (said once)"
+            );
+        }
+        _ => {}
+    }
+}
+
 /// A jitter offset that is not finite is none (0).
 fn sound_jitter(jitter: [f32; 2]) -> [f32; 2] {
     jitter.map(|v| if v.is_finite() { v } else { 0.0 })
@@ -2154,7 +2277,7 @@ fn sound_frame_ms(frame_ms: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Handoff, History, default_preset, parse_negate_jitter, parse_preset};
+    use super::{BiasMask, Handoff, History, PRESET_F, default_preset, parse_bias_mask, parse_negate_jitter, parse_preset};
     use crate::mfg::Arch;
     use super::{sound_frame_ms, sound_jitter, sound_vectors_scale};
 
@@ -2304,6 +2427,36 @@ mod tests {
     }
 
     #[test]
+    fn the_bias_mask_is_off_unless_a_mask_is_named() {
+        for value in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("no"), Some("False"), Some("maybe"), Some("2")] {
+            assert_eq!(parse_bias_mask(value), BiasMask::Off, "{value:?}");
+        }
+        for value in ["1", " 1 ", "on", "YES", "true", "reactive", " Reactive ", "\"1\""] {
+            assert_eq!(parse_bias_mask(Some(value)), BiasMask::Reactive, "{value:?}");
+        }
+        for value in ["transparency", "TRANSPARENCY ", "\"transparency\""] {
+            assert_eq!(parse_bias_mask(Some(value)), BiasMask::Transparency, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_bias_masks_are_the_dispatchs_reactive_and_composition_masks() {
+        // `ffxDispatchDescUpscale`: header 0x10, command list, then colour, depth,
+        // motion vectors, exposure, reactive, transparency and composition, output.
+        assert_eq!(BiasMask::Off.offset(), None);
+        assert_eq!(BiasMask::Reactive.offset(), Some(0xD8));
+        assert_eq!(BiasMask::Transparency.offset(), Some(0x108));
+        // The output's place, as `dispatch` reads it, follows the two masks.
+        assert_eq!(BiasMask::Transparency.offset().map(|o| o + 0x30), Some(0x138));
+        assert_eq!(BiasMask::Off.name(), None);
+    }
+
+    #[test]
+    fn preset_f_is_the_sixth_letter() {
+        assert_eq!(parse_preset(Some("F"), 13), Ok(PRESET_F));
+    }
+
+    #[test]
     fn default_preset_is_k_before_ada_and_m_from_ada_on() {
         // NGX's render-preset hint numbers: K is 11, M is 13.
         assert_eq!(default_preset(Arch::AmpereTuring), 11);
@@ -2337,7 +2490,8 @@ pub(crate) fn report(frames: f64) {
     let xess = crate::xess::report(frames);
     tracing::debug!(
         "  upscaler (PALMLINE_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
-         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
+         with nothing recorded (no host list or resource), {:.2} without an exposure texture, {:.2} given the bias mask \
+         (PALMLINE_DLSS_REACTIVE); {fsr}; {xess}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
          with FidelityFX",
@@ -2346,6 +2500,7 @@ pub(crate) fn report(frames: f64) {
         per(&RESETS),
         per(&SKIPPED),
         per(&NO_EXPOSURE),
+        per(&BIAS_BOUND),
         per(&QUERIES[0]),
         per(&QUERIES[1]),
         per(&QUERIES[2]),
@@ -2358,4 +2513,25 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+/// The render size a DLSS feature is made for: the context's largest
+/// render size, held to the output (an upscaler never renders more than it
+/// shows, and NGX refuses a feature whose render size is larger than its
+/// output), and never smaller than this dispatch's render size.
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
+}
+
+#[cfg(test)]
+#[test]
+fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
+    // The usual case: the context's largest render size, under the output.
+    assert_eq!(feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+    // A context declared larger than its output: held to the output.
+    assert_eq!(feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+    // A dispatch past the context's largest: the dispatch's size.
+    assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+    // Native: the output.
+    assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
 }

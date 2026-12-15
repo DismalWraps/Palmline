@@ -1391,6 +1391,486 @@ mod live_parts_tests {
         assert!(!same_decodes(&kept, &decodes[..1]));
     }
 
+    fn compacted_job() -> crate::rt::calls::Job {
+        let mut job = crate::rt::calls::Job { dest: 0x10000, flags: 0x21, geom_sig: 17, ..Default::default() };
+        job.info.ResultDataMaxSizeInBytes = 8192;
+        job
+    }
+
+    fn update_batch(range: u64, sparse: bool, order: &[u32]) -> (Vec<(usize, u64, Option<u32>)>, Option<u64>) {
+        use crate::rt::calls::{recording_jobs, refuse_build};
+        use crate::rt::record::{BuildSource, build_room, geom_signature, lock_for_span, post_slot, takes_size};
+        use std::{cell::RefCell, collections::BTreeMap};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
+
+        let make = |triangles| {
+            let mut job = compacted_job();
+            job.flags = 0x23;
+            job.count = 1;
+            let mut geometry = super::D3D12_RAYTRACING_GEOMETRY_DESC::default();
+            geometry.Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R16_UINT;
+            geometry.Anonymous.Triangles.IndexCount = triangles * 3;
+            job.geometries.push(geometry);
+            job.geom_sig = geom_signature(false, 1, &job.geometries);
+            if triangles == 2 && range == 8192 {
+                job.info.ResultDataMaxSizeInBytes = 12288;
+            }
+            if range == 4096 && triangles == 1 {
+                job.posts.push(0x30000);
+            }
+            job
+        };
+        let a = make(1);
+        let compacted = BuildSource { layout: (false, true, 3, a.geom_sig), bytes: 4096, gpu: a.dest };
+        let entries = RefCell::new(BTreeMap::from([(a.dest, compacted)]));
+        let clear = |dest| {
+            entries.borrow_mut().remove(&dest);
+        };
+        let current = || entries.borrow().get(&a.dest).copied();
+        let mut jobs = Vec::new();
+        for &triangles in order {
+            let mut job = make(triangles);
+            let need = job.reservation(&jobs, current).bytes;
+            if need > range {
+                refuse_build(&mut jobs, job.dest, clear);
+            } else {
+                job.placed_bytes = need;
+                jobs.push(job);
+            }
+        }
+
+        let mut recorded = Vec::new();
+        let mut slots = 0;
+        for (k, job) in recording_jobs(&mut jobs, clear) {
+            let mut span = sparse.then_some(job.placed_bytes);
+            let mut may_grow = true;
+            let (_, plan) = lock_for_span(
+                || ((), job.plan(current(), job.dest)),
+                span,
+                Some(range),
+                &mut may_grow,
+                |bytes| {
+                    span = Some(bytes);
+                    true
+                },
+            )
+            .unwrap();
+            if plan.bytes > build_room(span, Some(range)) {
+                clear(job.dest);
+                continue;
+            }
+            let sizes = takes_size(plan.flags, plan.updating().then_some(false), !job.posts.is_empty());
+            let slot = post_slot(Some(&()), sizes, &mut slots).map(|s| s.1);
+            recorded.push((k, plan.source, slot));
+            entries.borrow_mut().insert(job.dest, BuildSource { layout: (false, true, 3, job.geom_sig), bytes: plan.bytes, gpu: job.dest });
+        }
+        (recorded, current().map(|s| s.bytes))
+    }
+
+    /// A build refused after an update of the same structure in the call: the update is
+    /// recorded over its source, and the structure ends after it.
+    #[test]
+    fn batch_refusal_preserves_update_then_clears_destination() {
+        let run = |sparse| update_batch(8192, sparse, &[1, 2]);
+        let expected = (vec![(0, 0x10000, None)], None);
+        assert_eq!([run(false), run(true)], [expected.clone(), expected]);
+    }
+
+    #[test]
+    fn batch_refusal_allows_a_later_build_to_publish() {
+        let run = |sparse| update_batch(8192, sparse, &[1, 2, 1]);
+        let expected = (vec![(0, 0x10000, None), (2, 0, Some(0))], Some(8192));
+        assert_eq!([run(false), run(true)], [expected.clone(), expected]);
+    }
+
+    #[test]
+    fn batch_refusal_preserves_compacted_update_post_slot() {
+        let run = |sparse| update_batch(4096, sparse, &[1, 2]);
+        let expected = (vec![(0, 0x10000, Some(0))], None);
+        assert_eq!([run(false), run(true)], [expected.clone(), expected]);
+    }
+
+    #[test]
+    fn batch_refusal_alone_clears_destination() {
+        for sparse in [false, true] {
+            assert_eq!(update_batch(8192, sparse, &[2]), (vec![], None));
+            assert_eq!(update_batch(8192, sparse, &[1]), (vec![(0, 0x10000, None)], Some(4096)));
+        }
+    }
+
+    fn mixed_batch(order: impl IntoIterator<Item = crate::rt::calls::Job>) -> (Vec<u64>, Vec<Vec<u64>>) {
+        use crate::rt::calls::{recording_jobs, refuse_build};
+        use crate::rt::record::{BuildSource, build_runs};
+        use std::{cell::RefCell, collections::BTreeMap};
+
+        let a = compacted_job();
+        let compacted = BuildSource { layout: (false, true, 1, a.geom_sig), bytes: 4096, gpu: a.dest };
+        let control = BuildSource { gpu: 0x90000, ..compacted };
+        let entries = RefCell::new(BTreeMap::from([(a.dest, compacted), (0x20000, control)]));
+        let clear = |dest| {
+            entries.borrow_mut().remove(&dest);
+        };
+        let mut jobs = Vec::new();
+        for job in order {
+            if job.refused {
+                refuse_build(&mut jobs, job.dest, clear);
+            } else {
+                jobs.push(job);
+            }
+        }
+
+        let mut sources = Vec::new();
+        let mut tables = Vec::new();
+        // As in record_jobs, a run's instance tables are read before its builds are recorded.
+        for batch in build_runs(&mut jobs) {
+            for _ in batch.iter().filter(|j| j.instances.is_some()) {
+                let map = entries.borrow();
+                let items =
+                    map.iter().map(|(&at, s)| (false, at, s.gpu, 0, &(), None::<&()>, None::<&()>, None::<&()>));
+                tables.push(live_parts(items, map.len(), |_| 0).0);
+            }
+            for (_, job) in recording_jobs(batch, clear) {
+                if job.top {
+                    continue;
+                }
+                let plan = job.plan(entries.borrow().get(&job.dest).copied(), job.dest);
+                sources.push(plan.source);
+                entries.borrow_mut().insert(job.dest, BuildSource { bytes: plan.bytes, ..compacted });
+            }
+        }
+        (sources, tables)
+    }
+
+    fn top_job() -> crate::rt::calls::Job {
+        crate::rt::calls::Job { dest: 0x30000, top: true, count: 2, instances: Some((0x40000, 0)), ..Default::default() }
+    }
+
+    #[test]
+    fn mixed_batch_refusal_hides_only_the_refused_bottom() {
+        use crate::rt::calls::Job;
+        let (sources, tables) = mixed_batch([compacted_job(), Job::refusal(0x10000), top_job()]);
+        assert_eq!(sources, [0x10000]);
+        assert_eq!(tables, [vec![0x20000, 0x90000]]);
+    }
+
+    #[test]
+    fn mixed_batch_refusal_preserves_the_earlier_table() {
+        use crate::rt::calls::Job;
+        let (_, tables) = mixed_batch([top_job(), Job::refusal(0x10000), top_job()]);
+        assert_eq!(tables, [vec![0x10000, 0x10000, 0x20000, 0x90000], vec![0x20000, 0x90000]]);
+    }
+
+    #[test]
+    fn mixed_batch_refusal_allows_republication_before_the_top() {
+        use crate::rt::calls::Job;
+        let refused = || Job::refusal(0x10000);
+        let (sources, tables) = mixed_batch([compacted_job(), refused(), compacted_job(), top_job()]);
+        assert_eq!(sources, [0x10000, 0]);
+        assert_eq!(tables, [vec![0x10000, 0x10000, 0x20000, 0x90000]]);
+
+        // A table between the refusal and the build again tells a new entry from a stale one.
+        let (sources, tables) = mixed_batch([compacted_job(), refused(), top_job(), compacted_job(), top_job()]);
+        assert_eq!(sources, [0x10000, 0]);
+        assert_eq!(tables, [vec![0x20000, 0x90000], vec![0x10000, 0x10000, 0x20000, 0x90000]]);
+    }
+
+    fn packed_job(counts: &[u32]) -> crate::rt::calls::Job {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
+        let mut job = compacted_job();
+        job.count = counts.len() as u32;
+        for (g, &n) in counts.iter().enumerate() {
+            let mut geometry = super::D3D12_RAYTRACING_GEOMETRY_DESC::default();
+            geometry.Anonymous.Triangles.IndexFormat = DXGI_FORMAT_R16_UINT;
+            geometry.Anonymous.Triangles.IndexCount = n * 3;
+            geometry.Anonymous.Triangles.VertexCount = 3;
+            geometry.Anonymous.Triangles.VertexBuffer.StartAddress = 0x8000;
+            job.geometries.push(geometry);
+            job.decodes.push((g, (0x9000, 0), n, false, 65536));
+        }
+        job.geom_sig = crate::rt::record::geom_signature(false, job.count, &job.geometries);
+        job
+    }
+
+    fn check_packed_retry(counts: &[u32], expected_bytes: u64, expected_dispatches: &[(u32, u64)]) {
+        use crate::rt::passes::copy_view;
+        use crate::rt::record::{BuildSource, decode_indices};
+        use crate::rt::structures::{Kept, same_decodes};
+        use std::sync::Arc;
+
+        // A second job's single triangle gives the shared buffer of the call another 256 bytes.
+        let mut job = packed_job(counts);
+        let mut other = packed_job(&[1]);
+        let capacity = job.index_len() + other.index_len();
+        let mut shared = (0x100000, 0);
+        let snapshot = decode_indices(&mut job, &mut shared, Some(&()), |_, _, _| {}).unwrap();
+        let next = decode_indices(&mut other, &mut shared, Some(&()), |_, _, _| {}).unwrap();
+        assert_eq!(next.at[0].1, shared.0 + shared.1 - 256);
+        assert!(shared.1 <= capacity);
+        assert!(snapshot.at.iter().all(|&(_, at, ..)| (shared.0..shared.0 + capacity).contains(&at)));
+        let replacement = Arc::new(Kept { resource: (), at: snapshot.at.clone() });
+        assert!(same_decodes(&snapshot.at, &job.decodes));
+        let source = BuildSource { layout: (false, true, 1, job.geom_sig), bytes: 4096, gpu: job.dest };
+        let plan = job.plan(Some(source), job.dest);
+        assert!(plan.updating());
+        assert!(!plan.install_cached_indices(&snapshot, Some(&replacement), &mut job.geometries));
+
+        let bytes = job.index_len();
+        let base = 0x200000;
+        let mut dispatches = Vec::new();
+        let kept = decode_indices(&mut job, &mut (base, 0), Some(&()), |constants, _, to| {
+            dispatches.push((constants[0], to - base));
+        })
+        .unwrap();
+        assert_eq!(bytes, expected_bytes);
+        assert_eq!(dispatches, expected_dispatches);
+        assert!(same_decodes(&kept.at, &job.decodes));
+        let mut reused = packed_job(counts);
+        assert!(plan.install_cached_indices(&kept, Some(&kept), &mut reused.geometries));
+        for &(g, address, n, _) in &kept.at {
+            assert!((base..base + bytes).contains(&address));
+            for build in [&job, &reused] {
+                // SAFETY: the fixture made every geometry indexed triangles.
+                let t = unsafe { build.geometries[g].Anonymous.Triangles };
+                assert_eq!((t.IndexCount, t.IndexBuffer), (n * 3, address));
+                assert_eq!(copy_view(t.IndexBuffer), (address, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn packed_retry_mixed_keeps_trailing_empty_indices_in_range() {
+        check_packed_retry(&[10881, 0], 65536, &[(10881, 0)]);
+        check_packed_retry(&[1, 0, 1], 512, &[(1, 0), (1, 256)]);
+    }
+
+    #[test]
+    fn packed_retry_empty_has_a_live_index_binding() {
+        check_packed_retry(&[0], 256, &[]);
+    }
+
+    #[test]
+    fn packed_retry_all_empty_shares_one_live_index_binding() {
+        check_packed_retry(&[0, 0], 256, &[]);
+    }
+
+    #[test]
+    fn recording_reacquires_span_after_prior_job_clears_destination() {
+        use crate::rt::record::{BuildSource, lock_for_span};
+        use std::{collections::BTreeMap, sync::RwLock};
+
+        let mut prior = compacted_job();
+        let job = compacted_job();
+        let compacted = BuildSource { layout: (false, true, 1, 17), bytes: 4096, gpu: job.dest };
+        let entries = RwLock::new(BTreeMap::from([(job.dest, compacted)]));
+        prior.placed_bytes = prior.reservation(&[], || entries.read().unwrap().get(&job.dest).copied()).bytes;
+        let reserved = job
+            .reservation(std::slice::from_ref(&prior), || panic!("an earlier job at the same destination comes first"))
+            .bytes;
+        assert_eq!(reserved, 4096);
+        // The earlier job's scratch is short: its refusal ends the compacted source.
+        prior.info.UpdateScratchDataSizeInBytes = 2048;
+        prior.scratch = Some((0x20000, 1024));
+        let short = prior.plan(Some(compacted), prior.dest).scratch_bytes(&prior.info, prior.scratch, || {
+            entries.write().unwrap().remove(&job.dest);
+        });
+        assert!(short.is_none());
+        let mut acquired = Vec::new();
+        let mut may_grow = true;
+        let (locked, plan) = lock_for_span(
+            || {
+                let m = entries.write().unwrap();
+                let plan = job.plan(m.get(&job.dest).copied(), job.dest);
+                (m, plan)
+            },
+            Some(reserved),
+            Some(8192),
+            &mut may_grow,
+            |bytes| {
+                // The build is chosen again even where a source stands there again meanwhile.
+                entries.try_write().expect("map let go for the span").insert(job.dest, compacted);
+                acquired.push(bytes);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(acquired, [8192]);
+        assert_eq!((plan.source, plan.bytes), (job.dest, 4096));
+        assert!(locked.contains_key(&job.dest));
+        assert!(!may_grow);
+    }
+
+    #[test]
+    fn recording_grows_for_a_full_build_only_within_the_title_range() {
+        use crate::rt::record::{build_room, lock_for_span};
+        for (range, expected) in [(8192, Some(8192)), (4096, None)] {
+            let mut job = compacted_job();
+            job.info.ScratchDataSizeInBytes = 4096;
+            job.scratch = Some((0x20000, 4096));
+            let mut may_grow = true;
+            let mut acquired = None;
+            let (_, plan) = lock_for_span(
+                || ((), job.plan(None, job.dest)),
+                Some(4096),
+                Some(range),
+                &mut may_grow,
+                |bytes| {
+                    acquired = Some(bytes);
+                    true
+                },
+            )
+            .unwrap();
+            assert_eq!(plan.scratch_bytes(&job.info, job.scratch, || panic!("a full build's scratch fits")), Some(4096));
+            assert_eq!(acquired, expected);
+            assert_eq!((plan.flags, plan.source, plan.bytes), (1, 0, 8192));
+            assert_eq!(plan.bytes <= build_room(acquired.or(Some(4096)), Some(range)), expected.is_some());
+        }
+    }
+
+    #[test]
+    fn recording_bounds_retries_and_stops_if_sparse_backing_is_unavailable() {
+        use crate::rt::record::{build_room, lock_for_span};
+        let job = compacted_job();
+        let mut may_grow = true;
+        assert!(
+            lock_for_span(|| ((), job.plan(None, job.dest)), Some(4096), Some(8192), &mut may_grow, |_| false).is_none()
+        );
+        let (_, plan) = lock_for_span(|| ((), job.plan(None, job.dest)), Some(4096), Some(8192), &mut may_grow, |_| {
+            panic!("a span is grown once a job")
+        })
+        .unwrap();
+        assert!(plan.bytes > build_room(Some(4096), Some(8192)));
+    }
+
+    #[test]
+    fn recording_selects_cached_indices_only_from_the_locked_update() {
+        use super::D3D12_RAYTRACING_GEOMETRY_DESC;
+        use crate::rt::record::{BuildPlan, BuildSource, standing};
+        use crate::rt::structures::{Kept, same_decodes};
+        use std::sync::Arc;
+
+        let job = compacted_job();
+        let current = BuildSource { layout: (false, true, 1, 17), bytes: 4096, gpu: job.dest };
+        assert!(standing(&job, &[], current));
+        assert!(!standing(&job, &[compacted_job()], current));
+        assert!(!standing(&job, &[], BuildSource { gpu: job.dest + 4096, ..current }));
+        let update = job.plan(Some(current), job.dest);
+        let snapshot = Arc::new(Kept { resource: (), at: vec![(0, 0x3000, 1, false)] });
+        let replacement = Arc::new(Kept { resource: (), at: vec![(0, 0x4000, 1, false)] });
+        let decodes = [(0, (0x9000, 0), 1, false, 6)];
+        assert!(same_decodes(&snapshot.at, &decodes));
+        assert!(same_decodes(&replacement.at, &decodes));
+        let select = |plan: &BuildPlan, source| {
+            let mut geometry = [D3D12_RAYTRACING_GEOMETRY_DESC::default()];
+            let reused = plan.install_cached_indices(&snapshot, source, &mut geometry);
+            // SAFETY: the fixture describes one triangle geometry.
+            (reused, unsafe { geometry[0].Anonymous.Triangles.IndexBuffer })
+        };
+        assert_eq!(select(&update, Some(&snapshot)), (true, 0x3000));
+        assert_eq!(select(&update, Some(&replacement)), (false, 0));
+        assert_eq!(select(&update, None), (false, 0));
+        assert_eq!(select(&job.plan(None, job.dest), Some(&snapshot)), (false, 0));
+    }
+
+    #[test]
+    fn non_update_reserves_full_bytes_with_an_earlier_compacted_job() {
+        let mut prior = compacted_job();
+        prior.placed_bytes = 4096;
+        let mut job = compacted_job();
+        job.flags &= !0x20;
+        let plan = job.reservation(&[prior], || panic!("a full build looks nothing up in the map"));
+        assert_eq!((plan.flags, plan.source, plan.bytes), (1, 0, 8192));
+    }
+
+    #[test]
+    fn update_fallback_uses_the_source_standing_at_record_time() {
+        use crate::rt::record::{BuildSource, plan_build};
+
+        let gpu = 0x10000;
+        let source = BuildSource { layout: (false, true, 3, 17), bytes: 4096, gpu };
+        let plan = |current| plan_build(current, false, 0x23, 17, gpu, 8192);
+        let before = plan(Some(source));
+        assert_eq!((before.flags, before.source, before.bytes), (0x23, gpu, 4096));
+        for current in [
+            None,
+            Some(BuildSource { layout: (false, true, 1, 17), ..source }),
+            Some(BuildSource { layout: (false, true, 3, 18), ..source }),
+            Some(BuildSource { gpu: gpu + 4096, ..source }),
+        ] {
+            let after = plan(current);
+            assert_eq!((after.flags, after.source, after.bytes), (3, 0, 8192));
+        }
+        let replaced = plan(Some(BuildSource { bytes: 6144, ..source }));
+        assert_eq!((replaced.flags, replaced.source, replaced.bytes), (0x23, gpu, 6144));
+    }
+
+    #[test]
+    fn update_fallback_reserves_full_bytes_for_incompatible_layouts() {
+        use super::D3D12_RAYTRACING_GEOMETRY_DESC;
+        use crate::rt::record::{BuildSource, geom_signature, plan_build};
+
+        let mut triangle = D3D12_RAYTRACING_GEOMETRY_DESC::default();
+        let bare = geom_signature(false, 1, &[triangle]);
+        triangle.Anonymous.Triangles.Transform3x4 = 0x1000;
+        let transformed = geom_signature(false, 1, &[triangle]);
+        let current = BuildSource { layout: (false, true, 3, transformed), bytes: 4096, gpu: 0x10000 };
+        let reserve = |s, flags, sig| plan_build(Some(s), false, flags, sig, 0x10000, 8192).bytes;
+        assert_eq!(reserve(current, 0x23, transformed), 4096);
+        for bytes in [4096, 12288] {
+            let s = BuildSource { bytes, ..current };
+            assert_eq!(reserve(s, 0x21, transformed), 8192, "other build flags");
+            assert_eq!(reserve(s, 0x23, bare), 8192, "a transform where there was none");
+            assert_eq!(reserve(s, 0x23, geom_signature(false, 2, &[triangle, triangle])), 8192, "another geometry count");
+        }
+    }
+
+    /// The size check `record_jobs` makes before a build is recorded: `plan_build` decides what
+    /// the build writes, `build_room` how many bytes it may write. With no span
+    /// (`PALMLINE_WINE_NO_SPARSE`, whole buffers) the title's range alone must still bound it.
+    #[test]
+    fn a_build_never_writes_past_the_range_the_title_gave_it() {
+        use crate::rt::record::{BuildSource, build_room, geom_signature, plan_build};
+
+        // (existing structure, flags asked, geometry signature, standing size, full build size,
+        // span bytes, the title's range) -> recorded or refused, as `record_jobs` decides it.
+        let decide = |existing: (bool, bool, u32, u64),
+                      flags: u32,
+                      sig: u64,
+                      standing: u64,
+                      full: u64,
+                      span: Option<u64>,
+                      range: Option<u64>| {
+            let source = BuildSource { layout: existing, bytes: standing, gpu: 4096 };
+            plan_build(Some(source), false, flags, sig, 4096, full).bytes <= build_room(span, range)
+        };
+        let sig = geom_signature(false, 3, &[]);
+        let other = geom_signature(false, 4, &[]);
+        let existing = (false, true, 0x05, sig);
+        const KIB4: u64 = 4096;
+        const KIB8: u64 = 8192;
+
+        // No span, 4 KiB of range, a 4 KiB standing structure, an 8 KiB full build: an update in
+        // place fits exactly.
+        assert!(decide(existing, 0x25, sig, KIB4, KIB8, None, Some(KIB4)));
+        // The geometry changed: the update is a full build, 8 KiB into 4 KiB of range: refused.
+        assert!(!decide(existing, 0x25, other, KIB4, KIB8, None, Some(KIB4)));
+        // A smaller span wins over the title's range.
+        assert!(!decide(existing, 0x25, sig, KIB4, KIB8, Some(2048), Some(KIB4)));
+        // No block and no span (a rehydrate's): not limited by this check.
+        assert!(decide(existing, 0x05, sig, KIB4, KIB8, None, None));
+
+        // The reported case: a 64,896-byte rebuild of a structure the title compacted into
+        // 42,112 bytes. Refused with no span, and with a 65,536-byte span that would let it in.
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert!(!decide(existing, 0x25, other, COMPACTED, REBUILD, None, Some(COMPACTED)));
+        assert!(!decide(existing, 0x25, other, COMPACTED, REBUILD, Some(65_536), Some(COMPACTED)));
+        // Control: the compatible update writes the compacted size, an exact fit.
+        assert!(decide(existing, 0x25, sig, COMPACTED, REBUILD, None, Some(COMPACTED)));
+        assert!(decide(existing, 0x25, sig, COMPACTED, REBUILD, Some(65_536), Some(COMPACTED)));
+        // An update with nothing standing there is a full build's size.
+        assert_eq!(plan_build(None, false, 0x25, sig, 4096, REBUILD).bytes, REBUILD);
+    }
+
     #[test]
     fn update_compatible_rejects_flag_and_geometry_mismatches() {
         use super::{ D3D12_RAYTRACING_GEOMETRY_DESC, D3D12_RAYTRACING_GEOMETRY_DESC_0, D3D12_RAYTRACING_GEOMETRY_FLAG_NONE, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES};

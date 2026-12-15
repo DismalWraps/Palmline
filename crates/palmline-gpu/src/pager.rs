@@ -2424,14 +2424,14 @@ mod tests {
     #[test]
     fn the_floor_is_never_past_half_a_small_cards_memory() {
         const MIB: u64 = 1 << 20;
-        let figures = Some(crate::cardmem::Figures { system: 16 << 30, budget: 3584 * MIB, used: 0, commit_room: u64::MAX, small: false });
+        let figures = Some(crate::cardmem::Figures { system: 16 << 30, budget: 3584 * MIB, used: 0, commit_room: u64::MAX, small: false, shared: crate::cardmem::Shared::NONE });
         assert_eq!(auto_stream_budget_for_adapter(figures, 4 << 30, Some(false)), 2048 * MIB);
     }
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
     fn sample(system: u64, budget: u64) -> Option<crate::cardmem::Figures> {
-        Some(crate::cardmem::Figures { system, budget, used: 0, commit_room: u64::MAX, small: false })
+        Some(crate::cardmem::Figures { system, budget, used: 0, commit_room: u64::MAX, small: false, shared: crate::cardmem::Shared::NONE })
     }
 
     #[test]

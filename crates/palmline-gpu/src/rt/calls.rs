@@ -20,17 +20,17 @@ use super::{
     C_COPY_WITHOUT, C_NO_LIST, C_NO_MEMORY, C_POST_ASKED, C_POST_OTHER_TYPE, C_REHYDRATE_OVER,
     C_SCRATCH_NONE, C_SCRATCH_NOT_OWNED, C_SCRATCH_UNALIGNED, C_TRANSFORMS, ready,
 };
-use super::blocks::placed;
+use super::blocks::{BlockRange, placed};
 #[cfg(feature = "diagnostics")]
 use super::hits::{MADE, Made, Source, TOPS, with};
 use super::inputs::{COPIES, job, size_job};
 #[cfg(feature = "diagnostics")]
 use super::leaves::leaf_flags;
 use super::live::keep_span;
-use super::passes::{MOST_GROUPS, pre_copy_uav_targets, structure_copy_wait, uav_barrier_for};
+use super::passes::{MOST_GROUPS, decoded_indices, pre_copy_uav_targets, structure_copy_wait, uav_barrier_for};
 use super::pool::{POS, Range, X_COPIED, allocate};
-use super::record::{AsClone, keeps_whole, record};
-use super::structures::{Structure, gone, map, map_read, put_on};
+use super::record::{ALLOW_UPDATE, AsClone, BuildPlan, BuildSource, keeps_whole, plan_build, record};
+use super::structures::{Kept, Structure, gone, map, map_read, put_on};
 
 // ---- the hooks ----
 
@@ -46,8 +46,12 @@ pub(super) fn read<T: Copy + Default>(at: u64) -> Option<T> {
 }
 
 /// One structure of a call, as the host builds it.
+#[derive(Default)]
 pub(super) struct Job {
     pub(super) dest: u64,
+    /// A refused build, kept in the call's order only to end the structure at its destination
+    /// there ([`refuse_build`]): no inputs or resources are prepared for it.
+    pub(super) refused: bool,
     pub(super) top: bool,
     pub(super) flags: u32,
     pub(super) count: u32,
@@ -56,9 +60,13 @@ pub(super) struct Job {
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap,
     /// the packed buffer's bytes from the source's address and bias).
     pub(super) decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
-    /// Bottom level: its decoded indices kept for its updates ([`Kept`]): an update's taken from
-    /// the structure it updates in place of [`decodes`](Job::decodes), a full build's made by it.
-    pub(super) kept: Option<std::sync::Arc<super::structures::Kept>>,
+    /// Bottom level, an update: the decoded indices the structure it updates kept ([`Kept`]),
+    /// as the map had them before the call was recorded. Taken in place of
+    /// [`decodes`](Job::decodes) only once the structure standing there is checked again, under
+    /// the map's lock, to still hold these very indices.
+    pub(super) cached: Option<Arc<Kept>>,
+    /// Bottom level: the decoded indices this build records and keeps for its updates.
+    pub(super) kept: Option<Arc<Kept>>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     pub(super) positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -75,15 +83,19 @@ pub(super) struct Job {
     pub(super) array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     pub(super) info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
-    /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
-    /// (a prebuilt structure, in a [`Slab`]).
-    pub(super) block: Option<ID3D12Resource>,
-    /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
-    /// taken for ([`placed`]).
-    pub(super) span: Option<(Arc<Span>, u64)>,
-    /// A build's: the range the title gave its destination, read at the call with the span
-    /// ([`placed`]). 0 for a rehydrate's (it has no block).
-    pub(super) range: u64,
+    /// What an update of the structure must keep of its geometries or instances
+    /// ([`geom_signature`](super::record::geom_signature)), of the inputs as the build takes
+    /// them, transforms still to be put in upload memory included ([`size_job`]).
+    pub(super) geom_sig: u64,
+    /// A build's: the [`Block`] its destination lies in, with the range the title gave it and
+    /// the destination's place in a reserved buffer ([`placed`]). `None` for a rehydrate's (a
+    /// prebuilt structure, in a [`Slab`]).
+    pub(super) block: Option<BlockRange>,
+    /// A build's in a reserved block: the span of its destination's bytes ([`placed`]).
+    pub(super) span: Option<Arc<Span>>,
+    /// A build's: the bytes reserved for it at the call ([`Job::reservation`]), which a later
+    /// update of the same structure in the call takes as its source's size.
+    pub(super) placed_bytes: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -97,6 +109,77 @@ pub(super) struct Job {
     /// Bottom level: where each geometry's triangles are in title memory, for the report.
     #[cfg(feature = "diagnostics")]
     pub(super) sources: Vec<Source>,
+}
+
+impl Job {
+    /// A refused build at `dest` ([`Job::refused`]).
+    pub(super) fn refusal(dest: u64) -> Self {
+        Self { dest, refused: true, ..Default::default() }
+    }
+
+    /// The bytes its packed indices take decoded ([`decoded_indices`]); with any at all, at
+    /// least 256: a build whose packed geometries have no triangles still needs a live index
+    /// buffer, on 256 bytes.
+    pub(super) fn index_len(&self) -> u64 {
+        if self.decodes.is_empty() {
+            return 0;
+        }
+        self.decodes.iter().map(|d| decoded_indices(d.2)).sum::<u64>().max(256)
+    }
+
+    /// The build reserved for at the call: an update of the structure an earlier job of the
+    /// call builds at the same destination takes that build as its source (none, where that
+    /// build was refused); else of the structure mapped there now (`mapped`).
+    pub(super) fn reservation(&self, earlier: &[Job], mapped: impl FnOnce() -> Option<BuildSource>) -> BuildPlan {
+        let current = if self.flags & 0x20 == 0 {
+            None
+        } else if let Some(prior) = earlier.iter().rev().find(|j| j.dest == self.dest) {
+            (!prior.refused).then_some(BuildSource {
+                layout: (prior.top, prior.flags & ALLOW_UPDATE != 0, prior.flags & !0x20, prior.geom_sig),
+                bytes: prior.placed_bytes,
+                gpu: self.dest,
+            })
+        } else {
+            mapped()
+        };
+        self.plan(current, self.dest)
+    }
+
+    /// The build of this job over the structure `current` at card address `gpu` ([`plan_build`]).
+    pub(super) fn plan(&self, current: Option<BuildSource>, gpu: u64) -> BuildPlan {
+        plan_build(current, self.top, self.flags, self.geom_sig, gpu, self.info.ResultDataMaxSizeInBytes)
+    }
+}
+
+/// The structure at `dest` ends: it is not built, and nothing names it.
+pub(super) fn clear_destination(dest: u64) {
+    map().as_mut().and_then(|m| gone(m, dest));
+}
+
+/// A build at `dest` is refused. Where an earlier job of the call builds or updates that
+/// structure, or is a top level whose instances may name it, the structure ends only where the
+/// call's builds are recorded, in their order ([`recording_jobs`]): an earlier update keeps its
+/// source and its compacted size, and an earlier top level the bottom levels it names. Else it
+/// ends here (`clear`).
+pub(super) fn refuse_build(jobs: &mut Vec<Job>, dest: u64, clear: impl FnOnce(u64)) {
+    if jobs.iter().any(|j| j.dest == dest || j.instances.is_some()) {
+        jobs.push(Job::refusal(dest));
+    } else {
+        clear(dest);
+    }
+}
+
+/// The jobs to record with their index in the call (which the instance tables, the copies and
+/// the compacted sizes go by); a refused one's structure ends where it comes (`clear`).
+pub(super) fn recording_jobs(jobs: &mut [Job], mut clear: impl FnMut(u64)) -> impl Iterator<Item = (usize, &mut Job)> {
+    jobs.iter_mut().enumerate().filter_map(move |(k, job)| {
+        if job.refused {
+            clear(job.dest);
+            None
+        } else {
+            Some((k, job))
+        }
+    })
 }
 
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
@@ -114,7 +197,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
-    let mut jobs = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
@@ -125,29 +208,39 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
-            // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
-                .flatten();
-            let (need, what) = match standing {
-                Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
-                None => (job.info.ResultDataMaxSizeInBytes, "a build"),
+            // it allocated at the compacted size. An update its source does not take (none
+            // there, other flags or geometries) is made a full build ([`record_jobs`]) and
+            // needs a full build's. The source is an earlier build of the call at the same
+            // destination, else the structure mapped there; it is checked again where the
+            // build is recorded.
+            let plan = job.reservation(&jobs, || map_read().as_ref().and_then(|m| m.get(&dest)).map(BuildSource::from));
+            let need = plan.bytes;
+            let what = match (plan.updating(), job.flags & 0x20 != 0) {
+                (true, _) => "an update",
+                (_, true) => "an update its structure does not take, a full build",
+                _ => "a build",
             };
-            let Some((block, span, range)) = placed(dest, need, what) else { continue };
-            let Some(scratch) = title_scratch(dest, scratches[i as usize], &scratches) else { continue };
+            let Some((block, span)) = placed(dest, need, what) else {
+                refuse_build(&mut jobs, dest, clear_destination);
+                continue;
+            };
+            let Some(scratch) = title_scratch(scratches[i as usize], &scratches) else {
+                refuse_build(&mut jobs, dest, clear_destination);
+                continue;
+            };
             job.block = Some(block);
-            job.span = span.map(|s| (s, need));
-            job.range = range;
+            job.span = span;
+            job.placed_bytes = need;
             job.scratch = Some(scratch);
             jobs.push(job);
+        } else {
+            refuse_build(&mut jobs, dest, clear_destination);
         }
     }
     record(list, jobs, false);
 }
 
-/// The scratch the title gave the build of the structure at `dest`: its address `at` in the
+/// The scratch the title gave a build: its address `at` in the
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
 /// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
@@ -156,12 +249,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
-/// counted (the record at `dest` ends), when the description names no scratch, the address
+/// counted (the caller ends the structure), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(at: u64, all: &[u64]) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
-        map().as_mut().and_then(|m| gone(m, dest));
         None
     };
     if at == 0 {
@@ -251,6 +343,8 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
             jobs.push(job);
+        } else {
+            refuse_build(&mut jobs, dest, clear_destination);
         }
     }
     record(list, jobs, true);
@@ -301,9 +395,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span, _)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let Some((placement, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+        clear_destination(dest);
         return;
     };
+    let block = placement.resource;
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         let mut m = map();
         let m = m.get_or_insert_with(BTreeMap::new);
@@ -449,24 +545,21 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
 /// 16 bytes, as D3D12 asks), and points their geometries' `Transform3x4` there. Without
-/// upload memory the jobs that have transforms are taken out (counted: no buffer) and their
-/// structures lose any host structure. In diagnostics builds the title's bytes are read again when the list is submitted, where the mirror read
+/// upload memory the jobs that have transforms are refused (counted: no buffer) and their
+/// structures lose any host structure, in the order of the call's builds. In diagnostics builds the title's bytes are read again when the list is submitted, where the mirror read
 /// them before, and compared ([`transforms_checked`]).
-pub(super) fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
+pub(super) fn place_transforms(l: &HostList, jobs: &mut [Job]) {
     let n: usize = jobs.iter().map(|j| j.transforms.len()).sum();
     if n == 0 {
         return;
     }
     let Some((gpu, data)) = l.scratch(48 * n as u64) else {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
-        let mut m = map();
-        jobs.retain(|j| {
-            if j.transforms.is_empty() {
-                return true;
+        for job in jobs {
+            if !job.transforms.is_empty() {
+                *job = Job::refusal(job.dest);
             }
-            m.as_mut().and_then(|m| gone(m, j.dest));
-            false
-        });
+        }
         return;
     };
     let mut at = 0u64;

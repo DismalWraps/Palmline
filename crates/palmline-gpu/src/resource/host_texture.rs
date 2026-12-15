@@ -372,6 +372,30 @@ impl HostTexture {
     }
 }
 
+impl HostTexture {
+    /// A host copy of `texture` for tests, with no device: one subresource,
+    /// no bytes counted.
+    #[cfg(test)]
+    pub(crate) fn for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> HostTexture {
+        HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        HostTexture {
+            texture,
+            layouts: std::sync::Mutex::new(Layouts::new(0)),
+            shape: [1; 3],
+            bytes: 0,
+            flags: 0,
+            filled: false,
+            fed: false.into(),
+            #[cfg(feature = "diagnostics")]
+            list_wrote: false.into(),
+            casts: Box::default(),
+            cast_viewed: false.into(),
+            rest: None,
+            pooled: false,
+        }
+    }
+}
+
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;

@@ -621,6 +621,37 @@ fn took(result: windows::core::HRESULT) -> bool {
     result.0 == 0
 }
 
+/// Whether the swap chain may be made again or resized now, given whether
+/// Streamline let go of its buffers ([`crate::slfg::resizing`]). If not, the
+/// presenter stays as it is and this present shows nothing; its frame's inputs
+/// are taken here (no tags follow), so the next frame has no earlier camera.
+fn swap_chain_may_change(released: bool) -> bool {
+    swap_chain_may_change_with(released, crate::dlssfg::for_streamline)
+}
+
+fn swap_chain_may_change_with<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
+    if !released {
+        let _ = take_frame(false);
+    }
+    released
+}
+
+#[cfg(test)]
+mod swap_chain_change_tests {
+    use super::swap_chain_may_change_with;
+
+    #[test]
+    fn a_held_swap_chain_takes_this_frames_inputs_once() {
+        let mut taken = Vec::new();
+        assert!(!swap_chain_may_change_with(false, |enabled| {
+            taken.push(enabled);
+            None::<()>
+        }));
+        assert_eq!(taken, [false]);
+        assert!(swap_chain_may_change_with(true, |_| -> Option<()> { panic!("a released swap chain keeps the frame") }));
+    }
+}
+
 #[cfg(test)]
 mod present_count_tests {
     use super::{presented, took};
@@ -879,15 +910,17 @@ impl Host {
             // IsWindow alone can succeed for a recycled handle.
             && (SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd))
         {
+            // As before a resize: nothing of ours still holds a back buffer.
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            if !swap_chain_may_change(crate::slfg::resizing()) {
+                return None;
+            }
             tracing::warn!(
                 hwnd = format_args!("{:p}", p.hwnd.0),
                 frame,
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
-            // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
             window_destroyed(p.hwnd.0);
             if let Some(p) = presenter.as_mut()
@@ -958,7 +991,9 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            crate::slfg::resizing();
+            if !swap_chain_may_change(crate::slfg::resizing()) {
+                return None;
+            }
             if p.intel {
                 // The lists that tagged have run (settled above); Intel's own
                 // work on the queue it was given has too, or the resize waits

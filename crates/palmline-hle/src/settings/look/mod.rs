@@ -47,6 +47,7 @@ use palmline_game::settings::Page;
 use super::menu::{
     self, BACK, CONFIRM, ControlRow, DOWN, LEFT, MenuMouse, NEXT_PAGE, PREV_PAGE, QUIT, RESET, RESET_ALL, RESTART, RIGHT, UP,
 };
+use super::scaler::{self, SizeRow};
 use super::{State, extra, switches};
 use crate::modules::gameinput::mouse;
 
@@ -151,10 +152,15 @@ struct Category {
 ///
 /// * `PALMLINE_...`: a start switch (`super::switches::SWITCHES`);
 /// * `+key`: a start option (`super::extra::STARTS`);
-/// * `*name`: one of the menu's own rows ([`special`]);
+/// * `*name`: one of the menu's own rows ([`special`]); [`RENDER_SIZE`], the
+///   render-size row of the upscaler chosen (`super::scaler::size_row`);
 /// * anything else: an option of the settings file, passed over when there
 ///   is none by that key or when a start switch reads its variable (the
 ///   switch's row stands for it).
+///
+/// The upscaler is one row, `PALMLINE_UPSCALER`'s, and its render size one;
+/// the switches and the option they stand for (`PALMLINE_TITLE_UPSCALER`,
+/// `PALMLINE_RENDER_SCALE`, `scaling_mode`) have no row of their own.
 ///
 /// Every tested option the layout does not name is put under "Other" in the
 /// first category; the untested ones go to the last, "Advanced".
@@ -168,7 +174,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ),
             (
                 "look.section.render",
-                &["PALMLINE_RENDER_SCALE", "PALMLINE_TITLE_UPSCALER", "scaling_mode", "taa", "texture_detail", "+graphics_preset"],
+                &["PALMLINE_UPSCALER", "*render_size", "taa", "texture_detail", "+graphics_preset"],
             ),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
@@ -183,14 +189,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.upscaler",
-                &[
-                    "PALMLINE_UPSCALER",
-                    "PALMLINE_UPSCALER_SCALE",
-                    "upscaler_sharpening",
-                    "PALMLINE_DLSS_PRESET",
-                    "PALMLINE_DLSS_PATH",
-                    "PALMLINE_XESS_PATH",
-                ],
+                &["upscaler_sharpening", "PALMLINE_DLSS_PRESET", "PALMLINE_DLSS_PATH", "PALMLINE_XESS_PATH"],
             ),
             (
                 "look.section.generation",
@@ -233,6 +232,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     ("look.cat.memory", &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])]),
 ];
+
+/// The layout's name of the render-size row.
+const RENDER_SIZE: &str = "*render_size";
 
 /// The untested options' sections in the last category, by their keys.
 const UNTESTED_SECTIONS: [&str; 4] = ["look.section.quality", "look.section.shadows", "look.section.textures", "look.section.water"];
@@ -304,6 +306,13 @@ fn categories(s: &State) -> Vec<Category> {
                     items: keys
                         .iter()
                         .flat_map(|&k| {
+                            if k == RENDER_SIZE {
+                                return match scaler::size_row(s) {
+                                    Some(SizeRow::Switch(i)) => vec![Item::Switch(i)],
+                                    Some(SizeRow::Opt(o)) => vec![Item::Opt(o)],
+                                    None => Vec::new(),
+                                };
+                            }
                             if k.starts_with("PALMLINE_") {
                                 return switches::index_of(k).map(Item::Switch).into_iter().collect();
                             }
@@ -326,9 +335,10 @@ fn categories(s: &State) -> Vec<Category> {
                 .collect(),
         })
         .collect();
-    // The options on the mod menu's Mod settings page are not the menu's own.
+    // The options on the mod menu's Mod settings page are not the menu's own; the game's render
+    // scale is the render-size row's, also while it is not shown.
     for (o, opt) in s.opts.iter().enumerate() {
-        if super::ON_MOD_PAGE.contains(&opt.def.key) {
+        if super::ON_MOD_PAGE.contains(&opt.def.key) || opt.def.key == scaler::OWN_SCALE {
             placed[o] = true;
         }
     }
@@ -388,7 +398,9 @@ pub(super) fn text_names() -> Vec<&'static str> {
 /// an action).
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() && scaler::size_refused(s, o).is_none() => {
+            Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted)))
+        }
         Item::Switch(i) if switches::unavailable(s, i).is_none() => {
             let (values, at) = switches::values(s, i);
             Some((values.len(), at))
@@ -476,7 +488,8 @@ fn refused(s: &State, item: &Item) -> Option<String> {
             .def
             .env
             .filter(|_| s.opts[o].env.is_some())
-            .map(|var| palmline_core::i18n::format("menu.note.fixed_by_env", &[&var])),
+            .map(|var| palmline_core::i18n::format("menu.note.fixed_by_env", &[&var]))
+            .or_else(|| scaler::size_refused(s, o)),
         Item::Switch(i) => switches::unavailable(s, i),
         Item::Start(i) if extra::fixed(i) => Some(t("look.start.fixed").to_owned()),
         Item::Control(row) if control_fixed(row) => Some(t("look.controls.fixed_pad").to_owned()),
@@ -754,7 +767,7 @@ fn act_now(s: &mut State, act: u32) {
             for item in &list {
                 match *item {
                     Item::Opt(o) if s.opts[o].env.is_none() => menu::change(s, o, None),
-                    Item::Switch(i) if switches::chosen(s, i).is_some() => {
+                    Item::Switch(i) if switches::is_set(s, i) => {
                         switches::set(s, i, None);
                     }
                     _ => {}
@@ -914,7 +927,7 @@ fn act_now(s: &mut State, act: u32) {
         // Back to its default is still allowed for a switch of no use in this run.
         if act & RESET != 0
             && let Item::Switch(i) = item
-            && switches::chosen(s, i).is_some()
+            && switches::is_set(s, i)
         {
             s.menu.note = Some(switches::set(s, i, None));
         } else {
@@ -1043,8 +1056,10 @@ pub(in crate::settings) mod tests {
         assert_eq!(untested_section("lighting_quality"), 0);
     }
 
-    /// Every start switch has its row in one of the categories, once, and
-    /// each `*name` of the layout is one of the menu's own rows.
+    /// Every start switch has its row in one of the categories, once (the
+    /// upscaler mode's as the render-size row; the two the upscaler row
+    /// stands for none), and each `*name` of the layout is one of the menu's
+    /// own rows.
     #[test]
     fn every_switch_has_one_row_and_every_special_row_exists() {
         let mut seen = vec![0; switches::SWITCHES.len()];
@@ -1053,6 +1068,8 @@ pub(in crate::settings) mod tests {
                 for k in *keys {
                     if k.starts_with("PALMLINE_") {
                         seen[switches::index_of(k).unwrap_or_else(|| panic!("{k} is no start switch"))] += 1;
+                    } else if *k == RENDER_SIZE {
+                        seen[switches::index_of(scaler::UPSCALER_SCALE).expect("the upscaler mode")] += 1;
                     } else if let Some(name) = k.strip_prefix('*') {
                         assert!(!special(name).is_empty(), "{k}");
                     } else if let Some(key) = k.strip_prefix('+') {
@@ -1062,7 +1079,7 @@ pub(in crate::settings) mod tests {
             }
         }
         for (sw, n) in switches::SWITCHES.iter().zip(seen) {
-            assert_eq!(n, 1, "{}", sw.var);
+            assert_eq!(n, usize::from(!scaler::FOLDED.contains(&sw.var)), "{}", sw.var);
         }
     }
 
@@ -1087,6 +1104,50 @@ pub(in crate::settings) mod tests {
         // The row says why it waits for the next start, in the player's language.
         let reason = palmline_core::i18n::text("setting.start_reason.weather_hook");
         assert!(super::super::file::when_localized(def.when).contains(reason));
+    }
+
+    /// The picture's render size section starts with the one upscaler row and the one
+    /// render-size row: the game's render scale with the game's own upscaler, the upscaler mode
+    /// with one of Palmline's. Neither of the two switches the upscaler row stands for has a row,
+    /// and there is one render-size row in all the categories.
+    #[test]
+    fn one_upscaler_row_and_the_render_size_row_that_applies() {
+        use palmline_game::settings::SETTINGS;
+        let up = switches::index_of(scaler::UPSCALER).expect("upscaler");
+        let mode = switches::index_of(scaler::UPSCALER_SCALE).expect("upscaler mode");
+        for (name, start, ours) in [("own", "", false), ("ours", "[switches]\nPALMLINE_UPSCALER = fsr\n", true)] {
+            let dir = std::env::temp_dir().join(format!("palmline-look-scaler-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("folder");
+            std::fs::write(dir.join(super::super::start_file::FILE_NAME), start).expect("start file");
+            let path = dir.join("settings.ini");
+            let s = State {
+                path: path.clone(),
+                file: super::super::file::File::parse(""),
+                opts: SETTINGS
+                    .iter()
+                    .map(|def| crate::settings::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                    .collect(),
+                menu: super::super::menu::Menu::default(),
+                manager: None,
+                live: false,
+                applied: false,
+                start: switches::Board::load(&path),
+            };
+            let own = s.opts.iter().position(|o| o.def.key == scaler::OWN_SCALE).expect("scaling_mode");
+            let cats = categories(&s);
+            let render = cats[0].sections.iter().find(|x| x.title == "look.section.render").expect("render size");
+            let size = if ours { Item::Switch(mode) } else { Item::Opt(own) };
+            assert_eq!(&render.items[..2], &[Item::Switch(up), size], "{name}");
+            let all: Vec<Item> = cats.iter().flat_map(rows).collect();
+            assert_eq!(all.iter().filter(|&&i| i == Item::Switch(mode) || i == Item::Opt(own)).count(), 1, "{name}");
+            assert_eq!(all.iter().filter(|&&i| i == Item::Switch(up)).count(), 1, "{name}");
+            for var in scaler::FOLDED {
+                let i = switches::index_of(var).expect("switch");
+                assert!(!all.contains(&Item::Switch(i)), "{name}: {var}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// The controls category keeps keyboard driving and every key binding.

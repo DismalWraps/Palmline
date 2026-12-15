@@ -207,6 +207,11 @@ pub(crate) struct Pending {
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
     world: AtomicBool,
+    /// Holds one of the world load's places
+    /// ([`world_load::mark_for_world_load`]). Set and cleared under
+    /// [`QUEUE`], so a worker deciding to let the pipeline go sees a
+    /// creation of the world's load that came while it was making it.
+    world_place: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -272,6 +277,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             played: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            world_place: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -295,6 +301,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             played: AtomicBool::new(false),
             world: AtomicBool::new(false),
+            world_place: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -329,13 +336,11 @@ impl Pending {
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
             return;
         }
+        // (made before the panic: what it holds stays)
+        self.publish(None);
+        let unavailable = matches!(self.made.get(), Some(None));
         let (lock, done) = &waits::DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // (made before the panic: what it holds stays)
-        let unavailable = match self.made.get() {
-            Some(made) => made.is_none(),
-            None => self.made.set(None).is_ok(),
-        };
         done.notify_all();
         tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
     }
@@ -350,13 +355,13 @@ impl Pending {
         if is_bad_key(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (PALMLINE_WARM_BAD=0: the list is unread)");
-            let _ = self.made.set(None);
+            self.publish(None);
             made_one();
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
-            let _ = self.made.set(None);
+            self.publish(None);
             made_one();
             return;
         }
@@ -487,9 +492,6 @@ impl Pending {
             return;
         };
         if made.is_none() || !self.release_if_unasked(keep_resident) {
-            if world && made.is_some() {
-                WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
-            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             if (keep_drawn || keep_quad || world || background)
@@ -501,7 +503,7 @@ impl Pending {
             if played && !compute {
                 KEPT_PLAYED.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             }
-            let _ = self.made.set(made);
+            self.publish(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -519,16 +521,42 @@ impl Pending {
         }
     }
 
+    /// Publishes what making it gave, once. For a graphics pipeline, under
+    /// [`QUEUE`]: one not made gives back its world-load place
+    /// ([`world_load::return_world_place`]), so the cap counts only what can
+    /// still be kept, and one made for the world's load is counted as kept.
+    fn publish(&self, made: Option<HostPipeline>) {
+        let available = made.is_some();
+        if self.made.set(made).is_err() || self.computes() {
+            return;
+        }
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if !available {
+            world_load::return_world_place(&world_load::WORLD_LOAD_MARKED, self);
+        } else if self.world.load(Ordering::Relaxed) {
+            WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Leaves a disk-warmed pipeline available to be queued by its first
-    /// draw. An ask racing the warmup observes this change under QUEUE.
+    /// draw. An ask racing the warmup observes this change under QUEUE, and
+    /// so does a creation of the world's load that marked it to keep
+    /// ([`world_load::mark_for_world_load`]) after the worker had decided
+    /// what to keep: it is kept (unless the commit guard is down), not let
+    /// go with the world about to draw it.
     pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
         if keep_resident {
             return false;
         }
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+        if release_refused(
+            self.asked.load(Ordering::Relaxed),
+            self.world.load(Ordering::Relaxed),
+            DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+        ) {
             return false;
         }
+        world_load::return_world_place(&world_load::WORLD_LOAD_MARKED, self);
         self.warmed.store(true, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
@@ -756,6 +784,13 @@ fn warm_or_make<T>(
         return None;
     }
     Some(host())
+}
+
+/// Whether [`Pending::release_if_unasked`] keeps a made pipeline after all,
+/// read under [`QUEUE`]: a draw asked for it (`asked` is a frame), or the
+/// world's load marked it to keep (`world`) while the commit guard is up.
+fn release_refused(asked: u64, world: bool, commit_low: bool) -> bool {
+    asked != u64::MAX || kept_under_commit_guard(world, commit_low)
 }
 
 /// Which counters a pipeline [`warm_or_make`] passed over adds to:

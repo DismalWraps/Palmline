@@ -124,6 +124,11 @@ pub(crate) struct HostList {
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
     pub(super) card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    /// The bind a draw or dispatch is in, for those copies
+    /// ([`HostList::card_group`]): `CARD_GROUP_NONE`, `CARD_GROUP_OPEN`, or
+    /// `CARD_GROUP_PENDING` (a copy recorded, the buffer still a copy's
+    /// destination, its transition to the read states owed at the bind's end).
+    pub(super) card_group: std::sync::atomic::AtomicU8,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -493,6 +498,7 @@ impl HostList {
             // in the common state again.
             (c.1, c.2) = (0, false);
         }
+        self.card_group.store(super::deferred::CARD_GROUP_NONE, Ordering::Relaxed);
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
         {

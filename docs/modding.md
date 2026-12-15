@@ -62,12 +62,62 @@ Palmline\mods\
   quarantine.toml            mods that faulted, crashed or hung (written by Palmline)
   hotkeys.toml               the nine hotkey slots (written by F1 > Mod hotkeys; only in the first folder)
   ViceHook.dll, *.asi, *.dll legacy flat mods
+  bbc\                       the data of BBC mod ABI mods (below)
   common\, platform\, stream\ ... game files replaced in place (file overrides, section 8)
 ```
 
 - A subfolder without `mod.toml` is not a mod (ViceHook plugins keep data
   folders beside them). Folders whose name starts with `.` are skipped.
 - `PALMLINE_NO_MODS=1` starts without any mod.
+
+### Mods of the BBC mod ABI
+
+Third-party mods using the BBC mod ABI (for example VISF) are flat DLLs
+that export `bbc_mod_init(base: usize, tls_index: u32)` (C calling
+convention). Their own packages start them through an `xinput1_4.dll`
+proxy; Palmline needs no proxy and writes nothing into the game folder:
+
+- The DLL lies in a mods folder (for VISF `mods\bbc_mods.dll`) and loads
+  as a legacy file, after the player's one-time confirmation. Leave the
+  package's `xinput1_4.dll` out.
+- Palmline calls `bbc_mod_init` once per such DLL, in load order, with the
+  title's image base and the TLS index Windows gave the image, after all of
+  its own hooks and right before the title's first instruction (where the
+  proxy calls it). The log says so in one line per DLL
+  (`BBC mod ABI: bbc_mod_init(...) of <file>`).
+- A start of the mod's own, which re-routes the host program's
+  `LoadLibraryExW` import as it loads, is undone as it loads (the log says
+  so): only Palmline starts it, and the mod's own start would load the other
+  DLLs of the folder above palmline.exe without the player's confirmation.
+- Their data lies in `bbc\` beside the DLL. For VISF: `bbc\intimacy\packs\<pack>\`
+  (its animation packs; its package has them in `mods\intimacy\packs\`),
+  `bbc\intimacy-keys.ini` and `bbc\mods.ini` (its switches; both written by
+  the mod). Palmline tells the mod so through `BBC_MODS_INI`,
+  `BBC_INTIMACY_KEYS_INI` and `BBC_INTIMACY_PACKS`, unless they are set
+  already, and makes `bbc\` if it is not there. `bbc\` is no mount of the
+  file overrides. VISF writes its log to
+  `logs\visf.log` beside `palmline.exe` (beside `bin\` when `palmline.exe` is
+  in `bin\`).
+- VISF runs by default: its main switch (`intimacy.enabled` in
+  `bbc\mods.ini`) is off in the mod unless the file turns it on, so Palmline
+  sets the mod's own variable `BBC_MOD_INTIMACY=1` before the call unless it
+  is set already. The mod reads `mods.ini` after the variable: a `0` there
+  (the player's, from F1 > Mod settings or the launcher) keeps it off. The
+  log says which (`BBC mod ABI: BBC_MOD_INTIMACY=1: the main switch is on
+  unless ... says 0 (it says: ...)`).
+- Their settings are on F1 > Mod settings, a section for each such DLL
+  (below, "Mod settings"). The mod's own settings screen does not come up
+  under Palmline.
+- `PALMLINE_BBC_MODS=0` leaves the calls out (the DLLs still load, and do
+  nothing).
+- Texture patches of such mods are made on copies, never on the game
+  folder's files, and the copies replace the originals through the file
+  overrides (section 8): the game reads its `.ttpf` texture packs through
+  `G:/./data/ttdb/...`, so a copy at `mods\G\data\ttdb\<folder>\<file>.ttpf`
+  stands in for it, also for its DirectStorage reads. For VISF:
+  `mods\G\data\ttdb\ui\ttdb_ui.ttpf` and `mods\G\data\ttdb\peds\ttdb_peds_1_3.ttpf`
+  (its patchers write such a copy with `--patch-copy <game folder> <copy>`;
+  845 MB and 966 MB). Checked in game with an unchanged copy of `ttdb_ui.ttpf`.
 
 ---
 
@@ -815,12 +865,35 @@ list --json`) stay English. While either menu is open the performance panel
   *Achievements*: the progress, the notice and its place, the chime and its
   volume, the list's key and controller buttons and the game's count, each
   at once), then
-  the `[settings]` the SDK mods that load declare, by mod.
+  a section for each mod of the BBC mod ABI that loads (*<file> (BBC mod
+  ABI)*), then the `[settings]` the SDK mods that load declare, by mod.
   Left/Right changes a value (`bool` on and off, the next `choice`, an
   `int` by 1 and a `float` by a twentieth of its range, or 0.1, within
   `min`/`max`), Space puts the default back. A `string` is shown and is
   changed in the mod's `settings.toml` or the launcher. A change is written
   at once; a running mod gets it through the host and reads it from then on.
+
+  A section of the BBC mod ABI is made from the mod's own files and words,
+  read and written as the mod's own settings screen would
+  (`crates/palmline-modhost/src/bbc.rs`). For VISF:
+  - its switches in `bbc\mods.ini` (`<key> = 1` or `0`): first *Enabled*
+    (`intimacy.enabled`), then the others with the labels and help lines
+    the mod's DLL names them by (read from the DLL; none of their words are
+    in Palmline). A switch the file does not name is on. The mod reads them
+    as it starts: they take effect at the next start, and a changed row is
+    marked `*`;
+  - *Keyboard preset* (full keyboard, without numpad, VODKA-safe, VODKA-safe
+    without numpad, custom) and *Controller preset* (standard or swapped
+    shoulder buttons) in `bbc\intimacy-keys.ini` (`preset`,
+    `controller_swap_modifiers`). The mod looks at that file about every
+    1.5 s, so they take effect at once. A preset drops the file's own lines
+    for the keys it covers (custom keeps them).
+  - Not offered: the mod's choice of animation set (it keeps it in memory
+    only) and one key per action (edit `intimacy-keys.ini`; the mod takes it
+    within 1.5 s).
+
+  The detail of each row says when it takes effect. A DLL of the ABI whose
+  settings Palmline does not know gets one line that says so.
 
 ### The hotkey slots
 

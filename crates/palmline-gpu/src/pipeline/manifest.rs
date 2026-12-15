@@ -71,6 +71,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // lists, the shader dumps, and the view-age switch (`texevents`): read at
     // run or record time, none reaches a pipeline's description.
     "PALMLINE_COMMITTED_RT_PLACED_TEST",
+    // Barriers of a bind's card copies: host-side only.
+    "PALMLINE_CARD_COPY_GROUP",
     "PALMLINE_COPY_ENHANCED_BARRIER",
     "PALMLINE_COPY_MEMO",
     "PALMLINE_DESCRIPTOR_STRIPES",
@@ -169,6 +171,25 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_GPS_LINE",
     "PALMLINE_GPS_LINE_COLOUR",
     "PALMLINE_GPS_LINE_STRENGTH",
+    // The bind path's fast paths (read as lists are recorded and sent), when
+    // the compute pipelines a cached run has are made, frame generation's
+    // backend, pacing and HUD-less picture, DLSS's jitter and log and
+    // Reflex's sleep: how frames are recorded, sent and paced, none a
+    // pipeline's description (after Praisser/DarlingLucia a969fd3).
+    "PALMLINE_FAST_HEAP_TABLES",
+    "PALMLINE_OPT_COPY_BATCH",
+    "PALMLINE_OPT_FENCE_WAIT",
+    "PALMLINE_OPT_LIST_REUSE",
+    "PALMLINE_OPT_RELEASE_HELD",
+    "PALMLINE_OPT_VIEW_MIRROR",
+    "PALMLINE_DEFER_CACHED_COMPUTE",
+    "PALMLINE_FG_ANY_RATE",
+    "PALMLINE_FG_BACKEND",
+    "PALMLINE_FG_HUDLESS",
+    "PALMLINE_FG_PACE_MADE",
+    "PALMLINE_DLSS_JITTER",
+    "PALMLINE_DLSS_LOG",
+    "PALMLINE_REFLEX_SLEEP",
 ];
 /// Nor do these: the input mapping and button prompts, the mouse, pad,
 /// DualSense and driving knobs, and the input recordings, all read only in
@@ -256,6 +277,9 @@ const INPUT_AND_PLAY_ONLY: &[&str] = &[
     "PALMLINE_RAXU_MENU",
     "PALMLINE_NO_ADVISOR",
     "PALMLINE_MENU_SHOTS",
+    // The console the launcher starts the title as (`--console`): read by
+    // the launcher and the settings alone.
+    "PALMLINE_CONSOLE",
 ];
 
 /// The settings of the picture, the window and the game that the F1 menu
@@ -279,6 +303,7 @@ const PICTURE_AND_GAME_SETTINGS: &[&str] = &[
     "PALMLINE_UPSCALER_SCALE",
     "PALMLINE_DLSS_PATH",
     "PALMLINE_DLSS_PRESET",
+    "PALMLINE_DLSS_REACTIVE",
     "PALMLINE_XESS_PATH",
     "PALMLINE_FRAME_GENERATION",
     "PALMLINE_FRAME_GENERATOR",
@@ -297,6 +322,7 @@ const PICTURE_AND_GAME_SETTINGS: &[&str] = &[
     "PALMLINE_AMBIENT",
     "PALMLINE_AMBIENT_AIR",
     "PALMLINE_CVV",
+    "PALMLINE_HDR",
 ];
 /// Nor do those with these prefixes: the preload's and the log's, the
 /// overlay panel's look (our own drawing), and the car radio's, the
@@ -1194,6 +1220,12 @@ mod tests {
             ("PALMLINE_GPS_LINE", "0"),
             ("PALMLINE_PANEL_SCALE", "1.5"),
             ("PALMLINE_DSTORAGE_WORKERS", "4"),
+            ("PALMLINE_FAST_HEAP_TABLES", "0"),
+            ("PALMLINE_OPT_VIEW_MIRROR", "0"),
+            ("PALMLINE_FG_BACKEND", "streamline"),
+            ("PALMLINE_REFLEX_SLEEP", "0"),
+            ("PALMLINE_HDR", "1"),
+            ("PALMLINE_CONSOLE", "series-s"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

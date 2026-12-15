@@ -15,43 +15,22 @@ use super::calls::{Job, read};
 #[cfg(feature = "diagnostics")]
 use super::hits::Source;
 use super::shaders::HEADER;
-use super::structures::{Refusal, gone, map};
+use super::record::geom_signature;
+use super::structures::Refusal;
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
-/// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
+/// structure at `dest`; `None` when refused (counted): the caller ends the structure there in
+/// the order of the call's builds ([`refuse_build`](super::calls::refuse_build)).
 pub(super) fn job(dest: u64, inputs: u64) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
-        map().as_mut().and_then(|m| gone(m, dest));
         None
     };
     let Header { top, flags, count, descs: at } = match header(inputs) {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
-    let mut job = Job {
-        dest,
-        top,
-        flags,
-        count,
-        geometries: Vec::new(),
-        decodes: Vec::new(),
-        kept: None,
-        positions: Vec::new(),
-        transforms: Vec::new(),
-        instances: None,
-        array: None,
-        info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
-        block: None,
-        span: None,
-        range: 0,
-        scratch: None,
-        posts: Vec::new(),
-        #[cfg(feature = "diagnostics")]
-        described: Vec::new(),
-        #[cfg(feature = "diagnostics")]
-        sources: Vec::new(),
-    };
+    let mut job = Job { dest, top, flags, count, ..Default::default() };
     if count == 0 {
         return Some(job);
     }
@@ -125,6 +104,9 @@ pub(super) fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    // (the geometries as the build takes them, a transform still to be put in upload memory
+    // included: what an update of the structure must match, [`Job::geom_sig`])
+    job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
@@ -331,7 +313,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        // (as a build is sized, [`size_job`]: without `PERFORM_UPDATE`)
+        let inputs = host_inputs(h.top, h.flags & !0x20, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };

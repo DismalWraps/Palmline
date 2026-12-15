@@ -142,8 +142,8 @@ pub(super) struct Structure {
 /// update's indices are its build's (D3D12 lets an update change positions, transforms and
 /// instances only; Vulkan, which vkd3d builds through, requires the same index values), so an
 /// update reads these instead of decoding the same indices again every time.
-pub(super) struct Kept {
-    pub(super) resource: ID3D12Resource,
+pub(super) struct Kept<R = ID3D12Resource> {
+    pub(super) resource: R,
     /// Each decoded geometry: (geometry, card address of its indices, triangles, corner swap).
     pub(super) at: Vec<(usize, u64, u32, bool)>,
 }

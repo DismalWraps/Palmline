@@ -2065,3 +2065,51 @@ fn a_start_says_whether_it_reused_the_blobs() {
     assert!(start_kind(100, 0, 400).starts_with("not reused"));
     assert!(start_kind(0, 0, 1).starts_with("not reused"));
 }
+
+/// A worker lets a made pipeline go only if nothing asked for it and the
+/// world's load did not mark it to keep while the commit guard is up: a
+/// creation of the world's load that comes while it is being made keeps it.
+#[test]
+fn a_world_load_mark_keeps_a_pipeline_the_worker_would_let_go() {
+    assert!(!release_refused(u64::MAX, false, false));
+    assert!(!release_refused(u64::MAX, false, true));
+    assert!(release_refused(u64::MAX, true, false), "marked by the world's load");
+    assert!(!release_refused(u64::MAX, true, true), "commit guard down: let go");
+    assert!(release_refused(7, false, false), "asked by a draw");
+    assert!(release_refused(7, true, true));
+}
+
+/// A pipeline gives its world-load place back once, and only one that took
+/// a place gives one back (one kept for a cold start's world holds none).
+#[test]
+fn a_world_load_place_is_given_back_once() {
+    use crate::pipeline::make::world_load::return_world_place;
+    let marked = AtomicU64::new(3);
+    let placed = pending("vertex", "placed");
+    placed.world_place.store(true, Ordering::Relaxed);
+    placed.world.store(true, Ordering::Relaxed);
+    return_world_place(&marked, &placed);
+    assert_eq!(marked.load(Ordering::Relaxed), 2);
+    assert!(!placed.world.load(Ordering::Relaxed));
+    assert!(!placed.world_place.load(Ordering::Relaxed));
+    return_world_place(&marked, &placed);
+    assert_eq!(marked.load(Ordering::Relaxed), 2, "given back once");
+
+    let cold = pending("vertex", "cold start");
+    cold.world.store(true, Ordering::Relaxed);
+    return_world_place(&marked, &cold);
+    assert_eq!(marked.load(Ordering::Relaxed), 2);
+    assert!(cold.world.load(Ordering::Relaxed), "kept for the cold start");
+}
+
+/// A pipeline already made takes no world-load place: nothing is left for
+/// the place to keep.
+#[test]
+fn a_made_pipeline_takes_no_world_load_place() {
+    use crate::pipeline::make::world_load::mark_for_world_load;
+    let made = pending("vertex", "made already");
+    assert!(made.made.set(None).is_ok());
+    mark_for_world_load(&made);
+    assert!(!made.world.load(Ordering::Relaxed));
+    assert!(!made.world_place.load(Ordering::Relaxed));
+}

@@ -36,7 +36,9 @@
 //!   switch; the Mod settings page has the car radio's settings
 //!   ([`radio_settings`]), the achievements'
 //!   (`crate::achievements::settings_items`) and Palmline Social's
-//!   (`crate::social::settings_items`) after the GPS line's.
+//!   (`crate::social::settings_items`) after the GPS line's, then a section
+//!   for each mod of the BBC mod ABI loaded (`crate::bbc_mods::settings_items`:
+//!   kept in the mod's own files).
 //!   What they are switched to is kept in the settings menu's own file
 //!   (`palmline_hle::settings::kept`), the GPS line in the settings file.
 //!
@@ -384,6 +386,11 @@ fn carry_out(menu: &mut Menu, effects: Vec<Effect>) -> bool {
                 }
                 None
             }
+            // A mod's of the BBC mod ABI: written to its own file at once (it takes it at once
+            // or at the next start, as its row says).
+            Effect::SetSetting { mod_id, key, value, .. } if palmline_modhost::bbc::owns(&mod_id) => {
+                crate::bbc_mods::set_setting(&key, &value).err().map(|e| palmline_core::i18n::format("modmenu.note.not_changed", &[&e]))
+            }
             Effect::SetSetting { mod_id, dir, key, value } => match crate::modrun::set_setting(&mod_id, &dir, &key, value) {
                 Ok(()) => {
                     tracing::info!("mod menu: {mod_id}'s setting {key} changed");
@@ -536,6 +543,7 @@ fn manage_menu() -> Menu {
     settings.extend(radio_settings());
     settings.extend(crate::achievements::settings_items());
     settings.extend(crate::social::settings_items());
+    settings.extend(crate::bbc_mods::settings_items());
     settings.extend(palmline_modhost::menu::setting_items(&scan, palmline_modhost::runtime::read_settings));
     menu.set_settings(settings);
     menu.set_builtins(builtins());

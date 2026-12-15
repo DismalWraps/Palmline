@@ -1291,25 +1291,57 @@ pub(crate) fn after_present() {
     }
 }
 
-/// Before the swap chain's buffers are made again: frame generation off
-/// (asked on again at the next present).
-pub(crate) fn resizing() {
-    if !live() {
-        return;
-    }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+/// Before the swap chain's buffers are made again, or the swap chain is:
+/// frame generation off (asked on again at the next present). `false` while
+/// it is on and Streamline could not switch it off (not live, no
+/// `slDLSSGSetOptions`, or a refusal): Streamline still holds the old
+/// buffers, so the caller keeps the swap chain as it is and asks again at
+/// the next present.
+#[must_use]
+pub(crate) fn resizing() -> bool {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    resizing_with(live(), state.as_mut(), &FG_PER, &QUIET, |options| {
+        let set_options = FUNCTIONS.get()?.dlssg_set_options?;
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        s.previous_sizes = None;
-        FG_PER.store(1, Relaxed);
-        QUIET.store(0, Relaxed);
+        // SAFETY: filled options and a viewport of ours, alive for the call.
+        Some(unsafe { set_options(&viewport, options) })
+    })
+}
+
+/// [`resizing`] with Streamline live or not, the state, the counters it
+/// resets and the call that switches generation off (`None`: no such call).
+fn resizing_with(
+    live: bool,
+    state: Option<&mut State>,
+    fg_per: &AtomicU32,
+    quiet: &AtomicU32,
+    set_options: impl FnOnce(&abi::DlssgOptions) -> Option<i32>,
+) -> bool {
+    let Some(s) = state.filter(|s| s.on) else { return true };
+    if !live {
+        once!(warn, "Streamline: frame generation is on but Streamline is gone; the swap chain change waits for the next present (said once)");
+        return false;
     }
+    let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    let Some(code) = set_options(&options) else {
+        once!(warn, "Streamline: no slDLSSGSetOptions to switch frame generation off; the swap chain change waits for the next present (said once)");
+        return false;
+    };
+    if code != abi::RESULT_OK {
+        once!(
+            warn,
+            code,
+            result = abi::result_name(code),
+            "Streamline: frame generation could not be switched off; the swap chain change waits for the next present (said once)"
+        );
+        return false;
+    }
+    s.on = false;
+    s.generated = 0;
+    s.previous_sizes = None;
+    fg_per.store(1, Relaxed);
+    quiet.store(0, Relaxed);
+    true
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -1369,6 +1401,51 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resizing_without_streamline_waits_only_while_generation_is_on() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State { on: true, generated: 2, previous_sizes: sizes, ..State::default() };
+        let fg_per = AtomicU32::new(3);
+        let quiet = AtomicU32::new(7);
+        let resize = |state: Option<&mut State>| {
+            resizing_with(false, state, &fg_per, &quiet, |_| panic!("Streamline is not live"))
+        };
+        assert!(resize(None));
+        assert!(resize(Some(&mut State::default())));
+        assert!(!resize(Some(&mut state)));
+        assert!(state.on);
+        assert_eq!(state.generated, 2);
+        assert_eq!(state.previous_sizes, sizes);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(quiet.load(Relaxed), 7);
+    }
+
+    #[test]
+    fn resizing_waits_until_streamline_lets_go_of_the_old_buffers() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State { on: true, generated: 2, previous_sizes: sizes, ..State::default() };
+        let fg_per = AtomicU32::new(3);
+        let quiet = AtomicU32::new(7);
+        for result in [Some(abi::RESULT_FEATURE_NOT_SUPPORTED), Some(abi::RESULT_WARN_OUT_OF_VRAM), None] {
+            let ready = resizing_with(true, Some(&mut state), &fg_per, &quiet, |options| {
+                assert_eq!(options.mode, abi::DLSSG_OFF);
+                assert_eq!(options.flags & abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF, 0);
+                result
+            });
+            assert!(!ready, "resize allowed after {result:?}");
+            assert!(state.on);
+            assert_eq!(state.generated, 2);
+            assert_eq!(state.previous_sizes, sizes);
+            assert_eq!(fg_per.load(Relaxed), 3);
+            assert_eq!(quiet.load(Relaxed), 7);
+        }
+        assert!(resizing_with(true, Some(&mut state), &fg_per, &quiet, |_| Some(abi::RESULT_OK)));
+        assert!(!state.on);
+        assert_eq!(state.generated, 0);
+        assert_eq!(state.previous_sizes, None);
+        assert_eq!((fg_per.load(Relaxed), quiet.load(Relaxed)), (1, 0));
+    }
 
     #[test]
     fn hudless_is_tagged_only_at_the_back_buffers_size() {

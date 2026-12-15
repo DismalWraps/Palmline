@@ -5,7 +5,7 @@
 use palmline_game::settings::When;
 
 use super::super::menu::{BACK, CONFIRM, QUIT, RESET, RESET_ALL, RESTART};
-use super::super::{State, extra, menu, switches};
+use super::super::{State, extra, menu, scaler, switches};
 use super::layout::Hit;
 use super::{Button, ControlRow, Item, SAVE_NEXT, TEXTS, buttons, categories, page_view, rows, t, tab_names, text_size, values_of};
 use crate::modules::gameinput::mouse;
@@ -382,7 +382,34 @@ fn row_of(s: &State, item: &Item) -> Row {
             r.notes.push(t("look.share.effect").to_owned());
         }
     }
+    size_row(s, item, &mut r);
     r
+}
+
+/// The render-size row (`scaler::size_row`): one name whichever upscaler it is for, the one it
+/// is for said, greyed with the game's FidelityFX, and the launcher's render scale named as its
+/// default where it is that.
+fn size_row(s: &State, item: &Item, r: &mut Row) {
+    let own = match *item {
+        Item::Opt(o) if s.opts[o].def.key == scaler::OWN_SCALE => Some(o),
+        Item::Switch(i) if switches::SWITCHES[i].var == scaler::UPSCALER_SCALE => None,
+        _ => return,
+    };
+    r.label = scaler::size_label();
+    let Some(o) = own else {
+        r.notes.insert(0, scaler::size_note(s));
+        return;
+    };
+    if let Some(why) = scaler::size_refused(s, o) {
+        r.dim = true;
+        r.takes = Takes::Fixed;
+        r.notes.insert(0, why);
+        return;
+    }
+    r.notes.insert(0, scaler::size_note(s));
+    if let (Some(text), Some(first)) = (scaler::own_scale_default(s), r.values.first_mut()) {
+        *first = text;
+    }
 }
 
 /// The words of a row's `takes`.

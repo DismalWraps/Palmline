@@ -11,7 +11,10 @@
 //! [`runtime`] runs SDK mods: the ABI's host table, the calls into the
 //! mods, and what guards against their faults ([`quarantine`]).
 //! [`command`] calls the title's script commands for it.
+//! [`bbc`] puts the settings of mods of the BBC mod ABI on the menu's
+//! settings page.
 
+pub mod bbc;
 pub mod command;
 pub mod hotkeys;
 pub mod json;
@@ -49,6 +52,9 @@ pub const ORDER_FILE: &str = "order.toml";
 pub const DISABLED_DIR: &str = ".disabled";
 /// A mod's manifest.
 pub const MANIFEST_FILE: &str = "mod.toml";
+/// The data folder of third-party mods of the BBC mod ABI (`bbc_mod_init`),
+/// beside their DLL in a mods folder: no mount of file overrides.
+pub const BBC_DATA_DIR: &str = "bbc";
 
 /// How bad a problem is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

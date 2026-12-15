@@ -11,7 +11,7 @@ use super::residency::{DRAWN_COMMIT_LOW, drawn_before, drawn_set, keep_drawn_pip
 use super::hold::{HOLD, PHASES_DONE, give_input_early, holding_input, progress, warming_up};
 use super::workers::start;
 use super::world_load::{
-    HOLD_ENDED_MS, PHASES_HOOKED, in_world_load, keep_world_load, world_load_admits,
+    HOLD_ENDED_MS, PHASES_HOOKED, in_world_load, keep_world_load, mark_for_world_load,
 };
 
 /// The key of the quad mask variant of the pipeline with `key`.
@@ -41,19 +41,25 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// shaders is skipped (`PALMLINE_SKIP_PIPELINES`): a graphics pipeline
 /// listed or created before the title's world runs to the background
 /// (`super::background::lane`), the rest to the queue the hold waits for.
-pub(super) fn queue(p: &Arc<Pending>) {
+/// A creation of the world's load (`world_load`) is first marked to keep
+/// ([`mark_for_world_load`]); one that cannot be made takes no place.
+pub(super) fn queue(p: &Arc<Pending>, world_load: bool) {
+    if p.shaders.is_empty() || crate::pipeline::skipped_shader(&p.shaders).is_some() {
+        return;
+    }
+    if world_load {
+        mark_for_world_load(p);
+    }
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
         return;
     }
-    if crate::pipeline::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        let before_play = warming_up() || !super::world_load::render_phases_built();
-        let lane =
-            super::background::lane(super::background::on(), p.computes(), p.world.load(Ordering::Relaxed), before_play);
-        start(p, lane);
-    }
+    let before_play = warming_up() || !super::world_load::render_phases_built();
+    let lane =
+        super::background::lane(super::background::on(), p.computes(), p.world.load(Ordering::Relaxed), before_play);
+    start(p, lane);
 }
 
 /// Whether [`queue`] leaves a pipeline to its first draw: one warmed from
@@ -74,7 +80,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // are made and let go with nothing asking, and the world's first frames
     // make them again at their draws (139 in the first second of one run, a
     // 1.6 s frame).
-    if keep_world_load()
+    let world_load = keep_world_load()
         && !p.computes()
         && in_world_load(
             PHASES_HOOKED.load(Ordering::Relaxed),
@@ -82,11 +88,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
             PHASES_DONE.load(Ordering::Relaxed),
             HOLD_ENDED_MS.load(Ordering::Relaxed),
             crate::host::now_ms(),
-        )
-        && world_load_admits(&p)
-    {
-        p.world.store(true, Ordering::Relaxed);
-    }
+        );
     // A cold start: every graphics creation of the world's load is made
     // before the world begins and kept (`super::background::cold_world_load`).
     if super::background::cold_world_load(
@@ -98,7 +100,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     ) {
         p.world.store(true, Ordering::Relaxed);
     }
-    queue(&p);
+    queue(&p, world_load);
     // `PALMLINE_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
     // that the hold and the load make both, and keep it (`keeps_quad_variant`,
@@ -116,7 +118,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         let q = shared(Pending::quad_of(&p));
         if q.made.get().is_none() {
-            queue(&q);
+            queue(&q, false);
             QUAD_AT_CREATION.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -163,7 +165,7 @@ pub(super) fn listed() {
                 p.played.store(true, Ordering::Relaxed);
                 kept_for_play += 1;
             }
-            queue(&p);
+            queue(&p, false);
             queued += 1;
             listed_drawn += u64::from(count_drawn && drawn_before(p.key()));
             // `PALMLINE_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -182,7 +184,7 @@ pub(super) fn listed() {
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
-                queue(&shared(Pending::quad_of(&p)));
+                queue(&shared(Pending::quad_of(&p)), false);
                 variants += 1;
             }
             p

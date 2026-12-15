@@ -227,6 +227,9 @@ impl State {
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
             .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
+        // Copies on the card of this bind's constants share their barriers;
+        // the buffer is readable again when the bind returns.
+        let _card_group = list.card_group();
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {

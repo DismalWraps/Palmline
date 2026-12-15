@@ -24,7 +24,6 @@ use super::inputs::top_asks;
 use super::pool::{POS, Range, X_ARRAYS_MOVED, X_TRIANGLES, X_WRITTEN, allocate, triangles_of};
 #[cfg(feature = "diagnostics")]
 use super::pool::{NONE, X_WITH, X_WITHOUT};
-use super::structures::{gone, map};
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
 /// dispatched (D3D12's limit is 65535).
@@ -60,27 +59,26 @@ pub(super) fn arrays_end(at: u64, len: u64) {
 /// and no less than this build's. A build of more instances than the array holds gets a new
 /// one at another place (counted: must be 0; a list recorded before then reads the old one,
 /// which is short of the new structure's instances). `None` when the pool has no room
-/// (counted): the top level gets no host structure.
+/// (counted): only an empty top level is still built, and the structure there ends where the
+/// builds are recorded, in the order of the call's builds.
 pub(super) fn instance_array(job: &Job) -> Option<Arc<Range>> {
     let len = u64::from(job.count) * 4;
     if let Some(r) = arrays().get(&job.dest).filter(|r| r.len >= len) {
         return Some(r.clone());
     }
     // (the title's arena entries take a lock of its own: with none of ours held)
-    let given = range_at(job.dest).map_or(0, |r| r.1);
+    let given = range_at(job.dest).map_or(0, |r| r.range);
     let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
-    let made = allocate(u64::from(most.max(job.count)) * 4, 0, true);
-    match &made {
-        Some(r) => {
-            if arrays().insert(job.dest, r.clone()).is_some() {
-                POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        None => {
-            map().as_mut().and_then(|m| gone(m, job.dest));
-        }
+    let made = allocate(u64::from(most.max(job.count)) * 4, 0, true)?;
+    if arrays().insert(job.dest, made.clone()).is_some() {
+        POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
     }
-    made
+    Some(made)
+}
+
+/// The 16-byte aligned address and the bias from it of a view a position copy reads.
+pub(super) fn copy_view(address: u64) -> (u64, u32) {
+    (address & !15, (address & 15) as u32)
 }
 
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
@@ -90,7 +88,6 @@ pub(super) fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: 
     l.used_pipeline("[layer: position copies]");
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
-    let align = |a: u64| (a & !15, (a & 15) as u32);
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
@@ -107,9 +104,9 @@ pub(super) fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: 
             // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
             // pool's)
             let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
-            let (vb, vbias) = align(any);
-            let (ib, ibias) = align(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
-            let (tf, tbias) = align(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
+            let (vb, vbias) = copy_view(any);
+            let (ib, ibias) = copy_view(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
+            let (tf, tbias) = copy_view(if t.Transform3x4 != 0 { t.Transform3x4 } else { any });
             let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
             let constants = [
                 triangles,

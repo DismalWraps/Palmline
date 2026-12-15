@@ -524,7 +524,7 @@ fn lost(slot: usize) {
             tracing::warn!(error = %e, path = %path.display(), "pipelines: the crash could not be noted for later runs");
         }
     }
-    let _ = p.made.set(None);
+    p.publish(None);
     std::sync::atomic::fence(Ordering::SeqCst);
     made_one();
     // The crashed worker never comes back from its compile: drop its busy

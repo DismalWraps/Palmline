@@ -21,6 +21,10 @@
 //! offers them, and a row the card or a missing library cannot use is greyed with the reason.
 //! Frame generation needs an upscaler: its rows are greyed while none is chosen.
 //!
+//! `PALMLINE_UPSCALER`'s row is the menu's one upscaler row: it also stands for
+//! `PALMLINE_TITLE_UPSCALER` (the game's own two), and its values and changes are
+//! [`super::scaler`]'s.
+//!
 //! The table follows the Windows launcher's list of its switches (21 keys, their values and
 //! defaults) of 2026-12-08, with `PALMLINE_XESS_PATH` beside `PALMLINE_DLSS_PATH` (Intel XeSS,
 //! `palmline_gpu::xess`), `PALMLINE_MENU_LOOK`, the F1 and F2 menus' look, and
@@ -32,6 +36,7 @@ use std::path::{Path, PathBuf};
 use palmline_game::settings::{SETTINGS, Setting, When};
 
 use super::State;
+use super::scaler;
 use super::start_file::{self, StartFile};
 
 /// The menu's category a switch is shown in (`super::look`), and the classic panel's order.
@@ -132,7 +137,8 @@ pub(crate) const SWITCHES: &[Switch] = &[
         needs: Needs::Nothing,
     },
     // Upscaling and frame generation (off unless picked).
-    Switch { var: "PALMLINE_UPSCALER", stem: "upscaler", group: Group::Upscaling, values: &[], takes: Takes::Option, needs: Needs::Upscaler },
+    // (The one upscaler row: the game's own two are always offered, `super::scaler`.)
+    Switch { var: "PALMLINE_UPSCALER", stem: "upscaler", group: Group::Upscaling, values: &[], takes: Takes::Option, needs: Needs::Nothing },
     Switch {
         var: "PALMLINE_UPSCALER_SCALE",
         stem: "upscaler_scale",
@@ -297,6 +303,20 @@ impl Board {
     }
 }
 
+/// Switch `i`'s value this run started with.
+pub(crate) fn started(s: &State, i: usize) -> Option<&str> {
+    s.start.started(i)
+}
+
+/// Whether switch `i`'s row holds anything but its default (the upscaler's row: either of the
+/// two switches it stands for).
+pub(crate) fn is_set(s: &State, i: usize) -> bool {
+    if SWITCHES[i].var == scaler::UPSCALER {
+        return scaler::is_set(s);
+    }
+    chosen(s, i).is_some()
+}
+
 /// One value a switch's row offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Value {
@@ -336,6 +356,9 @@ fn same(i: usize, a: &str, b: &str) -> bool {
 /// The values switch `i`'s row offers, its own default first, and the place of the chosen one.
 pub(crate) fn values(s: &State, i: usize) -> (Vec<Value>, usize) {
     let sw = &SWITCHES[i];
+    if sw.var == scaler::UPSCALER {
+        return scaler::values(s);
+    }
     let mut out = vec![Value { text: None, shown: default_shown(s, i) }];
     match (s.start.file.choices(sw.var), setting_of(sw.var)) {
         (Some(list), _) => out.extend(list.into_iter().map(|t| Value { shown: t.clone(), text: Some(t) })),
@@ -383,7 +406,12 @@ pub(crate) fn texts(i: usize) -> (String, String) {
     if sw.takes == Takes::Option
         && let Some(def) = setting_of(sw.var)
     {
-        return (super::menu::setting_label(def).to_owned(), super::menu::setting_about(def).to_owned());
+        let about = if sw.var == scaler::UPSCALER {
+            palmline_core::i18n::text("scaler.about")
+        } else {
+            super::menu::setting_about(def)
+        };
+        return (super::menu::setting_label(def).to_owned(), about.to_owned());
     }
     let key = |part: &str| format!("switch.{}.{part}", sw.stem);
     (
@@ -404,6 +432,9 @@ pub(crate) fn takes_now(s: &State, i: usize) -> bool {
 /// Whether the value chosen differs from what this run runs with, and waits for the next start:
 /// the row's mark.
 pub(crate) fn pending(s: &State, i: usize) -> bool {
+    if SWITCHES[i].var == scaler::UPSCALER {
+        return scaler::chosen(s) != scaler::running(s);
+    }
     if takes_now(s, i) || SWITCHES[i].takes == Takes::ReadOnly {
         return false;
     }
@@ -416,6 +447,9 @@ pub(crate) fn pending(s: &State, i: usize) -> bool {
 /// What this run runs with, as shown ("now: ...").
 pub(crate) fn running(s: &State, i: usize) -> String {
     let sw = &SWITCHES[i];
+    if sw.var == scaler::UPSCALER {
+        return scaler::running(s).shown();
+    }
     if let Some(o) = option_of(s, i).filter(|_| sw.takes == Takes::Option) {
         let opt = &s.opts[o];
         return match &opt.env {
@@ -455,6 +489,8 @@ pub(crate) fn unavailable(s: &State, i: usize) -> Option<String> {
     use palmline_gpu::dlss;
     match SWITCHES[i].needs {
         Needs::Nothing => None,
+        // Chosen for the next start in a run that started without them (none is readied).
+        Needs::Upscaler if !dlss::wanted() => None,
         Needs::Upscaler => {
             // Of no use while none of the four can answer.
             let all = [dlss::DLSS, dlss::FSR, dlss::DITTO, dlss::XESS].map(dlss::unavailable);
@@ -483,17 +519,12 @@ fn upscaler_reasons(all: &[Option<String>; 4]) -> String {
         .join("; ")
 }
 
-/// Notes for the detail of switch `i`: each upscaler that cannot answer, by its reason (an
+/// Notes for the detail of switch `i`: each upscaler that cannot answer, by its reason (the
 /// upscaler row), and that a list comes from the launcher.
 pub(crate) fn notes(s: &State, i: usize) -> Vec<String> {
-    use palmline_gpu::dlss;
     let mut notes = Vec::new();
-    if SWITCHES[i].var == "PALMLINE_UPSCALER" && unavailable(s, i).is_none() {
-        for (n, u) in [("DLSS", dlss::DLSS), ("FSR", dlss::FSR), ("DittoSR", dlss::DITTO), ("XeSS", dlss::XESS)] {
-            if let Some(why) = dlss::unavailable(u) {
-                notes.push(format!("{n}: {why}"));
-            }
-        }
+    if SWITCHES[i].var == scaler::UPSCALER {
+        notes.extend(scaler::notes());
     }
     if SWITCHES[i].var == "PALMLINE_D3D12_ADAPTER" && s.start.file.choices(SWITCHES[i].var).is_none() {
         notes.push(palmline_core::i18n::text("switch.adapter.no_list").to_owned());
@@ -505,12 +536,23 @@ pub(crate) fn notes(s: &State, i: usize) -> Vec<String> {
 /// `palmline-start.ini` at once, and taken in this run where it can be. Returns the note for
 /// the menu.
 pub(crate) fn set(s: &mut State, i: usize, to: Option<&str>) -> String {
+    if SWITCHES[i].var == scaler::UPSCALER {
+        return scaler::choose(s, scaler::Scaler::from_value(to));
+    }
+    match change(s, i, to) {
+        Ok(note) | Err(note) => note,
+    }
+}
+
+/// Switch `i` set to `to` as [`set`] does it, but for the upscaler row's values too (one of the
+/// two switches it stands for): the note of the change, or of why it was not written.
+pub(crate) fn change(s: &mut State, i: usize, to: Option<&str>) -> Result<String, String> {
     let sw = &SWITCHES[i];
     if sw.takes == Takes::ReadOnly {
-        return palmline_core::i18n::text("switch.read_only").to_owned();
+        return Err(palmline_core::i18n::text("switch.read_only").to_owned());
     }
     let Some(path) = s.start.path.clone() else {
-        return palmline_core::i18n::text("switch.not_loaded").to_owned();
+        return Err(palmline_core::i18n::text("switch.not_loaded").to_owned());
     };
     // The file as it is now: the launcher may have written it since (another of its windows).
     let mut file = StartFile::read(&path);
@@ -528,7 +570,7 @@ pub(crate) fn set(s: &mut State, i: usize, to: Option<&str>) -> String {
     let shown = to.map_or_else(|| palmline_core::i18n::text("menu.value.default").to_owned(), |t| shown_of(s, i, t));
     if let Err(e) = &written {
         println!("settings       menu: {} -> {shown}, not written to {} ({e})", sw.var, path.display());
-        return palmline_core::i18n::format("switch.not_written", &[&path.display().to_string(), &e.to_string()]);
+        return Err(palmline_core::i18n::format("switch.not_written", &[&path.display().to_string(), &e.to_string()]));
     }
     let now = take_effect(s, i, to);
     let launcher = sw.takes == Takes::Launcher;
@@ -546,7 +588,7 @@ pub(crate) fn set(s: &mut State, i: usize, to: Option<&str>) -> String {
     } else {
         "switch.changed_next"
     };
-    palmline_core::i18n::format(key, &[&shown])
+    Ok(palmline_core::i18n::format(key, &[&shown]))
 }
 
 /// Takes switch `i`'s new value in this run where it can be: true if it did.

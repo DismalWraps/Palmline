@@ -143,8 +143,8 @@ scale. The classic text panel takes only the right click (back).
 
 | Category | What is in it |
 |---|---|
-| Picture | output size, frame rate, render scale, the game's own upscaler, image and blur options |
-| Upscaling & Frame Generation | upscaler, its scale, DLSS preset, frame generation and its generator, Reflex, the DLSS folder |
+| Picture | output size, frame rate, the upscaler and its render scale (one row each, below), image and blur options |
+| Upscaling & Frame Generation | upscaler sharpening, DLSS preset, frame generation and its generator, Reflex, the DLSS folder |
 | Start | console, ray tracing, stand-in light, graphics card, safe mode, skip intro, skip prologue |
 | Display | largest window, panels (performance panel), language, menu (its look, its pause), content |
 | Controls | profile, mouse, camera, keys and controller, written to the controls file |
@@ -212,6 +212,34 @@ by variable) turns one on.
 Frame generation needs an upscaler: without DLSS, FSR or DittoSR chosen its rows are greyed out
 ("only with an upscaler").
 
+### One upscaler row, one render scale row
+
+Picture > Render size has one **Upscaler** row and one **Render scale** row below it.
+
+| Upscaler | Offered | Render scale row | Kept as |
+|---|---|---|---|
+| Game (its own, TAA) | always (the default) | `scaling_mode` of `settings.ini`: 1/1 .. 29/30; its default is the launcher's render scale (`PALMLINE_RENDER_SCALE`, named in the value) or the game's 2/3 | `PALMLINE_UPSCALER` not set (or `off` where `settings.ini` has another), `PALMLINE_TITLE_UPSCALER` not set (`6` as Series S) |
+| Game (FidelityFX) | always | greyed: FidelityFX renders at a size of its own (2/3 of the output as Series S, the whole output as Series X) | `PALMLINE_TITLE_UPSCALER = 7` |
+| DLSS, FSR, XeSS, DittoSR | each where it can run in this run; all of them, for the next start, in a run started with `PALMLINE_UPSCALER=off` (nothing is readied then) | the upscaler mode, `PALMLINE_UPSCALER_SCALE`: native .. ultra performance | `PALMLINE_UPSCALER = dlss` (`fsr`, `xess`, `dittosr`), `PALMLINE_TITLE_UPSCALER` taken out |
+
+The row writes the same two switches the launcher writes, so either reads the other's choice, and
+files written before load as they did: `PALMLINE_UPSCALER` (or, unset, `upscaler` of
+`settings.ini`) names one of Palmline's, else `PALMLINE_TITLE_UPSCALER = 7` is the game's
+FidelityFX, else the game's TAA. An upscaler that cannot run here is not offered, but the one
+chosen is always shown. A change between the game's two takes effect at the next start; to or
+from one of Palmline's at once where the game's frame reset is hooked (else at the next start).
+
+A change between the game's TAA and one of Palmline's carries the render scale over to the
+nearest the other row offers (3/4 becomes ultra quality, balanced becomes 1/2, quality and 2/3
+are the same size and nothing is written), so the picture's size does not jump; the note says
+what was carried. The classic panel has the same Upscaler row on its start page;
+`PALMLINE_TITLE_UPSCALER` and `PALMLINE_RENDER_SCALE` have no row of their own in either look.
+
+The game's own pause menu has no upscaler or render scale choice: its Graphics page was not
+shipped on console (its texts are in none of the game's text databases). What it does show for
+graphics is a graphics-mode slider (quality, performance, 4K quality), sharpness, motion blur
+strength, HDR and brightness.
+
 ## The start switches
 
 These are the launcher's start switches, by the variables the runtime reads. The menu writes a
@@ -221,10 +249,10 @@ change to `palmline-start.ini` at once.
 |---|---|
 | `PALMLINE_RESOLUTION` | as its `settings.ini` option (now where the option can be) |
 | `PALMLINE_FRAME_RATE` | as its option |
-| `PALMLINE_RENDER_SCALE` | next start |
-| `PALMLINE_TITLE_UPSCALER` | next start |
-| `PALMLINE_UPSCALER` | as its option |
-| `PALMLINE_UPSCALER_SCALE` | as its option |
+| `PALMLINE_RENDER_SCALE` | next start; no row of its own (the default of the Render scale row with the game's TAA) |
+| `PALMLINE_TITLE_UPSCALER` | next start; written by the Upscaler row |
+| `PALMLINE_UPSCALER` | as its option; the Upscaler row |
+| `PALMLINE_UPSCALER_SCALE` | as its option; the Render scale row with DLSS, FSR, XeSS or DittoSR |
 | `PALMLINE_DLSS_PRESET` | next start (NVIDIA only) |
 | `PALMLINE_FRAME_GENERATION` | as its option (only with an upscaler) |
 | `PALMLINE_FRAME_GENERATOR` | as its option (only with an upscaler) |

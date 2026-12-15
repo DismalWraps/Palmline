@@ -242,10 +242,8 @@ fn streamline_rejection(
     fov: f32,
     depth_inverted: bool,
 ) -> Result<StreamlineProjection, StreamlineRejected> {
-    for (size, (width, height, _)) in [render, vectors_size].into_iter().zip(made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return Err(StreamlineRejected::Size);
-        }
+    if !super::inputs::input_sizes_fit(render, vectors_size, made_for) {
+        return Err(StreamlineRejected::Size);
     }
     if !scales.all(f32::is_finite) {
         return Err(StreamlineRejected::NotFinite);

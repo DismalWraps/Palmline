@@ -355,12 +355,18 @@ impl Host {
     /// goes behind every copy-queue write sent so far and every compute
     /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
     /// that holds nothing of the tiles may still read or write them there.
-    /// New mappings need no wait: nothing sent before them reaches their
-    /// tiles. Either way the send is marked, so that every compute submission
+    /// On NVIDIA new mappings need no wait: nothing sent before them reaches
+    /// their tiles. Either way the send is marked, so that every compute submission
     /// from here on goes behind it ([`Host::sends_signal`]).
+    ///
+    /// Off NVIDIA new mappings go behind the copy queue's writes sent so far
+    /// too: mapping a buffer another queue is still writing is a race (the
+    /// D3D12 debug layer's message 1047), and an AMD card took a page fault a
+    /// minute after the start in a ray tracing program reading such a buffer.
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         Self::send_tile_mappings(
             unmaps,
+            !self.nvidia_driver,
             || self.behind_copies(crate::queues::GRAPHICS),
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
@@ -370,6 +376,7 @@ impl Host {
 
     pub(super) fn send_tile_mappings(
         unmaps: bool,
+        maps_behind_copies: bool,
         wait_for_copies: impl FnOnce(),
         order_graphics_send: impl FnOnce(),
         mark_graphics_send: impl FnOnce(),
@@ -379,6 +386,9 @@ impl Host {
             wait_for_copies();
             order_graphics_send();
         } else {
+            if maps_behind_copies {
+                wait_for_copies();
+            }
             mark_graphics_send();
         }
         send();

@@ -41,7 +41,9 @@ const QUIT_ROW: usize = usize::MAX - 1;
 /// by their groups, then the restart (only when it is safe,
 /// `extra::restart_refused`) and the quit.
 fn start_rows(s: &State) -> Vec<usize> {
-    let mut rows: Vec<usize> = (0..switches::SWITCHES.len()).collect();
+    // (The switches the upscaler row stands for have no row of their own, `scaler`.)
+    let mut rows: Vec<usize> =
+        (0..switches::SWITCHES.len()).filter(|&i| !crate::settings::scaler::FOLDED.contains(&switches::SWITCHES[i].var)).collect();
     rows.sort_by_key(|&i| switches::SWITCHES[i].group);
     if extra::restart_refused(s).is_none() {
         rows.push(RESTART_ROW);

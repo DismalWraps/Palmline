@@ -10,7 +10,8 @@
 //! - `file`: the settings file's text; `share`: its export and import;
 //! - `start_file` and `switches`: the launcher's start switches
 //!   (`palmline-start.ini`, shared with the launcher) and the menu's rows
-//!   for them;
+//!   for them; `scaler`: the one upscaler row and its one render-size row
+//!   that several of them and the settings file's options stand behind;
 //! - `extra`: the start options of the menu's own file, `controls.ini`'s
 //!   mouse lines, the shader heap, and ending or restarting the game;
 //! - `menu`: the menu's input and the classic panel; `look`: the menu as
@@ -37,6 +38,7 @@ mod look;
 mod menu;
 pub mod pause;
 pub mod recommend;
+mod scaler;
 mod share;
 pub mod start_file;
 mod switches;

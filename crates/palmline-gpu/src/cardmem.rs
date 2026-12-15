@@ -168,9 +168,75 @@ pub(crate) struct Figures {
     pub(crate) commit_room: u64,
     /// The card is a small one ([`small_card_of`]).
     pub(crate) small: bool,
+    /// The PC's memory shared with the card, of the same look.
+    pub(crate) shared: Shared,
 }
 
+/// The PC's memory shared with the card (DXGI's non-local segment), as the
+/// system accounts it to this process: where it moves what does not fit on
+/// the card, and where uploads live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Shared {
+    /// Its budget in bytes; 0 where the system names none.
+    pub(crate) budget: u64,
+    /// Its use in bytes.
+    pub(crate) used: u64,
+    /// Within the last twentieth of its budget, on a card known to be
+    /// discrete ([`Shared::of`]).
+    pub(crate) tight: bool,
+}
+
+impl Shared {
+    /// No figures of the shared memory: never tight (tests).
+    #[cfg(test)]
+    pub(crate) const NONE: Shared = Shared { budget: 0, used: 0, tight: false };
+
+    /// The shared memory of a look: `budget` and `used`, on a card that is
+    /// discrete (`Some(false)`), UMA (`Some(true)`) or not known (`None`).
+    /// On a UMA card both segments may name the same memory, so only a card
+    /// known to be discrete gives a second signal of pressure.
+    pub(crate) fn of(budget: u64, used: u64, uma: Option<bool>) -> Shared {
+        let tight = uma == Some(false) && budget != 0 && used >= budget - budget / SHARED_MARGIN_DIVISOR;
+        Shared { budget, used, tight }
+    }
+}
+
+/// The last twentieth of the shared memory's budget is left to the uploads
+/// that need it ([`Shared::of`]).
+const SHARED_MARGIN_DIVISOR: u64 = 20;
+
 impl Figures {
+    /// With the shared memory tight ([`Shared::tight`]) and `used` at three
+    /// quarters of the budget or more: three quarters of the budget. Past
+    /// that the card's memory is near full and what it moves out lands in a
+    /// shared memory that is full as well, so the layer's optional uses of
+    /// the card stop there.
+    fn spill_cap(&self, used: u64) -> Option<u64> {
+        let threshold = self.budget - self.budget / 4;
+        (self.shared.tight && self.budget != 0 && used >= threshold).then_some(threshold)
+    }
+
+    /// Both the card's and the shared memory are tight ([`Figures::spill_cap`]).
+    pub(crate) fn spill_pressure(&self) -> bool {
+        self.spill_cap(self.used).is_some()
+    }
+
+    /// The card is under pressure: its use past the target, or both memories
+    /// tight ([`Figures::spill_pressure`]).
+    pub(crate) fn under_pressure(&self) -> bool {
+        self.used > self.target() || self.spill_pressure()
+    }
+
+    /// The most the use may reach with a copy of title memory placed on the
+    /// card ([`may_place`]), with `used_before` in use before it (the use
+    /// and what was placed since the look): four fifths of the budget, or
+    /// three quarters where both memories are tight from `used_before` on.
+    /// A copy refused here goes to the shared memory, so one that starts
+    /// under three quarters may still cross them, up to four fifths.
+    fn placement_cap(&self, used_before: u64) -> u64 {
+        self.spill_cap(used_before).unwrap_or(self.budget / 10 * 8)
+    }
+
     /// What the layer aims to stay under: the budget less its [`margin`],
     /// or a lower share of it where one is asked for
     /// ([`Figures::card_target`]); and no more than the use plus what the
@@ -423,10 +489,12 @@ static LOOK: Mutex<Look> =
 
 impl Look {
     /// Takes `bytes` for a placement against these figures (four fifths of
-    /// the budget less the use); with no figures, it may.
+    /// the budget less the use, [`Figures::placement_cap`]); with no
+    /// figures, it may.
     fn reserve(&mut self, bytes: u64) -> bool {
         let Some(f) = self.figures else { return true };
-        match reserve_placement(self.placed, f.used, f.budget / 10 * 8, bytes) {
+        let cap = f.placement_cap(f.used.saturating_add(self.placed));
+        match reserve_placement(self.placed, f.used, cap, bytes) {
             Some(placed) => {
                 self.placed = placed;
                 true
@@ -510,12 +578,15 @@ fn locked_look() -> Option<std::sync::MutexGuard<'static, Look>> {
     let commit_room = commit_room();
     let physical = *PHYSICAL.get_or_init(|| host.adapter_memory());
     let uma = host.is_uma();
+    let architecture = host.uma_classification();
     let budgets = &mut l.budgets;
-    l.figures = host.video_memory().map(|[system, used, ..]| {
+    l.figures = host.video_memory().map(|[system, used, shared_budget, shared_used]| {
         let smoothed = budgets.smoothed(system, budget_mean_looks());
         let small = small_card_of(physical, uma, system);
         note_card_for_auto(physical, uma, system);
-        Figures { budget: if asked == 0 { smoothed } else { smoothed.min(asked) }, system, used, commit_room, small }
+        let budget = if asked == 0 { smoothed } else { smoothed.min(asked) };
+        let shared = Shared::of(shared_budget, shared_used, architecture);
+        Figures { budget, system, used, commit_room, small, shared }
     });
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
@@ -548,9 +619,14 @@ pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK;
 /// allowance, and held to half the room they leave the other half to the
 /// textures to come. Said to the allocator at each look (`crate::texheap`
 /// `keep_empty`), the one place the layer reads the use against the target
-/// once a frame.
+/// once a frame. With both the card's and the shared memory tight
+/// ([`Figures::spill_pressure`], the kept heaps counted in the use) it is
+/// [`SPARE_LEAST`].
 pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
     let room = figures.map_or(0, |f| {
+        if f.spill_pressure() {
+            return 0;
+        }
         f.target().saturating_sub(f.used.saturating_sub(kept))
     });
     (room / 2).clamp(SPARE_LEAST, SPARE_MOST)
@@ -818,7 +894,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = f.used > f.target();
+    let card_over = f.under_pressure();
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
@@ -864,9 +940,11 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
+/// under four fifths of the budget; with the shared memory nearly full on a
+/// discrete card, none once the use and what was placed reach three
+/// quarters ([`Figures::placement_cap`]). Copies are made as the world
+/// loads, before its textures and targets are on the card: the fifth is
+/// theirs. With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     locked_look().is_none_or(|mut look| look.reserve(bytes))
@@ -1193,7 +1271,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{}",
         mb(f.target()),
         mb(f.budget),
         if f.budget >= f.system {
@@ -1221,6 +1299,21 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
+        shared_text(f.shared),
+    )
+}
+
+/// The shared memory's part of the budget's line: empty where the system
+/// names no budget for it.
+fn shared_text(shared: Shared) -> String {
+    if shared.budget == 0 {
+        return String::new();
+    }
+    format!(
+        "; the shared memory: {} MB in use of {} MB{}",
+        shared.used >> 20,
+        shared.budget >> 20,
+        if shared.tight { " (nearly full)" } else { "" }
     )
 }
 
@@ -1241,11 +1334,65 @@ mod tests {
         assert_eq!(wine_default(true, 2 * GB), None);
     }
 
+    const MB: u64 = 1 << 20;
+
+    /// Figures of a discrete card of `budget` with `used` in use, and a
+    /// shared memory of `shared_budget` with `shared_used` in use.
+    fn with_shared(budget: u64, used: u64, shared_budget: u64, shared_used: u64, uma: Option<bool>) -> Figures {
+        Figures {
+            budget,
+            system: budget,
+            used,
+            commit_room: u64::MAX,
+            small: false,
+            shared: Shared::of(shared_budget, shared_used, uma),
+        }
+    }
+
+    #[test]
+    fn the_shared_memory_is_tight_only_on_a_discrete_card_in_its_last_twentieth() {
+        assert!(Shared::of(1000 * MB, 950 * MB, Some(false)).tight);
+        assert!(!Shared::of(1000 * MB, 950 * MB - 1, Some(false)).tight);
+        assert!(!Shared::of(1000 * MB, 1100 * MB, Some(true)).tight, "UMA: one memory");
+        assert!(!Shared::of(1000 * MB, 1100 * MB, None).tight, "not known");
+        assert!(!Shared::of(0, u64::MAX, Some(false)).tight, "no budget named");
+    }
+
+    #[test]
+    fn tight_shared_memory_lets_one_placement_cross_three_quarters() {
+        let mut look = a_look(8 * GB, 5632 * MB);
+        look.figures = Some(with_shared(8 * GB, 5632 * MB, 1000 * MB, 950 * MB, Some(false)));
+        assert!(!look.reserve(GB), "6.5 GiB is past four fifths");
+        assert!(look.reserve(640 * MB), "6.125 GiB is under four fifths");
+        assert!(!look.reserve(1), "the use and what was placed are past three quarters");
+        // The same with room in the shared memory: four fifths hold.
+        let mut look = a_look(8 * GB, 5632 * MB);
+        look.figures = Some(with_shared(8 * GB, 5632 * MB, 1000 * MB, 900 * MB, Some(false)));
+        assert!(look.reserve(640 * MB));
+        assert!(look.reserve(1));
+    }
+
+    #[test]
+    fn both_memories_tight_press_and_empty_the_kept_heaps() {
+        let tight = with_shared(8 * GB, 6 * GB, 1000 * MB, 1000 * MB, Some(false));
+        assert!(tight.used <= tight.target());
+        assert!(tight.spill_pressure() && tight.under_pressure());
+        assert_eq!(spare_bytes(Some(tight), 512 * MB), SPARE_LEAST);
+        // A byte under three quarters: the usual allowance.
+        let under = with_shared(8 * GB, 6 * GB - 1, 1000 * MB, 1000 * MB, Some(false));
+        assert!(!under.spill_pressure() && !under.under_pressure());
+        assert!(spare_bytes(Some(under), 0) > SPARE_LEAST);
+        // The card's memory alone past three quarters: no pressure.
+        let roomy = with_shared(8 * GB, 6 * GB, 1000 * MB, 900 * MB, Some(false));
+        assert!(!roomy.under_pressure());
+        assert_eq!(spare_bytes(Some(roomy), 0), spare_bytes(Some(with_shared(8 * GB, 6 * GB, 0, 0, None)), 0));
+    }
+
     fn a_look(budget: u64, used: u64) -> Look {
         Look {
             frame: 0,
             at: None,
-            figures: Some(Figures { budget, system: budget, used, commit_room: u64::MAX, small: false }),
+            figures: Some(Figures { budget, system: budget, used, commit_room: u64::MAX, small: false, shared: Shared::NONE }),
             heaps: 0,
             budgets: BudgetMean::new(),
             placed: 0,
@@ -1284,7 +1431,7 @@ mod tests {
         assert!(!look.reserve(1));
         assert!(!look.reserve(u64::MAX));
         assert_eq!(look.placed, 40);
-        look.figures = Some(Figures { budget: u64::MAX, system: u64::MAX, used: u64::MAX, commit_room: u64::MAX, small: false });
+        look.figures = Some(Figures { budget: u64::MAX, system: u64::MAX, used: u64::MAX, commit_room: u64::MAX, small: false, shared: Shared::NONE });
         look.placed = 0;
         assert!(!look.reserve(1));
         assert_eq!(look.placed, 0);
@@ -1297,13 +1444,13 @@ mod tests {
     fn the_commit_bounds_the_target_only_where_it_is_short() {
         // This PC: 96 GB of commit and more, 60 GB free: the card's target holds.
         let roomy =
-            Figures { budget: 31 * GB, system: 31 * GB, used: 12 * GB, commit_room: room_of(60 * GB, 110 * GB, None), small: false };
+            Figures { budget: 31 * GB, system: 31 * GB, used: 12 * GB, commit_room: room_of(60 * GB, 110 * GB, None), small: false, shared: Shared::NONE };
         assert!(!roomy.bound_by_commit());
         assert_eq!(roomy.target(), roomy.card_target());
         // A PC of 32 GB with a commit limit of 42 GB, 9 GB of it free: the
         // reserve is 5.25 GB (an eighth), so the card may grow by 3.75 GB.
         let short =
-            Figures { budget: 31 * GB, system: 31 * GB, used: 12 * GB, commit_room: room_of(9 * GB, 42 * GB, None), small: false };
+            Figures { budget: 31 * GB, system: 31 * GB, used: 12 * GB, commit_room: room_of(9 * GB, 42 * GB, None), small: false, shared: Shared::NONE };
         assert!(short.bound_by_commit());
         assert_eq!(short.target(), 12 * GB + 9 * GB - 42 * GB / 8);
         // Past the reserve already: the target is the use, so the cache gives way.
@@ -1640,13 +1787,13 @@ mod share_tests {
 
 #[cfg(test)]
 mod spare_tests {
-    use super::{Figures, SPARE_LEAST, SPARE_MOST, spare_bytes};
+    use super::{Figures, SPARE_LEAST, SPARE_MOST, Shared, spare_bytes};
 
     const GB: u64 = 1 << 30;
     const MB: u64 = 1 << 20;
 
     fn figures(budget: u64, used: u64) -> Option<Figures> {
-        Some(Figures { budget, system: budget, used, commit_room: u64::MAX, small: false })
+        Some(Figures { budget, system: budget, used, commit_room: u64::MAX, small: false, shared: Shared::NONE })
     }
 
     fn target(budget: u64) -> u64 {

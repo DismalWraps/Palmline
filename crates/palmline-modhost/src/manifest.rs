@@ -16,7 +16,7 @@ pub struct ActionDef {
 }
 
 /// One setting a mod declares (`[settings.<key>]`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SettingDef {
     pub key: String,
     /// `string`, `int`, `float`, `bool` or `choice`.

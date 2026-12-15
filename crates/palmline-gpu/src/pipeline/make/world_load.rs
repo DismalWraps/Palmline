@@ -2,7 +2,7 @@
 //! to a cap, in a window that opens when the menu's hold ends.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use super::Pending;
 use super::residency::{
@@ -42,28 +42,71 @@ pub(super) fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
 /// this store is bounded by the floor.
 pub(super) static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
 
-/// Creations the world's load has marked ([`world_load_admits`]).
+/// The world load's places held now ([`mark_for_world_load`]), the
+/// pipelines already made and kept among them: one not made, or let go
+/// after all, gives its place back ([`return_world_place`]).
 pub(super) static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether one more creation in the world's load may be marked to keep: not
-/// past [`WORLD_LOAD_CAP`], and not once Windows commit headroom is low (the
-/// same 4 GiB floor that pauses drawn-pipeline retention).
-pub(super) fn world_load_admits(p: &Pending) -> bool {
-    if p.world.load(Ordering::Relaxed) {
-        return true;
+/// Marks `p`, created in the world's load and not made yet, to keep: one
+/// place of the world load's, if one is left under [`WORLD_LOAD_CAP`] and
+/// the Windows commit headroom is not low (the same 4 GiB floor that pauses
+/// drawn-pipeline retention). The place is taken under [`QUEUE`]
+/// (`super::workers::QUEUE`), as a worker decides there to let a made
+/// pipeline go ([`Pending::release_if_unasked`]): a creation that comes
+/// while a worker makes the pipeline for its blob alone is seen, and the
+/// pipeline kept. A second creation of one that holds a place takes none.
+pub(super) fn mark_for_world_load(p: &Pending) {
+    if p.made.get().is_some() {
+        return;
     }
-    let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
-    let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
-    if world_load_reads_commit(marked, cap) {
-        refresh_drawn_commit_guard();
+    // Only creations that would read the commit at a stride wait here, and
+    // they hold it through their admission, so that one waiting sees the
+    // count the first left before it decides to read the commit again. The
+    // commit is read with no queue lock held: it can take milliseconds.
+    static SAMPLE: Mutex<()> = Mutex::new(());
+    let needs_sample = || {
+        !p.world.load(Ordering::Relaxed)
+            && world_load_reads_commit(WORLD_LOAD_MARKED.load(Ordering::Relaxed), WORLD_LOAD_CAP.load(Ordering::Relaxed))
+    };
+    loop {
+        let sample = needs_sample().then(|| SAMPLE.lock().unwrap_or_else(|e| e.into_inner()));
+        let sampled = sample.is_some() && p.made.get().is_none() && needs_sample();
+        if sampled {
+            refresh_drawn_commit_guard();
+        }
+        let _queue = super::workers::QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_some() || p.world.load(Ordering::Relaxed) {
+            return;
+        }
+        let cap = WORLD_LOAD_CAP.load(Ordering::Relaxed);
+        let marked = WORLD_LOAD_MARKED.load(Ordering::Relaxed);
+        if !sampled && world_load_reads_commit(marked, cap) {
+            // Another creation's place or a returned one brought the count
+            // to a stride meanwhile: read the commit first, without the
+            // queue lock.
+            continue;
+        }
+        if world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed))
+            && take_world_load_place(&WORLD_LOAD_MARKED, cap)
+        {
+            p.world_place.store(true, Ordering::Relaxed);
+            p.world.store(true, Ordering::Relaxed);
+        }
+        return;
     }
-    if !world_load_may_mark(marked, cap, DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
-        return false;
-    }
-    take_world_load_place(&WORLD_LOAD_MARKED, cap)
 }
 
-/// Whether [`world_load_admits`] reads the commit guard first: at every
+/// Gives `p`'s world-load place back to `marked`, if it holds one: it was
+/// not made, or is let go after all. It is then no longer kept for the
+/// world's load. Called under [`QUEUE`] (`super::workers::QUEUE`).
+pub(super) fn return_world_place(marked: &AtomicU64, p: &Pending) {
+    if p.world_place.swap(false, Ordering::Relaxed) {
+        p.world.store(false, Ordering::Relaxed);
+        marked.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether [`mark_for_world_load`] reads the commit guard first: at every
 /// [`DRAWN_COMMIT_CHECK_STRIDE`]th place, and not once the cap is reached.
 /// Marking stops at the cap, and every cap is a multiple of the stride, so
 /// from then on the count stands still on a multiple and every creation of
@@ -84,7 +127,7 @@ pub(super) fn take_world_load_place(marked: &AtomicU64, cap: usize) -> bool {
         .is_ok()
 }
 
-/// [`world_load_admits`] for `marked` creations so far, the cap and the
+/// [`mark_for_world_load`] for `marked` places held, the cap and the
 /// commit guard.
 pub(super) fn world_load_may_mark(marked: u64, cap: usize, commit_low: bool) -> bool {
     kept_under_commit_guard(under_world_load_cap(marked, cap), commit_low)

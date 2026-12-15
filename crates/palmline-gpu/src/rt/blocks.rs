@@ -235,13 +235,30 @@ pub(crate) fn freed(at: u64) -> bool {
     true
 }
 
+/// The block a structure lies in ([`range_at`]): its buffer, the range the title gave the
+/// structure, and the block's reserved buffer with the structure's offset in it.
+pub(super) struct BlockRange {
+    pub(super) resource: ID3D12Resource,
+    pub(super) range: u64,
+    pub(super) sparse: Option<(Arc<Sparse>, u64)>,
+}
+
+impl BlockRange {
+    /// The span of `bytes` at the structure's offset in the block's reserved buffer, taken
+    /// again without calling the title's arena. `None` in a whole buffer, or where no heap
+    /// memory can be had for it.
+    pub(super) fn sparse_span(&self, bytes: u64) -> Option<Arc<Span>> {
+        let (sparse, offset) = self.sparse.as_ref()?;
+        sparse.span(*offset, bytes).map(Arc::new)
+    }
+}
+
 /// The block a structure the title allocated at `dest` lies in, and the size of the range the
 /// title gave it: the arena's size entry for an address in the arena's block (0 for one it did
 /// not hand out), the block's size for a block's own address, else 0; with the block's
 /// reserved buffer and `dest`'s offset in it. `None`: in no block of ours. Calls the arena's
 /// entries, which take a lock of the title's: with no lock of the layer held.
-#[allow(clippy::type_complexity)]
-pub(super) fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
+pub(super) fn range_at(dest: u64) -> Option<BlockRange> {
     let in_arena = crate::bvh::in_arena(dest);
     let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
     let mut b = blocks();
@@ -257,33 +274,34 @@ pub(super) fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sp
     } else {
         0
     };
-    Some((block.resource.clone(), range, block.sparse.clone().map(|s| (s, dest - base))))
+    Some(BlockRange { resource: block.resource.clone(), range, sparse: block.sparse.clone().map(|s| (s, dest - base)) })
 }
 
 /// Where a build or copy of the title's at `dest` goes: its block's buffer, when the host's
 /// size `need` fits the range the title gave it ([`range_at`]), with the span of its `need`
 /// bytes in a reserved block: taken here, so that they are mapped before the list that writes
 /// them runs (a chunk is mapped before the first build into it: mapping a tile into an
-/// acceleration structure invalidates its contents). Else refused, counted, and the record at
-/// `dest` ends (the title's structure there is not built); refused too where no heap memory can
-/// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-/// With the block and the span, the range itself: a build is checked against it again where it
-/// is recorded ([`build_room`]), with no lock of the title's taken there.
+/// acceleration structure invalidates its contents). Else refused and counted; the caller ends
+/// the record at `dest` (the title's structure there is not built), in the order of the call's
+/// builds. Refused too where no heap memory can be had for the span (counted by
+/// `crate::sparse`). `what`: the kind of call, for the line. With the block and the span, the
+/// range itself: a build is checked against it again where it is recorded ([`build_room`]),
+/// with no lock of the title's taken there.
 pub(super) fn placed(
     dest: u64,
     need: u64,
     what: &'static str,
-) -> Option<(ID3D12Resource, Option<Arc<Span>>, u64)> {
+) -> Option<(BlockRange, Option<Arc<Span>>)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
         }
-        map().as_mut().and_then(|m| gone(m, dest));
         None
     };
     match range_at(dest) {
-        None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
-        Some((_, range, _)) if need > range => {
+        None | Some(BlockRange { range: 0, .. }) => refuse(Some(C_UNPLACED)),
+        Some(block) if need > block.range => {
+            let range = block.range;
             static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
                 tracing::warn!(
@@ -297,9 +315,9 @@ pub(super) fn placed(
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, range, None)) => Some((block, None, range)),
-        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some((block, Some(Arc::new(span)), range)),
+        Some(block) if block.sparse.is_none() => Some((block, None)),
+        Some(block) => match block.sparse_span(need) {
+            Some(span) => Some((block, Some(span))),
             None => refuse(None),
         },
     }

@@ -32,6 +32,7 @@ macro_rules! eprintln {
 mod achievements;
 mod advisor;
 mod agility;
+mod bbc_mods;
 mod bridge;
 mod census;
 mod console;

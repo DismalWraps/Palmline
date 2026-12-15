@@ -74,6 +74,34 @@ pub(super) struct InputCopies {
     pub(super) made_for: [(u64, u32, i32); 2],
 }
 
+/// Whether the render size and the motion vectors' size, neither empty, fit
+/// in our copies of the title's depth and motion vectors made for
+/// `made_for` ([`InputCopies::made_for`]).
+pub(super) fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i32); 2]) -> bool {
+    [render, vectors]
+        .into_iter()
+        .zip(made_for)
+        .all(|(size, (width, height, _))| !size.contains(&0) && u64::from(size[0]) <= width && size[1] <= height)
+}
+
+#[cfg(test)]
+#[test]
+fn mvfg_context_matches_the_motion_grid_for_both_vector_resolutions() {
+    use super::Generator;
+    let render = [1280, 720];
+    let display = [1920, 1080];
+    assert_eq!(Generator::Mvfg.input_size(render, render), render);
+    assert_eq!(Generator::Mvfg.input_size(render, display), display);
+    for generator in [Generator::Dlss, Generator::Fsr, Generator::Ditto] {
+        assert_eq!(generator.input_size(render, display), render);
+    }
+    let copies = [(1280, 720, 0), (1920, 1080, 0)];
+    assert!(input_sizes_fit(render, display, copies));
+    assert!(!input_sizes_fit(display, display, copies));
+    assert!(!input_sizes_fit(render, [1920, 1081], copies));
+    assert!(!input_sizes_fit(render, [0, 1080], copies));
+}
+
 /// A frame's inputs, from its dispatch to its present.
 pub(super) struct Inputs {
     pub(super) copies: Arc<InputCopies>,
