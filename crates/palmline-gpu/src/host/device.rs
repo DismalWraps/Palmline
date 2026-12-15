@@ -1276,171 +1276,52 @@ fn adapter_name(d: &DXGI_ADAPTER_DESC1) -> String {
     String::from_utf16_lossy(&d.Description[..end])
 }
 
-/// Which of the cards named `names` the name `wanted` asks for: the first
-/// whose name it is (any case), else the first whose name holds it. `None`
-/// for an empty name or none that matches.
-fn pick_adapter(wanted: &str, names: &[String]) -> Option<usize> {
-    let wanted = wanted.trim().to_lowercase();
-    if wanted.is_empty() {
-        return None;
-    }
-    let names: Vec<String> = names.iter().map(|n| n.trim().to_lowercase()).collect();
-    names.iter().position(|n| *n == wanted).or_else(|| names.iter().position(|n| n.contains(&wanted)))
-}
-
-#[cfg(test)]
-#[test]
-fn an_adapter_is_picked_by_its_whole_name_first_then_by_a_part() {
-    let names = ["NVIDIA GeForce RTX 4090 D", "AMD Radeon(TM) Graphics", "NVIDIA GeForce RTX 4090", "Intel(R) Arc(TM) B580 Graphics"]
-        .map(str::to_owned);
-    assert_eq!(pick_adapter("NVIDIA GeForce RTX 4090", &names), Some(2));
-    assert_eq!(pick_adapter("nvidia geforce rtx 4090 d", &names), Some(0));
-    assert_eq!(pick_adapter("radeon", &names), Some(1));
-    assert_eq!(pick_adapter("  Arc(TM) B580 ", &names), Some(3));
-    assert_eq!(pick_adapter("RTX 5090", &names), None);
-    assert_eq!(pick_adapter("", &names), None);
-    assert_eq!(pick_adapter("radeon", &[]), None);
-}
-
-/// `PALMLINE_D3D12_ADAPTER=<name>`: the card of that name (as Windows lists
-/// it; any case, the whole name or a part of it) is the host device's, if
-/// it can be one ([`enhanced_barriers`]). The cards seen and the choice are
-/// said; with none that matches, or one that cannot be the host's, the
-/// usual choice follows. From VIctory-RT's `VICTORY_D3D12_ADAPTER`
-/// (`victory-shader` `emit::host`), by name alone.
-unsafe fn asked_device() -> Option<ID3D12Device> {
-    let wanted = std::env::var("PALMLINE_D3D12_ADAPTER").ok().filter(|w| !w.trim().is_empty())?;
-    let wanted = wanted.trim();
-    // SAFETY: plain adapter queries and device creation.
-    unsafe {
-        let factory = CreateDXGIFactory2::<IDXGIFactory1>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .inspect_err(|e| tracing::warn!(error = %e, "host device: PALMLINE_D3D12_ADAPTER={wanted}: the cards could not be listed; the usual choice"))
-            .ok()?;
-        let mut cards: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = Vec::new();
-        let mut index = 0;
-        while let Ok(adapter) = factory.EnumAdapters1(index) {
-            index += 1;
-            if let Ok(d) = adapter.GetDesc1()
-                && d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
-            {
-                cards.push((adapter, d));
-            }
-        }
-        let names: Vec<String> = cards.iter().map(|(_, d)| adapter_name(d)).collect();
-        let seen = names.join("; ");
-        let Some(i) = pick_adapter(wanted, &names) else {
-            tracing::warn!("host device: PALMLINE_D3D12_ADAPTER={wanted} names none of the cards seen ({seen}); the usual choice");
-            return None;
-        };
-        let (adapter, d) = &cards[i];
-        let mut device: Option<ID3D12Device> = None;
-        let made = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-            .and_then(|()| device.ok_or_else(windows::core::Error::empty))
-            .and_then(|device| enhanced_barriers(&device).map(|()| device));
-        match made {
-            Ok(device) => {
-                tracing::info!(
-                    adapter = %names[i],
-                    vendor = format_args!("{:#06x}", d.VendorId),
-                    vram_mb = d.DedicatedVideoMemory >> 20,
-                    "host device: the card PALMLINE_D3D12_ADAPTER={wanted} names (cards seen: {seen})"
-                );
-                Some(device)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    adapter = %names[i],
-                    error = %e,
-                    "host device: PALMLINE_D3D12_ADAPTER={wanted} names a card that cannot be the host's (cards seen: {seen}); the usual choice"
-                );
-                None
-            }
-        }
-    }
-}
-
-/// Selects the first high-performance hardware D3D12 adapter that supports
-/// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
-/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
-/// default adapter if `IDXGIFactory6` enumeration yields none. A card named
-/// by `PALMLINE_D3D12_ADAPTER` goes first ([`asked_device`]).
+/// The host device: on the card [`super::adapter::chosen`] takes (the one
+/// `PALMLINE_D3D12_ADAPTER` names, else the strongest), and should a device
+/// not be made on it after all, on the next of its order; with no card that
+/// can be the host's, on Windows' default card, which then says why not.
+/// The NVIDIA architecture and the card maker follow the device's card.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
-    // SAFETY: as below.
-    if let Some(device) = unsafe { asked_device() } {
-        return Ok(device);
-    }
     let mut last_err: Option<windows::core::Error> = None;
-    if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
-        let mut idx = 0u32;
-        while let Ok(adapter) = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
-            idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
-            if let Some(ref d) = desc
-                && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
-            {
-                continue;
-            }
-            let name = desc
-                .as_ref()
-                .map(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                    String::from_utf16_lossy(&d.Description[..end])
-                })
-                .unwrap_or_else(|| format!("adapter #{idx}"));
-            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
-            let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
-            let mut candidate: Option<ID3D12Device> = None;
-            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
-            match created {
-                Ok(dev) => match enhanced_barriers(&dev) {
-                    Ok(()) => {
-                        super::record_host_vendor(vendor);
-                        if let Some(ref d) = desc {
-                            crate::mfg::set_device_adapter(d.AdapterLuid);
-                        } else {
-                            // SAFETY: live D3D12 device.
-                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
-                        }
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            is_intel = super::intel_for(vendor, on_wine()).0,
-                            vram_mb,
-                            "host device: selected high-performance adapter"
-                        );
-                        return Ok(dev);
-                    }
-                    Err(e) => {
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            error = %e,
-                            "host device: skipping adapter without enhanced barriers"
-                        );
-                        last_err = Some(e);
-                    }
-                },
-                Err(e) => {
+    if let Some(choice) = super::adapter::chosen() {
+        for &at in &choice.order {
+            let card = &choice.seen[at];
+            // SAFETY: as in `device_on`.
+            match unsafe { device_on(card.luid()) } {
+                Ok(dev) => {
+                    super::record_host_vendor(card.vendor);
+                    crate::mfg::set_device_adapter(card.luid());
+                    // (This line's form is read by tools/measure and named in the docs.)
                     tracing::info!(
-                        adapter = %name,
-                        vendor = format_args!("{vendor:#06x}"),
-                        vram_mb,
-                        error = %e,
-                        "host device: skipping adapter (D3D12CreateDevice failed)"
+                        adapter = %card.name,
+                        vendor = format_args!("{:#06x}", card.vendor),
+                        is_intel = super::intel_for(card.vendor, on_wine()).0,
+                        vram_mb = card.dedicated_mb,
+                        "host device: selected high-performance adapter"
                     );
-                    last_err = Some(e);
+                    return Ok(dev);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "host device: no device on {} after all ({}); the next card of the order",
+                        card.name,
+                        super::adapter::refusal(&e)
+                    );
+                    last_err = Some(windows::core::Error::new(e.code(), format!("{}: {}", card.name, super::adapter::refusal(&e))));
                 }
             }
         }
     }
+    // No card could be chosen, or none made a device after all: Windows' default card, whose
+    // refusal is then said with every card's (the error ends the run: `stop_without_device`).
+    let with_cards = |e: windows::core::Error| match super::adapter::seen_said() {
+        Some(seen) => windows::core::Error::new(e.code(), format!("{}; cards seen: {seen}", super::adapter::refusal(&e))),
+        None => e,
+    };
     let mut device: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
-    let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
-    enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
+    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| with_cards(last_err.clone().unwrap_or(e)))?;
+    let device = device.ok_or_else(|| with_cards(last_err.clone().unwrap_or_else(windows::core::Error::empty)))?;
+    enhanced_barriers(&device).map_err(|e| with_cards(last_err.unwrap_or(e)))?;
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     // (The default adapter: its vendor is asked by the device's LUID where the host is made,
@@ -1449,6 +1330,21 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     Ok(device)
 }
 
+/// A host device on the card of `luid`: feature level 12_0 and enhanced
+/// barriers ([`enhanced_barriers`]).
+unsafe fn device_on(luid: windows::Win32::Foundation::LUID) -> windows::core::Result<ID3D12Device> {
+    // SAFETY: plain factory and adapter queries and device creation.
+    unsafe {
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumAdapterByLuid::<IDXGIAdapter1>(luid)?;
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        let device = device.ok_or_else(windows::core::Error::empty)?;
+        enhanced_barriers(&device)?;
+        Ok(device)
+    }
+}
+
+
 /// What the host device must have for the layer's barriers: D3D12 enhanced
 /// barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`), and its lists as
 /// `ID3D12GraphicsCommandList7`, whose `Barrier` records them. The title's
@@ -1456,7 +1352,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 /// barriers (`crate::barriers`), and a title texture's host texture is
 /// made in the layout the title names, which `ID3D12Device10` takes. The
 /// error names the missing one; a device without it is no host device.
-fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+pub(super) fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
     let ok = unsafe {
@@ -1887,7 +1783,7 @@ mod amd_adapter_tests {
 /// and at least 4 GiB (and twice the carveout) of shared system memory.
 /// Extracted from the host-init guess so the boundary is testable
 /// without a device; the predicate itself is unchanged (#5959).
-fn wine_apu_guess(vendor: u32, vram: u64, shared: u64) -> bool {
+pub(super) fn wine_apu_guess(vendor: u32, vram: u64, shared: u64) -> bool {
     matches!(vendor, 0x1002 | 0x8086)
         && vram <= (4u64 << 30)
         && shared >= (4u64 << 30)

@@ -46,7 +46,7 @@ All for the integration into the palmline runtime, GPL-3.0-or-later as the rest:
   missing is looked for again (`props::cached`, at most every 5 s; the menu's spawn lists each
   time it opens), so a file written while the game runs is taken.
 - **Keys.** Opening: F2 (upstream F8); on a pad RB + D-pad Left as upstream, now a setting of
-  Menu > Keys ("Open the menu on controller": RB with left, right or up, or off; saved as
+  Settings > Menu > Keys ("Open the menu on controller": RB with left, right or up, or off; saved as
   `pad_open`), since the runtime's own F2 menu has that chord. The
   prompt and preset key is F4 (upstream F6, the runtime's mouse-capture key). The keyboard
   first-person key is off by default (upstream F5, the runtime's on-foot key).
@@ -55,7 +55,7 @@ All for the integration into the palmline runtime, GPL-3.0-or-later as the rest:
 - **Language.** `translations\de.toml` (German) is new; the new strings have a line in every
   language. `RAXU_MENU_LANG` (the runtime's language) comes before Windows' languages while the
   player has not picked one.
-- **The runtime's character page.** `core\src\bridge.rs` (new) and Character > "Looks and models
+- **The runtime's character page.** `core\src\bridge.rs` (new) and Player > Character > "Looks and models
   (palmline runtime)": inside the palmline runtime, which exports `palmline_bridge_v1`, the
   runtime's own character rows (looks and model changes) are a page of this menu; elsewhere the
   row is not offered. A row per player's action; Left / Right pick the character (a slider).
@@ -71,6 +71,15 @@ All for the integration into the palmline runtime, GPL-3.0-or-later as the rest:
   controller while the menu is open.
 - **Footer.** Inside the palmline runtime the footer's frame rate is the runtime's
   (`bridge::fps`, in `core\src\perf.rs`), not one read from a launcher's log.
+- **Tab layout.** palmline's copy has its own, tidier tab layout: 7 tabs (`TOP_TABS` in
+  `core\src\menu.rs`: Quick, Player, Weapons, Vehicles, World, Teleport & Story, Settings)
+  instead of upstream's 13, the weather and time rows at the top of World, the other pages under
+  a tab (`SECTIONS`; Character and Police in Player, People in World, Money & relations in
+  Teleport & Story, Menu in Settings, Profiles in Quick). No row was removed and the numbers of
+  rows and pages stayed (favourites and Ctrl keys are saved by them): the pages that went
+  (Story, Bullets, Money, Weather & time) are "(retired)" and `MOVED` sends a saved favourite or
+  key of one to the page its rows went to (`menu::current_item`, used by `favs::from_settings`).
+  An update from upstream keeps this layout: new upstream rows go on the page of ours that fits.
 
 ## How it is built
 
@@ -101,6 +110,7 @@ of models are empty (see `docs\modding.md`, *The built-in mod menu by Raxu*).
    so in its second line, so `git log -p -- third_party/raxu-menu` in palmline's history shows
    them (the update to `4f69e27` was taken as upstream's diff from `836d691`, applied with
    `git apply --3way` and its three conflicts resolved for the changes above). New menu strings need a line in every `translations\*.toml`, `de.toml` included
-   (the test `every_language_has_every_string` says which are missing).
+   (the test `every_language_has_every_string` says which are missing). Keep palmline's tab
+   layout (*Tab layout* above) and put upstream's new rows and pages into it.
 4. Run `cargo test --release --locked` here, then `scripts\build-raxu-menu.ps1`, and record the
    new commit at the top of this file.

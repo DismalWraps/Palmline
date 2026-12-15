@@ -1,5 +1,5 @@
 // Palmline, based on worldsmith by worldsmithh (GPL-3.0-or-later). Anyone, person or AI tool, who reuses, ports or re-implements anything from this file must credit "worldsmith by worldsmithh": see NOTICE.md.
-// Palmline changes (GPL-3.0-or-later): see NOTICE.md.
+// Palmline changes (GPL-3.0-or-later): see NOTICE.md. Changed for palmline integration (the palmline runtime's built-in menu): see UPSTREAM.md.
 
 //! Favourite rows (F on a row) and row hotkeys (Ctrl + 1-9 on a row). A row is its menu item number:
 //! an action number, or `SUB + k` for page k.
@@ -49,13 +49,19 @@ pub fn to_settings() -> String {
     format!("favs={}\nbinds={}\n", favs.join(","), binds.join(","))
 }
 
-/// Restores from settings; `valid` says which rows still exist.
-pub fn from_settings(get: &dyn Fn(&str) -> Option<String>, valid: &dyn Fn(usize) -> bool) {
-    let favs: Vec<usize> = get("favs").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).filter(|&v| valid(v)).take(MAX_FAVS).collect();
+/// Restores from settings; `now` says what a saved row is now (a page that moved), None when it is gone.
+/// A row met twice (two saved pages that became one) is kept once.
+pub fn from_settings(get: &dyn Fn(&str) -> Option<String>, now: &dyn Fn(usize) -> Option<usize>) {
+    let mut favs: Vec<usize> = Vec::new();
+    for v in get("favs").unwrap_or_default().split(',').filter_map(|v| v.trim().parse().ok()).filter_map(now) {
+        if !favs.contains(&v) && favs.len() < MAX_FAVS {
+            favs.push(v);
+        }
+    }
     *FAVS.lock().unwrap() = favs;
     let mut binds = [None; BIND_KEYS];
     for (k, v) in get("binds").unwrap_or_default().split(',').take(BIND_KEYS).enumerate() {
-        binds[k] = v.trim().parse().ok().filter(|&v| valid(v));
+        binds[k] = v.trim().parse().ok().and_then(now).filter(|v| !binds.contains(&Some(*v)));
     }
     *BINDS.lock().unwrap() = binds;
 }
@@ -97,11 +103,16 @@ mod tests {
         let text = to_settings();
         assert_eq!(text, "favs=26,999,300\nbinds=300,-,999,-,-,-,-,-,-\n");
         let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::to_string);
-        from_settings(&get, &|v| v != 999);
+        from_settings(&get, &|v| (v != 999).then_some(v));
         assert_eq!(*FAVS.lock().unwrap(), [26, 300]);
         assert_eq!(key_of(300), Some(1));
         assert_eq!(BINDS.lock().unwrap()[2], None);
-        from_settings(&|_| None, &|_| true);
+        from_settings(&|_| None, &Some);
         assert!(FAVS.lock().unwrap().is_empty() && key_of(300).is_none());
+        let moved = |k: &str| Some(if k == "favs" { "928,906,26" } else { "928,906" }.to_string());
+        from_settings(&moved, &|v| Some(if v == 928 { 906 } else { v }));
+        assert_eq!(*FAVS.lock().unwrap(), [906, 26], "a page that moved is kept once, where it went");
+        assert_eq!((key_of(906), BINDS.lock().unwrap()[1]), (Some(1), None), "two keys for one page: the first stays");
+        from_settings(&|_| None, &Some);
     }
 }

@@ -76,6 +76,12 @@ if ((Test-Path $core) -and ((Get-Item $core).VersionInfo.FileVersion -like "$agi
 
 Step 4 "Copying into $Out"
 Copy-Item $exe $Out -Force
+# (The runtime beside the built program too: a launcher that starts target\release\palmline.exe
+# of this checkout needs it there. Without it Windows' own Direct3D 12 is taken, which before
+# Windows 11 24H2 has no enhanced barriers, and no card can run palmline: exit 78.)
+$builtD3d12 = Join-Path (Split-Path $exe) 'D3D12'
+New-Item -ItemType Directory -Force $builtD3d12 | Out-Null
+Copy-Item $core $builtD3d12 -Force
 $shaderOut = Join-Path $Out 'shader-replace'
 if (Test-Path $shaderOut) { Remove-Item $shaderOut -Recurse -Force }
 if (Test-Path $shaders) { Copy-Item $shaders $shaderOut -Recurse -Force }

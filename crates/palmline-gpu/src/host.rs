@@ -31,6 +31,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 use crate::host::notes::d3d12_debug_on;
 
+pub(crate) mod adapter;
 mod buffers;
 mod card;
 mod card_clock;

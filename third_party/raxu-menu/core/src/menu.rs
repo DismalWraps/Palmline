@@ -227,11 +227,11 @@ fn build_index(m: &Menu) -> Vec<Found> {
         }
         Found { section, row, hay, sec }
     };
-    let mut v: Vec<Found> = (0..TOP).map(|k| mk(None, Row::Section(k))).collect();
-    let in_sub = |i: usize| SECTIONS[TOP..].iter().any(|x| x.2.contains(&i));
+    let mut v: Vec<Found> = TOP_TABS.iter().map(|&k| mk(None, Row::Section(k))).collect();
+    let in_sub = |i: usize| SECTIONS.iter().enumerate().any(|(k, x)| !is_tab(k) && x.2.contains(&i));
     let mut seen = std::collections::HashSet::new();
     for (k, (_, _, rows)) in SECTIONS.iter().enumerate() {
-        v.extend(rows.iter().filter(|&&i| (k >= TOP || !in_sub(i)) && seen.insert(i)).map(|&i| mk(Some(k), item_row(i))));
+        v.extend(rows.iter().filter(|&&i| (!is_tab(k) || !in_sub(i)) && seen.insert(i)).map(|&i| mk(Some(k), item_row(i))));
     }
     v
 }
@@ -243,40 +243,55 @@ fn jump(sel: usize, n: usize, d: i32) -> usize {
 const TOGGLE: usize = 100;
 
 const SUB: usize = 900;
-const TOP: usize = 13;
 
 const FAVORITES: usize = 25;
 
+/// The tabs along the top, in their order: each is a page of `SECTIONS`; every other page sits
+/// under one of them. Palmline's own layout (palmline's copy; upstream has 13 tabs).
+const TOP_TABS: [usize; 7] = [0, 1, 2, 3, 6, 8, 11];
+/// A page keeps its number for good: favourites and Ctrl keys are saved as `SUB + page`. A page
+/// that went is "(retired)", and this says where its rows are now (Story, Bullets, Money,
+/// Weather & time).
+const MOVED: [(usize, usize); 4] = [(10, 8), (14, 2), (22, 9), (28, 6)];
+
+fn is_tab(k: usize) -> bool {
+    TOP_TABS.contains(&k)
+}
+
+fn retired_page(k: usize) -> bool {
+    SECTIONS.get(k).is_none_or(|s| s.0.starts_with("(retired"))
+}
+
 const SECTIONS: [(&str, &str, &[usize]); 29] = [
-    ("Quick", "One key turns a set of options on or off", &[SUB + FAVORITES, 94, 95, 96, 97]),
-    ("Player", "Invincible, damage proofs, heal, armor, stamina, focus, strength, no ragdoll, movement", &[26, SUB + 13, 29, 51, TOGGLE + 16, 28, TOGGLE + 3, TOGGLE + 38, TOGGLE + 1, SUB + 27]),
-    ("Weapons", "Give all weapons, infinite ammo, no reload, bullets, weapons anywhere", &[49, 27, TOGGLE, SUB + 14, AIM_ROW, TOGGLE + 53, TOGGLE + 24]),
-    ("Vehicles", "My vehicles, tuning, looks, controls; spawn, bring, lock, remove", &[SUB + 15, SUB + 16, SUB + 17, SUB + 18, 2, 10, 3, 40, 4, 11]),
+    ("Quick", "Favorites, profiles, one-key sets", &[SUB + FAVORITES, SUB + 26, 94, 95, 96, 97]),
+    ("Player", "Health, armor; proofs, movement, character, police", &[26, 29, 51, TOGGLE + 16, 28, TOGGLE + 3, TOGGLE + 38, TOGGLE + 1, SUB + 13, SUB + 27, SUB + 4, SUB + 7]),
+    ("Weapons", "All weapons, ammo, reload, aim, bullets", &[49, 27, TOGGLE, AIM_ROW, TOGGLE + 53, TOGGLE + 24, TOGGLE + 37, TOGGLE + 10]),
+    ("Vehicles", "Spawn, your cars, tuning, looks, controls", &[2, 10, 3, 40, 4, 11, SUB + 15, SUB + 16, SUB + 17, SUB + 18]),
     ("Character", "Swap and looks (palmline), switch Jason / Lucia, undress, take over someone near you", &[RUNTIME_ROW, 76, 60, 77, 78]),
     ("People", "Spawn people and enemies, copy someone, saved people, bodyguards, clothes, nearby", &[64, 45, 46, 44, 88, 89, 63, SUB + 19, SUB + 24, 54]),
-    ("World", "Weather and time, traffic, props, ESP, riot, anyone can die, nuke the waypoint", &[SUB + 28, SUB + 20, SUB + 21, 55, 56, TOGGLE + 40, TOGGLE + 41, 74]),
+    ("World", "Weather, time, traffic, people, props, ESP, riot", &[41, TOGGLE + 22, 31, TOGGLE + 46, TOGGLE + 15, TOGGLE + 14, SLOW_ROW, SUB + 20, SUB + 5, SUB + 21, 55, 56, TOGGLE + 40, TOGGLE + 41, 74]),
     ("Police", "Wanted level, heat, suspect stars", &[23, 24, 87, 25, TOGGLE + 9, TOGGLE + 17, 52, TOGGLE + 26]),
-    ("Teleport", "Waypoint, mission objective, forward, up, 10 saved positions", &[9, 53, 5, 6, 7]),
-    ("Money & Jason & Lucia", "Money; relationship status; Jason's and Lucia's criminal profile", &[SUB + 22, 50, 65, 79]),
-    ("Story", "Skip checkpoint, auto-skip on fail, skip cutscenes", &[62, TOGGLE + 28, TOGGLE + 27]),
-    ("Camera & GUI", "First person, free camera, hide HUD, see-through me, no black bars, vignette off or a colour", &[TOGGLE + 29, TOGGLE + 35, TOGGLE + 36, TOGGLE + 33, TOGGLE + 42, TOGGLE + 43, TOGGLE + 52, TOGGLE + 47]),
-    ("Menu", "Menu position, language, keys, reset everything, unload Palmline", &[SUB + 26, 42, MENU_COLOUR, MENU_SIZE, 98, SUB + 23, 80, 91]),
+    ("Teleport & Story", "Teleports, saved positions, story skips, money", &[9, 53, 5, 6, 7, 62, TOGGLE + 28, TOGGLE + 27, SUB + 9]),
+    ("Money & relations", "Cash, bank, relationship status, criminal profiles", &[85, 13, TOGGLE + 30, 35, 86, 50, 65, 79]),
+    ("(retired)", "", &[]),
+    ("Settings", "Camera, HUD and the menu", &[TOGGLE + 29, TOGGLE + 35, TOGGLE + 36, TOGGLE + 33, TOGGLE + 42, TOGGLE + 43, TOGGLE + 52, TOGGLE + 47, SUB + 12]),
+    ("Menu", "Position, colour, size, language, keys, reset, unload", &[42, MENU_COLOUR, MENU_SIZE, 98, SUB + 23, 80, 91]),
     ("Damage proofs", "Bullets, fire, blasts, staggers, falls", &[TOGGLE + 19, TOGGLE + 20, TOGGLE + 4, TOGGLE + 18, TOGGLE + 2]),
-    ("Bullets", "Fire bullets, explosive bullets", &[TOGGLE + 37, TOGGLE + 10]),
+    ("(retired)", "", &[]),
     ("My vehicles", "Your own cars: bring, claim, call, copy, remove, tracker, autopilot", &[71, 22, 34, 20, 21, 32, 72, TAXI]),
-    ("Vehicle tuning", "Repair, flip, max out, boost, refuel, fuel, invincible, auto-repair, nitrous", &[30, 36, 33, 37, LAUNCH_CAR, STOP_CAR, TOGGLE + 49, 38, TOGGLE + 21, TOGGLE + 11, TOGGLE + 12, TOGGLE + 7]),
-    ("Vehicle looks", "Clean or filthy, random looks, paint, finish, unique looks, variants, dirt colour", &[TOGGLE + 13, 39, 19, 14, TOGGLE + 45, TOGGLE + 48, 15, 18, 16, 17, 12]),
+    ("Tuning", "Repair, flip, max out, boost, refuel, fuel, invincible, auto-repair, nitrous", &[30, 36, 33, 37, LAUNCH_CAR, STOP_CAR, TOGGLE + 49, 38, TOGGLE + 21, TOGGLE + 11, TOGGLE + 12, TOGGLE + 7]),
+    ("Looks", "Clean or filthy, random looks, paint, finish, unique looks, variants, dirt colour", &[TOGGLE + 13, 39, 19, 14, TOGGLE + 45, TOGGLE + 48, 15, 18, 16, 17, 12]),
     ("Controls", "Engine, lights, doors, hazard lights, speedometer", &[67, 68, 69, 70, TOGGLE + 44, TOGGLE + 31]),
     ("Bodyguards", "Bring, guards, attack your target, dismiss, no clothes", &[47, 66, TOGGLE + 54, 48, 61]),
     ("Traffic", "Remove people, remove traffic, aggressive, kill near, clear area", &[TOGGLE + 5, TOGGLE + 6, TOGGLE + 34, 73, 75]),
     ("Spawn", "Props and buildings", &[0, 1]),
-    ("Money", "Cash, bank, wallet & bank status, no wallet limit, empty the bank", &[85, 13, TOGGLE + 30, 35, 86]),
+    ("(retired)", "", &[]),
     ("Keys", "Rebind the menu keys", &[92, 93, PAD_OPEN_ROW, 99]),
     ("Clothes of people near you", "Within 3 m: next outfit, take a piece off, put it back", &[57, 58, 59]),
     ("Favorites", "F on any row adds it here or takes it off; Ctrl + 1-9 on a row gives it a key", &[]),
     ("Profiles", "Three saved sets of switches: save what is on, load it back in one go", &[PROFILE_0, PROFILE_0 + 1, PROFILE_2]),
     ("Movement", "Fast run, super jump, low gravity, noclip, fly", &[TOGGLE + 32, TOGGLE + 50, TOGGLE + 51, TOGGLE + 23, TOGGLE + 39, 43]),
-    ("Weather & time", "Weather, no rain, time of day, fast clock, freeze time, slow motion", &[41, TOGGLE + 22, 31, TOGGLE + 46, TOGGLE + 15, TOGGLE + 14, SLOW_ROW]),
+    ("(retired)", "", &[]),
 ];
 
 fn parent(k: usize) -> Option<usize> {
@@ -351,7 +366,7 @@ const PAD_OPEN_ROW: usize = EXTRA + 10;
 const RUNTIME_ROW: usize = EXTRA + 11;
 const MORE: [&str; 12] = ["Stop the car", "Menu colour", "Menu size", "Profile", "Profile", "Profile", "Slow motion speed", "Launch the car", "Aim action", "Taxi to the waypoint", "Open the menu on controller", "Looks and models (palmline runtime)"];
 const PROFILE_HELP: &str = "Enter: switch everything to this profile (empty: save what is on now); Right: save over it";
-const MORE_HELP: [&str; 12] = ["The car you are in stops dead", "Colours of this menu: Left / Right (saved)", "Size of this menu: Left / Right (saved)", PROFILE_HELP, PROFILE_HELP, PROFILE_HELP, "How slow Slow motion goes: Left / Right (saved)", "The car you are in flies up and forward", "Left / Right: what a shot does to whoever or whatever you aim at (story characters are spared)", "Sit in a car: the person picked in People takes the wheel and drives you to the map waypoint", "Left / Right: the buttons that open and close the menu on a controller, RB held first (saved)", "Lucia or Jason swapped with another story character, Lucia in the look of a woman of the story, and back (Left / Right: the character): rows of the palmline runtime this menu runs in"];
+const MORE_HELP: [&str; 12] = ["The car you are in stops dead", "Colours of this menu: Left / Right (saved)", "Size of this menu: Left / Right (saved)", PROFILE_HELP, PROFILE_HELP, PROFILE_HELP, "How slow Slow motion goes: Left / Right (saved)", "The car you are in flies up and forward", "Left / Right: what a shot does to whoever or whatever you aim at (story characters are spared)", "Sit in a car: the person picked in World > People takes the wheel and drives you to the map waypoint", "Left / Right: the buttons that open and close the menu on a controller, RB held first (saved)", "Lucia or Jason swapped with another story character, Lucia in the look of a woman of the story, and back (Left / Right: the character): rows of the palmline runtime this menu runs in"];
 
 /// Steps a menu look setting (colour or size) by one and says what it is now.
 fn step_look(i: usize, fwd: bool) -> String {
@@ -525,7 +540,7 @@ fn people() -> Vec<Entry> {
     v.into_iter().map(|x| x.1).collect()
 }
 
-const MONEY: usize = 22;
+const MONEY: usize = 9;
 static MONEY_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn rebuild(m: &mut Menu) {
@@ -1427,13 +1442,16 @@ fn row_name(i: usize) -> &'static str {
     }
 }
 
-/// True when `id` is a row the menu still has (for saved favourites and keys).
-pub(crate) fn valid_item(id: usize) -> bool {
+/// What a saved favourite or key `id` is now (for saved favourites and keys): the row itself, the
+/// page a page that went moved to (`MOVED`), or None for a row or page the menu no longer has.
+pub(crate) fn current_item(id: usize) -> Option<usize> {
     if id >= SUB {
-        return id - SUB < SECTIONS.len() && id - SUB != FAVORITES;
+        let k = id - SUB;
+        let k = MOVED.iter().find(|x| x.0 == k).map_or(k, |x| x.1);
+        return (k != FAVORITES && !retired_page(k)).then_some(SUB + k);
     }
     let n = row_name(id);
-    !n.is_empty() && !n.starts_with("(retired") && !n.starts_with("Retired")
+    (!n.is_empty() && !n.starts_with("(retired") && !n.starts_with("Retired")).then_some(id)
 }
 
 fn row_key(r: &Row) -> usize {
@@ -1593,22 +1611,24 @@ fn set_search(m: &mut Menu, text: String) {
     m.search = Some(Search { text, hits, sel: 0 });
 }
 
-const TAB_NAMES: [&str; TOP] = ["Quick", "Player", "Weapons", "Vehicles", "Character", "People", "World", "Police", "Teleport", "Money", "Story", "Camera", "Menu"];
+/// The tab strip's names, one per `TOP_TABS`.
+const TAB_NAMES: [&str; TOP_TABS.len()] = ["Quick", "Player", "Weapons", "Vehicles", "World", "Teleport & Story", "Settings"];
 
-/// The tab the menu is on: the top section above wherever it is.
+/// The tab the menu is on (its place in `TOP_TABS`): the tab above wherever it is.
 fn tab(m: &Menu) -> usize {
-    m.section.map_or(0, |k| chain(k)[0])
+    let top = m.section.map_or(0, |k| chain(k)[0]);
+    TOP_TABS.iter().position(|&t| t == top).unwrap_or(0)
 }
 
 /// Moves to the next (d > 0) or previous tab, wrapping, at that tab's first row.
 fn switch_tab(m: &mut Menu, d: i32) {
-    let t = (tab(m) as i32 + d).rem_euclid(TOP as i32) as usize;
-    go_to(m, Some(t), Row::Search);
+    let t = (tab(m) as i32 + d).rem_euclid(TOP_TABS.len() as i32) as usize;
+    go_to(m, Some(TOP_TABS[t]), Row::Search);
 }
 
 fn go_to(m: &mut Menu, section: Option<usize>, row: Row) {
     let (section, row) = match (section, row) {
-        (None, Row::Section(k)) if k < TOP => (Some(k), Row::Search),
+        (None, Row::Section(k)) if is_tab(k) => (Some(k), Row::Search),
         x => x,
     };
     (m.at, m.var, m.var_group, m.cars, m.pick, m.slots, m.saved, m.runtime) = (None, None, None, None, None, false, false, None);
@@ -2994,7 +3014,7 @@ mod tests {
     fn menu_pngs() {
         let dir = std::path::PathBuf::from(std::env::var("WS_SHOT_DIR").unwrap_or(".".into()));
         crate::lang::set_code(&std::env::var("WS_SHOT_LANG").unwrap_or_default());
-        for (name, section, row) in [("menu-quick", 0, Row::Action(94)), ("menu-player", 1, Row::Action(26)), ("menu-vehicles", 3, Row::Section(15)), ("menu-slider", 27, Row::Action(43)), ("menu-world-slider", 28, Row::Action(41)), ("menu-player-720", 1, Row::Action(26)), ("menu-menu-720", 12, Row::Action(42)), ("menu-clothes", 4, Row::Action(60)), ("menu-people", 5, Row::Action(64)), ("menu-language", 12, Row::Action(98))] {
+        for (name, section, row) in [("menu-quick", 0, Row::Action(94)), ("menu-player", 1, Row::Action(26)), ("menu-weapons", 2, Row::Action(49)), ("menu-vehicles", 3, Row::Section(15)), ("menu-slider", 27, Row::Action(43)), ("menu-world", 6, Row::Action(41)), ("menu-teleport", 8, Row::Action(9)), ("menu-settings", 11, Row::Section(12)), ("menu-player-720", 1, Row::Action(26)), ("menu-menu-720", 12, Row::Action(42)), ("menu-clothes", 4, Row::Action(60)), ("menu-people", 5, Row::Action(64)), ("menu-language", 12, Row::Action(98))] {
             go_to(&mut MENU.lock().unwrap(), Some(section), row);
             let (w, h, px) = render(if name.ends_with("-720") { 720 } else { 1080 }).unwrap();
             let rgb: Vec<u8> = px.iter().flat_map(|p| {
@@ -3012,12 +3032,22 @@ mod tests {
         let all: Vec<usize> = SECTIONS.iter().flat_map(|x| x.2.iter().copied()).collect();
         assert!([85, 86, 87, 88, 89, 92, 93, 99, TOGGLE + 40, TOGGLE + 41].iter().all(|i| all.contains(i)));
         assert!(old.iter().all(|i| all.contains(i)), "{:?}", old.iter().filter(|i| !all.contains(i)).collect::<Vec<_>>());
-        assert!((0..TOP).all(|k| parent(k).is_none()));
-        assert!((TOP..SECTIONS.len()).all(|k| all.iter().filter(|&&i| i == SUB + k).count() == 1 && chain(k)[0] < TOP));
+        assert!(TOP_TABS.iter().all(|&k| parent(k).is_none() && !retired_page(k)));
+        assert!((0..SECTIONS.len()).filter(|&k| !is_tab(k) && !retired_page(k)).all(|k| all.iter().filter(|&&i| i == SUB + k).count() == 1 && is_tab(chain(k)[0])));
+        assert!(MOVED.iter().all(|&(k, to)| retired_page(k) && SECTIONS[k].2.is_empty() && !all.contains(&(SUB + k)) && !retired_page(to)), "a page that went is on no page and points to one that is");
+        assert_eq!((0..SECTIONS.len()).filter(|&k| retired_page(k)).count(), MOVED.len());
+        let rows: Vec<usize> = all.iter().copied().filter(|&i| i < SUB).collect();
+        assert!(rows.iter().all(|i| rows.iter().filter(|&j| j == i).count() == 1), "every row is on one page only");
+        assert_eq!(TOP_TABS.len(), 7, "seven tabs");
+        assert!(TOP_TABS.iter().zip(TAB_NAMES).all(|(&k, n)| SECTIONS[k].0 == n));
         assert_eq!(chain(16), [3, 16]);
-        assert_eq!(SECTIONS[16].0, "Vehicle tuning");
-        assert_eq!((SECTIONS[MONEY].0, SECTIONS[23].0, parent(23)), ("Money", "Keys", Some(12)));
+        assert_eq!(SECTIONS[16].0, "Tuning");
+        assert_eq!((SECTIONS[MONEY].0, SECTIONS[23].0, chain(23)), ("Money & relations", "Keys", vec![11, 12, 23]));
         assert_eq!((SECTIONS[3].0, SECTIONS[7].0), ("Vehicles", "Police"));
+        assert_eq!((chain(4), chain(7), chain(13), chain(27)), (vec![1, 4], vec![1, 7], vec![1, 13], vec![1, 27]), "Character, Police, proofs and Movement are in Player");
+        assert_eq!((chain(5), chain(20), chain(21), chain(9)), (vec![6, 5], vec![6, 20], vec![6, 21], vec![8, 9]));
+        assert_eq!(SECTIONS[6].2[..7], [41, TOGGLE + 22, 31, TOGGLE + 46, TOGGLE + 15, TOGGLE + 14, SLOW_ROW], "the weather and time rows open the World tab");
+        assert!([TOGGLE + 37, TOGGLE + 10].iter().all(|i| SECTIONS[2].2.contains(i)), "the bullet kinds are rows of Weapons");
         assert!([81, 82, 90].iter().all(|i| !all.contains(i)), "no direct Vicki / Mandy rows and no second undress row");
         assert_eq!(all.iter().filter(|&&i| i == 74).count(), 1, "the nuke is in World only");
         assert!([43, 105, 106, 143, 41, 55, 56, 46, 66, 52, 31, 12, 64].iter().all(|i| all.contains(i) || *i == 42));
@@ -3028,24 +3058,30 @@ mod tests {
     #[test]
     fn tabs_cycle_and_wrap() {
         let mut m = MENU.lock().unwrap();
-        go_to(&mut m, Some(TOP - 1), Row::Search);
+        let last = TOP_TABS.len() - 1;
+        go_to(&mut m, Some(TOP_TABS[last]), Row::Search);
         switch_tab(&mut m, 1);
         assert_eq!((tab(&m), m.sel.clone()), (0, vec![0]));
         switch_tab(&mut m, -1);
-        assert_eq!(tab(&m), TOP - 1);
+        assert_eq!((tab(&m), m.section), (last, Some(11)));
         go_to(&mut m, Some(16), Row::Action(30));
         assert_eq!((tab(&m), m.sel.len()), (3, 2), "a sub-section sits one level under its tab");
         switch_tab(&mut m, 1);
-        assert_eq!((tab(&m), m.sel.len(), m.section), (4, 1, Some(4)));
+        assert_eq!((tab(&m), m.sel.len(), m.section), (4, 1, Some(6)), "World follows Vehicles");
+        assert!(matches!(m.rows[0], Row::Action(41)), "World opens on the weather row");
+        go_to(&mut m, Some(23), Row::Action(92));
+        assert_eq!((tab(&m), m.sel.len(), m.section), (last, 3, Some(23)), "Keys: Settings / Menu / Keys");
+        go_to(&mut m, Some(7), Row::Action(24));
+        assert_eq!((tab(&m), m.sel.len()), (1, 2), "Police is a page of Player");
         let h = *HERE.lock().unwrap();
-        for t in 0..TOP {
+        for t in TOP_TABS {
             go_to(&mut m, Some(t), Row::Search);
             let first = SECTIONS[t].2.iter().copied().find(|&i| applies(i, &h)).unwrap();
             assert_eq!(row_key(&m.rows[0]), row_key(&item_row(first)), "tab {t}");
             assert!(!m.rows.iter().any(|r| matches!(r, Row::Search)), "no main list on tab {t}");
         }
-        go_to(&mut m, None, Row::Section(5));
-        assert_eq!(tab(&m), 5, "a search hit on a top section opens its tab");
+        go_to(&mut m, None, Row::Section(6));
+        assert_eq!(tab(&m), 4, "a search hit on a top section opens its tab");
         go_to(&mut m, None, Row::Search);
         assert_eq!(m.section, Some(0), "no main menu any more");
     }
@@ -3065,9 +3101,9 @@ mod tests {
         let calm = PRESETS[2].1;
         assert!(PRESETS[..2].iter().flat_map(|p| p.1).all(|&(t, _)| calm.contains(&(t, false))), "Calm turns off what the others turn on");
         assert_eq!(SECTIONS[0].0, "Quick");
-        assert_eq!(SECTIONS[0].2[0], SUB + FAVORITES, "Favorites opens the Quick tab");
-        assert!(SECTIONS[0].2[1..].iter().all(|&i| ROOT.get(i).is_some_and(|r| !r.starts_with("(retired"))));
-        assert_eq!(SECTIONS[0].2.len(), PRESETS.len() + 2);
+        assert_eq!(SECTIONS[0].2[..2], [SUB + FAVORITES, SUB + 26], "Favorites and Profiles open the Quick tab");
+        assert!(SECTIONS[0].2[2..].iter().all(|&i| ROOT.get(i).is_some_and(|r| !r.starts_with("(retired"))));
+        assert_eq!(SECTIONS[0].2.len(), PRESETS.len() + 3);
     }
 
     #[test]
@@ -3077,8 +3113,10 @@ mod tests {
         assert_eq!(item_id(&Row::Action(STOP_CAR)), Some(STOP_CAR));
         assert_eq!(item_id(&Row::Section(3)), Some(SUB + 3));
         assert_eq!(item_id(&Row::Section(FAVORITES)), None, "Favorites is not its own favourite");
-        assert!(valid_item(STOP_CAR) && valid_item(TOGGLE + crate::toggles::CRUISE) && valid_item(SUB + 2));
-        assert!(!valid_item(83) && !valid_item(TOGGLE + crate::toggles::POWER) && !valid_item(SUB + FAVORITES) && !valid_item(EXTRA + MORE.len()));
+        assert_eq!((current_item(STOP_CAR), current_item(TOGGLE + crate::toggles::CRUISE), current_item(SUB + 2)), (Some(STOP_CAR), Some(TOGGLE + crate::toggles::CRUISE), Some(SUB + 2)));
+        assert!([83, TOGGLE + crate::toggles::POWER, SUB + FAVORITES, EXTRA + MORE.len(), SUB + SECTIONS.len()].iter().all(|&i| current_item(i).is_none()));
+        assert_eq!(current_item(SUB + 28), Some(SUB + 6), "a saved Weather & time page opens World");
+        assert_eq!([10, 14, 22].map(|k| current_item(SUB + k)), [Some(SUB + 8), Some(SUB + 2), Some(SUB + 9)], "Story, Bullets, Money");
         let before = crate::favs::FAVS.lock().unwrap().clone();
         assert_eq!(mark_row(STOP_CAR, Key::Fav), "Stop the car: added to Favorites");
         assert_eq!(mark_row(STOP_CAR, Key::Fav), "Stop the car: taken off Favorites");
@@ -3111,7 +3149,7 @@ mod tests {
         assert_eq!(row_label(&m, &Row::Action(STOP_CAR)), "Stop the car");
         assert_eq!(row_label(&m, &Row::Action(PROFILE_2)), "Profile 3: empty");
         let k = SECTIONS.iter().position(|s| s.0 == "Profiles").unwrap();
-        assert_eq!(SECTIONS[chain(k)[0]].0, "Menu", "Profiles sits in the Menu tab");
+        assert_eq!(chain(k), [0, k], "Profiles sits in the Quick tab");
     }
 
     #[test]
@@ -3120,11 +3158,11 @@ mod tests {
         let all: Vec<usize> = SECTIONS.iter().flat_map(|x| x.2.iter().copied()).collect();
         assert!([83, 84].iter().all(|i| !all.contains(i)), "body actions are off the menu (94-97 are the presets now)");
         let k = SECTIONS.iter().position(|s| s.0 == "Clothes of people near you").expect("a page for other people's clothes");
-        assert_eq!(SECTIONS[chain(k)[0]].0, "People", "other people's clothes sit in the People tab");
+        assert_eq!(chain(k).iter().map(|&j| SECTIONS[j].0).collect::<Vec<_>>(), ["World", "People", "Clothes of people near you"], "other people's clothes sit in World / People");
         assert_eq!(SECTIONS[k].2, &[57, 58, 59]);
-        assert!(SECTIONS[4].2.contains(&60), "your own undress row is in the Character tab");
+        assert!(SECTIONS[4].2.contains(&60), "your own undress row is on the Character page");
         let g = SECTIONS.iter().position(|s| s.0 == "Bodyguards").expect("a Bodyguards page");
-        assert!(SECTIONS[g].2.contains(&61) && SECTIONS[chain(g)[0]].0 == "People", "bodyguards without clothes is in People");
+        assert!(SECTIONS[g].2.contains(&61) && parent(g).is_some_and(|p| SECTIONS[p].0 == "People"), "bodyguards without clothes is in People");
         assert!([57, 58, 59, 60, 61, 90].iter().all(|&i| !ROOT[i].starts_with("(retired")), "clothes rows have names");
         assert!(crate::people::NEAR_ACTIONS.ends_with(&["Take clothes off", "Put clothes back"]), "nearby people can be undressed");
     }

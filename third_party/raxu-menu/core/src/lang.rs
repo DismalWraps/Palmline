@@ -63,7 +63,7 @@ pub fn detect() -> &'static str {
         prefs.insert(0, ours.trim().to_string());
     }
     let code = pick(&prefs, &LANGS.iter().map(|l| l.code).collect::<Vec<_>>());
-    crate::log!("language: {code} from the Windows display languages {prefs:?} (change it in Menu > Language)");
+    crate::log!("language: {code} from the Windows display languages {prefs:?} (change it in Settings > Menu > Language)");
     code
 }
 

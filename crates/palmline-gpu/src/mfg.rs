@@ -173,6 +173,11 @@ fn detect_arch_dxgi() -> Arch {
         DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
     };
 
+    // The card the host device is made on, where it was chosen already (`host::adapter`).
+    if let Some(choice) = crate::host::adapter::made() {
+        let card = choice.card();
+        return if card.vendor == 0x10DE { classify_adapter_description(&card.name) } else { Arch::Other };
+    }
     let skip_flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
     let mut fallback: Option<Arch> = None;
 

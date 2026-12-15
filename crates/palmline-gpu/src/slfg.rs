@@ -440,45 +440,22 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
-/// The card the host device is made on first (`host::create_host_device`,
-/// #852): the first hardware card of DXGI's high-performance order, else
-/// DXGI's first card. On a hybrid laptop DXGI's first card is often the
-/// integrated GPU, which Streamline was asked about before (#617).
+/// The card the host device is made on (`host::adapter::chosen`: the one
+/// `PALMLINE_D3D12_ADAPTER` names, else the strongest), asked here before
+/// the device is made; where no card can be chosen, DXGI's first card, on
+/// which the device is then tried. On a hybrid laptop DXGI's first card is
+/// often the integrated GPU, which Streamline was asked about before (#617).
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    if let Some(choice) = crate::host::adapter::chosen() {
+        let card = choice.card();
+        return Some((card.name.clone(), card.luid()));
+    }
     // SAFETY: plain factory and adapter queries.
     unsafe {
-        let mut listed = Vec::new();
-        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
-            // As in create_host_device: the order ends at the first error.
-            while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                listed.len() as u32,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            ) {
-                listed.push(adapter.GetDesc1().ok());
-            }
-        }
-        let desc = match first_tried(&listed) {
-            // A card without a description is tried there too; it has no
-            // LUID to check here.
-            Some(at) => listed[at]?,
-            None => CreateDXGIFactory1::<IDXGIFactory1>()
-                .ok()?
-                .EnumAdapters1(0)
-                .ok()?
-                .GetDesc1()
-                .ok()?,
-        };
+        let desc = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?.GetDesc1().ok()?;
         let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
     }
-}
-
-/// The place of the first card of `listed` that `create_host_device` tries:
-/// not a software adapter (a card without a description is tried too).
-fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
-    listed.iter().position(|desc| {
-        desc.is_none_or(|desc| desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0)
-    })
 }
 
 /// Matches Streamline's per-present `setDynamicMFGParams failed` log line on
@@ -668,26 +645,13 @@ fn another_card(
 
 #[cfg(test)]
 mod card_tests {
-    use super::{another_card, first_tried};
+    use super::another_card;
     use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
     fn luid(low: u32) -> LUID {
         LUID {
             LowPart: low,
             HighPart: 0,
-        }
-    }
-
-    fn card(low: u32, software: bool) -> DXGI_ADAPTER_DESC1 {
-        DXGI_ADAPTER_DESC1 {
-            AdapterLuid: luid(low),
-            Flags: if software {
-                DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32
-            } else {
-                0
-            },
-            ..Default::default()
         }
     }
 
@@ -699,20 +663,6 @@ mod card_tests {
         assert!(
             another_card(Some(luid(2)), luid(1)).is_some_and(|why| why.contains("different card"))
         );
-    }
-
-    #[test]
-    fn the_first_hardware_card_of_the_order_is_checked() {
-        let order = [
-            Some(card(9, true)),
-            Some(card(1, false)),
-            Some(card(2, false)),
-        ];
-        assert_eq!(first_tried(&order), Some(1));
-        // A card without a description is tried, as create_host_device does.
-        assert_eq!(first_tried(&[Some(card(9, true)), None]), Some(1));
-        assert_eq!(first_tried(&[Some(card(9, true))]), None);
-        assert_eq!(first_tried(&[]), None);
     }
 }
 

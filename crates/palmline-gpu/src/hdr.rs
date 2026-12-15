@@ -249,13 +249,31 @@ pub fn paper_white() -> f32 {
     asked_nits(PAPER_WHITE_ASKED.load(Ordering::Relaxed)).unwrap_or_else(env)
 }
 
+/// The first display's description: of the host device's card where a display hangs on it,
+/// else of the first card that has one (with two cards the display may hang on the one that
+/// does not draw, as on a PC whose screen is on the processor's graphics).
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
+    // SAFETY: plain factory, adapter and output queries.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+        let host = crate::host::adapter::made().map(|c| c.card().luid);
+        let mut adapters = Vec::new();
+        let mut i = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let first = host.is_some_and(|(low, high)| {
+                adapter.GetDesc1().is_ok_and(|d| d.AdapterLuid.LowPart == low && d.AdapterLuid.HighPart == high)
+            });
+            if first {
+                adapters.insert(0, adapter);
+            } else {
+                adapters.push(adapter);
+            }
+        }
+        adapters.iter().find_map(|adapter| {
+            let output6: IDXGIOutput6 = adapter.EnumOutputs(0).ok()?.cast().ok()?;
+            output6.GetDesc1().ok()
+        })
     }
 }
 

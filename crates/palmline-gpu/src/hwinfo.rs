@@ -164,9 +164,19 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
             }
         }
     }
-    let (_, desc) = found.iter().find(|(_, d)| d.Flags & skip == 0)?;
-    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-    let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned();
+    // The card: the one the host device is made on (`host::adapter::chosen`: the one
+    // `PALMLINE_D3D12_ADAPTER` names, else the strongest), not simply Windows' first.
+    let (name, vendor_id, vram_mb) = match crate::host::adapter::chosen() {
+        Some(choice) => {
+            let card = choice.card();
+            (card.name.clone(), card.vendor, card.dedicated_mb)
+        }
+        None => {
+            let (_, desc) = found.iter().find(|(_, d)| d.Flags & skip == 0)?;
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            (String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned(), desc.VendorId, (desc.DedicatedVideoMemory as u64) >> 20)
+        }
+    };
     // The display is the desktop's first output, whichever card drives it
     // (a laptop's panel hangs on the processor's).
     let display = found.iter().find_map(|(a, _)| {
@@ -184,7 +194,7 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
             hdr: d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
         })
     });
-    Some((name, Vendor::of(desc.VendorId), (desc.DedicatedVideoMemory as u64) >> 20, display))
+    Some((name, Vendor::of(vendor_id), vram_mb, display))
 }
 
 /// The primary display's mode: width, height and refresh rate (0 when not

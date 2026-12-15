@@ -694,8 +694,8 @@ numbers the picture is painted by (`settings::sheet_hit`).
 
 Every package ships **Palmline**, the in-game mod menu by **Raxu**
 (<https://github.com/Raxu14/palmline>), based on **worldsmith by worldsmithh**
-(<https://github.com/worldsmithh/WorldSmithTrainerVI>): 13 tabs (Quick, Player, Weapons,
-Vehicles, Character, People, World, Police, Teleport, Money, Story, Camera, Menu), search, presets,
+(<https://github.com/worldsmithh/WorldSmithTrainerVI>): 7 tabs (Quick, Player, Weapons,
+Vehicles, World, Teleport & Story, Settings), search, presets,
 favourites, six languages (English, Deutsch, Polski, Русский, Türkçe, 中文). The palmline runtime
 shows it as **Mod menu by Raxu (F2)** / **Mod-Menü von Raxu (F2)**; the menu keeps its own name,
 Palmline, as its author's brand. Raxu agreed that it is built in, with credit and a link.
@@ -714,8 +714,17 @@ Palmline, as its author's brand. Raxu agreed that it is built in, with credit an
 - **Switch.** On by default. `PALMLINE_RAXU_MENU=0`, or the F1 row *Mod menu by Raxu (F2)*
   (F1 > Mods, under *Built into Palmline*), leaves it out from the next start; `PALMLINE_NO_MODS=1` too. Log:
   `raxu menu: ... loaded; F2 or RB + D-pad Left opens it`, or why it was not loaded.
+- **Tabs.** Our copy has its own, shorter layout (upstream has 13 tabs): **Quick** (Favorites,
+  Profiles, the Drive / Chaos / Calm sets), **Player** (health rows; pages Damage proofs, Movement,
+  Character, Police), **Weapons** (the bullet kinds as rows), **Vehicles** (spawn, bring, lock,
+  remove; pages My vehicles, Tuning, Looks, Controls), **World** (the weather and time rows first:
+  weather, no rain, time of day, fast clock, freeze time, slow motion; then pages Traffic, People,
+  Spawn; then ESP, riot, anyone can die, nuke), **Teleport & Story** (teleports, saved positions,
+  story skips; page Money & relations), **Settings** (camera and HUD; page Menu). Every row and
+  its number stayed, so saved favourites, Ctrl keys and profiles keep working; a favourite of a
+  page that went (Story, Bullets, Money, Weather & time) opens the page its rows went to.
 - **Keys.** While it runs it has our mod menu's keys: **F2** and, on a pad, **RB + D-pad Left**
-  (both changeable in its Menu → Keys). The trainer's F2 menu then stays shut (F2 and the chord
+  (both changeable in its Settings → Menu → Keys). The trainer's F2 menu then stays shut (F2 and the chord
   do nothing in our runtime, which still keeps them from the game); its pages and the vehicle
   list come back with the menu switched off. F1 with its Mods, Mod hotkeys and Mod settings tabs,
   and the Alt+Num slots (the trainer's actions among them), stay as they are. Its other keys:
@@ -738,12 +747,12 @@ Palmline, as its author's brand. Raxu agreed that it is built in, with credit an
   process's memory; upstream reads the rate from a launcher's log, which our runtime has not.
 - **Pause.** It does **not** pause the game (our F1 menu does, our F2 menu does not); it is left
   as its author made it.
-- **No nudity.** It keeps its undress rows (People → Nearby people: Take clothes off / Put clothes
-  back; Character → Clothes) and its menu colours and sizes. With `PALMLINE_NO_NUDITY` on (also
+- **No nudity.** It keeps its undress rows (World → People → Nearby people: Take clothes off / Put
+  clothes back; Player → Character → Clothes) and its menu colours and sizes. With `PALMLINE_NO_NUDITY` on (also
   the F1 row, at once) its rows that take clothes off refuse (`clothes stay on: no nudity is
   on`); putting clothes back still works.
-- **Language.** German is `translations/de.toml`. Until the player picks a language in its Menu
-  → Language, it takes the runtime's (F1 → Display → Language, else Windows'), passed as
+- **Language.** German is `translations/de.toml`. Until the player picks a language in its Settings
+  → Menu → Language, it takes the runtime's (F1 → Display → Language, else Windows'), passed as
   `RAXU_MENU_LANG`.
 - **Files.** `raxu-menu\` in palmline's data folder (`%LOCALAPPDATA%\palmline\data\raxu-menu`,
   or under `PALMLINE_DATA_DIR`): its `settings.txt`, saved positions and people, `raxu_menu.log`
@@ -766,7 +775,7 @@ Palmline, as its author's brand. Raxu agreed that it is built in, with credit an
   or bring one from a garage, variant and livery names are missing, and its undress refuses
   everyone (it undresses only models that list marks as adults) while its protection of story
   characters from "Kill everyone near" and the aim actions does not know them.
-- **Character page of the runtime.** Character → *Looks and models (palmline runtime)* shows the
+- **Character page of the runtime.** Player → Character → *Looks and models (palmline runtime)* shows the
   trainer's character rows (the F2 menu's Character page, see *Trainer pages* below) in the
   runtime's language, one row per player and action: "Lucia: swap with <character>", "Jason:
   swap with <character>", "Lucia looks like <character>", then the look's and the model's undo.
