@@ -1210,6 +1210,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
                 repeated_tests = palmline_shader::emit::repeated_tests(),
                 amd_split_joins = palmline_shader::emit::amd_split_joins(),
                 plain_branches = palmline_shader::emit::plain_branches(),
+                texture_sizes = palmline_shader::emit::amd_texture_sizes(),
                 rdna2,
                 heap_nonuniform = ?palmline_shader::emit::heap_nonuniform_programs()
                     .iter()

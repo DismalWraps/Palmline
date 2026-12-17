@@ -1670,6 +1670,9 @@ pub struct Hooks {
     /// Where the take of a frame batch context breaks on an empty pool
     /// (issue #2989, `apps/palmline` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
+    /// Where a frame pool's allocation breaks on a pool its set-up has not
+    /// written yet (`apps/palmline` `hooks.rs` `frame_pool_wait`).
+    pub frame_pool_wait: Option<FramePoolWait>,
     /// A composite entity's loops over its children
     /// (`hooks::title_guards::child_guard`).
     pub child_guard: Option<ChildGuard>,
@@ -2714,6 +2717,23 @@ const HOOKS: &[Hooks] = &[Hooks {
         breaks: 0x8F_67E7,
         empty_rsi: 0xFFFF_FFFF_0000_0000,
     }),
+    // Checked against this build's code: the allocation in `+0x31E80`'s
+    // function reads its pool's word at 0x3_1EE0 and breaks at 0x3_1F50.
+    frame_pool_wait: Some(FramePoolWait {
+        // int3; mov rcx, rbp; call
+        breaks: Load { rva: 0x3_1F50, old: &[0xCC, 0x48, 0x89, 0xE9, 0xE8], new: &[] },
+        // lea rax, [rip+777C459h] (the pools' words); mov r14, [rax+r12*8]
+        state_read: Load {
+            rva: 0x3_1EE0,
+            old: &[0x48, 0x8D, 0x05, 0x59, 0xC4, 0x77, 0x07, 0x4E, 0x8B, 0x34, 0xE0],
+            new: &[],
+        },
+        // test bpl, bpl; je +0x31FD5
+        flag_test: Load { rva: 0x3_1EEB, old: &[0x40, 0x84, 0xED, 0x0F, 0x84, 0xE1, 0x00, 0x00, 0x00], new: &[] },
+        goes_on: 0x3_1EF4,
+        states: 0x77A_E340,
+        pools: 6,
+    }),
     // Checked against the disassembly of this build: the first loop
     // 0xDA_B0C0..0xDA_B128 (`jb` back from its test at 0xDA_B11F), the
     // second 0xDA_B153..0xDA_B19D (its next child at 0xDA_B196).
@@ -2940,6 +2960,33 @@ pub struct FrameBatchTake {
     pub empty_rsi: u64,
 }
 
+/// A frame pool's allocation (the title's six frame pools hand out memory
+/// between a low and a high mark held in one word a pool, which the pools'
+/// set-up at `+0xCC8570` writes first and each frame's start again). The
+/// allocation reads its pool's word once (`r14`, by the pool's number in
+/// `r12`) and, with no room, logs and breaks; a thread that allocates at the
+/// start before the set-up on another thread wrote the word reads 0 and stops
+/// the start there. The break is caught for exactly that case and the
+/// allocation sent on behind its read once the word is written
+/// (`palmline_loader::frame_pool_wait`).
+#[derive(Debug, Clone, Copy)]
+pub struct FramePoolWait {
+    /// The `int3` and the bytes from it (compared before the handler goes
+    /// in; `new` unused).
+    pub breaks: Load,
+    /// The read of the pool's word (RIP-relative to [`Self::states`]), then
+    /// the test of the flag the path to the break went on by and its jump
+    /// (compared; `new` unused): the allocation goes on at `goes_on`, right
+    /// behind them, with the word in `r14`.
+    pub state_read: Load,
+    pub flag_test: Load,
+    pub goes_on: usize,
+    /// Offset in the image of the pools' words (u64 each, by pool number:
+    /// the frame heaps' state, [`FrameHeapGlobals::state`]), and how many.
+    pub states: usize,
+    pub pools: u64,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -3143,6 +3190,26 @@ mod tests {
         let target = |f: Function| (f.rva + 8).wrapping_add_signed(i32::from_le_bytes(f.entry[4..8].try_into().unwrap()) as isize);
         assert_eq!(target(p.people_density), 0x6DD_5880);
         assert_eq!(target(p.people_scenario_density), 0x6DD_5884);
+    }
+
+    /// The pool wait's code lies as its fields say: the read of the word is
+    /// RIP-relative to the pools' words (the frame heaps' state), the flag's
+    /// test follows it and the allocation goes on right behind them, a short
+    /// way before its break.
+    #[test]
+    fn the_frame_pool_wait_reads_the_frame_heaps_state_and_goes_on_behind_its_test() {
+        let h = &HOOKS[0];
+        let w = h.frame_pool_wait.expect("the retail build's frame pool wait");
+        let read = w.state_read.old;
+        assert_eq!(&read[..3], &[0x48, 0x8D, 0x05], "lea rax, [rip+disp32]");
+        let disp = i32::from_le_bytes(read[3..7].try_into().unwrap()) as isize;
+        assert_eq!((w.state_read.rva + 7).wrapping_add_signed(disp), w.states);
+        assert_eq!(w.states, h.heap_events.expect("the retail build's heap events").frame_heaps.state);
+        assert_eq!(&read[7..], &[0x4E, 0x8B, 0x34, 0xE0], "mov r14, [rax+r12*8]");
+        assert_eq!(w.flag_test.rva, w.state_read.rva + read.len());
+        assert_eq!(w.goes_on, w.flag_test.rva + w.flag_test.old.len());
+        assert!(w.goes_on < w.breaks.rva && w.breaks.rva - w.goes_on < 0x80);
+        assert_eq!(w.breaks.old[0], 0xCC);
     }
 
     #[test]

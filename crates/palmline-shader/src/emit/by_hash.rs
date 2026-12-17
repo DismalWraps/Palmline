@@ -21,7 +21,8 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`], [`GROUP_SCANS`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`], [`GROUP_SCANS`],
+//!   [`SHARED_TEXTURE_SIZES`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
 //!   [`lowering_of`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -70,6 +71,7 @@ fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Cod
     CODE.iter()
         .filter(move |r| r.every_host || wave32)
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(|r| switched_on(r.len, r.fnv))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -90,6 +92,65 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// The reflections' temporal resolves (CS_TemporalResolve2_Opaque_FrameStatistics
+/// 71883e40620a567a and TemporalResolve1_Alpha 34992f2b65a789a5), by the length and FNV-1a of
+/// their code: their [`CODE`] rules and [`LDS_BYTES`] entries give their cache of reflection
+/// texels the room full-resolution reflections read (global illumination at ultra), and hold
+/// only while [`gi_reflect_fix`] is on.
+pub(super) const GI_REFLECT: [(usize, u64); 2] = [(8512, 0x425f_4f8e_ab8c_7578), (9728, 0x4a91_3b36_d8c4_f41d)];
+
+/// Whether the reflections' temporal resolves get the cache their reads at full resolution
+/// need ([`GI_REFLECT`]): on unless `PALMLINE_GI_REFLECT_FIX` is `0`, `off` or `false` (read
+/// once). Each of the two programs' cache keys takes its rules ([`rules_for`]), so the switch
+/// changes those two keys and no other. From ka1qux/clancy-larp 1ffaa3c (GPL-3.0-or-later);
+/// NitricAcidDev/Omega-VI found the same lines (4e06bc5).
+pub fn gi_reflect_fix() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GI_REFLECT_FIX.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_reflect_fix_asked(std::env::var("PALMLINE_GI_REFLECT_FIX").ok().as_deref()))
+}
+
+/// A `PALMLINE_GI_REFLECT_FIX` value: off for `0`, `off` or `false` (any case, the spaces
+/// around it left out), on for anything else or none.
+pub(super) fn gi_reflect_fix_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`gi_reflect_fix`], for its thread only.
+    pub(super) static TEST_GI_REFLECT_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the rules by code of the program of `len` bytes and FNV-1a `fnv` hold: all of them
+/// but those [`gi_reflect_fix`] turns off.
+pub(super) fn switched_on(len: usize, fnv: u64) -> bool {
+    !GI_REFLECT.contains(&(len, fnv)) || gi_reflect_fix()
+}
+
+/// Group memory a program's replaced code takes beyond what its header allocates, by the same
+/// key as [`CODE`] (length and FNV-1a of the code as stored): (length, FNV-1a, bytes).
+pub(super) const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// The group memory [`LDS_BYTES`] gives the program of `len` bytes and FNV-1a `fnv`, if it
+/// holds.
+pub(super) fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2).filter(|_| switched_on(len, fnv))
+}
+
+/// The group memory, in bytes, of the compute program of `code` (its GFX10 code as stored) and
+/// header `cs`: [`LDS_BYTES`]' where it names the program, else the header's.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    // (the FNV only of a code of a length the table has)
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -470,6 +531,19 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// program sorts and how its waves part: with the entries.
 const GROUP_SCANS: &[u64] = include!("by_hash/group_scans.rs");
 
+/// Programs whose texture size queries keep the texture's own heap handle where
+/// [`super::amd_texture_sizes`] gives every other program's a handle of its own
+/// (`Lower::size_view_handle`). AMD's shader compiler crashes making their pipelines with the
+/// handle of their own, which left their dispatches out; with the shared handle their pipelines
+/// are made (an RX 7800 XT). The four ray-traced resolves of the characters' heads
+/// (ped_standard_head and ped_standard_lod_head), each in two builds.
+const SHARED_TEXTURE_SIZES: &[u64] = &[
+    0xa126_6cc7_391a_e0d6, // ped_standard_head:CS_RaytracingResolve_b1139868
+    0xa732_84b6_0aa3_03ed, // ped_standard_head:CS_RaytracingResolve_ae7b7f3c
+    0x203f_78ef_ece5_bbdf, // ped_standard_lod_head:CS_RaytracingResolve_b1139868
+    0x4e69_dc87_70bf_27fc, // ped_standard_lod_head:CS_RaytracingResolve_ae7b7f3c
+];
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -497,6 +571,8 @@ pub(super) struct Lowering {
     pub uint_buffer: Option<(u8, u32)>,
     /// [`GROUP_SCANS`].
     pub group_scans: bool,
+    /// [`SHARED_TEXTURE_SIZES`].
+    pub shared_texture_sizes: bool,
 }
 
 #[cfg(test)]
@@ -532,6 +608,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
         group_scans: GROUP_SCANS.contains(&h),
+        shared_texture_sizes: SHARED_TEXTURE_SIZES.contains(&h),
     }
 }
 
@@ -551,6 +628,7 @@ thread_local! {
             rounded_points: false,
             uint_buffer: None,
             group_scans: false,
+            shared_texture_sizes: false,
         }) };
 }
 
@@ -642,6 +720,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    // [`LDS_BYTES`], by the same code (tag 13)
+    if let Some(bytes) = program.as_ref().and_then(|p| lds_rule(p.code.len(), code_key(&p.code))) {
+        f.u64(13);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -674,7 +758,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer, group_scans,
+            bounded_scalar_reads, rounded_points, uint_buffer, group_scans, shared_texture_sizes,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -707,6 +791,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // (likewise)
         if group_scans {
             f.u64(11);
+        }
+        // (likewise)
+        if shared_texture_sizes {
+            f.u64(12);
         }
         any = true;
     }
@@ -793,7 +881,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -809,6 +897,7 @@ mod tests {
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("GROUP_SCANS", GROUP_SCANS.to_vec()),
+            ("SHARED_TEXTURE_SIZES", SHARED_TEXTURE_SIZES.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -851,6 +940,18 @@ mod tests {
         }
         assert!(!lowering_of(0xa1bf_269d_5b19_f024).group_scans);
         assert_eq!(GROUP_SCANS.len(), 2);
+    }
+
+    /// The four head resolves keep the texture's handle for their size queries, and only they.
+    #[test]
+    fn shared_texture_sizes_are_the_head_resolves() {
+        assert_eq!(SHARED_TEXTURE_SIZES.len(), 4);
+        for &h in SHARED_TEXTURE_SIZES {
+            let on = Lowering { shared_texture_sizes: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0x3f1c_61d9_54b4_6f31).shared_texture_sizes);
+        assert!(!lowering_of(0).shared_texture_sizes);
     }
 }
 

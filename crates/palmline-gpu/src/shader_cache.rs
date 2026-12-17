@@ -203,7 +203,8 @@ fn hash_settings(hash: &mut blake3::Hasher) {
 /// `PALMLINE_LDS_WAVE_FENCE=coalesced`,
 /// `PALMLINE_TYPED_TABLE_ATOMICS`, `PALMLINE_REPEATED_TESTS`,
 /// `PALMLINE_AMD_SPLIT_JOINS`, `PALMLINE_PLAIN_BRANCHES` and `PALMLINE_AMD_BUFFER_SLOTS`, on
-/// for an AMD host), each only
+/// for an AMD host, and `PALMLINE_AMD_TEXTURE_SIZES`, on for an AMD host that is not RDNA 2),
+/// each only
 /// while it is on: not in
 /// `palmline_shader::SWITCHES`, whose variables are keyed set or not, as
 /// these are on by default for an Intel adapter.
@@ -239,6 +240,9 @@ fn translation_switches_on() -> Vec<u8> {
         // (AMD hosts only: heap-picked buffer accesses through slots that hold no buffer view
         // read a null view, `lower/descriptors.rs` `heap_buffer_check`.)
         (palmline_shader::emit::amd_buffer_slots(), "PALMLINE_AMD_BUFFER_SLOTS=1"),
+        // (AMD hosts but RDNA 2: a texture's size query through a handle of its own,
+        // `lower/descriptors.rs` `size_view_handle`.)
+        (palmline_shader::emit::amd_texture_sizes(), "PALMLINE_AMD_TEXTURE_SIZES=1"),
     ] {
         if on {
             bytes.extend_from_slice(name.as_bytes());

@@ -9,6 +9,9 @@
 //!   game on the PC.
 //! - [`frame_batch_take`]: a job batch's take of a context that breaks
 //!   when the small pool is empty instead of waiting for one.
+//! - [`frame_pool_wait`]: a frame pool's allocation at the start that
+//!   breaks on a pool its set-up has not written yet instead of waiting
+//!   for the set-up.
 //! - [`world_unload`] and [`ground_check`]: null reads of the title's
 //!   (an object of the old world already gone when it is destroyed on a
 //!   save load or a mode change; a character's ground contacts gone at a
@@ -649,6 +652,54 @@ pub fn frame_batch_take(blake3_hex: &str, base: usize) {
         Install::RegistrationFailed => tracing::warn!(
             "hook: frame batch take at title+{:#x} not placed: the system did not register the exception handler; {WITHOUT}",
             t.breaks
+        ),
+    }
+}
+
+/// Keeps a frame pool's allocation asked before the pools' set-up wrote its
+/// word from stopping the start, in the image at `base`, if it is a build we
+/// have it for (`palmline_game::hooks::FramePoolWait`): the allocation's
+/// breakpoint with the word read as 0 is caught, and the allocation goes on
+/// behind its read once the set-up has written the word
+/// (`palmline_loader::frame_pool_wait`). Call before the title runs. Placed
+/// only where the image's code matches the table byte for byte; a pool set
+/// up and full, and every other exception, go on as they would.
+pub fn frame_pool_wait(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "a frame pool asked before its set-up wrote it stops the start";
+    let Some(w) = palmline_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_pool_wait.as_ref()) else {
+        tracing::debug!("hook: none for this build (frame pool wait): {WITHOUT}");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the compared bytes lie in its code.
+    let matches = |l: &palmline_game::hooks::Load| unsafe { std::slice::from_raw_parts((base + l.rva) as *const u8, l.old.len()) == l.old };
+    if !(matches(&w.breaks) && matches(&w.state_read) && matches(&w.flag_test)) {
+        tracing::warn!(
+            "hook: frame pool wait at title+{:#x} not placed: the allocation's read, test or break is not the code expected; {WITHOUT}",
+            w.breaks.rva
+        );
+        return;
+    }
+    let wait = palmline_loader::frame_pool_wait::PoolWait {
+        breaks: base + w.breaks.rva,
+        goes_on: base + w.goes_on,
+        states: base + w.states,
+        pools: w.pools,
+    };
+    // SAFETY: the bytes just compared are the allocation's read of the
+    // pool's word into r14 (by r12), the flag's test behind it, and the int3;
+    // from `goes_on` the allocation makes again what it had made on the way to
+    // the break, and the words lie in the image's data.
+    use palmline_loader::frame_pool_wait::Install;
+    match unsafe { palmline_loader::frame_pool_wait::install(wait) } {
+        Install::Done => tracing::info!(
+            site = format_args!("{:#x}", w.breaks.rva),
+            "hook: a frame pool allocation at the start that finds its pool not yet set up waits for the set-up"
+        ),
+        Install::AlreadyInstalled => tracing::debug!("hook: frame pool wait already in place"),
+        Install::RegistrationFailed => tracing::warn!(
+            "hook: frame pool wait at title+{:#x} not placed: the system did not register the exception handler; {WITHOUT}",
+            w.breaks.rva
         ),
     }
 }

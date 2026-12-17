@@ -55,6 +55,7 @@ mod crash;
 mod detour;
 mod parachute_guard;
 pub mod frame_batch_take;
+pub mod frame_pool_wait;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;

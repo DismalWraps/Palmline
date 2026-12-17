@@ -124,7 +124,8 @@ impl<'a> Lower<'a> {
         let mut bounds: Option<(u32, HashSet<Value>)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            // (by code: more than the header's, for code that keeps more there: `LDS_BYTES`)
+            s.lds_dwords = crate::emit::by_hash::lds_bytes(&x.native.code, &cs) / 4;
             // by hash: the LDS the program's own arrays take, short of what the console allocates
             let own_barriers = crate::emit::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
@@ -621,6 +622,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            wave_loops: HashSet::new(),
             latch_next: HashMap::new(),
             folds: HashMap::new(),
             fold_next: HashMap::new(),
@@ -1365,6 +1367,17 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        // loops that hold a whole-wave section (`wave_loops`), by the sections found once above
+        if !self.sections.is_empty() {
+            let headers: Vec<usize> = self.counters.keys().copied().collect();
+            for b in headers {
+                let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
+                let reachable = |q: usize| self.block[q].is_some();
+                if super::flow::loop_body(&p.blocks, b, back, reachable).iter().any(|q| self.sections.contains_key(q)) {
+                    self.wave_loops.insert(b);
+                }
+            }
+        }
         if let Some((b, Some(mut idx))) = self.mesh_alloc.as_ref().map(|p| p.alloc_at) {
             // Never let a whole-wave section skip silently disable M1: advance `idx`
             // past any skipped section `(start, sec.end)` containing `idx`.

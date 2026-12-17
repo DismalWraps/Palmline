@@ -123,8 +123,14 @@ struct CacheInner {
     root: PathBuf,
     pending: Arc<Mutex<Pending>>,
     writer: OnceLock<Option<SyncSender<WriteJob>>>,
-    /// Entries converted but never handed to the writer. Relaxed: a statistic.
+    /// Entries converted but never saved: the background writer had no room or
+    /// none was running, and the write made on the converting thread instead
+    /// failed. Relaxed: a statistic.
     dropped_writes: AtomicU64,
+    /// Entries written on the converting thread because the background
+    /// writer had no room (queue or byte budget full) or none was running.
+    /// Relaxed: a statistic.
+    written_here: AtomicU64,
     /// Set by the first dropped write's warning. Relaxed: only gates a log line.
     warned_drop: AtomicBool,
     /// Disk entries whose integrity trailer did not match. Relaxed: a statistic.
@@ -140,6 +146,7 @@ impl CacheInner {
             pending: Arc::default(),
             writer: OnceLock::new(),
             dropped_writes: AtomicU64::new(0),
+            written_here: AtomicU64::new(0),
             warned_drop: AtomicBool::new(false),
             corrupt_reads: AtomicU64::new(0),
             warned_corrupt: AtomicBool::new(false),
@@ -179,11 +186,19 @@ impl Cache {
         self.flush_for(std::time::Duration::from_secs(2));
     }
 
-    /// Converted entries this cache never handed to its background writer
-    /// (queue full, memory budget spent, or no writer thread). Each one is
-    /// converted again on the next start.
+    /// Converted entries this cache never saved: the background writer had
+    /// no room (queue full, memory budget spent) or no thread, and the write
+    /// made on the converting thread instead failed. Each one is converted
+    /// again on the next start.
     pub fn dropped_writes(&self) -> u64 {
         self.inner.dropped_writes.load(Ordering::Relaxed)
+    }
+
+    /// Entries written on the converting thread since the cache was opened,
+    /// because the background writer's queue or byte budget was full (or it
+    /// had no thread).
+    pub fn written_in_place(&self) -> u64 {
+        self.inner.written_here.load(Ordering::Relaxed)
     }
 
     /// Disk entries whose integrity trailer did not match their contents.
@@ -251,8 +266,16 @@ impl Cache {
         self.report_unsaved(timeout);
     }
 
-    /// Says how many converted entries will not be on disk at the next start.
+    /// Says how many converted entries will not be on disk at the next start,
+    /// and how many the converting threads wrote themselves.
     fn report_unsaved(&self, timeout: std::time::Duration) {
+        let here = self.written_in_place();
+        if here > 0 {
+            tracing::info!(
+                here,
+                "cache: entries written on the converting thread this run (the background writer had no room)"
+            );
+        }
         let dropped = self.dropped_writes();
         let (waiting, waiting_bytes) = {
             let pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,30 +370,52 @@ impl Cache {
         Ok((value, false))
     }
 
+    /// Gives `output` to the background writer. With its queue or byte budget
+    /// full, or no writer thread, the calling thread writes it itself instead
+    /// of losing it (a lost entry is converted again at the next start, a
+    /// stutter in the same place every session); only a failed write is then
+    /// counted as dropped.
     fn enqueue_write(&self, path: PathBuf, output: Vec<u8>, replace: bool) {
         let Some(sender) = self.inner.writer.get_or_init(|| spawn_writer(&self.inner)) else {
-            self.note_dropped_write("no background writer thread", output.len());
+            self.write_here(&path, &output, replace, "no background writer thread");
             return;
         };
-        let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // Another caller already queued this entry: nothing is lost.
-        if pending.entries.contains_key(&path) {
-            return;
-        }
-        if output.len() > PENDING_BYTES - pending.bytes {
-            drop(pending);
-            self.note_dropped_write("background writer behind, memory budget spent", output.len());
-            return;
-        }
-        // The retained slice has exactly output.len() bytes, regardless of Vec capacity.
-        let bytes: Arc<[u8]> = output.into();
-        let job = WriteJob::Entry { path: path.clone(), bytes: bytes.clone(), replace };
-        if sender.try_send(job).is_ok() {
-            pending.bytes += bytes.len();
-            pending.entries.insert(path, bytes);
-        } else {
-            drop(pending);
-            self.note_dropped_write("background writer behind, queue full", bytes.len());
+        let (left, why): (Arc<[u8]>, &str) = {
+            let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            // Another caller already queued this entry: nothing is lost.
+            if pending.entries.contains_key(&path) {
+                return;
+            }
+            // The retained slice has exactly output.len() bytes, regardless of Vec capacity.
+            let bytes: Arc<[u8]> = output.into();
+            if bytes.len() > PENDING_BYTES - pending.bytes {
+                (bytes, "background writer behind, memory budget spent")
+            } else {
+                let job = WriteJob::Entry { path: path.clone(), bytes: bytes.clone(), replace };
+                match sender.try_send(job) {
+                    Ok(()) => {
+                        pending.bytes += bytes.len();
+                        pending.entries.insert(path, bytes);
+                        return;
+                    }
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => (bytes, "background writer behind, queue full"),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(_)) => (bytes, "background writer gone"),
+                }
+            }
+        };
+        // No room: written here, outside the lock. The caller holds this
+        // path's conversion lock and the path is not pending, so the writer
+        // is not writing it now.
+        self.write_here(&path, &left, replace, why);
+    }
+
+    /// Writes an entry the background writer had no room for on this thread;
+    /// a failed write is counted as dropped, with `why` the writer had none.
+    fn write_here(&self, path: &Path, bytes: &[u8], replace: bool, why: &str) {
+        self.inner.written_here.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = write_entry(path, bytes, replace) {
+            tracing::warn!(error = %e, path = %path.display(), "cache: write on the converting thread failed");
+            self.note_dropped_write(why, bytes.len());
         }
     }
 
@@ -881,26 +926,38 @@ mod tests {
         let cache = &dir.0;
         let (sender, receiver) = sync_channel(1);
         assert!(cache.inner.writer.set(Some(sender)).is_ok());
-        cache.enqueue_write("held".into(), vec![1; 16], false);
+        let root = cache.inner.root.clone();
+        cache.enqueue_write(root.join("held"), vec![1; 16], false);
         assert_eq!(cache.dropped_writes(), 0, "the first job fits the queue");
         // A second write for a key already queued is not lost: not counted.
-        cache.enqueue_write("held".into(), vec![1; 16], false);
+        cache.enqueue_write(root.join("held"), vec![1; 16], false);
         assert_eq!(cache.dropped_writes(), 0, "a duplicate of a queued key is not a drop");
         std::thread::scope(|scope| {
             for i in 0..16 {
-                scope.spawn(move || cache.enqueue_write(i.to_string().into(), vec![2; 32], false));
+                let path = root.join(i.to_string());
+                scope.spawn(move || cache.enqueue_write(path, vec![2; 32], false));
             }
         });
         let state = cache.inner.pending.lock().unwrap();
         assert_eq!((state.entries.len(), state.bytes), (1, 16));
         drop(state);
-        assert_eq!(cache.dropped_writes(), 16, "each write refused by the full queue is counted");
+        // The 16 that found no room were written by their own threads, not lost.
+        assert_eq!((cache.written_in_place(), cache.dropped_writes()), (16, 0));
+        for i in 0..16 {
+            assert_eq!(std::fs::read(root.join(i.to_string())).unwrap(), framed(&[2; 32]));
+        }
+        // The queued one is the writer's (stalled here), not written twice.
+        assert!(!root.join("held").exists());
         cache.flush_for(Duration::ZERO);
         let held = receiver.try_recv().unwrap();
-        // Queue space is now available but not enough byte budget.
-        cache.enqueue_write("excess".into(), vec![0; PENDING_BYTES], false);
+        // Queue space is now available but not enough byte budget: written here too.
+        cache.enqueue_write(root.join("excess"), vec![0; PENDING_BYTES], false);
         assert_eq!(cache.inner.pending.lock().unwrap().bytes, 16);
-        assert_eq!(cache.dropped_writes(), 17, "a write over the byte budget is counted");
+        assert_eq!((cache.written_in_place(), cache.dropped_writes()), (17, 0));
+        assert_eq!(
+            std::fs::metadata(root.join("excess")).unwrap().len(),
+            (PENDING_BYTES + INTEGRITY_TRAILER_LEN) as u64
+        );
         cache.flush_for(Duration::ZERO);
         drop(dir);
         let WriteJob::Flush(ack) = receiver.try_recv().unwrap() else { panic!("expected barrier") };
@@ -916,8 +973,9 @@ mod tests {
         let (sender, receiver) = sync_channel(WRITER_QUEUE_CAP);
         assert!(cache.inner.writer.set(Some(sender)).is_ok());
 
+        let root = cache.inner.root.clone();
         for i in 0..1024usize {
-            cache.enqueue_write(format!("entry-{i}").into(), vec![1; 16], false);
+            cache.enqueue_write(root.join(format!("entry-{i}")), vec![1; 16], false);
         }
         assert_eq!(cache.dropped_writes(), 0, "all 1024 small entries fit in the queue");
         {
@@ -925,14 +983,15 @@ mod tests {
             assert_eq!((state.entries.len(), state.bytes), (1024, 1024 * 16));
         }
 
-        // Entry 1025 hits WRITER_QUEUE_CAP without blocking.
-        cache.enqueue_write("overflow".into(), vec![2; 16], false);
-        assert_eq!(cache.dropped_writes(), 1, "entry past WRITER_QUEUE_CAP is dropped");
+        // Entry 1025 hits WRITER_QUEUE_CAP without blocking: written on this thread.
+        cache.enqueue_write(root.join("overflow"), vec![2; 16], false);
+        assert_eq!((cache.written_in_place(), cache.dropped_writes()), (1, 0), "entry past WRITER_QUEUE_CAP is written here");
+        assert!(root.join("overflow").exists());
 
         // Freeing one queue slot still leaves PENDING_BYTES enforced independently.
         let _first = receiver.try_recv().unwrap();
-        cache.enqueue_write("oversized".into(), vec![0; PENDING_BYTES], false);
-        assert_eq!(cache.dropped_writes(), 2, "PENDING_BYTES still caps total queued payload");
+        cache.enqueue_write(root.join("oversized"), vec![0; PENDING_BYTES], false);
+        assert_eq!(cache.written_in_place(), 2, "PENDING_BYTES still caps total queued payload");
         assert_eq!(cache.inner.pending.lock().unwrap().bytes, 1024 * 16);
 
         drop(receiver);

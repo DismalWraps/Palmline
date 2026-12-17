@@ -374,6 +374,10 @@ impl<'a> Lower<'a> {
     /// With `PALMLINE_SIZE_UNIFORM` ([`crate::emit::size_uniform`], on for an Intel Arc B-series
     /// card) the size is asked through the loads' own handle: on Intel a handle marked non-uniform
     /// makes the compiler treat everything that follows from the size as per-lane.
+    /// With `PALMLINE_AMD_TEXTURE_SIZES` ([`crate::emit::amd_texture_sizes`], on for an AMD card
+    /// that is not RDNA 2) a texture's size query gets its own handle too, as the same crash
+    /// comes from a texture's (`+0x861b9f`); the programs `by_hash::SHARED_TEXTURE_SIZES` names
+    /// keep the texture's handle, as AMD's compiler crashes on their pipelines with their own.
     fn size_view_handle(
         &mut self,
         site: Site,
@@ -382,7 +386,10 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
         buffer: bool,
     ) -> Result<V, Why> {
-        if !buffer || self.x.res.waterfall.loads.contains(&site) || crate::emit::size_uniform() {
+        let own_texture_size = !buffer
+            && crate::emit::amd_texture_sizes()
+            && !crate::emit::by_hash::current_lowering().shared_texture_sizes;
+        if !(buffer || own_texture_size) || self.x.res.waterfall.loads.contains(&site) || crate::emit::size_uniform() {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;

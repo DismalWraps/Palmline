@@ -65,6 +65,32 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
         .any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
+/// The alpha prepass pixel program of car lamp lenses (PS_AlphaPrepass): on AMD cards its
+/// pipelines are left out by default ([`lens_prepass_left_out`]), which takes away the "TV
+/// static" sparkle on head and tail lamp lenses there, by day and night (the lens itself is
+/// drawn by other programs and stays). Provisional, until the program's translation is fixed
+/// on AMD. From ka1qux/clancy-larp 751ec93 (GPL-3.0-or-later).
+const AMD_LENS_PREPASS: &str = "3f1c61d954b46f31";
+
+/// Whether the lamp lens prepass is left out, by `PALMLINE_AMD_SKIP_LENS_PREPASS` (`asked`:
+/// an off word draws it): on AMD cards only (`is_amd`), whatever it says elsewhere.
+fn lens_prepass_left_out(is_amd: bool, asked: Option<bool>) -> bool {
+    is_amd && asked != Some(false)
+}
+
+fn amd_lens_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    let out = *OUT.get_or_init(|| {
+        let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let out = lens_prepass_left_out(is_amd, palmline_core::switch::asked("PALMLINE_AMD_SKIP_LENS_PREPASS"));
+        if is_amd {
+            tracing::info!(left_out = out, "pipelines: the lamp lens prepass on this AMD card (PALMLINE_AMD_SKIP_LENS_PREPASS=0 draws it)");
+        }
+        out
+    });
+    out && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_LENS_PREPASS))
+}
+
 /// Whether the glass prepass is left out, by `PALMLINE_AMD_GLASS_PREPASS`
 /// (`asked`: an on word keeps it, an off word leaves it out), else where AMD's
 /// Windows compiler runs (`windows_amd`).
@@ -179,12 +205,24 @@ pub(crate) fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (PALMLINE_AMD_GLASS_PREPASS=1 keeps it)");
     }
+    if amd_lens_left_out(shaders) {
+        return Some("the lamp lens prepass on AMD (PALMLINE_AMD_SKIP_LENS_PREPASS=0 draws it)");
+    }
     None
 }
 
 #[cfg(test)]
 mod leave_out_tests {
-    use super::parse_leave_out;
+    use super::{lens_prepass_left_out, parse_leave_out};
+
+    #[test]
+    fn the_lens_prepass_is_left_out_on_amd_only_unless_kept() {
+        assert!(lens_prepass_left_out(true, None));
+        assert!(lens_prepass_left_out(true, Some(true)));
+        assert!(!lens_prepass_left_out(true, Some(false)));
+        assert!(!lens_prepass_left_out(false, None));
+        assert!(!lens_prepass_left_out(false, Some(true)));
+    }
 
     #[test]
     fn parses_prefixed_and_unprefixed_hashes_case_insensitively() {

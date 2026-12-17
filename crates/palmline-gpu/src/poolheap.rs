@@ -400,30 +400,75 @@ pub(crate) fn placement_of(resource: &ID3D12Resource) -> Option<u64> {
 // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
 const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
 
+/// The size of what [`hold`] keeps under [`KEY`]: one interface pointer.
+const HEAP_PTR_SIZE: u32 = size_of::<*mut std::ffi::c_void>() as u32;
+
 /// Whether host resource `resource` was placed in a pool's heap ([`hold`]):
 /// its memory is other members' too, so what it held before the title took
 /// it into use again is not what it was left with.
 pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
-    let mut size = 0u32;
-    // SAFETY: a plain query on a live object; no data is asked for, only its size.
-    let asked = unsafe { resource.GetPrivateData(&KEY, &mut size, None) };
-    held(&asked, size)
+    pooled_with(
+        |size, data| {
+            // SAFETY: a plain query on a live object; `data` is `None` for a
+            // size-only query or a place of the `*size` bytes given.
+            unsafe { resource.GetPrivateData(&KEY, size, data) }
+        },
+        release_heap,
+    )
 }
 
 /// The address of the heap `resource` was made to hold ([`hold`]), if any:
 /// to compare with heaps held meanwhile ([`replaced_due`]).
 pub(crate) fn heap_of(resource: &ID3D12Resource) -> Option<usize> {
+    heap_of_with(
+        |size, data| {
+            // SAFETY: a plain query on a live object, into a place of the size
+            // given for the one pointer `hold` keeps there.
+            unsafe { resource.GetPrivateData(&KEY, size, data) }
+        },
+        release_heap,
+    )
+}
+
+/// Ends the reference the host took for the caller with the heap pointer
+/// it gave ([`heap_of_with`] calls it only for a pointer of the full size).
+fn release_heap(raw: *mut std::ffi::c_void) {
+    // SAFETY: a non-null interface pointer `GetPrivateData` gave with a
+    // reference taken for the caller; it ends here.
+    drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+}
+
+/// [`pooled`] with the query passed in: a size-only query first; where the
+/// runtime refuses that (E_INVALIDARG for a null place) or says
+/// DXGI_ERROR_MORE_DATA without the size, the query into a place of a
+/// pointer's size decides ([`heap_of_with`]).
+fn pooled_with(
+    mut query: impl FnMut(&mut u32, Option<*mut std::ffi::c_void>) -> windows::core::Result<()>,
+    release: impl FnOnce(*mut std::ffi::c_void),
+) -> bool {
+    let mut size = 0u32;
+    let asked = query(&mut size, None);
+    match size_probe(&asked, size) {
+        SizeProbe::Found => true,
+        SizeProbe::Missing => false,
+        SizeProbe::RetryBuffered => heap_of_with(query, release).is_some(),
+    }
+}
+
+/// [`heap_of`] with the query passed in: a heap only for a pointer of the
+/// full size that is not null (a shorter or longer answer is none, and
+/// nothing is released for it).
+fn heap_of_with(
+    mut query: impl FnMut(&mut u32, Option<*mut std::ffi::c_void>) -> windows::core::Result<()>,
+    release: impl FnOnce(*mut std::ffi::c_void),
+) -> Option<usize> {
     let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut size = size_of_val(&raw) as u32;
-    // SAFETY: a plain query on a live object, into a place of the size given
-    // for the one pointer `hold` keeps there.
-    unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.ok()?;
-    if raw.is_null() {
+    let mut size = HEAP_PTR_SIZE;
+    query(&mut size, Some((&raw mut raw).cast())).ok()?;
+    if size != HEAP_PTR_SIZE || raw.is_null() {
         return None;
     }
-    // SAFETY: the host took a reference for the caller with the pointer it
-    // gave; it ends here.
-    drop(unsafe { <ID3D12Heap as windows::core::Interface>::from_raw(raw) });
+    release(raw);
     Some(raw as usize)
 }
 
@@ -559,30 +604,158 @@ impl Ended {
     }
 }
 
-/// Whether a size query of private data ([`pooled`]) found some: the runtime
-/// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
-/// contract of a buffer too small) with a size is taken as found too, so the
-/// answer does not hang on which of the two a runtime gives.
-fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+/// What a size-only query of private data ([`pooled`]) says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SizeProbe {
+    /// A pointer's worth is held: answered with S_OK or DXGI_ERROR_MORE_DATA
+    /// (the contract of a buffer too small) and that size, whichever of the
+    /// two a runtime gives.
+    Found,
+    /// None held (DXGI_ERROR_NOT_FOUND, no size or another size, another
+    /// error).
+    Missing,
+    /// The runtime refused the size-only query (E_INVALIDARG for a null
+    /// place) or said DXGI_ERROR_MORE_DATA without the size: asked again into
+    /// a place of a pointer's size ([`heap_of_with`]).
+    RetryBuffered,
+}
+
+fn size_probe(asked: &windows::core::Result<()>, size: u32) -> SizeProbe {
+    use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
-    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
+    match asked {
+        Ok(()) if size == HEAP_PTR_SIZE => SizeProbe::Found,
+        Ok(()) => SizeProbe::Missing,
+        Err(e) if e.code() == DXGI_ERROR_MORE_DATA => match size {
+            HEAP_PTR_SIZE => SizeProbe::Found,
+            0 => SizeProbe::RetryBuffered,
+            _ => SizeProbe::Missing,
+        },
+        Err(e) if e.code() == E_INVALIDARG => SizeProbe::RetryBuffered,
+        Err(_) => SizeProbe::Missing,
+    }
 }
 
 #[cfg(test)]
 mod held_tests {
-    use super::held;
+    use super::{HEAP_PTR_SIZE, SizeProbe, heap_of_with, pooled_with, size_probe};
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
 
-    /// A size query that found data says so by either answer, with a size; none
-    /// found (DXGI_ERROR_NOT_FOUND, or no size) is not held.
+    fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+        size_probe(asked, size) == SizeProbe::Found
+    }
+
+    /// A size query that found data says so by either answer, with a
+    /// pointer's size; none found (DXGI_ERROR_NOT_FOUND, no size, another
+    /// size) is not held.
     #[test]
-    fn found_by_either_answer_with_a_size() {
-        assert!(held(&Ok(()), 8));
-        assert!(held(&Err(DXGI_ERROR_MORE_DATA.into()), 8));
+    fn found_by_either_answer_with_a_pointers_size() {
+        assert!(held(&Ok(()), HEAP_PTR_SIZE));
+        assert!(held(&Err(DXGI_ERROR_MORE_DATA.into()), HEAP_PTR_SIZE));
         assert!(!held(&Ok(()), 0));
+        assert!(!held(&Ok(()), 4));
         assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 0));
+        assert!(!held(&Err(DXGI_ERROR_MORE_DATA.into()), 16));
         assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 0));
-        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), 8));
+        assert!(!held(&Err(DXGI_ERROR_NOT_FOUND.into()), HEAP_PTR_SIZE));
+        assert!(!held(&Err(E_INVALIDARG.into()), 0));
+    }
+
+    /// A query that writes `ptr` into the place it is given with a
+    /// pointer's size, and answers `refused` to a size-only one.
+    fn buffered(ptr: *mut c_void, refused: windows::core::Error) -> impl FnMut(&mut u32, Option<*mut c_void>) -> windows::core::Result<()> {
+        move |size, data| match data {
+            None => {
+                *size = 0;
+                Err(refused.clone())
+            }
+            Some(place) => {
+                assert!(*size >= HEAP_PTR_SIZE);
+                *size = HEAP_PTR_SIZE;
+                // SAFETY: the caller gives a place of a pointer's size.
+                unsafe { place.cast::<*mut c_void>().write(ptr) };
+                Ok(())
+            }
+        }
+    }
+
+    /// A runtime that refuses the size-only query, or says MORE_DATA without
+    /// the size, is asked again into a pointer's place, which decides.
+    #[test]
+    fn a_refused_size_query_is_asked_again_into_a_place() {
+        let heap = std::ptr::without_provenance_mut::<c_void>(0x1234_5678);
+        for refused in [E_INVALIDARG, DXGI_ERROR_MORE_DATA] {
+            let mut released = Vec::new();
+            assert!(pooled_with(buffered(heap, refused.into()), |raw| released.push(raw)));
+            assert_eq!(released, [heap], "the reference the query took ends once");
+            // Asked again and none held there: not pooled.
+            let mut calls = 0;
+            let none = pooled_with(
+                |_, data| {
+                    calls += 1;
+                    Err(if data.is_none() { refused.into() } else { DXGI_ERROR_NOT_FOUND.into() })
+                },
+                |_| unreachable!(),
+            );
+            assert!(!none);
+            assert_eq!(calls, 2);
+        }
+    }
+
+    /// A direct answer of the size-only query is not asked again.
+    #[test]
+    fn a_direct_answer_is_not_asked_again() {
+        for (answer, size, pooled) in [
+            (Ok(()), HEAP_PTR_SIZE, true),
+            (Err(DXGI_ERROR_MORE_DATA.into()), HEAP_PTR_SIZE, true),
+            (Err(DXGI_ERROR_NOT_FOUND.into()), 0, false),
+            (Ok(()), 0, false),
+            (Err(DXGI_ERROR_MORE_DATA.into()), HEAP_PTR_SIZE * 2, false),
+        ] {
+            let mut calls = 0;
+            let got = pooled_with(
+                |out, data| {
+                    calls += 1;
+                    assert!(data.is_none(), "asked again");
+                    *out = size;
+                    answer.clone()
+                },
+                |_| unreachable!(),
+            );
+            assert_eq!((got, calls), (pooled, 1));
+        }
+    }
+
+    /// Only a pointer of the full size that is not null is a heap, and only
+    /// its reference is ended.
+    #[test]
+    fn only_a_full_pointer_is_a_heap() {
+        let heap = std::ptr::without_provenance_mut::<c_void>(0x10_0000_1000);
+        let mut released = Vec::new();
+        assert_eq!(heap_of_with(buffered(heap, E_INVALIDARG.into()), |raw| released.push(raw)), Some(heap as usize));
+        assert_eq!(released, [heap]);
+        for size in [0, HEAP_PTR_SIZE / 2, HEAP_PTR_SIZE * 2] {
+            let got = heap_of_with(
+                |out, data| {
+                    *out = size;
+                    // SAFETY: the caller gives a place of a pointer's size.
+                    unsafe { data.unwrap().cast::<*mut c_void>().write(heap) };
+                    Ok(())
+                },
+                |_| unreachable!(),
+            );
+            assert_eq!(got, None, "size {size}");
+        }
+        let null = heap_of_with(
+            |out, _| {
+                *out = HEAP_PTR_SIZE;
+                Ok(())
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(null, None);
     }
 }
 

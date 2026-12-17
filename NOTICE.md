@@ -1392,5 +1392,64 @@ said):
   `PALMLINE_DSTORAGE_PRIORITY=below` gives the old priority back; with
   a test).
 
+Credits of 2026-12-17, evening (fitted to Palmline's code; switches as said):
+- ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; 9481859, 220be5e,
+  b5137d1, after funk-larp 3589d1c by finn): on AMD a texture's size
+  query takes a heap handle of its own, except in the four head
+  ray-traced resolves and on RX 6000 cards
+  (`crates/palmline-shader/src/emit/lower/descriptors.rs`,
+  `emit/lower/switches.rs`, `emit/by_hash.rs`, `emit/mod.rs`,
+  `crates/palmline-gpu/src/shader_cache.rs`, `host/device.rs`;
+  `PALMLINE_AMD_TEXTURE_SIZES`, on for AMD; with tests).
+- ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; 1ffaa3c) and Nitric
+  Acid (NitricAcidDev/Omega-VI, GPL-3.0-or-later; 4e06bc5): the two
+  temporal reflection resolves of the Ultra illumination tier read the
+  full-resolution reflections from the cache, with the LDS they need
+  (`crates/palmline-shader/src/emit/by_hash/code.rs`,
+  `emit/by_hash/lds_bytes.rs`, `emit/by_hash.rs`, `emit/lower/setup.rs`,
+  `emit/gi_reflect_tests.rs`; `PALMLINE_GI_REFLECT_FIX`, on; with
+  tests).
+- ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; e8e120a, after
+  larp-swizz 0863ef7 by swizz): a loop that holds a whole-wave section
+  takes the compute iteration limit in every stage
+  (`crates/palmline-shader/src/emit/lower/flow.rs`, `emit/lower.rs`,
+  `emit/lower/setup.rs`; no switch; with a test).
+- ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; 751ec93): on AMD the
+  lamp lens alpha prepass is left out
+  (`crates/palmline-gpu/src/pipeline/make/leave_out.rs`;
+  `PALMLINE_AMD_SKIP_LENS_PREPASS`, on for AMD; with a test).
+- XcCVc (XcCVc/ViceLarp, GPL-3.0-or-later; 7bda95b7): a full shader
+  cache write queue writes on the converting thread instead of dropping
+  the translation (`crates/palmline-pipeline/src/cache.rs`; no switch;
+  with tests).
+- Darner (trustno1-coder, TrustNo1's version, GPL-3.0-or-later;
+  62dfe406): a frame pool asked for before the title's set-up wrote it
+  waits for the set-up, behind a check of the title's bytes
+  (`crates/palmline-loader/src/frame_pool_wait.rs`,
+  `frame_batch_take.rs`, `crates/palmline-game/src/hooks.rs`,
+  `apps/palmline/src/hooks/title_guards.rs`, `apps/palmline/src/run.rs`;
+  no switch; with tests).
+- Nimbuuuuu (Nimbuuuuu/Luffy, GPL-3.0-or-later; a9bff48) and shadder6
+  (shadder6/SHADDER, GPL-3.0-or-later; 02ce6d8): static bottom-level
+  ray tracing structures built with minimum memory on cards under
+  9 GiB (`crates/palmline-gpu/src/rt/inputs.rs`; `PALMLINE_RT_MINIMIZE`,
+  by card memory; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; aa41b84cf, #251 by
+  ExzoTikStyle) and ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later;
+  4b5421a, after funk-larp 3486308ac by finn): a ten-bit picture counts
+  as HDR for DLSS frame generation, and as PQ for FSR frame
+  generation, while the swap chain is HDR10
+  (`crates/palmline-gpu/src/dlssfg/features.rs`, `fsrfg.rs`; no switch;
+  with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 9d15af776, #263 by
+  ExzoTikStyle): a private-data size query refused with E_INVALIDARG
+  is asked again into a pointer-sized place
+  (`crates/palmline-gpu/src/poolheap.rs`; no switch; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 7f7deb9bc, #261 by
+  ExzoTikStyle): the frame generation proxy keeps its separate
+  interface picture for the overlay when the HUD planes are empty
+  (`crates/palmline-gpu/src/dlssfg/presenting.rs`; no switch; with a
+  test).
+
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

@@ -269,6 +269,11 @@ pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether [`set_host_rdna2`] said the host GPU looks like AMD RDNA 2.
+pub(in crate::emit) fn host_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Programs whose every non-constant heap index is marked non-uniform (`NonUniformResourceIndex`)
 /// in `Shader::heap_handle`, by the 16-hex-digit hash the log names them by
 /// (iceboerg00/larp-amd 39da78c, GPL-3.0).
@@ -710,7 +715,7 @@ pub(super) static EMULATE_BARYCENTRICS: std::sync::atomic::AtomicBool =
 /// `attributeAtVertex`), as GTX 10 series cards and RDNA 1 under Windows: a pixel program
 /// then reads them from inputs of ours instead ([`EMULATED_BARYCENTRICS`],
 /// [`EMULATED_CORNER`]), which the geometry stage `crate::emit::bary_gs::barycentric_gs` writes
-/// between the title's vertex shader and it. After GabrieelDuart/GabeGTA6 da2af1f.
+/// between the title's vertex shader and it. After GabrieelDuart's fork, commit da2af1f.
 pub fn set_emulate_barycentrics(on: bool) {
     EMULATE_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
 }

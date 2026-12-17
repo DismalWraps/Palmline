@@ -109,7 +109,7 @@ pub(super) use switches::{TEST_PS_KEEP_WATERFALL, ps_keep_waterfall_for};
 pub(crate) use switches::resolve_host_float_bits;
 #[cfg(test)]
 pub(crate) use switches::set_test_host_float_bits;
-pub(super) use switches::{heap_nonuniform_here, host_is_amd, host_runs_wave64, in_lane_pairs, with_forced_wave32};
+pub(super) use switches::{heap_nonuniform_here, host_is_amd, host_rdna2, host_runs_wave64, in_lane_pairs, with_forced_wave32};
 #[cfg(test)]
 pub(super) use switches::heap_first_lane_for;
 pub(super) use lane_analysis::{
@@ -2000,6 +2000,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers (of [`Self::counters`]) whose loop holds a whole-wave section
+    /// (`super::wave::sections`): a waterfall over the wave's values, which ends once each value
+    /// is served, at most once a value. `Self::iteration_limit` gives these the compute limit
+    /// in every stage.
+    wave_loops: HashSet<usize>,
     /// `PALMLINE_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.

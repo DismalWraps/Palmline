@@ -352,6 +352,9 @@ pub fn run(
     // (`PALMLINE_POOL_ROOM=0` keeps the asked sizes), and their line.
     crate::hooks::worker_pools(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::frame_batch_take(&hash, image.base());
+    // A frame pool asked at the start before its set-up wrote it waits for
+    // the set-up instead of stopping the start.
+    crate::hooks::frame_pool_wait(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

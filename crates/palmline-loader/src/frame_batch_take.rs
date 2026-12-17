@@ -144,7 +144,7 @@ unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// or a tracing subscriber's own I/O. The title resumes with whatever the
 /// handler leaves in `TEB->LastErrorValue`, so the guard restores the value when
 /// the handler returns — after every log line, not before them.
-struct LastErrorOnExit(u32);
+pub(crate) struct LastErrorOnExit(pub(crate) u32);
 
 impl Drop for LastErrorOnExit {
     fn drop(&mut self) {

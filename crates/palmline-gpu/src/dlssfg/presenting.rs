@@ -685,6 +685,8 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport(size).is_none();
+        // Sampled once, so that `register_separate_ui` and `run_separate` agree for this frame.
+        let overlay_shown = crate::overlay::shown();
         struct LiveProxyShow<'a> {
             presenting: &'a mut Presenting,
             host: &'a Host,
@@ -693,6 +695,7 @@ impl Presenting {
             size: [u32; 2],
             format: DXGI_FORMAT,
             whole: bool,
+            overlay_shown: bool,
             ui_tex: Option<ID3D12Resource>,
         }
         impl ProxyShowOps for LiveProxyShow<'_> {
@@ -703,8 +706,13 @@ impl Presenting {
             }
 
             fn register_separate_ui(&mut self) -> bool {
-                let ui_tex = (!self.pictures.over.is_empty() && crate::fsrfg::proxy_ui_enabled() && self.whole)
-                    .then(|| self.presenting.proxy_ui_for(self.size, self.format))
+                let ui_tex = use_separate_proxy_ui(
+                    !self.pictures.over.is_empty(),
+                    self.overlay_shown,
+                    crate::fsrfg::proxy_ui_enabled(),
+                    self.whole,
+                )
+                .then(|| self.presenting.proxy_ui_for(self.size, self.format))
                     .flatten()
                     .filter(|t| self.proxy.register_ui(Some(t)));
                 self.ui_tex = ui_tex;
@@ -730,6 +738,7 @@ impl Presenting {
             fn run_separate(&mut self, back: ID3D12Resource) -> Option<bool> {
                 let ui_tex = self.ui_tex.as_ref()?.clone();
                 let (size, format) = (self.size, self.format);
+                let overlay_shown = self.overlay_shown;
                 let (mut panel, mut drew_ui) = (None, true);
                 let host = self.host;
                 let pictures = &self.pictures;
@@ -745,6 +754,12 @@ impl Presenting {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_PRESENT,
                     )]);
+                    if pictures.over.is_empty() {
+                        // No title plane overwrites the reused target this frame (the overlay
+                        // alone): cleared to transparent, so no earlier frame's HUD stays.
+                        let rtv = host.rtv(0, Some(&ui_tex), None);
+                        list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                    }
                     for (i, (plane, viewed)) in pictures.over.iter().enumerate() {
                         if !crate::planes::record(host, list, &ui_tex, size, format, plane, *viewed, i > 0) {
                             drew_ui = false;
@@ -752,7 +767,7 @@ impl Presenting {
                         }
                     }
                     let mut ui_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                    if drew_ui && crate::overlay::shown() {
+                    if drew_ui && overlay_shown {
                         list.ResourceBarrier(&[transition(&ui_tex, ui_state, D3D12_RESOURCE_STATE_COPY_DEST)]);
                         ui_state = D3D12_RESOURCE_STATE_COPY_DEST;
                         panel = crate::overlay::record(host, list, &ui_tex, format, size[0], size[1]);
@@ -777,6 +792,7 @@ impl Presenting {
             size,
             format,
             whole,
+            overlay_shown,
             ui_tex: None,
         })
     }
@@ -931,6 +947,15 @@ trait ProxyShowOps {
     fn present(&mut self);
 }
 
+/// Whether AMD's separate proxy UI surface (`RegisterUiResource`) is used this frame: the
+/// scene copied whole to the swap chain (`whole`), `PALMLINE_FSR_PROXY_UI` on, and the title's
+/// HUD planes (`has_over_planes`) or the layer's own overlay (`overlay_shown`) to show on it.
+/// Without the overlay here, a frame with no HUD planes (a menu of ours over the plain
+/// picture) left the overlay out of the proxy's frame.
+fn use_separate_proxy_ui(has_over_planes: bool, overlay_shown: bool, proxy_ui_enabled: bool, whole: bool) -> bool {
+    (has_over_planes || overlay_shown) && proxy_ui_enabled && whole
+}
+
 fn drive_proxy_show<O: ProxyShowOps>(ops: &mut O) -> ProxyShow {
     if !ops.has_pictures() {
         return ProxyShow::Failed;
@@ -1015,6 +1040,16 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_separate_proxy_ui_is_used_for_hud_planes_or_the_overlay() {
+    for (planes, overlay, used) in [(false, false, false), (false, true, true), (true, false, true), (true, true, true)] {
+        assert_eq!(use_separate_proxy_ui(planes, overlay, true, true), used, "planes {planes}, overlay {overlay}");
+        assert!(!use_separate_proxy_ui(planes, overlay, false, true), "proxy UI off");
+        assert!(!use_separate_proxy_ui(planes, overlay, true, false), "not whole");
     }
 }
 

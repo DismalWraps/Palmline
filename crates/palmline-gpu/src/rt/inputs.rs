@@ -384,8 +384,78 @@ pub(super) fn for_each_geometry_desc(
     for_each_geometry_desc_with(at, count, stand_in, &mut read_title_bytes, f)
 }
 
+/// How `PALMLINE_RT_MINIMIZE` asks static bottom-level structures to be built ([`minimized`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Minimize {
+    Off,
+    /// On a card whose memory budget is under [`MINIMIZE_BELOW`].
+    Auto,
+    On,
+}
+
+/// The card memory budget under which [`Minimize::Auto`] builds static bottom-level
+/// structures to use less memory: 9 GiB, so 8 GB cards.
+const MINIMIZE_BELOW: u64 = 9 << 30;
+
+/// `PALMLINE_RT_MINIMIZE` as read: unset, empty or `auto` by the card's budget, an on word
+/// always, an off word never; anything else is taken as unset.
+fn minimize_asked(value: Option<&str>) -> Minimize {
+    match value.map(str::trim) {
+        None | Some("") => Minimize::Auto,
+        Some(v) if v.eq_ignore_ascii_case("auto") => Minimize::Auto,
+        Some(v) => match palmline_core::switch::on_off(v) {
+            Some(true) => Minimize::On,
+            Some(false) => Minimize::Off,
+            None => Minimize::Auto,
+        },
+    }
+}
+
+/// `flags` with D3D12's `MINIMIZE_MEMORY` added where `minimize` is on for the structure: a
+/// bottom level the title builds once and never updates (neither `ALLOW_UPDATE` nor
+/// `PERFORM_UPDATE`) and asks no `PREFER_FAST_TRACE` of. A structure that is updated keeps its
+/// flags as they were, so its builds and in-place updates take the same ones; a top level is
+/// rebuilt every frame and is left alone.
+fn minimize_flags(top: bool, flags: u32, minimize: bool) -> u32 {
+    let update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32 | 0x20;
+    let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    if minimize && !top && flags & (update | fast_trace) == 0 {
+        flags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32
+    } else {
+        flags
+    }
+}
+
+/// Whether static bottom-level structures are built with `MINIMIZE_MEMORY` this run
+/// (`PALMLINE_RT_MINIMIZE`; by default on a card whose budget is under [`MINIMIZE_BELOW`]):
+/// decided once, at the first structure, so that every prebuild and build of the run takes
+/// the same flags and the sizes the title was told hold. From Nimbuuuuu/Luffy a9bff48 and
+/// shadder6/SHADDER 02ce6d8 (GPL-3.0-or-later).
+fn minimized() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = minimize_asked(std::env::var("PALMLINE_RT_MINIMIZE").ok().as_deref());
+        let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+        let on = match asked {
+            Minimize::Off => false,
+            Minimize::On => true,
+            Minimize::Auto => budget != 0 && budget < MINIMIZE_BELOW,
+        };
+        if on || asked != Minimize::Auto {
+            tracing::info!(
+                on,
+                budget_mib = budget >> 20,
+                "host ray tracing: static bottom-level structures built to use less memory (MINIMIZE_MEMORY; \
+                 by default under a 9 GiB budget, PALMLINE_RT_MINIMIZE=0 turns it off, 1 on)"
+            );
+        }
+        on
+    })
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
-/// for a bottom level. The prebuild and the build make theirs here.
+/// for a bottom level. The prebuild and the build make theirs here, with [`minimized`]'s
+/// `MINIMIZE_MEMORY` on a static bottom level alike.
 pub(super) fn host_inputs(
     top: bool,
     flags: u32,
@@ -399,7 +469,7 @@ pub(super) fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(minimize_flags(top, flags, minimized()) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
@@ -602,4 +672,41 @@ static TOP_ASKS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
 
 pub(super) fn top_asks() -> std::sync::MutexGuard<'static, BTreeMap<u64, u32>> {
     TOP_ASKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod minimize_tests {
+    use super::*;
+
+    #[test]
+    fn minimize_memory_goes_only_on_static_bottom_levels_without_fast_trace() {
+        let compaction = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+        let update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        let minimize = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32;
+        assert_eq!(minimize, 0x10);
+        // A static bottom level, compactable or not.
+        assert_eq!(minimize_flags(false, compaction, true), compaction | minimize);
+        assert_eq!(minimize_flags(false, 0, true), minimize);
+        // Off: as the title asked.
+        assert_eq!(minimize_flags(false, compaction, false), compaction);
+        // A top level, an updatable structure, an update, a fast trace: as asked.
+        assert_eq!(minimize_flags(true, compaction, true), compaction);
+        assert_eq!(minimize_flags(false, update, true), update);
+        assert_eq!(minimize_flags(false, update | 0x20, true), update | 0x20);
+        assert_eq!(minimize_flags(false, fast_trace | compaction, true), fast_trace | compaction);
+    }
+
+    #[test]
+    fn the_switch_reads_auto_on_and_off() {
+        for v in [None, Some(""), Some(" auto "), Some("AUTO"), Some("maybe")] {
+            assert_eq!(minimize_asked(v), Minimize::Auto, "{v:?}");
+        }
+        for v in ["1", "on", "true", " yes "] {
+            assert_eq!(minimize_asked(Some(v)), Minimize::On, "{v:?}");
+        }
+        for v in ["0", "off", "false", "no"] {
+            assert_eq!(minimize_asked(Some(v)), Minimize::Off, "{v:?}");
+        }
+    }
 }

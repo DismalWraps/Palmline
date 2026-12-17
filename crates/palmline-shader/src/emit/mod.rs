@@ -102,6 +102,8 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 #[cfg(test)]
+mod gi_reflect_tests;
+#[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
 mod intel_tests;
@@ -835,6 +837,35 @@ pub fn amd_buffer_slots() -> bool {
 thread_local! {
     /// The tests' choice for [`amd_buffer_slots`] on this thread.
     pub(crate) static AMD_BUFFER_SLOTS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `PALMLINE_AMD_TEXTURE_SIZES` (`0`, `off`, `false` or `no` off, read as
+/// `PALMLINE_REPEATED_TESTS` is; unset or anything else: on for an AMD host that is not
+/// RDNA 2, off on any other, whatever it says): a texture's size query (`getDimensions`)
+/// takes a heap handle of its own with a non-uniform index, as a buffer's always does
+/// (`lower/descriptors.rs` `size_view_handle`), instead of the handle the texture's samples
+/// and loads use. AMD's D3D12 compiler (`amdxc64.dll`) crashes the same way on a texture's
+/// size query through the shared uniform handle as on a buffer's (`+0x861b9f`). Kept off on
+/// an RX 6000 host ([`lower::host_rdna2`]), whose compiler crashes on many ray-traced
+/// resolve pipelines with the handle of their own, and for the programs
+/// `by_hash::SHARED_TEXTURE_SIZES` names (the characters' head resolves) on every host.
+/// NVIDIA and Intel keep their translations. From ka1qux/clancy-larp 9481859, 220be5e and
+/// b5137d1 (GPL-3.0-or-later). Part of the translation: the shader cache keys on it while
+/// it is on.
+pub fn amd_texture_sizes() -> bool {
+    #[cfg(test)]
+    if let Some(on) = AMD_TEXTURE_SIZES_TEST.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| repeated_tests_off(std::env::var("PALMLINE_AMD_TEXTURE_SIZES").ok().as_deref()));
+    !off && lower::host_is_amd() && !lower::host_rdna2()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' choice for [`amd_texture_sizes`] on this thread.
+    pub(crate) static AMD_TEXTURE_SIZES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `PALMLINE_PLAIN_BRANCHES` (`0`, `off`, `false` or `no` off, read as

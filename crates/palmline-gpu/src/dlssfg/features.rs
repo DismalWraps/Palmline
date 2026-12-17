@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 
 use crate::dlss::{Map, Params, result_text, succeeded};
 
@@ -220,7 +220,10 @@ pub(super) fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: 
     map.set_f32(c"DLSSG.CameraFar", view.far);
     map.set_f32(c"DLSSG.CameraFOV", view.fov);
     map.set_f32(c"DLSSG.CameraAspectRatio", view.aspect);
-    map.set_u32(c"DLSSG.ColorBuffersHDR", u32::from(e.pictures.made_for.2 == DXGI_FORMAT_R16G16B16A16_FLOAT.0));
+    map.set_u32(
+        c"DLSSG.ColorBuffersHDR",
+        u32::from(color_buffers_hdr(DXGI_FORMAT(e.pictures.made_for.2), crate::hdr::hdr_active())),
+    );
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
     map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
@@ -268,5 +271,32 @@ fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
     // A success, and refusals of a picture's size, format or memory.
     for result in [0x1, 0xBAD0_0000, 0xBAD0_0005, 0xBAD0_000D, 0xBAD0_000E] {
         assert!(!refused_at_any_size(result), "{}", result_text(result));
+    }
+}
+
+/// Whether NGX's `DLSSG.ColorBuffersHDR` is set for pictures in `format`: a half-float picture
+/// (`R16G16B16A16_FLOAT`) is scRGB, high dynamic range always; a ten-bit one
+/// (`R10G10B10A2_UNORM`) carries HDR10 (PQ, BT.2020) only while the swap chain presents in
+/// HDR10 (`hdr10_active`), else it is ten-bit SDR; any other is SDR.
+fn color_buffers_hdr(format: DXGI_FORMAT, hdr10_active: bool) -> bool {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => true,
+        DXGI_FORMAT_R10G10B10A2_UNORM => hdr10_active,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn color_buffers_are_hdr_for_scrgb_and_for_ten_bit_pictures_while_hdr10_is_on() {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_UNKNOWN,
+    };
+    for hdr10 in [false, true] {
+        assert!(color_buffers_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT, hdr10));
+        assert_eq!(color_buffers_hdr(DXGI_FORMAT_R10G10B10A2_UNORM, hdr10), hdr10);
+        for sdr in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_UNKNOWN] {
+            assert!(!color_buffers_hdr(sdr, hdr10), "{sdr:?}");
+        }
     }
 }
