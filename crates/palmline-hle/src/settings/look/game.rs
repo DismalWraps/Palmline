@@ -24,6 +24,7 @@
 use std::f32::consts::PI;
 use std::sync::{Mutex, PoisonError};
 
+use palmline_gpu::overlay::look::{DIM, INK, LILAC, PINK, PLUM_BL, PLUM_BR, PLUM_TL, PLUM_TR, WHITE};
 use palmline_gpu::overlay::palette::{FIXED, LATER, NOW};
 
 use super::canvas::{self, Canvas, Font, GAME_BODY_FACE as BODY, GAME_HEAD_FACE as HEAD, Rgb, mix_rgb};
@@ -34,30 +35,16 @@ use super::layout::{
 };
 use super::view::{Hint, Line, Takes, View};
 
-/// The gradient's corners, as the game's menu has them.
-const PLUM_TL: Rgb = [0x61, 0x3D, 0x68];
-const PLUM_TR: Rgb = [0x92, 0x52, 0x88];
-const PLUM_BL: Rgb = [0x42, 0x2A, 0x4E];
-const PLUM_BR: Rgb = [0x63, 0x3E, 0x69];
-/// The palms' shade.
+/// The palms' shade (the menu's colours are the look's, `palmline_gpu::overlay::look`).
 const PALM: Rgb = [0x40, 0x28, 0x4B];
-const WHITE: Rgb = [0xFF, 0xFF, 0xFF];
-/// Text on what is white: the tab shown, the row picked, a key.
-const INK: Rgb = [0x22, 0x1C, 0x26];
 /// The "/" of a place on the white band.
 const SLASH: Rgb = [0x9A, 0x8E, 0x9E];
-const PINK: Rgb = [0xFD, 0x8A, 0xB4];
-const DIM: Rgb = [0xB4, 0xA0, 0xBC];
-/// What this run has ("now: ...").
-const LILAC: Rgb = [0xE2, 0xCC, 0xE8];
 /// An empty round mark's inside, and what the reset question lays over the menu.
 const HOLLOW: Rgb = [0x2A, 0x16, 0x30];
 const SHADE: Rgb = [0x26, 0x15, 0x2C];
 
 /// The game skin's text: capitals, but in Chinese, which has none.
-pub(super) fn upper(text: &str, chinese: bool) -> String {
-    if chinese { text.to_owned() } else { text.to_uppercase() }
-}
+pub(super) use palmline_gpu::overlay::look::upper;
 
 /// The tabs' font in a picture of `geo`.
 fn tab_font(geo: Geo) -> Font {

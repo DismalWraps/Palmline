@@ -110,6 +110,57 @@ fn raise_frame_thread() {
     });
 }
 
+/// Calls of [`removed_reason`] begun (0) and ended (1): one that stays
+/// begun is a thread held inside the query (`crate::stall`'s card watch).
+static REMOVAL_QUERIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Set once [`removed_reason`] has answered that the device is removed.
+static REMOVAL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The device's removal reason, counted ([`removal_queries`], [`removal_seen`]).
+///
+/// The query can hold its caller while the host takes the device away: in a
+/// tester's runs on RDNA 3 a card wait ended 12.6 to 14.6 s into a stall,
+/// the relay then stood inside this query with the title waiting behind it,
+/// and one of them was told "device removed" 17 s later; the other two were
+/// ended by the title's watchdog first. A call that stays begun is seen as a
+/// removal under way, during which the watchdog is fed (`crate::stall`).
+pub(crate) fn removed_reason(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> windows::core::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    REMOVAL_QUERIES[0].fetch_add(1, Relaxed);
+    // SAFETY: a plain query of a live device.
+    let reason = unsafe { device.GetDeviceRemovedReason() };
+    REMOVAL_QUERIES[1].fetch_add(1, Relaxed);
+    if reason.is_err() {
+        REMOVAL_SEEN.store(true, Relaxed);
+    }
+    reason
+}
+
+/// Calls of [`removed_reason`] begun and ended so far.
+pub(crate) fn removal_queries() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Ended first: a call that begins and ends between the two loads is then
+    // counted as begun and not yet ended, never as ended without having begun.
+    let ended = REMOVAL_QUERIES[1].load(Relaxed);
+    (REMOVAL_QUERIES[0].load(Relaxed), ended)
+}
+
+/// Whether [`removed_reason`] has answered that the device is removed.
+pub(crate) fn removal_seen() -> bool {
+    REMOVAL_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The graphics queue's fence: what the card has finished (`u64::MAX` once
+/// the device is removed) and the last value signalled on the queue. No call
+/// that waits: a fence's value is read, not the device's state.
+pub(crate) fn graphics_fence_look() -> Option<(u64, u64)> {
+    let host = host_if_initialized()?;
+    let g = crate::queues::GRAPHICS;
+    let sent = host.signalled[g].load(std::sync::atomic::Ordering::Acquire);
+    Some((crate::completion::read(&host.fences[g]), sent))
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`PALMLINE_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -117,8 +168,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+        if let Err(e) = removed_reason(&host.device) {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
             // A copy/upload/view thread can discover the removal before a
@@ -266,8 +316,7 @@ pub(crate) fn creation_lost(e: &windows::core::Error, what: &str) -> bool {
     if lost() {
         return true;
     }
-    // SAFETY: a plain query of the live device.
-    let removed = || host_if_initialized().map_or(Ok(()), |host| unsafe { host.device.GetDeviceRemovedReason() });
+    let removed = || host_if_initialized().map_or(Ok(()), |host| removed_reason(&host.device));
     if !loss_of(e, removed) {
         return false;
     }

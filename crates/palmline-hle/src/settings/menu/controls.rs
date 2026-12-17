@@ -1,4 +1,4 @@
-//! The controls rows of the menu, in both looks: the mouse and keyboard
+//! The controls rows of the menu: the mouse and keyboard
 //! options of `controls.ini` (`crate::modules::gameinput::mouse`), the key
 //! bindings with their rebinding, and the presets.
 
@@ -21,23 +21,6 @@ pub(in crate::settings) enum ControlRow {
     KeyboardDriving,
     Bind(usize),
     ResetDefaults,
-}
-
-pub(in crate::settings) fn control_rows() -> Vec<ControlRow> {
-    let mut rows = vec![
-        ControlRow::Profile,
-        ControlRow::Enabled,
-        ControlRow::Sensitivity,
-        ControlRow::InvertY,
-        ControlRow::WheelInvert,
-        ControlRow::VehicleAutoCenter,
-        ControlRow::KeyboardDriving,
-    ];
-    for i in 0..mouse::CONTROLS.len() {
-        rows.push(ControlRow::Bind(i));
-    }
-    rows.push(ControlRow::ResetDefaults);
-    rows
 }
 
 fn nearest_sens_idx(sens: f32) -> usize {

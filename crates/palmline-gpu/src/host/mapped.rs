@@ -669,9 +669,8 @@ fn parse_card_wait_bound(text: Option<&str>) -> Option<std::time::Duration> {
 /// device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
 pub(super) fn card_wait_check(what: &str, waited: std::time::Duration) {
-    // SAFETY: a plain query.
     if let Some(host) = host()
-        && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+        && crate::host::removed_reason(&host.device).is_err()
     {
         fail(format_args!("host GPU device removed while {what} waited for the card"));
     }

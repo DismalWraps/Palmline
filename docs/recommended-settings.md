@@ -4,16 +4,13 @@ palmline can look at your PC and propose the settings that players with the same
 
 ## How you are asked
 
-- **First start of a new install** (no `settings.ini` yet): once the game takes input, a panel shows *Recommended settings for this PC* with your card, its memory, system memory, processor threads, Windows version and display, then the lines that would change and three buttons: **Apply**, **Not now**, **Never ask**. The cursor starts on *Not now*; Esc / B is *Not now* too.
-  - *Apply* writes the lines, exactly as if you had set each row in F10.
-  - *Not now* changes nothing and asks again at the next start.
-  - *Never ask* changes nothing and is remembered (`recommend_prompt = never` in `menu_style.ini` beside `settings.ini`). Writing that line yourself before the first start turns the question off; there is no environment variable for it.
-- **Any time:** F10 > **Recommend settings for my PC** (Display tab of the new look, end of the Picture page of the classic panel). It shows the same review with **Apply** and **Cancel**.
+- **The launcher's PC check:** the launcher shows the proposal for this PC and applies it on a click (`palmline.exe recommend --apply`). The game itself never asks at the start.
+- **Any time in the game:** F1 > Display > **Recommend settings for my PC** (under *Menu*). It opens the same review as a page of the menu, in the game's look: the changes (now `→` recommended), the advice and this PC, with **Apply** (`Enter`, `A`) and **Cancel** (`Esc`, `B`); Cancel changes nothing.
 - **Command line:** `palmline.exe recommend [<game exe or folder>]` prints the proposal with the source of each line and changes nothing; `palmline.exe recommend --apply` writes it.
 
 An option that an environment variable or the command line fixes (`PALMLINE_UPSCALER_SCALE`, `--stream-budget`, the `--console` the `series-s.cmd` / `series-x.cmd` launchers pass) is shown as fixed and left alone; for the console the advice names the launcher to start instead.
 
-Only options you can see in F10 and `settings.ini` are proposed. Everything outside palmline (the NVIDIA driver's shader heap, OptiScaler, MFG Unlocker, Lossless Scaling, the Windows page file) is **advice text**, never an action.
+Only options you can see in F1 and `settings.ini` are proposed. Everything outside palmline (the NVIDIA driver's shader heap, OptiScaler, MFG Unlocker, Lossless Scaling, the Windows page file) is **advice text**, never an action.
 
 ## What is detected
 

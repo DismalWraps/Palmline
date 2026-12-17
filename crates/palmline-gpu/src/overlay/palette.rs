@@ -1,6 +1,6 @@
 //! The Palmline Launcher's colours (launcher.ps1, `Window.Resources`), the one palette of every
-//! panel Palmline draws over the game: the settings menu (classic panel and the F1 menu's
-//! painted look in `palmline_hle::settings`), the corner panels, and the window frame
+//! panel Palmline draws in the launcher's look over the game: the F1 menu's launcher skin
+//! (`palmline_hle::settings`), the corner panels, and the window frame
 //! (`palmline_hle::modules::lifecycle`, which gives Windows the same caption, border and text).
 //!
 //! The launcher's cards are a deep purple with a violet border; what is selected glows pink;

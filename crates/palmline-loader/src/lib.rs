@@ -53,6 +53,7 @@ macro_rules! eprint {
 mod console_insn;
 mod crash;
 mod detour;
+mod entity_test;
 mod parachute_guard;
 pub mod frame_batch_take;
 pub mod frame_pool_wait;
@@ -64,6 +65,7 @@ pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
+mod script_vm;
 mod stacks;
 mod threads;
 mod thunks;
@@ -81,6 +83,18 @@ pub use after::call_after;
 #[cfg(windows)]
 pub use console_insn::replace_before_start as replace_console_instructions;
 pub use parachute_guard::enable_parachute_guard;
+
+/// Turns on, for the title image at `base` whose original BLAKE3 is `hash`
+/// (build 1.0.2.1 only), the vectored handler's two guards over the title's
+/// faults through a null object: the entity test's read of a model it does
+/// not know counts as no match (`PALMLINE_ENTITY_GUARD=0` leaves it out),
+/// and a script's fault in a call the game made ends that call as a return
+/// of 0 (`PALMLINE_SCRIPT_GUARD=0` leaves it out). Each checks the title's
+/// code bytes at the fault before it changes anything. Whether each is on.
+/// Call after [`report_crashes`], before the title runs.
+pub fn guard_title_faults(hash: &str, base: usize) -> (bool, bool) {
+    (entity_test::enable(hash, base), script_vm::enable(hash, base))
+}
 pub use detour::{DetourError, MAX_JUMP_STUB, call_site, call_stub, detour, jmp_site, jump_stub, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};

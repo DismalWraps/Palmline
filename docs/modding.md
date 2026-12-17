@@ -833,8 +833,7 @@ its other tabs. Q/E (LB/RB) turn the tabs, Esc (B) closes F1; the arrows,
 Enter and Space (A, X) are the page's. The mouse picks a row, clicks its
 arrows, clicks a key at the foot and scrolls the list, as on F1's other
 tabs. F1 scans the mods folders, reads `hotkeys.toml` and asks the mod host
-what runs each time it opens. The classic panel (F1's other style) has no
-Mods tabs.
+what runs each time it opens.
 
 Every word of every page (tabs, headings, states, details, notes, the keys'
 words, the hotkey warnings) comes from the locale catalogs (`modmenu.*`,

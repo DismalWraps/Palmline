@@ -40,7 +40,7 @@ Without a radio folder, or with no songs in it, nothing changes in the game; the
 
 ## The key
 
-**`.`** (the period key) picks the next station: station 1, station 2, ..., off, station 1 again. The station's name shows for a few seconds in the bottom left corner, and the song's title (from its tags, else its file name) whenever a new song begins. In the default mode with the game's radio on, the name shows with a reminder to switch the game's radio off.
+**`.`** (the period key) picks the next station: station 1, station 2, ..., off, station 1 again. The station's name shows for a few seconds on a card in the bottom left corner, drawn like the game's own menus (the plum card with a pink edge that the F1 menu and the benchmark use), and the song's title (from its tags, else its file name) whenever a new song begins. In the default mode with the game's radio on, the name shows with a reminder to switch the game's radio off.
 
 The key is taken from the game while the radio runs, and does nothing while the F1 or F2 menu is open. Set another with `PALMLINE_RADIO_KEY` (key names as in `controls.ini`: `F10`, `N`, `Period`, `0xBE`). The controller has no radio button.
 

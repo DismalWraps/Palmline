@@ -79,7 +79,7 @@ pub(crate) use deferred::StepFrom;
 pub(crate) use device::windows_pipeline_identity;
 pub(crate) use device::{host_is_uma, is_uma_if_ready, native_16bit_ops, raytracing_tier, tier_text};
 pub use device::{apply_host_native16, native16_env_override, probe_device_native16};
-pub(crate) use failure::{creation_lost, fail, frame_thread, lost};
+pub(crate) use failure::{creation_lost, fail, frame_thread, graphics_fence_look, lost, removal_queries, removal_seen, removed_reason};
 pub use failure::{on_every_report, on_failure, on_frame_thread, on_report, priority_switch};
 pub(crate) use host_list::{HostList, Repeat};
 #[cfg(feature = "diagnostics")]

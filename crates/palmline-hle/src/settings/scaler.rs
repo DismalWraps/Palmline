@@ -31,7 +31,9 @@ pub(crate) const UPSCALER_SCALE: &str = "PALMLINE_UPSCALER_SCALE";
 pub(crate) const RENDER_SCALE: &str = "PALMLINE_RENDER_SCALE";
 /// The option of the game's TAA's render scale.
 pub(crate) const OWN_SCALE: &str = "scaling_mode";
-/// The switches the two rows stand for that have no row of their own.
+/// The switches the two rows stand for that have no row of their own (the look's tests check
+/// that none has one).
+#[cfg(test)]
 pub(crate) const FOLDED: [&str; 2] = [TITLE_UPSCALER, RENDER_SCALE];
 
 /// The options of the file the switches stand for.

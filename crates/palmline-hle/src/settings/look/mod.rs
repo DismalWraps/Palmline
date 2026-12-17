@@ -1,5 +1,4 @@
-//! Palmline's look of the settings menu (the default; the classic panel is
-//! `super::menu`'s other look), in one of two skins (`view::Skin`, the start
+//! Palmline's look of the settings menu, the game's menu look, in one of two skins (`view::Skin`, the start
 //! switch `PALMLINE_MENU_LOOK`): the game's ([`game`], the default: laid out
 //! as the game's own settings menu, on an opaque plum ground with palms, the
 //! categories as tabs along the top) or the launcher's (a panel in the
@@ -17,7 +16,7 @@
 //! what the picture shows, [`paint`] paints it on a [`canvas`] the size of
 //! the output, only when something changes; the overlay blends it over the
 //! game by each pixel's alpha (`palmline_gpu::overlay::show_painted`). If it
-//! cannot be painted the classic panel is shown instead.
+//! cannot be painted the menu closes again (`super::menu`).
 //!
 //! The mouse ([`on_mouse`]) finds what is under it by [`layout`], the same
 //! numbers the painting draws by: it marks what it is over (and the detail
@@ -29,18 +28,25 @@
 //!
 //! [`sheet`] draws another menu in this look: the F2 mod menu. [`pages`] are tabs after the
 //! categories whose pages another part of Palmline owns: the mod menu's management pages (Mods,
-//! Mod hotkeys, Mod settings), drawn as the full sheet is.
+//! Mod hotkeys, Mod settings), drawn as the full sheet is. The recommended settings' review
+//! (`super::recommend`) is a page of this look too, drawn over the menu while it is open.
+//!
+//! The canvas, the colours and the faces are `palmline_gpu::overlay::look`'s, which the cards
+//! over the game (the benchmark, the pipelines' progress, the car radio) paint with as well.
 
-mod canvas;
 mod game;
 mod layout;
 mod paint;
 pub(super) mod pages;
+mod review;
 pub(super) mod sheet;
 pub(super) mod toast;
 mod view;
 
 use std::sync::Arc;
+
+/// The canvas the look paints on, shared with the cards over the game (`palmline_gpu::overlay::look`).
+use palmline_gpu::overlay::look::canvas;
 
 use palmline_game::settings::Page;
 
@@ -95,8 +101,6 @@ pub(super) enum Item {
     Start(usize),
     /// A row of the controls (`controls.ini`).
     Control(ControlRow),
-    /// The menu's look: Palmline's or the classic panel.
-    Style,
     /// How much of the game shows through the panel.
     See,
     /// The size of the menu's text.
@@ -217,7 +221,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["PALMLINE_PERF_OVERLAY", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"],
             ),
             ("look.section.language", &["language"]),
-            ("look.section.menu", &["*style", "PALMLINE_MENU_LOOK", "PALMLINE_MENU_PAUSE", "*see", "*text", "*export", "*import", "*recommend", "*close_game"]),
+            ("look.section.menu", &["PALMLINE_MENU_LOOK", "PALMLINE_MENU_PAUSE", "*see", "*text", "*export", "*import", "*recommend", "*close_game"]),
             ("look.section.content", &["PALMLINE_NO_NUDITY"]),
         ],
     ),
@@ -265,7 +269,6 @@ fn untested_section(key: &str) -> usize {
 fn special(name: &str) -> Vec<Item> {
     let one = |i: Item| vec![i];
     match name {
-        "style" => one(Item::Style),
         "see" => one(Item::See),
         "text" => one(Item::Text),
         "heap" => one(Item::Heap),
@@ -415,7 +418,6 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Control(row) if !matches!(row, ControlRow::Bind(_) | ControlRow::ResetDefaults) && !control_fixed(row) => {
             Some((menu::control_choice_count(row), menu::control_current_edit_idx(row)))
         }
-        Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = extra::asked().unwrap_or_else(extra::heap_now);
@@ -435,7 +437,7 @@ fn control_fixed(row: ControlRow) -> bool {
 /// The index of a row's default among its values, for the reset of the row.
 fn default_index(item: &Item) -> Option<usize> {
     match item {
-        Item::Opt(_) | Item::Switch(_) | Item::Start(_) | Item::Style | Item::Text => Some(0),
+        Item::Opt(_) | Item::Switch(_) | Item::Start(_) | Item::Text => Some(0),
         Item::See => menu::SEES.iter().position(|&v| v == menu::SEE_DEFAULT),
         _ => None,
     }
@@ -466,11 +468,6 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Control(row) => {
             if menu::control_current_edit_idx(row) != to {
                 menu::apply_control_edit(s, row, to);
-            }
-        }
-        Item::Style => {
-            if (to == 1) != menu::classic(s) {
-                menu::switch_style(s);
             }
         }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
@@ -609,6 +606,9 @@ fn marked(hit: layout::Hit) -> Option<layout::Hit> {
 /// painted `size` large. Whether the picture changes.
 pub(super) fn on_mouse(s: &mut State, point: (f32, f32), size: (u32, u32), what: MenuMouse) -> bool {
     use layout::Hit;
+    if s.menu.review.is_some() {
+        return review::on_mouse(s, point, size, what);
+    }
     let at = layout::Geo::new(size.0, size.1, text_size(s).2).to_reference(point);
     let was = (s.menu.look.hover, s.menu.look.scroll, s.menu.look.pad);
     s.menu.look.pad = false;
@@ -898,7 +898,8 @@ fn act_now(s: &mut State, act: u32) {
         }
         Item::Recommend => {
             if act & CONFIRM != 0 {
-                super::recommend::open(s, false);
+                super::recommend::open(s);
+                s.menu.look.hover = None;
             }
             return;
         }
@@ -998,7 +999,7 @@ fn press(s: &mut State, button: Button, armed: Option<Button>) {
 }
 
 /// Shows the menu as it stands in Palmline's look, from the next present on.
-/// False if it cannot be (the caller shows the classic panel).
+/// False if it cannot be (the menu closes again, `super::menu`).
 pub(super) fn show(s: &mut State) -> bool {
     if s.opts.is_empty() {
         return false;
@@ -1065,6 +1066,27 @@ pub(in crate::settings) mod tests {
             start: Default::default(),
         };
         check(&mut s, &path);
+    }
+
+    /// The rows of the Display category's menu section, as their names in the code.
+    pub(in crate::settings) fn menu_section_rows(s: &State) -> Vec<String> {
+        categories(s)
+            .iter()
+            .flat_map(|c| c.sections.iter())
+            .filter(|x| x.title == "look.section.menu")
+            .flat_map(|x| x.items.iter().map(|i| format!("{i:?}")))
+            .collect()
+    }
+
+    /// The menu section has the rows that were the classic panel's alone: the window mode is in
+    /// the picture's output section, the export, import, recommendation and close game here.
+    #[test]
+    fn what_the_classic_panel_had_is_in_the_look() {
+        let keys: Vec<&str> = LAYOUT.iter().flat_map(|(_, sections)| sections.iter().flat_map(|(_, k)| k.iter().copied())).collect();
+        for k in ["+display_mode", "*export", "*import", "*recommend", "*close_game"] {
+            assert!(keys.contains(&k), "{k}");
+        }
+        assert!(!keys.iter().any(|k| k.contains("style")), "no choice of another look");
     }
 
     #[test]

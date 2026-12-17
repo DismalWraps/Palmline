@@ -550,3 +550,37 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     assert!(res.is_ok(), "root signature serialization failed: {res:?}");
     assert!(blob.is_some());
 }
+
+/// The 24-bit depth standing in for the title's 16-bit one counts a bias
+/// step 256 times smaller: the constant bias is scaled to stay as deep, the
+/// slope-scaled one is not, and the pipelines so made are named apart from
+/// the 24-bit ones' (at the switch's default: the test process sets no
+/// `PALMLINE_D16_BIAS`).
+#[test]
+fn a_16_bit_depths_bias_is_scaled_for_the_24_bit_one_standing_in() {
+    if std::env::var_os("PALMLINE_D16_BIAS").is_some() {
+        return;
+    }
+    let with = |format: u32| {
+        let mut g = GraphicsState::default();
+        g.rasterizer.DepthBias = 4;
+        g.rasterizer.SlopeScaledDepthBias = 1.5;
+        let mut subobject = [0u8; 8];
+        subobject[4..].copy_from_slice(&format.to_le_bytes());
+        // SAFETY: a whole depth-format subobject.
+        assert!(unsafe { g.read(16, subobject.as_ptr()) });
+        g
+    };
+    let d16 = with(118);
+    assert_eq!(d16.depth_format.0, 45);
+    assert_eq!((d16.host_rasterizer().DepthBias, d16.host_rasterizer().SlopeScaledDepthBias), (1024, 1.5));
+    let d24 = with(45);
+    assert_eq!((d24.host_rasterizer().DepthBias, d24.host_rasterizer().SlopeScaledDepthBias), (4, 1.5));
+    assert!(d16.describe().ends_with(" d16") && !d24.describe().contains(" d16"));
+    let mut most = with(119);
+    most.rasterizer.DepthBias = i32::MAX;
+    assert_eq!(most.host_rasterizer().DepthBias, i32::MAX);
+    let mut least = with(120);
+    least.rasterizer.DepthBias = i32::MIN;
+    assert_eq!(least.host_rasterizer().DepthBias, i32::MIN);
+}

@@ -1451,5 +1451,47 @@ Credits of 2026-12-17, evening (fitted to Palmline's code; switches as said):
   (`crates/palmline-gpu/src/dlssfg/presenting.rs`; no switch; with a
   test).
 
+Credits of 2026-12-17, night (fitted to Palmline's code; switches as said):
+- Voidopcode (voidopcode0x/vilocity, GPL-3.0-or-later; 85e8db9): a
+  full element pool gives nothing instead of breaking, and motion
+  vectors follow fast camera turns, behind a check of the title's bytes
+  (`apps/palmline/src/hooks/title_fixes.rs`, `apps/palmline/src/hooks.rs`,
+  `apps/palmline/src/run.rs`; `PALMLINE_FULL_POOL_GUARD`,
+  `PALMLINE_FAST_TURNS`, on for build 1.0.2.1; with tests).
+- Voidopcode (voidopcode0x/vilocity, GPL-3.0-or-later; 129841f): a
+  person's object with no model info is read as one with no flags,
+  behind a check of the title's bytes
+  (`apps/palmline/src/hooks/title_fixes.rs`, `apps/palmline/src/run.rs`;
+  `PALMLINE_MODEL_INFO_GUARD`, on for build 1.0.2.1; with tests).
+- Voidopcode (voidopcode0x/vilocity, GPL-3.0-or-later; 2757fba): a
+  one-tap anisotropic point filter stays a point filter
+  (`crates/palmline-gpu/src/sampler.rs`; `PALMLINE_ONE_TAP_POINT`, on;
+  with tests).
+- Voidopcode (voidopcode0x/vilocity, GPL-3.0-or-later; cd60d44): a
+  16-bit depth's bias is scaled for the 24-bit depth standing in for it
+  (`crates/palmline-gpu/src/pipeline/host.rs`, `pipeline/host/tests.rs`;
+  `PALMLINE_D16_BIAS`, on; with a test).
+- ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; 04ad985): the title's
+  watchdog is fed while the card stands still and the device is not
+  removed (`crates/palmline-gpu/src/stall.rs`, `host/failure.rs`,
+  `host.rs`, `host/mapped.rs`, `host/notes.rs`, `host/relay.rs`,
+  `host/submit.rs`, `pipeline/make/watchdog.rs`, `pipeline/make.rs`,
+  `pipeline.rs`; `PALMLINE_STALL_FEEDS`, on; with tests).
+- ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; 5bbccc2): an entity
+  whose model the title does not know counts as no match in the entity
+  test (`crates/palmline-loader/src/entity_test.rs`, `hooks.rs`,
+  `crash.rs`, `lib.rs`, `apps/palmline/src/run.rs`;
+  `PALMLINE_ENTITY_GUARD`, on for build 1.0.2.1; with tests).
+- ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; c1b11e4, 375c721): a
+  script call that faults on a null object ends as one returning 0, and
+  the crash report names faults in the script interpreter
+  (`crates/palmline-loader/src/script_vm.rs`, `hooks.rs`, `crash.rs`,
+  `lib.rs`, `apps/palmline/src/run.rs`; `PALMLINE_SCRIPT_GUARD`, on for
+  build 1.0.2.1; with tests).
+- ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; 40293f9): a copy back
+  that stops after the device was removed ends the run as a GPU failure
+  (`crates/palmline-gpu/src/copyback/buffers.rs`,
+  `apps/palmline/src/copyback.rs`; no switch).
+
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

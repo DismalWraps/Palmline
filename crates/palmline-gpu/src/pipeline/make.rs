@@ -130,7 +130,7 @@ pub(crate) use leave_out::left_out;
 pub use residency::configure_graphics_pipeline_residency;
 pub(crate) use waits::{ready, take_waits_in_play, waiting};
 pub(in crate::pipeline) use waits::{GAMEPLAY, prefetch};
-pub(crate) use watchdog::feed_watchdog_at;
+pub(crate) use watchdog::{card_stall_feeds_until, feed_watchdog_at};
 pub(crate) use workers::{memory_cap, total_ram_gib, wake_workers};
 pub(crate) use world_load::{render_phases_built, render_phases_hooked};
 

@@ -475,6 +475,18 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // a script's fault through a null object in a call the game made: that
+    // call ends as a return of 0 (`crate::script_vm`); the entity test's read
+    // of a model the title does not know: that entity is no match
+    // (`crate::entity_test`). Each checks the title's code first.
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
+        // SAFETY: the faulting thread's context, non-null (checked above), for
+        // the exception being dispatched.
+        let context = unsafe { &mut *pointers.ContextRecord };
+        if crate::script_vm::past_null_object(fault, context) || crate::entity_test::past_unknown_model(fault, context) {
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
+    }
 
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passed a non-null exception record above.
@@ -848,6 +860,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             line(l);
         }
     }
+    // A fault in the title's script interpreter: what it means, the script's
+    // frame, and for the videogame mission's read the call behind it.
+    if to_file && let Some((image, rva)) = module_and_offset(at) {
+        for l in crate::script_vm::report_lines(&image, at - rva, rva, context) {
+            line(l);
+        }
+    }
     // A crash a refused commit may explain: the refusal and the system's
     // commit, with what the player can do, before the frames too.
     if to_file && let Some(note) = commit_note(record) {
@@ -962,7 +981,7 @@ const WORDS_NEAR: usize = 16;
 /// Whether `len` bytes at `address` are committed memory that reads do not
 /// fault on (no guard page, some access), by the address space's
 /// bookkeeping: nothing at `address` is read.
-fn readable(address: usize, len: usize) -> bool {
+pub(crate) fn readable(address: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };

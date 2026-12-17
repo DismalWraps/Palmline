@@ -64,7 +64,7 @@ goto :palmline_cache_shown
 :palmline_show_cache
 echo Cache:    %PALMLINE_CACHE_DIR%
 :palmline_cache_shown
-echo In-game:  F10 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
+echo In-game:  F1 = Settings, F9 = Overlay, F7 = 1st-Person, Alt+Enter = Fullscreen
 echo.
 
 pushd "%PALMLINE_ROOT%"

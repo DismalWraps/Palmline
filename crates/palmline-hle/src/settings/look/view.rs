@@ -207,6 +207,9 @@ struct Row {
     values: Vec<String>,
     at: usize,
     takes: Takes,
+    /// What the detail says of when a change takes effect, where it says more than [`takes`]'s
+    /// words (why an option waits for the next start).
+    takes_words: Option<String>,
     now: Option<String>,
     dim: bool,
     pending: bool,
@@ -220,6 +223,7 @@ fn row_of(s: &State, item: &Item) -> Row {
         values: Vec::new(),
         at: 0,
         takes: Takes::Now,
+        takes_words: None,
         now: None,
         dim: false,
         pending: false,
@@ -243,6 +247,10 @@ fn row_of(s: &State, item: &Item) -> Row {
                 _ => {
                     let when = opt.when(s.live);
                     r.takes = if matches!(when, When::Now | When::Reset) { Takes::Now } else { Takes::NextStart };
+                    // Why it waits for the next start, in the player's language.
+                    if matches!(when, When::Start(_)) {
+                        r.takes_words = Some(super::super::file::when_localized(when));
+                    }
                     r.pending = opt.wanted != opt.running && r.takes == Takes::NextStart;
                     r.now = Some(opt.display_text(opt.running));
                     let status = super::super::ours_status(opt.def.target);
@@ -279,6 +287,10 @@ fn row_of(s: &State, item: &Item) -> Row {
                     r.notes.push(why);
                 }
                 None => r.notes.extend(switches::notes(s, i)),
+            }
+            // Where the switch is kept (`palmline-start.ini`).
+            if let Some(path) = s.start.path() {
+                r.notes.push(palmline_core::i18n::format("look.detail.file", &[&path.display().to_string()]));
             }
             r.dim |= r.takes == Takes::Fixed;
         }
@@ -317,7 +329,7 @@ fn row_of(s: &State, item: &Item) -> Row {
                     if menu::rebinding(s) == Some(i) {
                         r.values = vec![t("controls.rebind.press").to_owned()];
                     }
-                    r.notes.push(palmline_core::i18n::format("controls.rebind.default", &[&mouse::CONTROLS[i].default_text]));
+                    r.notes.push(palmline_core::i18n::format("controls.rebind.default", &[&default_key(mouse::profile(), i)]));
                     r.notes.push(t("controls.rebind.how").to_owned());
                 }
                 ControlRow::ResetDefaults => {
@@ -333,12 +345,6 @@ fn row_of(s: &State, item: &Item) -> Row {
                 }
             }
             r.notes.push(palmline_core::i18n::format("controls.file", &[&mouse::controls_path().display().to_string()]));
-        }
-        Item::Style => {
-            r.label = t("look.menu_style.label").to_owned();
-            r.about = t("look.menu_style.about").to_owned();
-            r.values = vec![t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
-            r.at = usize::from(menu::classic(s));
         }
         Item::See => {
             r.label = t("look.see.label").to_owned();
@@ -390,6 +396,14 @@ fn row_of(s: &State, item: &Item) -> Row {
     }
     size_row(s, item, &mut r);
     r
+}
+
+/// The key control `i` has by default under `profile`: the profile's own where it sets one, else
+/// the built-in one; "none" in the player's language.
+fn default_key(profile: mouse::Profile, i: usize) -> String {
+    let control = mouse::CONTROLS[i];
+    let key = mouse::default_hint_text(profile, control.key).unwrap_or_else(|| control.default_text.to_owned());
+    if key == "none" { t("controls.unbound").to_owned() } else { key }
 }
 
 /// The render-size row (`scaler::size_row`): one name whichever upscaler it is for, the one it
@@ -479,9 +493,31 @@ pub(super) fn foot(s: &State) -> Vec<Hint> {
     out
 }
 
-/// The picture of the menu as it stands.
+/// The play time of this session and of all sessions, as the menu shows it over its foot.
+fn playtime(s: &State) -> Option<String> {
+    let minutes = s.menu.playtime?;
+    let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
+    let total = minutes.total.map_or_else(|| "?".to_owned(), time);
+    Some(palmline_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]))
+}
+
+/// The line at the foot's right: the play time and Palmline's version.
+pub(super) fn version(s: &State) -> String {
+    let version = format!("Palmline {}", env!("CARGO_PKG_VERSION"));
+    match playtime(s) {
+        Some(time) => format!("{time}   ·   {version}"),
+        None => version,
+    }
+}
+
+/// The picture of the menu as it stands: the recommendation's review while it is open, a page
+/// of another part's while its tab is shown, else the category.
 pub(super) fn view(s: &State) -> View {
-    if let Some(v) = page_view(s) {
+    if let Some(r) = &s.menu.review {
+        return super::review::view(s, r);
+    }
+    if let Some(mut v) = page_view(s) {
+        v.version = version(s);
         return v;
     }
     let chinese = palmline_core::i18n::language().starts_with("zh");
@@ -559,7 +595,7 @@ pub(super) fn view(s: &State) -> View {
             Detail {
                 title: r.label,
                 about: r.about,
-                takes: Some((r.takes, takes_words(r.takes))),
+                takes: Some((r.takes, r.takes_words.unwrap_or_else(|| takes_words(r.takes)))),
                 now: r.now.map(|v| palmline_core::i18n::format("look.detail.now", &[&v])),
                 notes: r.notes,
                 options,
@@ -596,7 +632,7 @@ pub(super) fn view(s: &State) -> View {
         foot,
         note: s.menu.note.clone(),
         legend: t("look.legend").to_owned(),
-        version: format!("Palmline {}", env!("CARGO_PKG_VERSION")),
+        version: version(s),
         ask_reset: s.menu.look.ask_reset.then(|| {
             [t("look.reset.title"), t("look.reset.text"), t("look.reset.yes"), t("look.reset.no")].map(str::to_owned)
         }),
@@ -612,6 +648,40 @@ pub(super) fn view(s: &State) -> View {
 mod tests {
     use super::super::super::{State, file::File, menu::Menu, switches::Board};
     use super::*;
+
+    /// A binding's default is the profile's own (Classic and Modern bind sprint differently),
+    /// and a key no profile binds is "none" in the player's language.
+    #[test]
+    fn a_bindings_default_is_the_profiles() {
+        use mouse::Profile::{Classic, Custom, Modern};
+        let at = |key: &str| mouse::CONTROLS.iter().position(|m| m.key == key).expect("known control");
+        let unbound = t("controls.unbound");
+        assert!(default_key(Classic, at("sprint")).contains("Space"));
+        assert!(default_key(Modern, at("sprint")).contains("Shift"));
+        assert!(default_key(Classic, at("enter_vehicle")).contains("F, E"));
+        assert_eq!(default_key(Classic, at("interact")), unbound);
+        assert_eq!(default_key(Custom, at("walk")), unbound);
+    }
+
+    /// An option that waits for the next start says why, in the player's language.
+    #[test]
+    fn an_option_that_waits_says_why() {
+        let def = palmline_game::settings::SETTINGS.iter().find(|d| d.key == "weather_fix").expect("weather_fix");
+        let s = State {
+            path: std::path::PathBuf::new(),
+            file: File::parse(""),
+            opts: vec![crate::settings::Opt { def, wanted: None, running: None, queued: None, title: None, env: None }],
+            menu: Menu::default(),
+            manager: None,
+            live: true,
+            applied: false,
+            start: Default::default(),
+        };
+        let r = row_of(&s, &Item::Opt(0));
+        assert_eq!(r.takes, Takes::NextStart);
+        let words = r.takes_words.expect("the reason");
+        assert!(words.contains(t("setting.start_reason.weather_hook")), "{words}");
+    }
 
     #[test]
     fn the_skin_is_the_one_the_switch_names() {

@@ -12,16 +12,9 @@
 
 use std::sync::Arc;
 
-use super::canvas::{Canvas, GAME_BODY_FACE as BODY, GAME_HEAD_FACE as HEAD, Rgb, mix_rgb};
-use super::game::upper;
+use palmline_gpu::overlay::look::{DIM, PINK, PLUM_BL, PLUM_TL, PLUM_TR, WHITE, upper};
 
-/// The menu's colours (`super::game`).
-const PLUM_TL: Rgb = [0x61, 0x3D, 0x68];
-const PLUM_TR: Rgb = [0x92, 0x52, 0x88];
-const PLUM_BL: Rgb = [0x42, 0x2A, 0x4E];
-const WHITE: Rgb = [0xFF, 0xFF, 0xFF];
-const PINK: Rgb = [0xFD, 0x8A, 0xB4];
-const DIM: Rgb = [0xB4, 0xA0, 0xBC];
+use super::canvas::{Canvas, GAME_BODY_FACE as BODY, GAME_HEAD_FACE as HEAD, Rgb, mix_rgb};
 /// Every achievement unlocked: the edge and the badge in a pale silver.
 const SILVER: Rgb = [0xE4, 0xE8, 0xF2];
 

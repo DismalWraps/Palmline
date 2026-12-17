@@ -4,7 +4,8 @@
 controller, `View` + `Menu` (or `LB` + `RB` + `View`) opens it. It holds the same settings as the
 launcher's PLAY tab: the picture, upscaling and frame generation, how the game starts, the display,
 the controls and the advanced options. After them come the Mods tabs, where the mods are managed
-(see below). `F10` no longer opens anything.
+(see below). `F10` opens the achievements list ([achievements.md](achievements.md)), not the
+settings.
 
 ## The pause
 
@@ -80,6 +81,12 @@ width (else Segoe UI). No font of the game is read. The game look is opaque: the
 row is the launcher look's. While the menu (or the F2 mod menu) is open, the performance panel is
 hidden; it comes back when the menu closes, if it was on.
 
+Everything else Palmline shows over the game is in the game look too, whichever skin the menu
+has: the cards in the bottom left corner (the benchmark's count, run and result, `Shift+F9`; the
+pipelines' progress; the car radio's station and song: the plum card with a pink edge, a line in
+pink capitals saying what it is, a large title, its lines and a thin pink bar) and the
+achievement notice. Only the `F9` performance panel keeps its own look.
+
 **Launcher**, the earlier look: a panel in the launcher's colours, in Segoe UI, in the middle of the
 dimmed game:
 
@@ -96,10 +103,18 @@ dimmed game:
   version on the right.
 
 A row that cannot be used on this PC (DLSS without an NVIDIA card, frame generation without an
-upscaler, the stand-in light with ray tracing on, …) is greyed out and says why.
+upscaler, the stand-in light with ray tracing on, …) is greyed out and says why. An option that
+waits for the next start says why in its detail ("Takes effect at the next start (the hook is
+placed once, before the game starts)"), a start switch names the file it is kept in
+(`palmline-start.ini`), and a key binding's default is the one of the controls profile chosen.
+Over the foot, on the right, the menu shows the play time of this session and of all sessions
+beside Palmline's version.
 
-Where the painted panel cannot be drawn, the classic text panel shows the same settings on its
-pages.
+There is one look: the classic text panel of earlier builds (larp's old F10 page) is gone, and so
+is the choice between it and this look. A `style = classic` left in `menu_style.ini`, or a
+`style` line in an imported settings file, is ignored. Where the look cannot be painted at all
+(no settings read), the menu closes again at once and the log says so once, so that no menu
+nobody sees holds the game.
 
 ### Keyboard and controller
 
@@ -116,8 +131,7 @@ pages.
 | Buttons (launcher look) | `↓` past the last row, `↑` past the first; `←` `→` along them | the same with the D-pad |
 | Close (save for next start) | `F1`, `Esc` | `B`, or `View` + `Menu` |
 
-**Save & restart now** and **Save & close game** act on the second press, in the classic panel's
-rows too. In the game look `↑` and `↓` go round the list (it has no buttons), and the foot shows
+**Save & restart now** and **Save & close game** act on the second press. In the game look `↑` and `↓` go round the list (it has no buttons), and the foot shows
 these keys.
 
 ### Mouse
@@ -138,7 +152,7 @@ back as before. Clicks and the wheel never reach the game while the menu is open
 
 The menu finds what is under the pointer by the same layout numbers it is drawn by, through the
 window's stretch and the output's size, so it works at any resolution, window size and render
-scale. The classic text panel takes only the right click (back).
+scale.
 
 ## Categories
 
@@ -158,7 +172,7 @@ scale. The classic text panel takes only the right click (back).
 The three Mods tabs are the mod menu's management pages. They work as the other tabs: `Q` / `E`
 turn the tabs, `Esc` closes, the arrows, `Enter` and `Space` act on the row, and the mouse picks,
 clicks and scrolls. While Mod hotkeys waits for a key to bind, the menu takes no other input. They
-are not in the classic panel, and not there when `PALMLINE_MOD_MENU=0`. What each row does is in
+are not there when `PALMLINE_MOD_MENU=0`. What each row does is in
 `docs/modding.md`, section 6.
 
 ### Palmline's own features on the Mods tab
@@ -240,8 +254,8 @@ from one of Palmline's at once where the game's frame reset is hooked (else at t
 A change between the game's TAA and one of Palmline's carries the render scale over to the
 nearest the other row offers (3/4 becomes ultra quality, balanced becomes 1/2, quality and 2/3
 are the same size and nothing is written), so the picture's size does not jump; the note says
-what was carried. The classic panel has the same Upscaler row on its start page;
-`PALMLINE_TITLE_UPSCALER` and `PALMLINE_RENDER_SCALE` have no row of their own in either look.
+what was carried. `PALMLINE_TITLE_UPSCALER` and `PALMLINE_RENDER_SCALE` have no row of their
+own.
 
 The game's own pause menu has no upscaler or render scale choice: its Graphics page was not
 shipped on console (its texts are in none of the game's text databases). What it does show for
@@ -325,19 +339,28 @@ PALMLINE_D3D12_ADAPTER = first card | second card
 The Controls category writes the controls file: `controls.ini` in the Palmline folder, or the file
 `PALMLINE_CONTROLS_INI` names.
 
+## Recommended settings
+
+**Recommend settings for my PC** (Display → Menu) opens the review of the settings that work best
+on this PC ([recommended-settings.md](recommended-settings.md)) as a page of the menu: its name at
+the top, the changes under *Changes* (the option, what it has now `→` what is recommended; one
+fixed elsewhere greyed), the advice under *Advice*, the reason of the row picked on the right, and
+this PC on the line over the foot. `↑` `↓` (the D-pad, the wheel, a click) pick a row; **Apply**
+(`Enter`, `A`, or a click on its key) applies the changes and goes back to the menu, which says how
+many were applied; **Cancel** (`Esc`, `B`, the right button) goes back and changes nothing. Where
+nothing would change, the one key is **Close**. Nothing asks at the start.
+
 ## Restart and close
 
 - **Save for next start** closes the menu: every change is in its file already.
 - **Save & close game** ends the game as its window's close button does (the game suspends and
   saves what it keeps on suspending, the pipeline cache is kept). Progress the game has not saved
   is lost.
-- **Close game** (a row of Display → Menu, and the last row of the classic panel's start page)
-  ends the game the same way, on a second `Enter` (`A`) on the row. It saves nothing more and
+- **Close game** (a row of Display → Menu) ends the game the same way, on a second `Enter` (`A`) on the row. It saves nothing more and
   nothing less than **Save & close game**: the menu writes each change as it is made, so the two
   differ only in their name.
-- The classic panel's first page has a **Window mode** row as the painted look has (window or
-  borderless full screen, at once, as `Alt+Enter`); `Enter` or `→` steps it on, `←` back. Where
-  the start switch for the display mode is set it is fixed and says so.
+- **Window mode** (Picture → Output) is window or borderless full screen, taken at once, as
+  `Alt+Enter`. Where the start switch for the display mode is set it is fixed and says so.
 - **Save & restart now** ends the game the same way and starts Palmline again with the same
   command line and the switches changed in the menu; the new run waits until the old one has
   ended. It is offered only where that is safe: not when the launcher started the game (it watches

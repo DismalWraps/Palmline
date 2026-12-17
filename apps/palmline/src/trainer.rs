@@ -421,7 +421,7 @@ const GPS_ROUTE_EVERY: std::time::Duration = std::time::Duration::from_millis(10
 /// (`palmline_game::gps_route`, read from memory, nothing called) handed to
 /// the layer, which draws it on the road; none where its code
 /// (`title_code::GPS_ROUTE`) did not pass its check, it cannot be read, or
-/// the band is not wanted.
+/// the band is not wanted, or the cinematic camera shows (Auto Drive).
 fn gps_route_handed(a: &Armed, now: Instant) {
     static LAST: Mutex<Option<(Instant, Vec<palmline_game::gps_route::Point>)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -432,7 +432,10 @@ fn gps_route_handed(a: &Armed, now: Instant) {
     *at = now;
     let had = !points.is_empty();
     let checked = tc::GPS_ROUTE.iter().all(|name| a.code.iter().any(|(n, _)| n == name));
-    if !checked || !palmline_gpu::gps_line::wanted() || !palmline_game::gps_route::read(a.base, 0, live::peek_into, points) {
+    // Not under the cinematic camera (Auto Drive runs only there) or another
+    // non-gameplay camera: the band belongs to the player's own driving.
+    let cinematic = palmline_hle::vehicle::is_cinematic_camera_active();
+    if !checked || cinematic || !palmline_gpu::gps_line::wanted() || !palmline_game::gps_route::read(a.base, 0, live::peek_into, points) {
         points.clear();
     }
     if had || !points.is_empty() {

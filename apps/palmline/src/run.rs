@@ -269,11 +269,8 @@ pub fn run(
     palmline_hle::modules::placement::start();
     // The settings file before the hooks that read it.
     palmline_hle::settings::load(palmline_hle::runtime::title().settings_file());
-    // A new install: the recommended settings for this PC are offered once
-    // (asked, never applied unasked).
-    if execute {
-        palmline_hle::settings::recommend::offer();
-    }
+    // The recommended settings for this PC are not asked in the game: the
+    // launcher's PC check offers them (`palmline recommend`), and F1 keeps its row.
     if let Some(res) = palmline_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if uses_native_ultrawide(res) {
@@ -305,6 +302,12 @@ pub fn run(
     drop(original);
     palmline_loader::report_crashes();
     parachute_guard(&hash, image.base());
+    // A test of an entity whose model the title does not know counts as no
+    // match, and a script call that faults on a null object ends as one
+    // returning 0 (`PALMLINE_ENTITY_GUARD=0`, `PALMLINE_SCRIPT_GUARD=0`
+    // leave the faults to end the run).
+    let (entity, script) = palmline_loader::guard_title_faults(&hash, image.base());
+    tracing::info!(entity, script, "title fault guards (PALMLINE_ENTITY_GUARD, PALMLINE_SCRIPT_GUARD)");
     palmline_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     // TrustNo1's Darner ab62c477: the frame-stall watchdog's break is
     // stepped over instead of ending the game.
@@ -314,6 +317,14 @@ pub fn run(
     crate::hooks::world_unload(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::ground_check(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::child_guard(&hash, image.base(), image.info().size_of_image as usize);
+    // A full element pool gives nothing instead of breaking, and motion
+    // vectors follow fast camera turns (`PALMLINE_FULL_POOL_GUARD=0`,
+    // `PALMLINE_FAST_TURNS=0` leave them out).
+    crate::hooks::full_pool(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::fast_turns(&hash, image.base(), image.info().size_of_image as usize);
+    // A person's object with no model info is read as one with no flags
+    // (`PALMLINE_MODEL_INFO_GUARD=0` leaves it out).
+    crate::hooks::model_info(&hash, image.base(), image.info().size_of_image as usize);
     // A close through the console names itself in the log and crashes.log.
     palmline_hle::outside_close::watch();
     palmline_hle::modules::kernel::report_host_aborts();

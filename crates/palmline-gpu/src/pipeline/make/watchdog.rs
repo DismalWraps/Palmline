@@ -1,5 +1,5 @@
 //! The title's watchdog heartbeat, fed while its threads wait for
-//! pipelines.
+//! pipelines, and while the card stands still (`crate::stall`).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -53,6 +53,7 @@ pub(super) fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || crate::host::now_ms() < CARD_STALL_UNTIL.load(Ordering::Relaxed)
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -78,6 +79,25 @@ pub(super) fn feeder() {
             tracing::warn!(error = %e, "title's watchdog: no thread to feed it");
         }
     });
+}
+
+/// Until when (`crate::host::now_ms`) the card's stall feeds the watchdog
+/// ([`card_stall_feeds_until`]).
+static CARD_STALL_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Feeds the title's watchdog until `ms` (`crate::host::now_ms`) for a stall
+/// of the card (`crate::stall`'s card watch); `false` where its heartbeat is
+/// not known for this build. A deadline and not a guard: the thread that
+/// renews it asks the card each time, and if that ever holds it the feeding
+/// ends of itself within the deadline, and the watchdog's 30 s then run as
+/// before.
+pub(crate) fn card_stall_feeds_until(ms: u64) -> bool {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    CARD_STALL_UNTIL.fetch_max(ms, Ordering::Relaxed);
+    feeder();
+    true
 }
 
 /// Times the watchdog was fed ([`feeder`]).

@@ -261,8 +261,8 @@ pub(super) fn finished() {
     }
 }
 
-/// Starts the thread that shows the queue's progress across the top of
-/// the picture while pipelines are being made, a bar and "made / of" for
+/// Starts the thread that shows the queue's progress (a card in the game's
+/// menu look, bottom left) while pipelines are being made, a bar and "made / of" for
 /// the batch since the queue was last empty (while the title is held, and
 /// later for a batch of [`SHOWN_FROM`] or more), and that ends the hold.
 pub(super) fn progress() {
@@ -607,32 +607,20 @@ pub(super) fn group_digits(n: u64, mark: &str) -> String {
     out
 }
 
-/// The progress panel: those loaded from their blobs of all in the batch,
-/// those compiled, and a bar under them.
-fn progress_panel(b: Batch) -> crate::overlay::Panel {
-    use crate::overlay::{Band, Panel, Row, Span, Tone};
-    use palmline_core::i18n::{display_width, text};
-    const COLUMNS: u16 = 34;
-    let row = |label: &str, value: String| {
-        let w = display_width(&value) as u16;
-        Row {
-            band: Band::Plain,
-            spans: vec![
-                Span { column: 0, text: label.into(), tone: Tone::Dim },
-                Span { column: COLUMNS.saturating_sub(w), text: value, tone: Tone::Value },
-            ],
-        }
-    };
-    let filled = if b.of == 0 { u16::MAX } else { (b.finished.min(b.of) * u64::from(u16::MAX) / b.of) as u16 };
-    Panel {
-        columns: COLUMNS,
-        rows: vec![
-            row(text("perf.pipelines_loaded"), format!("{} / {}", grouped(b.loaded), grouped(b.of))),
-            row(text("perf.pipelines_built"), grouped(b.built)),
-            Row { band: Band::Meter { parts: vec![(filled, [0xff, 0x3d, 0x9a])], mark: None, thick: 3 }, spans: Vec::new() },
+/// The progress card, in the game's menu look (`crate::overlay::look::card`): those loaded from
+/// their blobs of all in the batch, those compiled, and a bar under them.
+fn progress_panel(b: Batch) -> crate::overlay::look::card::Card {
+    use palmline_core::i18n::text;
+    let done = if b.of == 0 { 1.0 } else { b.finished.min(b.of) as f32 / b.of as f32 };
+    crate::overlay::look::card::Card {
+        kicker: text("perf.pipelines_title").to_owned(),
+        lines: vec![
+            (text("perf.pipelines_loaded").to_owned(), format!("{} / {}", grouped(b.loaded), grouped(b.of))),
+            (text("perf.pipelines_built").to_owned(), grouped(b.built)),
         ],
+        bar: Some(done),
+        ..Default::default()
     }
-    .fit(COLUMNS)
 }
 
 /// `PALMLINE_PRELOAD=1` (off unless set): the run only makes the pipelines the

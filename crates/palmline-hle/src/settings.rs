@@ -14,8 +14,9 @@
 //!   that several of them and the settings file's options stand behind;
 //! - `extra`: the start options of the menu's own file, `controls.ini`'s
 //!   mouse lines, the shader heap, and ending or restarting the game;
-//! - `menu`: the menu's input and the classic panel; `look`: the menu as
-//!   Palmline draws it (categories, rows, detail, buttons).
+//! - `menu`: the menu's input and state; `look`: the menu as Palmline draws
+//!   it in the game's menu look (categories, rows, detail, keys), and the
+//!   recommendation's review (`recommend`) as a page of it.
 //!
 //! How a value reaches the title: at the entry of every
 //! `frame_settings_mgr_apply` ([`applying`]), the block the title is about
@@ -348,9 +349,6 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F1 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-/// [`load`] found no settings file and wrote one: the first start of a new
-/// install ([`recommend::offer`] asks then).
-static FRESH: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
@@ -1157,7 +1155,6 @@ pub fn load(path: PathBuf) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
-            FRESH.store(true, Ordering::Relaxed);
             match save(&path, &text) {
                 Ok(()) => println!(
                     "settings       {} written with its defaults",

@@ -689,8 +689,7 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+                if crate::host::removed_reason(&self.device).is_err()
                     || self.fences.iter().any(|f| crate::completion::read(f) == crate::completion::LOST)
                 {
                     // A removed device's fences read as reached (vkd3d-proton

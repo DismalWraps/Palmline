@@ -1782,7 +1782,7 @@ impl Host {
         // as finished: what it retired is freed and its results handed back
         // on that count. (Its fence reads u64::MAX then, which the event
         // wait above took as done.)
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+        if crate::host::removed_reason(&self.device).is_err()
             || !crate::completion::fence_reached(&self.fences[crate::queues::GRAPHICS], submitted[crate::queues::GRAPHICS])
         {
             // Flights sent ahead were settled before this submission was

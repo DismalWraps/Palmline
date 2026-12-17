@@ -26,7 +26,7 @@ use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsImport, Pad
 use super::extra::{self, STARTS, Store};
 use super::{LAYER_KEYS, Pick, State, look, menu, parse as parse_choice, save};
 
-/// The columns a note has in the classic panel's one line.
+/// The columns a note has in the menu's one line over its foot (where the path's end is kept).
 const NOTE_COLUMNS: usize = 74;
 
 /// The file the export writes, beside `settings.ini`.
@@ -88,7 +88,6 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         let text = o.wanted.map_or("default", |i| o.def.choices[i].text);
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
-    out.push(entry(MENU_SECTION, "style", if menu::classic(s) { "classic" } else { "new" }));
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
     out.push(entry(MENU_SECTION, "text", look::text_name(s)));
     // The console only when it was chosen in the menu: else it follows the host.
@@ -188,7 +187,6 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 /// A value of the menu's own file to set.
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
-    Style { classic: bool },
     See(u8),
     Text(&'static str),
     Console { series_s: bool },
@@ -265,11 +263,8 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
             },
             MENU_SECTION => match l.key.as_str() {
-                "style" => match l.value.to_ascii_lowercase().as_str() {
-                    "classic" => plan.menu.push(MenuSet::Style { classic: true }),
-                    "new" => plan.menu.push(MenuSet::Style { classic: false }),
-                    _ => bad(&mut plan),
-                },
+                // The menu's look of earlier builds (the classic panel is gone): nothing to set.
+                "style" => plan.ignored.push(name),
                 "see" => match l.value.parse::<u8>().ok().filter(|v| menu::SEES.contains(v)) {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
                     None => bad(&mut plan),
@@ -401,11 +396,6 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     }
     for set in std::mem::take(&mut plan.menu) {
         match set {
-            MenuSet::Style { classic } => {
-                if menu::classic(s) != classic {
-                    menu::switch_style(s);
-                }
-            }
             MenuSet::See(v) => menu::set_see(s, v),
             MenuSet::Text(name) => menu::set_value(s, "text", (name != look::text_names()[0]).then_some(name)),
             MenuSet::Console { series_s } => {
@@ -548,7 +538,7 @@ pub(super) fn export(s: &State) -> String {
             let full = absolute_clean(&path);
             println!("settings       export: {} values written to {}", entries.len(), full.display());
             show_in_explorer(&full);
-            // One line of the classic panel (74 columns): the path's end if it does not fit.
+            // One line of the menu's note (74 columns): the path's end if it does not fit.
             let room = NOTE_COLUMNS.saturating_sub(palmline_core::i18n::display_width(&palmline_core::i18n::format("share.exported", &[&entries.len(), &""])));
             palmline_core::i18n::format("share.exported", &[&entries.len(), &shorten_tail(&full.to_string_lossy(), room)])
         }
@@ -751,7 +741,6 @@ mod tests {
         vec![
             entry(SETTINGS_SECTION, "gamma", "default"),
             entry(SETTINGS_SECTION, "upscaler", "default"),
-            entry(MENU_SECTION, "style", "new"),
             entry(MENU_SECTION, "see", "30"),
             entry(MENU_SECTION, "text", "large"),
             entry(MENU_SECTION, "advisor", "0"),
@@ -776,7 +765,7 @@ mod tests {
         let keys: Vec<&str> = plan.settings.iter().map(|&(i, _)| SETTINGS[i].key).collect();
         assert_eq!(keys, ["gamma", "upscaler"]);
         assert!(plan.settings.iter().all(|&(_, pick)| pick.is_none()), "default stays default");
-        assert_eq!(plan.menu, [MenuSet::Style { classic: false }, MenuSet::See(30), MenuSet::Text("large")]);
+        assert_eq!(plan.menu, [MenuSet::See(30), MenuSet::Text("large")]);
         assert_eq!(plan.starts.len(), 1);
         let (i, v) = plan.starts[0];
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));
@@ -790,7 +779,7 @@ mod tests {
             [("move_up", Some("Up".to_owned())), ("enter_vehicle", Some("F, E".to_owned())), ("jump", Some("none".to_owned()))]
         );
         assert_eq!(c.keyboard_driving, Some(true));
-        assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
+        assert_eq!(plan.count(), 2 + 2 + 1 + 5 + 3);
     }
 
     #[test]
@@ -1019,9 +1008,10 @@ mod tests {
         let skipped: Vec<&str> = plan.skipped.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
             skipped,
-            ["settings.gamma", "menu.see", "menu.style", "controls.sensitivity", "controls.move_up", "controls.invert_y"]
+            ["settings.gamma", "menu.see", "controls.sensitivity", "controls.move_up", "controls.invert_y"]
         );
-        assert_eq!(plan.ignored, ["settings.no_such_option", "menu.future_thing", "extras.x"]);
+        // An earlier build's menu style (`style = classic` or anything) is ignored, not refused.
+        assert_eq!(plan.ignored, ["settings.no_such_option", "menu.style", "menu.future_thing", "extras.x"]);
         assert_eq!(plan.count(), 1);
     }
 

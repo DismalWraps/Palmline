@@ -39,19 +39,6 @@ use super::State;
 use super::scaler;
 use super::start_file::{self, StartFile};
 
-/// The menu's category a switch is shown in (`super::look`), and the classic panel's order.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(crate) enum Group {
-    /// The picture: output size, frame cap, the title's own render scale and upscaler.
-    Picture,
-    /// The layer's upscalers, frame generation and latency.
-    Upscaling,
-    /// How the game starts: console, card, ray tracing, safe mode, the intro.
-    Start,
-    /// The window and the performance panel.
-    Display,
-}
-
 /// When a change of a switch takes effect.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Takes {
@@ -95,7 +82,6 @@ pub(crate) struct Switch {
     /// Its texts' keys: `switch.<stem>.label` and `switch.<stem>.about` (an option's switch has
     /// the option's own texts).
     pub(crate) stem: &'static str,
-    pub(crate) group: Group,
     /// Its values as the variable carries them, each with the message key of its name (or the
     /// name itself). An option's switch offers the option's choices; `[choices]` in the file,
     /// where the launcher wrote them, replace these.
@@ -114,16 +100,14 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_RESOLUTION",
         stem: "resolution",
-        group: Group::Picture,
         values: &[],
         takes: Takes::Option,
         needs: Needs::Nothing,
     },
-    Switch { var: "PALMLINE_FRAME_RATE", stem: "frame_rate", group: Group::Picture, values: &[], takes: Takes::Option, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_FRAME_RATE", stem: "frame_rate", values: &[], takes: Takes::Option, needs: Needs::Nothing },
     Switch {
         var: "PALMLINE_RENDER_SCALE",
         stem: "render_scale",
-        group: Group::Picture,
         values: &[("0.5", "50 %"), ("0.6", "60 %"), ("0.75", "75 %"), ("0.85", "85 %"), ("1.0", "100 %")],
         takes: Takes::NextStart,
         needs: Needs::Nothing,
@@ -131,18 +115,16 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_TITLE_UPSCALER",
         stem: "title_upscaler",
-        group: Group::Picture,
         values: &[("6", "switch.title_upscaler.taa"), ("7", "switch.title_upscaler.fidelityfx")],
         takes: Takes::NextStart,
         needs: Needs::Nothing,
     },
     // Upscaling and frame generation (off unless picked).
     // (The one upscaler row: the game's own two are always offered, `super::scaler`.)
-    Switch { var: "PALMLINE_UPSCALER", stem: "upscaler", group: Group::Upscaling, values: &[], takes: Takes::Option, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_UPSCALER", stem: "upscaler", values: &[], takes: Takes::Option, needs: Needs::Nothing },
     Switch {
         var: "PALMLINE_UPSCALER_SCALE",
         stem: "upscaler_scale",
-        group: Group::Upscaling,
         values: &[],
         takes: Takes::Option,
         needs: Needs::Upscaler,
@@ -150,7 +132,6 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_DLSS_PRESET",
         stem: "dlss_preset",
-        group: Group::Upscaling,
         values: &[("J", "J"), ("K", "K"), ("L", "L"), ("M", "M")],
         takes: Takes::NextStart,
         needs: Needs::Dlss,
@@ -158,7 +139,6 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_FRAME_GENERATION",
         stem: "frame_generation",
-        group: Group::Upscaling,
         values: &[],
         takes: Takes::Option,
         needs: Needs::FrameGeneration,
@@ -166,28 +146,25 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_FRAME_GENERATOR",
         stem: "frame_generator",
-        group: Group::Upscaling,
         values: &[],
         takes: Takes::Option,
         needs: Needs::FrameGeneration,
     },
-    Switch { var: "PALMLINE_REFLEX", stem: "reflex", group: Group::Upscaling, values: &[], takes: Takes::Option, needs: Needs::Reflex },
-    Switch { var: "PALMLINE_DLSS_PATH", stem: "dlss_path", group: Group::Upscaling, values: &[], takes: Takes::ReadOnly, needs: Needs::Nothing },
-    Switch { var: "PALMLINE_XESS_PATH", stem: "xess_path", group: Group::Upscaling, values: &[], takes: Takes::ReadOnly, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_REFLEX", stem: "reflex", values: &[], takes: Takes::Option, needs: Needs::Reflex },
+    Switch { var: "PALMLINE_DLSS_PATH", stem: "dlss_path", values: &[], takes: Takes::ReadOnly, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_XESS_PATH", stem: "xess_path", values: &[], takes: Takes::ReadOnly, needs: Needs::Nothing },
     // How the game starts.
     Switch {
         var: "PALMLINE_CONSOLE",
         stem: "console",
-        group: Group::Start,
         values: &[("series-x", "Xbox Series X"), ("series-s", "Xbox Series S")],
         takes: Takes::Launcher,
         needs: Needs::Nothing,
     },
-    Switch { var: "PALMLINE_BVH_BUILDER", stem: "ray_tracing", group: Group::Start, values: OFF_ON, takes: Takes::NextStart, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_BVH_BUILDER", stem: "ray_tracing", values: OFF_ON, takes: Takes::NextStart, needs: Needs::Nothing },
     Switch {
         var: "PALMLINE_AMBIENT",
         stem: "ambient",
-        group: Group::Start,
         values: &[("0.2", "0.2"), ("0.4", "0.4"), ("0.6", "0.6"), ("0.8", "0.8"), ("1", "1")],
         takes: Takes::NextStart,
         needs: Needs::NoRayTracing,
@@ -195,18 +172,16 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_AMBIENT_AIR",
         stem: "ambient_air",
-        group: Group::Start,
         values: &[("0", "switch.ambient_air.unbounded"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
         takes: Takes::NextStart,
         needs: Needs::NoRayTracing,
     },
-    Switch { var: "PALMLINE_D3D12_ADAPTER", stem: "adapter", group: Group::Start, values: &[], takes: Takes::NextStart, needs: Needs::Nothing },
-    Switch { var: "PALMLINE_SAFE", stem: "safe", group: Group::Start, values: OFF_ON, takes: Takes::NextStart, needs: Needs::Nothing },
-    Switch { var: "PALMLINE_SKIP_INTRO", stem: "skip_intro", group: Group::Start, values: OFF_ON, takes: Takes::NextStart, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_D3D12_ADAPTER", stem: "adapter", values: &[], takes: Takes::NextStart, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_SAFE", stem: "safe", values: OFF_ON, takes: Takes::NextStart, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_SKIP_INTRO", stem: "skip_intro", values: OFF_ON, takes: Takes::NextStart, needs: Needs::Nothing },
     Switch {
         var: "PALMLINE_SKIP_PROLOGUE",
         stem: "skip_prologue",
-        group: Group::Start,
         values: OFF_ON,
         takes: Takes::Launcher,
         needs: Needs::Nothing,
@@ -215,7 +190,6 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_WINDOW_MAX",
         stem: "window_max",
-        group: Group::Display,
         values: &[("1280x720", "1280x720"), ("1600x900", "1600x900"), ("1920x1080", "1920x1080"), ("2560x1440", "2560x1440"), ("3840x2160", "3840x2160")],
         takes: Takes::NextStart,
         needs: Needs::Nothing,
@@ -223,7 +197,6 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_PERF_OVERLAY",
         stem: "perf_overlay",
-        group: Group::Display,
         values: OFF_ON,
         takes: Takes::Panel,
         needs: Needs::Nothing,
@@ -231,13 +204,12 @@ pub(crate) const SWITCHES: &[Switch] = &[
     Switch {
         var: "PALMLINE_MENU_LOOK",
         stem: "menu_look",
-        group: Group::Display,
         values: &[("game", "switch.menu_look.game"), ("launcher", "switch.menu_look.launcher")],
         takes: Takes::Menu,
         needs: Needs::Nothing,
     },
-    Switch { var: "PALMLINE_MENU_PAUSE", stem: "menu_pause", group: Group::Display, values: OFF_ON, takes: Takes::Menu, needs: Needs::Nothing },
-    Switch { var: "PALMLINE_NO_NUDITY", stem: "no_nudity", group: Group::Display, values: OFF_ON, takes: Takes::Menu, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_MENU_PAUSE", stem: "menu_pause", values: OFF_ON, takes: Takes::Menu, needs: Needs::Nothing },
+    Switch { var: "PALMLINE_NO_NUDITY", stem: "no_nudity", values: OFF_ON, takes: Takes::Menu, needs: Needs::Nothing },
 ];
 
 /// The switch of the F1 and F2 menus' look: the game's (the default) or the launcher's
@@ -707,8 +679,6 @@ mod tests {
     /// first value of every switch is "not set".
     #[test]
     fn nothing_is_on_unless_picked() {
-        let groups: Vec<Group> = SWITCHES.iter().map(|s| s.group).collect();
-        assert!(groups.contains(&Group::Upscaling));
         for var in ["PALMLINE_UPSCALER", "PALMLINE_FRAME_GENERATION", "PALMLINE_FRAME_GENERATOR", "PALMLINE_REFLEX", "PALMLINE_DLSS_PRESET"] {
             assert!(index_of(var).is_some(), "{var} is offered");
         }
@@ -771,7 +741,7 @@ mod tests {
             assert!(!super::super::menu_pause_asked(Some(off)), "{off}");
         }
         let i = index_of(MENU_PAUSE).expect("the pause's switch");
-        assert_eq!((SWITCHES[i].group, SWITCHES[i].takes), (Group::Display, Takes::Menu));
+        assert_eq!(SWITCHES[i].takes, Takes::Menu);
         assert_eq!(SWITCHES[i].values, OFF_ON);
         super::super::set_menu_pause(Some("0"));
         assert!(!super::super::menu_pause_on());
@@ -790,7 +760,7 @@ mod tests {
             assert!(super::super::no_nudity_asked(Some(on)), "{on}");
         }
         let i = index_of(NO_NUDITY).expect("the switch");
-        assert_eq!((SWITCHES[i].group, SWITCHES[i].takes), (Group::Display, Takes::Menu));
+        assert_eq!(SWITCHES[i].takes, Takes::Menu);
         assert_eq!(SWITCHES[i].values, OFF_ON);
         super::super::set_no_nudity(Some("1"));
         assert!(super::super::no_nudity_on());

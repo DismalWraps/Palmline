@@ -5,13 +5,13 @@
 //! its polls). While it is open, and until everything is let go after it
 //! closes, the title is given no pad or keyboard input.
 //!
-//! This file holds what both looks share: the actions, the menu's state and
-//! its own file (`menu_style.ini`), the input loop with its swallowing of
-//! held keys, and an option's change ([`change`], [`take_effect`]). The
-//! look the menu is drawn in is `super::look` (Palmline's, the default) or
-//! the classic panel ([`classic`]); the controls rows are [`controls`].
+//! This file holds the actions, the menu's state and its own file
+//! (`menu_style.ini`), the input loop with its swallowing of held keys, and
+//! an option's change ([`change`], [`take_effect`]). The menu is drawn in
+//! the game's menu look (`super::look`, in either of its skins); the
+//! controls rows are [`controls`]. (The classic text panel of earlier builds
+//! is gone: a `style = classic` left in `menu_style.ini` is read by nothing.)
 
-mod classic;
 mod controls;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +28,6 @@ pub(super) use controls::{
     ControlRow, apply_control_edit, control_choice_count, control_current_edit_idx, control_edit_choice_text,
     bind_label, control_row_info,
 };
-pub(super) use classic::wrap;
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -93,8 +92,7 @@ pub enum MenuMouse {
 }
 
 /// The mouse over the open menu: `what` at `at`, a point of the presenting window's client area
-/// (its size `client`). Palmline's look takes it (the classic panel takes only the right
-/// button, as Back); nothing while a key is being bound or the import's dialog is open.
+/// (its size `client`). Nothing while a key is being bound or the import's dialog is open.
 pub fn menu_mouse(at: (i32, i32), client: (u32, u32), what: MenuMouse) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
@@ -106,18 +104,9 @@ pub fn menu_mouse(at: (i32, i32), client: (u32, u32), what: MenuMouse) {
     {
         return;
     }
-    let changed = if classic(s) {
-        if what == MenuMouse::RightDown {
-            classic::act_on(s, BACK);
-            true
-        } else {
-            false
-        }
-    } else {
-        match overlay::painted_point((at.0 as f32, at.1 as f32), client) {
-            Some((point, size)) => super::look::on_mouse(s, point, size, what),
-            None => false,
-        }
+    let changed = match overlay::painted_point((at.0 as f32, at.1 as f32), client) {
+        Some((point, size)) => super::look::on_mouse(s, point, size, what),
+        None => false,
     };
     if changed && s.menu.open {
         show(s);
@@ -182,14 +171,8 @@ struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
-    playtime: Option<crate::playtime::Minutes>,
-    page: usize,
-    /// Per page of the classic panel: the option the cursor is on and the first one shown.
-    cursor: [usize; classic::PAGE_COUNT],
-    top: [usize; classic::PAGE_COUNT],
-    /// While a value is being chosen: its index in the option's picks
-    /// (0 the default on settings pages).
-    edit: Option<usize>,
+    /// The play time shown, as it was when the menu was last shown (`crate::playtime`).
+    pub(super) playtime: Option<crate::playtime::Minutes>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
@@ -221,8 +204,8 @@ pub(super) struct Menu {
     /// The recommended settings for this PC, asked about (`super::recommend`):
     /// while it is there the menu shows it and it takes every press.
     pub(super) review: Option<super::recommend::Review>,
-    /// The first start's question waits for the title's first poll of its input.
-    pub(super) prompt_due: bool,
+    /// The look could not be painted when the menu was last asked to show: said in the log once.
+    unpainted: bool,
 }
 
 /// A rebinding of control `control_idx` (an index into `mouse::CONTROLS`)
@@ -263,12 +246,6 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
     }
-}
-
-/// Whether the classic panel is shown: only when the menu's file asks for it
-/// (`style = classic`); Palmline's look is the default.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() == Some("classic")
 }
 
 /// Whether the command line fixed the console.
@@ -321,12 +298,6 @@ pub(super) fn see(s: &State) -> u8 {
 /// The see-through set to `to` and kept in the menu's file.
 pub(super) fn set_see(s: &mut State, to: u8) {
     set_value(s, "see", Some(&to.to_string()));
-}
-
-/// The other style, kept in its file (Palmline's look is kept as no line).
-pub(super) fn switch_style(s: &mut State) {
-    let to = !classic(s);
-    set_value(s, "style", to.then_some("classic"));
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -556,20 +527,6 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
-    // The first start's question (`super::recommend::offer`): shown once the
-    // title polls its input, what is held now not taken as a press.
-    if s.menu.prompt_due && !s.menu.open {
-        s.menu.prompt_due = false;
-        if super::recommend::open(s, true) {
-            s.menu.open = true;
-            super::set_menu_open(true);
-            s.menu.swallow = None;
-            s.menu.held = held;
-            show(s);
-            return true;
-        }
-    }
-
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -642,7 +599,6 @@ pub(super) fn close(s: &mut State) {
     s.menu.pages_capture = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
-    s.menu.edit = None;
     s.menu.rebind = None;
     s.menu.rebind_swallow = None;
     s.menu.dialog_release = None;
@@ -730,28 +686,25 @@ pub fn pages_changed() {
     }
 }
 
-/// The menu as it stands, shown from the next present: the new look, or
-/// the classic panel if it is chosen or the new look cannot be painted.
+/// The menu as it stands, shown from the next present (the recommendation's review over it
+/// while there is one). Where the look cannot be painted (no settings read, GDI refused), the
+/// menu closes again, said once in the log: an open menu nobody sees would hold the game.
 fn show(s: &mut State) {
     s.menu.playtime = crate::playtime::minutes(Instant::now());
-    if s.menu.review.is_some() {
-        super::recommend::show(s);
+    if super::look::show(s) {
+        s.menu.unpainted = false;
         return;
     }
-    if !classic(s) && super::look::show(s) {
-        return;
+    if !std::mem::replace(&mut s.menu.unpainted, true) {
+        tracing::warn!("settings menu: its look could not be painted; the menu closes again");
     }
-    classic::show(s);
+    close(s);
 }
 
 /// The actions pressed at this poll, done in the look shown.
 fn act_on(s: &mut State, act: u32) {
     if s.menu.review.is_some() {
         super::recommend::act_on(s, act);
-        return;
-    }
-    if classic(s) {
-        classic::act_on(s, act);
     } else {
         super::look::act_on(s, act);
     }
@@ -760,15 +713,6 @@ fn act_on(s: &mut State, act: u32) {
 #[cfg(test)]
 mod release_tests {
     use super::*;
-    use super::classic::{control_default_hint, fit_control_text};
-
-    #[test]
-    fn controls_text_fits_columns_with_wide_characters() {
-        assert_eq!(fit_control_text("控制", 4), "控制");
-        assert_eq!(fit_control_text("飞机：降落", 8), "飞机...");
-        assert_eq!(fit_control_text("Aircraft: throttle down / descend", 12), "Aircraft:...");
-        assert_eq!(fit_control_text("超出", 2), "..");
-    }
 
     #[test]
     fn every_control_has_a_localized_label_and_description() {
@@ -778,22 +722,6 @@ mod release_tests {
                 assert!(palmline_core::i18n::lookup(&key).is_some_and(|s| !s.is_empty()), "{key}");
             }
         }
-    }
-
-    #[test]
-    fn localized_default_hint_uses_the_profile_before_translating_unbound() {
-        use mouse::Profile::{Classic, Custom, Modern};
-
-        let hint = |profile, key: &str| {
-            let control = mouse::CONTROLS.iter().find(|m| m.key == key).expect("known control");
-            control_default_hint(profile, *control)
-        };
-        let unbound = palmline_core::i18n::text("controls.unbound");
-        assert!(hint(Classic, "sprint").contains("Space"));
-        assert!(hint(Modern, "sprint").contains("Shift"));
-        assert!(hint(Classic, "enter_vehicle").contains("F, E"));
-        assert!(hint(Classic, "interact").contains(unbound));
-        assert!(hint(Custom, "walk").contains(unbound));
     }
 
     #[test]
@@ -897,42 +825,29 @@ mod swallow_tests {
 }
 
 #[cfg(test)]
-mod style_default_tests {
+mod style_tests {
     use super::*;
 
-    fn with_style(style: Option<&str>) -> State {
+    /// A `style = classic` an earlier build left in the menu's file is read by nothing: the menu
+    /// is drawn in its look, no row offers another, and the line is kept as it is.
+    #[test]
+    fn a_classic_style_left_in_the_menu_file_is_ignored() {
         let mut values = std::collections::BTreeMap::new();
-        if let Some(v) = style {
-            values.insert("style".to_owned(), v.to_owned());
-        }
-        let menu = Menu {
-            values: Some(values),
-            ..Menu::default()
-        };
-        super::super::State {
+        values.insert("style".to_owned(), "classic".to_owned());
+        let s = super::super::State {
             path: std::path::PathBuf::new(),
             file: super::super::file::File::parse(""),
             opts: vec![],
-            menu,
+            menu: Menu { values: Some(values), ..Menu::default() },
             manager: None,
             live: false,
             applied: false,
             start: Default::default(),
-        }
-    }
-
-    /// No `style` in the menu file, or one palmline does not know: the new look.
-    #[test]
-    fn the_new_look_is_the_default() {
-        assert!(!classic(&with_style(None)));
-        assert!(!classic(&with_style(Some("sideways"))));
-        assert!(!classic(&with_style(Some("new"))));
-    }
-
-    /// A player who chose the classic panel keeps it.
-    #[test]
-    fn a_chosen_classic_panel_stays() {
-        assert!(classic(&with_style(Some("classic"))));
+        };
+        assert_eq!(value(&s, "style").as_deref(), Some("classic"), "kept, not removed");
+        let menu = super::super::look::tests::menu_section_rows(&s);
+        assert!(!menu.is_empty(), "the Display tab has its menu section");
+        assert!(menu.iter().all(|row| !row.to_ascii_lowercase().contains("style")), "{menu:?}");
     }
 }
 

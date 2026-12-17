@@ -72,8 +72,10 @@ unsafe fn put<T>(at: usize, value: T) {
 
 /// The layer could not give a texture or an item what the title reads:
 /// said in the log and the crash log (`abort` runs no handler that writes
-/// it), then the process stops.
+/// it), then the process stops. A host device that was removed ends the
+/// run as a host GPU failure instead (`buffers::before_stopping`).
 fn stop(what: &str, why: &str) -> ! {
+    buffers::before_stopping(&format!("copies back: {what}: {why}"));
     let text = format!("copies back: {what}: {why}; stopping");
     tracing::error!("{text}");
     palmline_loader::log_crash(&format!("palmline: {text}"));

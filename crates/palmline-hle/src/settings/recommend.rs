@@ -6,18 +6,19 @@
 //! lines of `key = value`, each with its reason, and to advice about what
 //! the layer does not set itself (the driver's shader heap, tools the player
 //! installs). [`changes`] keeps the lines that differ from what is set now.
-//! The menu shows them (current, proposed, reason) and applies them on the
-//! player's yes; `palmline recommend` prints them and writes them with
-//! `--apply`. A line only ever names an option of the F1 menu.
+//! The F1 menu's row "Recommend settings for my PC" opens them as a page of
+//! the menu's look (`super::look::review`: current, proposed, reason) and
+//! applies them on the player's Apply; `palmline recommend` prints them and
+//! writes them with `--apply`. A line only ever names an option of the F1
+//! menu. Nothing asks at the start: the launcher's PC check offers them.
 
 use std::path::Path;
 use std::sync::OnceLock;
 
 use palmline_game::settings::SETTINGS;
 use palmline_gpu::hwinfo::{Hardware, Os, Vendor};
-use palmline_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, RIGHT, UP};
+use super::menu::{self, BACK, CONFIRM, DOWN, UP};
 use super::{State, extra, file};
 
 /// The card's kind, by its name.
@@ -388,8 +389,8 @@ pub fn hardware() -> &'static Hardware {
 
 // ------------------------------------------------------------- the files
 
-/// The menu file's key that remembers the first start's question: `ask`
-/// (asked at the start until answered), `done` or `never`.
+/// The menu file's key that remembers that the recommendation was applied (`done`; earlier
+/// builds asked at the first start and kept the answer here).
 pub(super) const PROMPT_KEY: &str = "recommend_prompt";
 
 /// What `settings.ini` at `settings` and the menu's file beside it have for
@@ -446,40 +447,32 @@ pub fn apply_to_files(settings: &Path, changes: &[Change]) -> std::io::Result<us
 
 // -------------------------------------------------------------- the menu
 
-/// The question on the screen: what would change, and the buttons.
+/// The review on the screen: what would change, the advice, and the row picked. Its page is
+/// drawn by the menu's look (`super::look::review`).
 pub(super) struct Review {
-    /// The first start's question (it has "Never ask", and closes the menu).
-    first: bool,
-    changes: Vec<Change>,
-    /// The lines between the heading and the buttons.
-    body: Vec<(u16, String, Tone)>,
-    top: usize,
-    button: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Button {
-    Apply,
-    NotNow,
-    Never,
-    Close,
+    pub(super) changes: Vec<Change>,
+    /// The advice, in the player's language.
+    pub(super) advice: Vec<String>,
+    /// This PC, as one line.
+    pub(super) hardware: String,
+    /// The row picked: a change (or the line that there is none), then the advice.
+    pub(super) row: usize,
 }
 
 impl Review {
-    fn buttons(&self) -> &'static [Button] {
-        match (self.changes.iter().any(|c| c.fixed.is_none()), self.first) {
-            (true, true) => &[Button::Apply, Button::NotNow, Button::Never],
-            (true, false) => &[Button::Apply, Button::NotNow],
-            (false, _) => &[Button::Close],
-        }
+    /// Whether Apply would change anything (a change fixed elsewhere is not applied).
+    pub(super) fn can_apply(&self) -> bool {
+        self.changes.iter().any(|c| c.fixed.is_none())
+    }
+
+    /// The page's rows: one a change (one saying there is none), then one an advice.
+    pub(super) fn rows(&self) -> usize {
+        self.changes.len().max(1) + self.advice.len()
     }
 }
 
-const COLUMNS: u16 = 76;
-/// Lines of the body shown at once.
-const BODY: usize = 16;
-
-fn label(c: &Change) -> String {
+/// A change's option, by the name its row in the menu has.
+pub(super) fn label(c: &Change) -> String {
     let t = palmline_core::i18n::text;
     match (c.line.place, c.line.key) {
         (Place::Menu, "console") => t("look.console.label").to_owned(),
@@ -489,7 +482,7 @@ fn label(c: &Change) -> String {
 }
 
 /// A value as the menu's rows show it.
-fn shown(place: Place, key: &str, value: &str) -> String {
+pub(super) fn shown(place: Place, key: &str, value: &str) -> String {
     let default = || palmline_core::i18n::text("menu.value.default").to_owned();
     match place {
         Place::Menu => match value {
@@ -533,7 +526,7 @@ fn fixed_by(s: &State, c: &Change) -> Option<String> {
 }
 
 /// The review of `p` against what the menu has now.
-fn review(s: &State, hw: &Hardware, p: &Proposal, first: bool) -> Review {
+fn review(s: &State, hw: &Hardware, p: &Proposal) -> Review {
     let mut list = changes(p, &|place: Place, key: &str| current_in(s, place, key));
     let mut advice = p.advice.clone();
     for c in &mut list {
@@ -543,47 +536,15 @@ fn review(s: &State, hw: &Hardware, p: &Proposal, first: bool) -> Review {
             advice.push(Advice::Launcher(if c.line.value == "series-s" { "series-s.cmd" } else { "series-x.cmd" }));
         }
     }
-    let width = (COLUMNS - 4) as usize;
-    let mut body: Vec<(u16, String, Tone)> = Vec::new();
-    for line in menu::wrap(&hardware_line(hw), width) {
-        body.push((1, line, Tone::Dim));
-    }
-    body.push((1, String::new(), Tone::Dim));
-    if list.is_empty() {
-        body.push((1, palmline_core::i18n::text("recommend.none").to_owned(), Tone::Text));
-    }
-    for c in &list {
-        let (from, to) = (shown(c.line.place, c.line.key, &c.from), shown(c.line.place, c.line.key, c.line.value));
-        body.push((1, format!("{}:  {from}  ->  {to}", label(c)), if c.fixed.is_some() { Tone::Fixed } else { Tone::Value }));
-        if let Some(by) = &c.fixed {
-            body.push((3, palmline_core::i18n::format("recommend.fixed", &[by]), Tone::Fixed));
-        }
-        for line in menu::wrap(palmline_core::i18n::text(c.line.why), width - 2) {
-            body.push((3, line, Tone::Text));
-        }
-    }
-    if !advice.is_empty() {
-        body.push((1, String::new(), Tone::Dim));
-        body.push((1, palmline_core::i18n::text("recommend.advice").to_owned(), Tone::Later));
-        for a in &advice {
-            for (i, line) in menu::wrap(&a.text(), width - 2).into_iter().enumerate() {
-                body.push((if i == 0 { 1 } else { 3 }, if i == 0 { format!("- {line}") } else { line }, Tone::Text));
-            }
-        }
-    }
-    let mut r = Review { first, changes: list, body, top: 0, button: 0 };
-    // The cursor starts on the button that changes nothing.
-    r.button = r.buttons().iter().position(|&b| b != Button::Apply).unwrap_or(0);
-    r
+    Review { changes: list, advice: advice.iter().map(Advice::text).collect(), hardware: hardware_line(hw), row: 0 }
 }
 
-/// Opens the review over the menu. For the first start's question (`first`)
-/// nothing is opened, and the question is settled, when nothing would change.
-pub(super) fn open(s: &mut State, first: bool) -> bool {
+/// Opens the review over the menu, from its row "Recommend settings for my PC".
+pub(super) fn open(s: &mut State) {
     let hw = hardware();
     let p = propose(hw, extra::heap());
-    let r = review(s, hw, &p, first);
-    println!("settings       recommended for {}:", hardware_line(hw));
+    let r = review(s, hw, &p);
+    println!("settings       recommended for {}:", r.hardware);
     for c in &r.changes {
         println!(
             "settings         {} = {} (now {}){}",
@@ -593,12 +554,7 @@ pub(super) fn open(s: &mut State, first: bool) -> bool {
             c.fixed.as_ref().map_or_else(String::new, |by| format!(", fixed by {by}"))
         );
     }
-    if first && !r.changes.iter().any(|c| c.fixed.is_none()) {
-        menu::set_value(s, PROMPT_KEY, Some("done"));
-        return false;
-    }
     s.menu.review = Some(r);
-    true
 }
 
 /// Applies the review's changes, as the menu's rows would. The number applied.
@@ -628,106 +584,33 @@ fn apply(s: &mut State, list: &[Change]) -> usize {
     n
 }
 
-/// The review's share of a press.
+/// The review's share of a press: up and down pick a row (round the list), Enter (A) applies
+/// (closes, where nothing would change), Esc (B) cancels. Back on the menu either way.
 pub(super) fn act_on(s: &mut State, act: u32) {
     let Some(r) = s.menu.review.as_mut() else { return };
-    let buttons = r.buttons();
-    let n = buttons.len();
-    let chosen = if act & LEFT != 0 {
-        r.button = (r.button + n - 1) % n;
-        None
-    } else if act & RIGHT != 0 {
-        r.button = (r.button + 1) % n;
-        None
-    } else if act & UP != 0 {
-        r.top = r.top.saturating_sub(1);
-        None
+    let n = r.rows();
+    if act & UP != 0 {
+        r.row = (r.row + n - 1) % n;
     } else if act & DOWN != 0 {
-        r.top = (r.top + 1).min(r.body.len().saturating_sub(BODY));
-        None
+        r.row = (r.row + 1) % n;
     } else if act & CONFIRM != 0 {
-        Some(buttons[r.button.min(n - 1)])
+        let apply = r.can_apply();
+        finish(s, apply);
     } else if act & BACK != 0 {
-        Some(Button::NotNow)
-    } else {
-        None
-    };
-    let Some(chosen) = chosen else { return };
+        finish(s, false);
+    }
+}
+
+/// The review closes, its changes applied first on `apply` (the player's Apply).
+pub(super) fn finish(s: &mut State, apply_them: bool) {
     let Some(r) = s.menu.review.take() else { return };
-    match chosen {
-        Button::Apply => {
-            let n = apply(s, &r.changes);
-            menu::set_value(s, PROMPT_KEY, Some("done"));
-            println!("settings       recommended settings: {n} applied on the player's yes");
-            s.menu.note = Some(palmline_core::i18n::format("recommend.applied", &[&n]));
-            // The menu stays open on what was changed.
-        }
-        Button::Never => {
-            menu::set_value(s, PROMPT_KEY, Some("never"));
-            println!("settings       recommended settings: never ask");
-            menu::close(s);
-        }
-        // Asked again at the next start, while the first start's question stands.
-        Button::NotNow | Button::Close => {
-            if r.first {
-                menu::close(s);
-            }
-        }
+    if !apply_them {
+        return;
     }
-}
-
-fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span { column, text: text.into(), tone }
-}
-
-/// The review as a panel, in either look of the menu.
-pub(super) fn show(s: &State) {
-    let Some(r) = s.menu.review.as_ref() else { return };
-    let t = palmline_core::i18n::text;
-    let mut rows = vec![Row { band: Band::Title, spans: vec![span(1, t("recommend.title"), Tone::Heading)] }];
-    if r.first {
-        rows.push(Row { band: Band::Plain, spans: vec![span(1, t("recommend.ask"), Tone::Text)] });
-    }
-    rows.push(Row { band: Band::Rule, spans: Vec::new() });
-    for i in 0..BODY.min(r.body.len().max(1)) {
-        let spans = r.body.get(r.top + i).map_or_else(Vec::new, |(c, text, tone)| vec![span(*c, text.clone(), *tone)]);
-        rows.push(Row { band: Band::Plain, spans });
-    }
-    rows.push(Row { band: Band::Rule, spans: Vec::new() });
-    let mut spans = Vec::new();
-    let mut column = 2;
-    for (i, b) in r.buttons().iter().enumerate() {
-        let name = t(match b {
-            Button::Apply => "recommend.button.apply",
-            Button::NotNow if r.first => "recommend.button.not_now",
-            Button::NotNow => "recommend.button.cancel",
-            Button::Never => "recommend.button.never",
-            Button::Close => "recommend.button.close",
-        });
-        let text = if i == r.button { format!("[ {name} ]") } else { format!("  {name}  ") };
-        let width = palmline_core::i18n::display_width(&text) as u16;
-        spans.push(span(column, text, if i == r.button { Tone::Heading } else { Tone::Dim }));
-        column += width + 2;
-    }
-    rows.push(Row { band: Band::Selected, spans });
-    rows.push(Row { band: Band::Plain, spans: vec![span(1, t("recommend.hints"), Tone::Dim)] });
-    overlay::show(Panel { columns: COLUMNS, rows });
-}
-
-/// The first start of a new install (no `settings.ini` yet, `super::load`
-/// wrote it): the question is asked once the title polls its input, and at
-/// each start after until it is answered with Apply or Never ask. Call
-/// after [`super::load`].
-pub fn offer() {
-    let fresh = super::FRESH.swap(false, std::sync::atomic::Ordering::Relaxed);
-    let mut guard = super::state();
-    let Some(s) = guard.as_mut() else { return };
-    match menu::value(s, PROMPT_KEY).as_deref() {
-        Some("ask") => {}
-        None if fresh => menu::set_value(s, PROMPT_KEY, Some("ask")),
-        _ => return,
-    }
-    s.menu.prompt_due = true;
+    let n = apply(s, &r.changes);
+    menu::set_value(s, PROMPT_KEY, Some("done"));
+    println!("settings       recommended settings: {n} applied on the player's yes");
+    s.menu.note = Some(palmline_core::i18n::format("recommend.applied", &[&n]));
 }
 
 #[cfg(test)]
@@ -1074,9 +957,8 @@ mod tests {
             down.iter().any(|c| c.line.key == "resolution" && c.line.value == "2560x1440")
         );
     }
-    /// The question changes nothing by itself: the cursor starts on "Not
-    /// now", Enter there and Escape leave every setting as it was, and only
-    /// Apply writes. "Never ask" is remembered.
+    /// The review changes nothing by itself: Escape, and up and down, leave every setting as it
+    /// was; only Apply (Enter) writes, and the menu stays open on what changed.
     #[test]
     fn nothing_changes_without_the_players_yes() {
         let dir = std::env::temp_dir().join(format!("palmline-recommend-ask-{}", std::process::id()));
@@ -1086,34 +968,33 @@ mod tests {
         let p = propose(&hw, None);
         let mode = |s: &State| s.opts.iter().find(|o| o.def.key == "upscaler_mode").and_then(|o| o.wanted);
         let mut s = state_in(&dir);
-        let r = review(&s, &hw, &p, true);
-        assert_eq!(r.buttons(), [Button::Apply, Button::NotNow, Button::Never]);
-        assert_eq!(r.buttons()[r.button], Button::NotNow);
-        // Enter on the button the cursor starts on, then Escape: nothing set.
-        for press in [CONFIRM, BACK] {
-            s.menu.review = Some(review(&s, &hw, &p, true));
-            act_on(&mut s, press);
-            assert!(s.menu.review.is_none());
-            assert_eq!(mode(&s), None);
-            assert_eq!(menu::value(&s, PROMPT_KEY), None);
-            assert!(!dir.join("settings.ini").exists());
+        let r = review(&s, &hw, &p);
+        assert!(r.can_apply());
+        assert_eq!(r.rows(), r.changes.len() + r.advice.len());
+        // Down round the list and up again, then Escape: nothing set.
+        s.menu.review = Some(review(&s, &hw, &p));
+        for _ in 0..r.rows() {
+            act_on(&mut s, DOWN);
         }
-        // Right twice: Never ask.
-        s.menu.review = Some(review(&s, &hw, &p, true));
-        act_on(&mut s, RIGHT);
-        act_on(&mut s, CONFIRM);
-        assert_eq!(menu::value(&s, PROMPT_KEY).as_deref(), Some("never"));
+        assert_eq!(s.menu.review.as_ref().map(|r| r.row), Some(0), "round the list");
+        act_on(&mut s, UP);
+        assert_eq!(s.menu.review.as_ref().map(|r| r.row), Some(r.rows() - 1));
+        act_on(&mut s, BACK);
+        assert!(s.menu.review.is_none());
         assert_eq!(mode(&s), None);
-        // Left to Apply, Enter: applied, and written.
-        s.menu.review = Some(review(&s, &hw, &p, false));
-        act_on(&mut s, LEFT);
+        assert_eq!(menu::value(&s, PROMPT_KEY), None);
+        assert!(!dir.join("settings.ini").exists());
+        // Enter: applied, and written.
+        s.menu.review = Some(review(&s, &hw, &p));
         act_on(&mut s, CONFIRM);
+        assert!(s.menu.review.is_none());
         let quality = SETTINGS.iter().find(|d| d.key == "upscaler_mode").and_then(|d| d.choices.iter().position(|c| c.text == "quality"));
         assert_eq!(mode(&s), quality);
         assert_eq!(menu::value(&s, PROMPT_KEY).as_deref(), Some("done"));
+        assert!(s.menu.note.is_some(), "the menu says how many were applied");
         let text = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
-        // Applied: nothing is left to change, and the review only closes.
-        let after = review(&s, &hw, &p, false);
+        // Applied: nothing is left to change, and Enter only closes the review.
+        let after = review(&s, &hw, &p);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(text.contains("upscaler_mode = quality"), "{text}");
         assert!(after.changes.iter().all(|c| c.line.key == "console"), "{:?}", after.changes);

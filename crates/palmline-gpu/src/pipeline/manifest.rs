@@ -75,6 +75,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_TEST_REMOVE_DEVICE",
     // The samplers' secondary LOD bias: heap samplers, made at run time.
     "PALMLINE_SECOND_LOD_BIAS",
+    // A one-tap anisotropic point sampler kept a point sampler: heap samplers too.
+    "PALMLINE_ONE_TAP_POINT",
     // Barriers of a bind's card copies: host-side only.
     "PALMLINE_CARD_COPY_GROUP",
     // Global barriers of one call sent as one: recorded on lists only.
@@ -128,6 +130,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_WARM_MANIFEST",
     "PALMLINE_TITLE_TEXTURES_IN_HEAPS",
     "PALMLINE_STALL_S",
+    // The title's watchdog fed while the card stands still (`crate::stall`).
+    "PALMLINE_STALL_FEEDS",
     "PALMLINE_STACKS",
     "PALMLINE_STACKS_AT_KILL",
     "PALMLINE_TITLE_WATCHDOG",
@@ -323,6 +327,13 @@ const INPUT_AND_PLAY_ONLY: &[&str] = &[
     "PALMLINE_MENU_SHOTS",
     // The title guard over a composite entity's children, placed by `palmline`.
     "PALMLINE_CHILD_GUARD",
+    // Fixes of the title's own code placed by `palmline` (`hooks::title_fixes`).
+    "PALMLINE_FULL_POOL_GUARD",
+    "PALMLINE_FAST_TURNS",
+    "PALMLINE_MODEL_INFO_GUARD",
+    // Faults of the title's code recovered in the crash handler (`palmline_loader`).
+    "PALMLINE_ENTITY_GUARD",
+    "PALMLINE_SCRIPT_GUARD",
     // The console the launcher starts the title as (`--console`): read by
     // the launcher and the settings alone.
     "PALMLINE_CONSOLE",

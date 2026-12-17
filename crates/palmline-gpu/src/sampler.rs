@@ -35,7 +35,7 @@ impl Fields {
     /// with point mips ([`aniso_point_mip`]).
     fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        let aniso = anisotropic(self.mag, self.min, self.anisotropy, one_tap_point_on());
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -89,6 +89,32 @@ impl Fields {
             MaxLOD: max_lod,
         }
     }
+}
+
+/// Whether a sampler of these magnification and minification filters and
+/// this anisotropy ratio filters anisotropically on the host. The console
+/// describes some point samplers as an anisotropic point filter (2) of ratio
+/// one: one tap, so a point filter. Made anisotropic, the host blended
+/// texels where the title point-samples. With `one_tap_point` such a sampler
+/// stays a point sampler (its mip filter and reduction kept); an anisotropic
+/// point filter of more taps, or an anisotropic linear one (3) of any ratio,
+/// is anisotropic. Without it, any anisotropic filter is, as before.
+fn anisotropic(mag: u32, min: u32, ratio: u32, one_tap_point: bool) -> bool {
+    if !one_tap_point {
+        return mag >= 2 || min >= 2;
+    }
+    mag == 3 || min == 3 || (ratio > 1 && (mag == 2 || min == 2))
+}
+
+/// Whether a one-tap anisotropic point sampler stays a point sampler
+/// ([`anisotropic`]; `PALMLINE_ONE_TAP_POINT`, on unless an off word).
+fn one_tap_point_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::asked("PALMLINE_ONE_TAP_POINT") != Some(false);
+        tracing::info!(on, "samplers: a one-tap anisotropic point sampler stays a point sampler (PALMLINE_ONE_TAP_POINT)");
+        on
+    })
 }
 
 /// Queries `device` directly for `D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`.
@@ -310,6 +336,46 @@ mod tests {
         w[1] = 1; // non-anisotropic filters always use the D3D12 minimum
         w[13] = 17;
         assert_eq!(console(&w, true).MaxAnisotropy, 1);
+    }
+
+    /// An anisotropic point filter of one tap is a point filter; with more
+    /// taps, or linear, it is anisotropic. Without the switch every
+    /// anisotropic filter is, as before.
+    #[test]
+    fn a_one_tap_anisotropic_point_filter_is_a_point_filter() {
+        for ratio in [0, 1] {
+            assert!(!anisotropic(2, 2, ratio, true), "ratio {ratio}");
+            assert!(!anisotropic(2, 0, ratio, true), "ratio {ratio}");
+            assert!(anisotropic(2, 2, ratio, false), "ratio {ratio}, switched off");
+        }
+        assert!(anisotropic(2, 2, 2, true));
+        assert!(anisotropic(0, 2, 4, true));
+        assert!(anisotropic(3, 3, 1, true));
+        assert!(anisotropic(1, 3, 0, true));
+        assert!(!anisotropic(1, 1, 16, true));
+        assert!(!anisotropic(1, 0, 16, false));
+    }
+
+    /// The host description of a one-tap anisotropic point sampler: a point
+    /// sampler with its mip filter, reduction and comparison kept, at the
+    /// switch's default (the test process sets no `PALMLINE_ONE_TAP_POINT`).
+    #[test]
+    fn a_one_tap_anisotropic_point_sampler_stays_a_point_sampler() {
+        if std::env::var_os("PALMLINE_ONE_TAP_POINT").is_some() {
+            return;
+        }
+        let described = |mag: u32, min: u32, mip: u32, mode: u32, ratio: u32, compare: u32| {
+            let mut w = [0u32; 27];
+            [w[1], w[2], w[3], w[5], w[13], w[16]] = [mag, min, mip, mode, ratio, compare];
+            let d = console(&w, false);
+            (d.Filter.0, d.MaxAnisotropy)
+        };
+        assert_eq!(described(2, 2, 1, 0, 1, 0), (0x00, 1));
+        assert_eq!(described(2, 2, 2, 0, 1, 0), (0x01, 1));
+        assert_eq!(described(2, 2, 1, 1, 1, 0), (0x100, 1)); // minimum
+        assert_eq!(described(2, 2, 1, 0, 1, 2), (0x80, 1)); // compares (less)
+        assert_eq!(described(2, 2, 2, 0, 4, 0), (0x55, 4));
+        assert_eq!(described(3, 3, 2, 0, 1, 0), (0x55, 1));
     }
 
     #[test]

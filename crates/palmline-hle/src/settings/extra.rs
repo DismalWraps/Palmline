@@ -383,26 +383,6 @@ pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).is_some_and(|v| !v.trim().is_empty())
 }
 
-/// Steps start option `i` one value forward or back (round); false, and
-/// nothing changed, where the environment or the command line fixes it.
-pub(super) fn step(s: &mut State, i: usize, back: bool) -> bool {
-    step_with_fixed(s, i, back, fixed(i))
-}
-
-fn step_index(now: usize, n: usize, back: bool) -> usize {
-    if back { (now + n - 1) % n } else { (now + 1) % n }
-}
-
-fn step_with_fixed(s: &mut State, i: usize, back: bool, is_fixed: bool) -> bool {
-    if is_fixed {
-        return false;
-    }
-    let n = STARTS[i].values.len();
-    let now = current(s, i);
-    set(s, i, step_index(now, n, back));
-    true
-}
-
 /// The variables `palmline run` set from the menu's file (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
@@ -913,39 +893,6 @@ mod tests {
         assert_eq!(after_again.as_deref(), Some("borderless"));
         assert_eq!(after_off, None);
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
-    }
-
-    /// The classic panel's window-mode row steps round both ways where the
-    /// environment leaves it to the menu, and not at all where it fixes it.
-    #[test]
-    fn display_mode_steps_round_both_ways_unless_fixed() {
-        let i = start("display_mode").expect("display_mode");
-        let n = STARTS[i].values.len();
-        assert_eq!(step_index(0, n, true), n - 1);
-        assert_eq!(step_index(n - 1, n, false), 0);
-        assert_eq!(step_index(0, n, false), 1 % n);
-        let dir = std::env::temp_dir().join(format!("palmline-extra-step-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch folder");
-        let mut s = State {
-            path: dir.join("settings.ini"),
-            file: super::super::file::File::parse(""),
-            opts: Vec::new(),
-            menu: super::super::menu::Menu::default(),
-            manager: None,
-            live: false,
-            applied: false,
-            start: Default::default(),
-        };
-        let initial = current(&s, i);
-        assert!(!step_with_fixed(&mut s, i, false, true));
-        assert_eq!(current(&s, i), initial, "a fixed option is not stepped");
-        if !fixed(i) {
-            assert!(step(&mut s, i, true));
-            assert_eq!(current(&s, i), (initial + n - 1) % n);
-            assert!(step(&mut s, i, false));
-            assert_eq!(current(&s, i), initial);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

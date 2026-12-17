@@ -114,10 +114,12 @@ the merge of `State::host_graphics_lost` into `draw/sets.rs`).
 ### palmline-hle
 
 - `settings::look` (`settings/look/`): the painted look of the settings
-  menu: `canvas`, `layout`, `paint`, `view`.
-- `settings::menu` (`settings/menu.rs`, `settings/menu/`): the menu, with
-  the classic panel (`classic`) and the controls rows both looks share
-  (`controls`).
+  menu: `layout`, `paint`, `view`, `review` (the recommendation review as a
+  page of it); its canvas and colours are
+  `palmline_gpu::overlay::look`, which also paints the cards of the
+  benchmark, the pipelines' progress and the car radio.
+- `settings::menu` (`settings/menu.rs`, `settings/menu/`): the menu's
+  state, keys and controls rows (`controls`).
 - `modules::gameinput::playstation` (`playstation.rs`,
   `playstation/`): its host side (`host`) and its tests (`tests`), which
   were inline modules.

@@ -20,8 +20,9 @@
 //!   So does the F1 menu while it pauses the game.
 //! - The key (`PALMLINE_RADIO_KEY`, `.` unless set) cycles the stations and
 //!   off; it is taken from the game's input (`palmline_hle`'s gameinput).
-//! - What the radio wants shown (the station, the song) is a short panel in
-//!   the bottom left corner (`palmline_gpu::overlay::notice`).
+//! - What the radio wants shown (the station, the song) is a short card in
+//!   the game's menu look in the bottom left corner
+//!   (`palmline_gpu::overlay::notice`, `palmline_gpu::overlay::look::card`).
 //! - F1 > Mods (`crate::modmenu`) turns it on and off and changes its
 //!   volume, how often the DJ speaks, its key and whether it gives way to
 //!   the game's radio or replaces it, all at once ([`set_on`],
@@ -36,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use palmline_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
+use palmline_gpu::overlay::{self, look::card::Card};
 use palmline_hle::modules::gameinput;
 use palmline_radio::{Notice, Radio, Settings};
 
@@ -575,7 +576,7 @@ fn pressed() {
     if let Some(radio) = running() {
         radio.cycle();
     } else if UNAVAILABLE.load(Ordering::Acquire) {
-        overlay::notice(Some(panel(vec![heading(palmline_core::i18n::text("radio.unavailable").to_owned())])));
+        overlay::notice(Some(Card { notes: vec![palmline_core::i18n::text("radio.unavailable").to_owned()], ..card(String::new()) }));
         let _ = std::thread::Builder::new().name("radio: notice".into()).spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(3));
             overlay::notice(None);
@@ -589,35 +590,26 @@ fn notify(notice: Option<&Notice>) {
         overlay::notice(None);
         return;
     };
-    let station = |name: &str| heading(palmline_core::i18n::format("radio.station", &[&clip(name)]));
-    let rows = match n {
+    let card = match n {
         Notice::Picked { station: name, game_radio_on } => {
-            let mut rows = vec![station(name)];
+            let mut c = card(clip(name));
             if *game_radio_on {
-                rows.push(line(palmline_core::i18n::text("radio.game_radio_on").to_owned(), Tone::Dim));
+                c.notes.push(palmline_core::i18n::text("radio.game_radio_on").to_owned());
             }
-            rows
+            c
         }
-        Notice::Off => vec![heading(palmline_core::i18n::text("radio.off").to_owned())],
-        Notice::Song { station: name, song } => vec![station(name), line(clip(song), Tone::Value)],
+        Notice::Off => card(palmline_core::i18n::text("radio.off").to_owned()),
+        Notice::Song { station: name, song } => Card { notes: vec![clip(song)], ..card(clip(name)) },
     };
-    overlay::notice(Some(panel(rows)));
+    overlay::notice(Some(card));
 }
 
-/// The narrowest the panel is, and the longest a name or song line shows.
-const COLUMNS: u16 = 24;
+/// The longest a name or song line shows (the card fits it to its width too).
 const LONGEST: usize = 52;
 
-fn panel(rows: Vec<Row>) -> Panel {
-    Panel { columns: COLUMNS, rows }.fit(COLUMNS)
-}
-
-fn heading(text: String) -> Row {
-    line(text, Tone::Heading)
-}
-
-fn line(text: String, tone: Tone) -> Row {
-    Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] }
+/// The radio's card: its name over `title` (a station, "Radio off").
+fn card(title: String) -> Card {
+    Card { kicker: palmline_core::i18n::text("modmenu.builtin.radio").to_owned(), title, ..Card::default() }
 }
 
 /// `text` cut to [`LONGEST`] columns, with `...` where it was cut.

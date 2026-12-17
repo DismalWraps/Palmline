@@ -306,6 +306,21 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     made
 }
 
+/// What a caller that cannot go on without a buffer or block of this
+/// module's (`what`, the line it would stop with) asks before it stops the
+/// process. A removed host device refuses every texture made after it, so a
+/// card that stopped answering could reach the title first as no host copy
+/// for a texture its CPU reads (a water target at the first cutscene) and
+/// end the run with that line: no removal reason, no device-removed data,
+/// no DRED for the next run. When the device was removed, the run ends
+/// here as a host GPU failure instead (`crate::host::fail`), with all of
+/// those. Otherwise this returns and the caller stops as before.
+pub fn before_stopping(what: &str) {
+    if crate::host::device_removed() {
+        crate::host::fail(format_args!("{what}, after the host GPU device was removed"));
+    }
+}
+
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {

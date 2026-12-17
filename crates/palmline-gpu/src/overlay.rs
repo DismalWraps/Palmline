@@ -1,8 +1,9 @@
-//! Panels of text the layer draws over the frame it presents: the settings
-//! menu (`palmline_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own, and a short notice of its own ([`toast`]: an achievement) at
+//! Panels the layer draws over the frame it presents: the settings menu
+//! (`palmline_hle::settings`, painted in the game's menu look) in the middle,
+//! the performance panel ([`perf`]) in the top left corner, and a card in the
+//! game's menu look ([`look::card`]: the benchmark, the pipelines' progress,
+//! the car radio's station) in the bottom left corner, each shown and hidden
+//! on its own, and a short notice of its own ([`toast`]: an achievement) at
 //! one of six places the player picks.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
@@ -17,6 +18,7 @@
 
 pub mod bench;
 mod font;
+pub mod look;
 pub mod palette;
 pub mod perf;
 mod vpanel;
@@ -315,10 +317,11 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
-/// Shows `panel` in the bottom left corner from the next present on, in
-/// place of the one shown there (the place keeps its old name `Top`).
-pub(crate) fn show_at_top(panel: Panel) {
-    put(Place::Top, panel);
+/// Shows `card` in the bottom left corner from the next present on, in
+/// place of the one shown there (the place keeps its old name `Top`). It is
+/// painted once, at the first present after it is shown.
+pub(crate) fn show_at_top(card: look::card::Card) {
+    put_content(Place::Top, Content::Painted(look::card::painter(card)));
 }
 
 /// Shows no panel at the top from the next present on.
@@ -329,20 +332,20 @@ pub(crate) fn hide_top() {
 /// The number of the notice shown last ([`notice`]), 0 for none.
 static NOTICE: AtomicU64 = AtomicU64::new(0);
 
-/// Shows a short notice (`Some`: the car radio's station and song) in the
-/// bottom left corner from the next present on, or takes it away (`None`).
-/// It gives way to the benchmark and the pipelines' progress, which show
-/// there too: while one of them shows, no notice is put over it (`false`),
-/// and taking a notice away leaves theirs.
-pub fn notice(panel: Option<Panel>) -> bool {
+/// Shows a short notice (`Some`: the car radio's station and song, a card in
+/// the game's menu look) in the bottom left corner from the next present on,
+/// or takes it away (`None`). It gives way to the benchmark and the
+/// pipelines' progress, which show there too: while one of them shows, no
+/// notice is put over it (`false`), and taking a notice away leaves theirs.
+pub fn notice(card: Option<look::card::Card>) -> bool {
     let slot = &SLOTS[Place::Top as usize];
     let number = || slot.panel.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(n, _)| *n);
     let ours = slot.shown.load(Ordering::Acquire).then(number).flatten().map(|n| n == NOTICE.load(Ordering::Acquire));
-    match panel {
+    match card {
         // Something else shows there.
         Some(_) if ours == Some(false) => false,
-        Some(panel) => {
-            put(Place::Top, panel);
+        Some(card) => {
+            put_content(Place::Top, Content::Painted(look::card::painter(card)));
             NOTICE.store(number().unwrap_or(0), Ordering::Release);
             true
         }

@@ -398,10 +398,7 @@ pub(crate) fn removal_context() -> String {
 /// Whether the host device has been removed (its `GetDeviceRemovedReason`
 /// fails); false while there is no device. Makes no device.
 pub fn device_removed() -> bool {
-    // SAFETY: a query without arguments of the device the static host
-    // holds for the run; it only reads the device's state.
-    host_if_initialized()
-        .is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err())
+    host_if_initialized().is_some_and(|host| crate::host::removed_reason(&host.device).is_err())
 }
 
 /// Says [`removal_context`] in the log, once: called by whoever finds the
@@ -415,10 +412,8 @@ pub fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
-    // SAFETY: a query without arguments of the device the static host holds
-    // for the run; it only reads the device's state.
     let reason = host_if_initialized()
-        .and_then(|host| unsafe { host.device.GetDeviceRemovedReason() }.err())
+        .and_then(|host| crate::host::removed_reason(&host.device).err())
         .map(|e| e.code().0 as u32);
     // The heap read at the start is NVIDIA's Windows driver's: said only when the
     // device is on NVIDIA's adapter under native Windows.
