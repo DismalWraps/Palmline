@@ -22,11 +22,17 @@
 //!   the host cannot make its view)
 //! - [`copy_memo`]: the per-list memo of host copies found; [`drawstat`]:
 //!   what recording a draw's table entries costs (diagnostics)
+//! - [`rebind`]: buffer slots whose host copy changed while lists that may
+//!   read them are open, made again at a submission
+//! - [`ahead`]: the slot-upkeep worker's makings, ahead of the drain and of a
+//!   freed slot's return to the title's pool
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use ahead::AheadSlot;
+use rebind::BufferUsers;
 use stripes::Stripes;
 
 /// Logs `what` the first time it happens.
@@ -45,6 +51,9 @@ macro_rules! once_debug {
     }};
 }
 
+mod ahead;
+#[cfg(test)]
+mod ahead_tests;
 mod buffer_make;
 mod buffer_slots;
 mod buffer_views;
@@ -54,6 +63,7 @@ mod make;
 mod mirror;
 mod new_heap;
 mod null_views;
+mod rebind;
 mod slots;
 mod texture_views;
 #[cfg(feature = "diagnostics")]
@@ -69,16 +79,18 @@ pub(super) use null_views::null_stride_word;
 pub(crate) use buffer_slots::TableStrides;
 #[cfg(feature = "diagnostics")]
 pub(super) use buffer_slots::shifts_line;
-pub(crate) use buffer_views::{buffer_copy, buffer_copy_by, buffer_copy_watched, buffer_range, format_support};
+pub(crate) use buffer_views::{buffer_copy, buffer_copy_by, buffer_range, format_support};
 #[cfg(feature = "diagnostics")]
 pub(crate) use buffer_views::buffer_null;
 pub(crate) use copy_memo::{clear_list_memo, copy_memo, find_in_list, memo_scope};
+pub(super) use ahead::{BeginAhead, BeginReturning};
 pub(super) use make::make;
 pub(crate) use mirror::{
     OBJECT_TEXTURE_SLOTS, PLACED_TEXTURE_SLOTS, REFUSED_VIEWS, device_removed, is_texture_view,
 };
 pub(crate) use new_heap::{near_heaps, probe_view_limit};
 pub(super) use null_views::{null_for, null_for_retired};
+pub(crate) use rebind::{BufferPick, BufferRead, Refreshes, handoff};
 pub(crate) use texture_views::{TextureSide, TextureUse, placed_texture, texture_use};
 #[cfg(feature = "diagnostics")]
 pub(crate) use texture_views::texture_check;
@@ -89,8 +101,12 @@ use mirror::DEVICE_WRITES;
 
 mod stripes;
 
+/// The lock a making of a slot of its stripe holds, over the copies the
+/// stripe's buffer slots show ([`rebind::Installed`]): only live buffer
+/// slots need one, kept under the same stripe as the slot's record key,
+/// slots first mirrored outside a pass included.
 #[repr(align(64))]
-struct MadeStripe(Mutex<()>);
+struct MadeStripe<T = crate::shadow::Shadow>(Mutex<rebind::Installed<T>>);
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -116,6 +132,7 @@ pub(crate) struct HostHeap {
     /// so all 8 recording threads do not serialize on one global mutex.
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
+    ahead_slot: AheadSlot,
     made: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
@@ -124,7 +141,8 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    kept: Arc<Vec<Mutex<Option<ID3D12Resource>>>>,
+    buffer_users: Arc<BufferUsers>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -199,6 +217,13 @@ pub(crate) enum By {
     /// A submission's drain, after the fills it sends ahead of its lists
     /// (`super::mirror_now`).
     Drain,
+    /// The slot-upkeep worker, ahead of that drain (`super::upkeep`). Makes
+    /// only a slot whose record names a texture of `crate::texevents`'
+    /// registry that is made and whose copy every reader is ordered after
+    /// (`crate::texevents::hold`, `ready_ahead`): such a making looks at no
+    /// object of the title's ([`names_title_texture`]), places nothing and
+    /// waits for nothing. Any other slot, and its hold, is left as it is.
+    Ahead,
 }
 
 /// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not

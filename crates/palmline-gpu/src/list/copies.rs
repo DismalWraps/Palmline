@@ -95,7 +95,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         if std::sync::Arc::ptr_eq(&from, &to) {
             // One buffer: through one of the list's own.
             use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+            let Some(through) = super::texture_copies::transient_copy_buffer(host, len) else {
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };

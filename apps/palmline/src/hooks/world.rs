@@ -261,6 +261,23 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The guards of the ray-traced reflections' Ultra row (`palmline_hle::rt_ultra`), kept once a
+/// frame by the settings update's condition, or by a thread of their own every quarter second
+/// when that is not watched. Call before the title runs, after `settings`.
+pub fn rt_ultra(blake3_hex: &str, base: usize, image_size: usize) {
+    // SAFETY: the mapped title image; no title thread runs yet.
+    if !unsafe { palmline_hle::rt_ultra::install(blake3_hex, base, image_size) } || palmline_hle::settings::live() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("palmline-rt-ultra".to_owned()).spawn(|| loop {
+        palmline_hle::rt_ultra::frame();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
+    if let Err(error) = started {
+        tracing::warn!("RT Ultra guards: kept at the reflections' resets only, their thread did not start: {error}");
+    }
+}
+
 #[cfg(test)]
 mod lod_scale_tests {
     use super::RETAIL_BUILD;

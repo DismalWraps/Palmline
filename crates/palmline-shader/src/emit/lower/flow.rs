@@ -26,6 +26,14 @@ impl<'a> Lower<'a> {
                 self.counters.get_mut(&t).expect("header").1.push((next, c));
                 Term::Br(self.block[t].expect("reachable"))
             }
+            LaneExit::Jump(t) if self.fold_next.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
+                // (`by_hash::GROUP_SCANS`: counted and limited by the loop's exit test,
+                // [`Self::fold_guard`])
+                let next = self.fold_next[&t];
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -155,6 +163,8 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(&(h, out)) = self.folds.get(&b) {
+                    self.fold_guard(h, cond, out == taken)
                 } else {
                     cond
                 };
@@ -268,6 +278,19 @@ impl<'a> Lower<'a> {
         let offset = self.x.p.blocks[to].offset as u32;
         self.s.report_loop(self.cur, crate::emit::by_hash::current_hash(), offset);
         self.end_guarded(at, &[]);
+    }
+
+    /// `by_hash::GROUP_SCANS` ([`super::lane_analysis::guard_exits`]): the exit test of loop `h`
+    /// counts the iteration, and a lane at the limit leaves by the test's way out (taken when
+    /// `cond` holds with `leave_taken`, else when it does not), as the other lanes of the group
+    /// do, where a return at the latch would leave the group's later barriers short of it. The
+    /// latch carries the count back ([`Self::exit`], `fold_next`).
+    fn fold_guard(&mut self, h: usize, cond: V, leave_taken: bool) -> V {
+        let p = if leave_taken { pred::IUGE } else { pred::IULT };
+        let (over, next) = self.count_ahead(h, p);
+        let over = self.spend_budget(self.cur, p, over);
+        self.fold_next.insert(h, next);
+        self.s.m.bin(self.cur, if leave_taken { Bin::Or } else { Bin::And }, cond, over)
     }
 
     /// Whether count `next` is at or above the iteration limit, in the current block.
@@ -452,6 +475,8 @@ impl<'a> Lower<'a> {
                     // the loop at the limit, whatever its condition says)
                     && !self.latch_next.contains_key(&taken)
                     && !self.latch_next.contains_key(&not_taken)
+                    // (`by_hash::GROUP_SCANS`: likewise a loop's exit test that takes its limit)
+                    && !self.folds.contains_key(&q)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));

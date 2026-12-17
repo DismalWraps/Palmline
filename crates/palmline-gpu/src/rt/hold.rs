@@ -1,12 +1,8 @@
 //! Holding back the first frames that trace ([`held`]): the dispatches that trace rays are
-//! dropped for a number of frames from the first one that traces, and again after a stretch
-//! without any (a loading screen).
+//! dropped for a number of frames from the first one that traces, once a run.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Frames without a dispatch that traces after which [`held`] holds the next ones back again.
-const HOLD_GAP: u64 = 30;
 
 /// Frames held back on an AMD card when `PALMLINE_RT_HOLD_FRAMES` is unset.
 const AMD_FRAMES: u64 = 60;
@@ -17,23 +13,20 @@ fn frames_wanted(set: Option<&str>, amd: bool) -> u64 {
     set.and_then(|v| v.trim().parse().ok()).unwrap_or(if amd { AMD_FRAMES } else { 0 })
 }
 
-/// From the frame of the last dispatch that traced (`last`, `None` before the first) and the
-/// start of the current hold (`start`), at frame `now`: the start of the hold `now` belongs to
-/// (a new one at the first dispatch that traces, or the first after more than [`HOLD_GAP`]
-/// frames without), and whether `now` is within `frames` of it.
-fn hold_at(last: Option<u64>, start: u64, now: u64, frames: u64) -> (u64, bool) {
-    let start = match last {
-        Some(last) if now <= last.saturating_add(HOLD_GAP) => start,
-        _ => now,
-    };
+/// From the frame of the run's first dispatch that traced (`first`, `None` before it), at
+/// frame `now`: the frame the hold starts (`now` for the first), and whether `now` is within
+/// `frames` of it. Once a run: a stretch without tracing (a pause, the map, a loading screen)
+/// starts no new hold.
+fn hold_at(first: Option<u64>, now: u64, frames: u64) -> (u64, bool) {
+    let start = first.unwrap_or(now);
     (start, now < start.saturating_add(frames))
 }
 
 /// Whether the dispatches that trace are held back now: dropped, as before the host side is
 /// ready, for `PALMLINE_RT_HOLD_FRAMES` frames (60 on an AMD card, else none) from the first
-/// frame that traces, and again from the first after [`HOLD_GAP`] frames with none. Asked by
-/// a dispatch that traces, with ray tracing on (a host structure or the empty top level
-/// bound) and off alike (the empty top level bound to every view).
+/// frame that traces, once a run. Asked by a dispatch that traces, with ray tracing on (a host
+/// structure or the empty top level bound) and off alike (the empty top level bound to every
+/// view).
 ///
 /// On an RX 7600 the device hung (`DXGI_ERROR_DEVICE_HUNG`) at the first frames that traced
 /// on entering the world, with built structures and with every program tracing an empty top
@@ -41,7 +34,11 @@ fn hold_at(last: Option<u64>, start: u64, now: u64, frames: u64) -> (u64, bool) 
 /// does not cover it: it is the first tracing frames meeting the world's loading, not what
 /// they trace. Held back, 8 boots of 8 kept the device, and the lighting was the same once
 /// they ran. A held dispatch leaves its outputs as they were for those frames (old light, as
-/// before the host side is ready), no worse.
+/// before the host side is ready), no worse there. The hold used to start again after every
+/// 30 frames without a trace (a pause, the map, the phone, a loading screen: 8 times in 7
+/// minutes of one run); the dropped traces then left the ray-traced light's buffers unwritten
+/// mid-game, and the title's temporal accumulation kept them as coloured grain over the whole
+/// picture after unpausing (RX 6750 XT). So it holds at the first trace only.
 pub(super) fn held() -> bool {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
@@ -50,8 +47,7 @@ pub(super) fn held() -> bool {
         if n > 0 {
             tracing::info!(
                 frames = n,
-                gap = HOLD_GAP,
-                "host ray tracing: the first frames that trace, and the first after a stretch without, are held back \
+                "host ray tracing: the first frames that trace are held back, once a run \
                  (PALMLINE_RT_HOLD_FRAMES; 0 turns it off)"
             );
         }
@@ -60,17 +56,16 @@ pub(super) fn held() -> bool {
     if frames == 0 {
         return false;
     }
-    static START: AtomicU64 = AtomicU64::new(0);
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static FIRST: AtomicU64 = AtomicU64::new(u64::MAX);
     let now = crate::frame::current();
-    let last = LAST.swap(now, Ordering::Relaxed);
-    let before = START.load(Ordering::Relaxed);
-    let (start, held) = hold_at((last != u64::MAX).then_some(last), before, now, frames);
-    if start != before || last == u64::MAX {
-        START.store(start, Ordering::Relaxed);
-        tracing::info!(frame = now, frames, "host ray tracing: the dispatches that trace are held back (PALMLINE_RT_HOLD_FRAMES)");
-    }
-    held
+    let first = match FIRST.compare_exchange(u64::MAX, now, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => {
+            tracing::info!(frame = now, frames, "host ray tracing: the dispatches that trace are held back (PALMLINE_RT_HOLD_FRAMES)");
+            None
+        }
+        Err(first) => Some(first),
+    };
+    hold_at(first, now, frames).1
 }
 
 #[cfg(test)]
@@ -87,16 +82,15 @@ mod tests {
     }
 
     #[test]
-    fn held_from_the_first_frame_and_again_after_a_gap() {
+    fn held_from_the_first_frame_and_never_again() {
         // The first dispatch that traces, at frame 100: held until 160.
-        assert_eq!(hold_at(None, 0, 100, 60), (100, true));
-        assert_eq!(hold_at(Some(158), 100, 159, 60), (100, true));
-        assert_eq!(hold_at(Some(159), 100, 160, 60), (100, false));
-        // Within the gap the hold does not start again.
-        assert_eq!(hold_at(Some(160), 100, 190, 60), (100, false));
-        // After more than 30 frames without: held again from there.
-        assert_eq!(hold_at(Some(190), 100, 221, 60), (221, true));
+        assert_eq!(hold_at(None, 100, 60), (100, true));
+        assert_eq!(hold_at(Some(100), 159, 60), (100, true));
+        assert_eq!(hold_at(Some(100), 160, 60), (100, false));
+        // A pause, the map or a loading screen (frames without a trace) holds nothing.
+        assert_eq!(hold_at(Some(100), 221, 60), (100, false));
+        assert_eq!(hold_at(Some(100), 5000, 60), (100, false));
         // Off.
-        assert_eq!(hold_at(None, 0, 5, 0), (5, false));
+        assert_eq!(hold_at(None, 5, 0), (5, false));
     }
 }

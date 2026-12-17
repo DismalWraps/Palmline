@@ -7,7 +7,7 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{COUNTS_DWORDS, made};
-use super::setup::{Empty, buffer, make_empty};
+use super::setup::{BufferUse, Empty, buffer, make_empty};
 
 /// Where ray tracing is off by `PALMLINE_BVH_BUILDER=0` on a card that has tier 1.1: what the
 /// programs that trace are bound so that they run and every ray misses, as the title's rays
@@ -93,6 +93,24 @@ const SHADOW_TRACES: &[u64] = &[
     0xf607_780a_a8e5_02d0,
 ];
 
+/// On a card without inline ray queries (below ray-tracing tier 1.1,
+/// `palmline_shader::emit::host_inline_rt`), whether the dispatch of program `hash` is
+/// dropped: one of [`SHADOW_TRACES`], whose rays would all miss and write "lit" over what the
+/// shadow maps gave, as with ray tracing switched off on a card that has the tier. Said once
+/// per program. False on a card with inline ray queries.
+pub(crate) fn shadow_trace_dropped(hash: &str) -> bool {
+    if palmline_shader::emit::host_inline_rt() || !u64::from_str_radix(hash, 16).is_ok_and(|h| SHADOW_TRACES.contains(&h)) {
+        return false;
+    }
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(hash, "host ray tracing: below tier 1.1, a shadow trace is dropped (the shadow maps' result stays)");
+    }
+    true
+}
+
 /// [`Misses`] for the program `hash` (as the log prints it): none for [`SHADOW_TRACES`].
 pub(super) fn misses_for(hash: &str) -> Option<&'static Misses> {
     let shadows = u64::from_str_radix(hash, 16).is_ok_and(|h| SHADOW_TRACES.contains(&h));
@@ -109,7 +127,7 @@ pub(super) fn empty_top() -> Option<&'static ID3D12Resource> {
 pub(super) fn make_misses(host: &'static crate::host::Host) -> Option<Misses> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let empty = make_empty(host, &device)?;
-    let pool = buffer(64 << 10, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing: misses' stand-in pool")?;
+    let pool = buffer(64 << 10, BufferUse::Other("ray tracing: misses' stand-in pool"))?;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(COUNTS_DWORDS) * 4)?;
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, COUNTS_DWORDS as usize * 4) };

@@ -20,8 +20,13 @@ pub(crate) struct Barrier {
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// (`crate::barriers::title_transitions`, after the call's barriers are
+/// read: gathered in `transitions`).
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    transitions: &mut Vec<crate::barriers::Transition>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
@@ -48,7 +53,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             if crate::resource::host_side(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+                transitions.push(crate::barriers::Transition {
+                    resource: b.first as usize,
+                    subresource,
+                    before,
+                    after: b.last as u32,
+                });
             }
             None
         }
@@ -107,10 +117,20 @@ pub(super) extern "system" fn barrier(this: This, count: u32, barriers: *const B
         crate::mesh_rest::leave(list);
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        thread_local! {
+            static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> = Default::default();
+        }
+        // The textures' transitions are recorded before the call's other
+        // barriers, as they were one by one while reading them.
+        let mut host: Vec<Barrier> = TRANSITIONS.with_borrow_mut(|transitions| {
+            transitions.clear();
+            let host = barriers
+                .iter()
+                .filter_map(|b| host_barrier(list, b, transitions))
+                .collect();
+            crate::barriers::title_transitions(list, transitions);
+            host
+        });
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {

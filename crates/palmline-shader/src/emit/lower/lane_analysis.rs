@@ -2388,6 +2388,286 @@ pub(in crate::emit) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
 /// of its region, which only the lanes still going around run (the loop's other blocks). The
 /// threads of a group pass through each of them a different number of times. None with an
 /// indirect exit.
+fn lds_const_u32(op: &Operand) -> Option<u32> {
+    match op {
+        Operand::Const(c @ 128..=208) => crate::resource::inline(*c),
+        Operand::Literal(n) => Some(*n),
+        _ => None,
+    }
+}
+
+struct FullExec<'a> {
+    lo: &'a std::collections::HashSet<Value>,
+    hi: &'a std::collections::HashSet<Value>,
+    wave64: bool,
+}
+
+impl FullExec<'_> {
+    fn holds(&self, inst: &Inst) -> bool {
+        inst.read(Reg::S(crate::ir::EXEC)).is_some_and(|v| self.lo.contains(&v))
+            && (!self.wave64
+                || inst.read(Reg::S(crate::ir::EXEC + 1)).is_some_and(|v| self.hi.contains(&v)))
+    }
+}
+
+fn collect_full_exec(p: &Program) -> (std::collections::HashSet<Value>, std::collections::HashSet<Value>) {
+    let mut lo = std::collections::HashSet::new();
+    let mut hi = std::collections::HashSet::new();
+    for &(reg, val) in &p.inputs {
+        if reg == Reg::S(crate::ir::EXEC) {
+            lo.insert(val);
+        } else if reg == Reg::S(crate::ir::EXEC + 1) {
+            hi.insert(val);
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for inst in &block.insts {
+                let name = inst.name();
+                let Fields::Sop { dst: Some(Operand::Scalar { code, .. }), src, .. } = &inst.fields
+                else {
+                    continue;
+                };
+                if name == "s_mov_b32"
+                    && let [Operand::Scalar { code: s, .. }] = src.as_slice()
+                    && let Some(sv) = inst.read(Reg::S(*s))
+                    && let Some(dv) = inst.write(Reg::S(*code))
+                {
+                    if lo.contains(&sv) {
+                        changed |= lo.insert(dv);
+                    }
+                    if hi.contains(&sv) {
+                        changed |= hi.insert(dv);
+                    }
+                } else if name == "s_mov_b64"
+                    && let [Operand::Scalar { code: s, .. }] = src.as_slice()
+                {
+                    if let (Some(sv), Some(dv)) = (inst.read(Reg::S(*s)), inst.write(Reg::S(*code)))
+                        && lo.contains(&sv)
+                    {
+                        changed |= lo.insert(dv);
+                    }
+                    if let (Some(sv), Some(dv)) =
+                        (inst.read(Reg::S(*s + 1)), inst.write(Reg::S(*code + 1)))
+                        && hi.contains(&sv)
+                    {
+                        changed |= hi.insert(dv);
+                    }
+                } else if name.contains("_saveexec_b") {
+                    if let (Some(sv), Some(dv)) =
+                        (inst.read(Reg::S(crate::ir::EXEC)), inst.write(Reg::S(*code)))
+                        && lo.contains(&sv)
+                    {
+                        changed |= lo.insert(dv);
+                    }
+                    if p.wave64
+                        && let (Some(sv), Some(dv)) =
+                            (inst.read(Reg::S(crate::ir::EXEC + 1)), inst.write(Reg::S(*code + 1)))
+                        && hi.contains(&sv)
+                    {
+                        changed |= hi.insert(dv);
+                    }
+                }
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn lds_linear_byte_addr(
+    v: Value,
+    defs: &HashMap<Value, &Inst>,
+    io_inputs: &HashMap<Value, Input>,
+    full_exec: &FullExec<'_>,
+    depth: u8,
+) -> Option<[u32; 3]> {
+    match io_inputs.get(&v) {
+        Some(&Input::ThreadIdInGroup(0)) => return Some([1, 0, 0]),
+        Some(&Input::ThreadIdInGroup(1)) => return Some([0, 1, 0]),
+        Some(&Input::ThreadIdInGroup(2)) => return Some([0, 0, 1]),
+        _ => {}
+    }
+    if depth == 0 {
+        return None;
+    }
+    let inst = defs.get(&v)?;
+    if !full_exec.holds(inst) {
+        return None;
+    }
+    let Fields::Valu(valu) = &inst.fields else {
+        return None;
+    };
+    if valu.dpp.is_some() || valu.sdwa.is_some() {
+        return None;
+    }
+    let read_vec = |op: &Operand| match op {
+        Operand::Vector { reg, .. } => inst.read(Reg::V(*reg)),
+        _ => None,
+    };
+    let is_uniform = |op: &Operand| {
+        lds_const_u32(op).is_some() || matches!(op, Operand::Scalar { .. })
+    };
+    let scale = |c: [u32; 3], k: u32| -> Option<[u32; 3]> {
+        Some([c[0].checked_mul(k)?, c[1].checked_mul(k)?, c[2].checked_mul(k)?])
+    };
+    let combine = |a: [u32; 3], b: [u32; 3]| -> Option<[u32; 3]> {
+        Some([a[0].checked_add(b[0])?, a[1].checked_add(b[1])?, a[2].checked_add(b[2])?])
+    };
+    match inst.name() {
+        "v_mov_b32" => valu
+            .src
+            .first()
+            .and_then(read_vec)
+            .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1)),
+        "v_lshlrev_b32" if valu.src.len() == 2 => {
+            let shift = lds_const_u32(&valu.src[0]).filter(|&s| s < 16)?;
+            let c = read_vec(&valu.src[1])
+                .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+            scale(c, 1u32 << shift)
+        }
+        "v_mul_lo_u32" | "v_mul_u32_u24" | "v_mul_i32_i24" if valu.src.len() == 2 => {
+            let check = |c_op: &Operand, v_op: &Operand| {
+                let k = lds_const_u32(c_op).filter(|&k| k < 0x10000)?;
+                let c = read_vec(v_op)
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                scale(c, k)
+            };
+            check(&valu.src[0], &valu.src[1]).or_else(|| check(&valu.src[1], &valu.src[0]))
+        }
+        "v_add_nc_u32" | "v_add_u32" if valu.src.len() >= 2 => {
+            if is_uniform(&valu.src[1]) {
+                read_vec(&valu.src[0])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))
+            } else if is_uniform(&valu.src[0]) {
+                read_vec(&valu.src[1])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))
+            } else {
+                let a = read_vec(&valu.src[0])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                let b = read_vec(&valu.src[1])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                combine(a, b)
+            }
+        }
+        "v_lshl_add_u32" if valu.src.len() == 3 => {
+            let shift = lds_const_u32(&valu.src[1]).filter(|&s| s < 16)?;
+            let base = if is_uniform(&valu.src[0]) {
+                [0, 0, 0]
+            } else {
+                let c = read_vec(&valu.src[0])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                scale(c, 1u32 << shift)?
+            };
+            if is_uniform(&valu.src[2]) {
+                Some(base)
+            } else {
+                let add = read_vec(&valu.src[2])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?;
+                combine(base, add)
+            }
+        }
+        "v_add_lshl_u32" if valu.src.len() == 3 => {
+            let shift = lds_const_u32(&valu.src[2]).filter(|&s| s < 16)?;
+            let a = if is_uniform(&valu.src[0]) {
+                [0, 0, 0]
+            } else {
+                read_vec(&valu.src[0])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?
+            };
+            let b = if is_uniform(&valu.src[1]) {
+                [0, 0, 0]
+            } else {
+                read_vec(&valu.src[1])
+                    .and_then(|s| lds_linear_byte_addr(s, defs, io_inputs, full_exec, depth - 1))?
+            };
+            let sum = combine(a, b)?;
+            scale(sum, 1u32 << shift)
+        }
+        _ => None,
+    }
+}
+
+fn is_injective_4byte_lds_addr(coeffs: [u32; 3], threads: [u32; 3]) -> bool {
+    let Some(total) = threads[0]
+        .checked_mul(threads[1])
+        .and_then(|xy| xy.checked_mul(threads[2]))
+    else {
+        return false;
+    };
+    if total != 64 {
+        return false;
+    }
+    let mut seen = [0u32; 64];
+    let mut count = 0usize;
+    for z in 0..threads[2] {
+        for y in 0..threads[1] {
+            for x in 0..threads[0] {
+                let Some(off) = coeffs[0]
+                    .checked_mul(x)
+                    .and_then(|ax| coeffs[1].checked_mul(y).and_then(|ay| ax.checked_add(ay)))
+                    .and_then(|axy| coeffs[2].checked_mul(z).and_then(|az| axy.checked_add(az)))
+                else {
+                    return false;
+                };
+                if off >= 0x10000 || off % 4 != 0 {
+                    return false;
+                }
+                let word = off / 4;
+                if seen[..count].contains(&word) {
+                    return false;
+                }
+                seen[count] = word;
+                count += 1;
+            }
+        }
+    }
+    count == 64
+}
+
+/// Returns `true` when the program has at least two returning LDS counter
+/// atomics (`ds_add_rtn_u32` / `ds_sub_rtn_u32`) whose address cannot be proven
+/// lane-private across all 64 lanes of `threads`.
+pub(super) fn has_two_shared_returning_lds_atomics(
+    p: &Program,
+    inputs: &[(Value, Input)],
+    threads: [u32; 3],
+) -> bool {
+    let io_inputs: HashMap<Value, Input> = inputs.iter().copied().collect();
+    let (full_lo, full_hi) = collect_full_exec(p);
+    let full_exec = FullExec { lo: &full_lo, hi: &full_hi, wave64: p.wave64 };
+    let mut defs: HashMap<Value, &Inst> = HashMap::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, inst);
+            }
+        }
+    }
+    let mut shared = 0u32;
+    for block in &p.blocks {
+        for inst in &block.insts {
+            if matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32") {
+                let lane_private = match &inst.fields {
+                    Fields::Ds { addr: Some(Operand::Vector { reg, .. }), .. } => inst
+                        .read(Reg::V(*reg))
+                        .and_then(|v| lds_linear_byte_addr(v, &defs, &io_inputs, &full_exec, 16))
+                        .is_some_and(|coeffs| is_injective_4byte_lds_addr(coeffs, threads)),
+                    _ => false,
+                };
+                if !lane_private {
+                    shared += 1;
+                    if shared >= 2 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
     let tests = own_loop_tests(st)?;
     let mut blocks = tests.clone();
@@ -2399,6 +2679,149 @@ pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
         }
     }
     Some(blocks)
+}
+
+/// The blocks a lane's way out of a loop it leaves on its own ([`own_loop_tests`]) leads to,
+/// up to the next such loop: the code every lane runs once all of them have left the loop.
+/// None with an indirect exit. (`by_hash::GROUP_SCANS`)
+pub(in crate::emit) fn after_own_loops(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let tests = own_loop_tests(st)?;
+    let inside = own_loop_blocks(st)?;
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut after = vec![false; n];
+    let mut stack: Vec<usize> = (0..n).filter(|&b| tests[b]).flat_map(succ).collect();
+    while let Some(b) = stack.pop() {
+        if after[b] || inside[b] {
+            continue;
+        }
+        after[b] = true;
+        stack.extend(succ(b));
+    }
+    Some(after)
+}
+
+/// The loops (by counted header in `headers`) whose iteration limit can be taken at their one
+/// exit test instead of at their latch (`by_hash::GROUP_SCANS`): a loop with one latch that
+/// jumps straight back to the header, entered only through its header, with no way out of the
+/// program inside, one edge out of it, from a branch whose two sides lie ahead of it, and no
+/// way from the header to the latch around that branch. By test block: (header, the block the
+/// test leaves to). A lane the limit stops there leaves by the loop's own exit, which the other
+/// lanes of the group also take, where a return at the latch would leave the group's later
+/// barriers short of it.
+pub(in crate::emit) fn guard_exits(st: &Structured, rpo: &[usize], headers: &[usize]) -> HashMap<usize, (usize, usize)> {
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut preds = vec![Vec::new(); n];
+    for b in (0..n).filter(|&b| rpo[b] != usize::MAX) {
+        for t in succ(b) {
+            preds[t].push(b);
+        }
+    }
+    let mut found = HashMap::new();
+    for &h in headers {
+        let latches: Vec<usize> = preds[h].iter().copied().filter(|&q| rpo[h] <= rpo[q]).collect();
+        let [latch] = latches[..] else { continue };
+        if !matches!(st.exits[latch], LaneExit::Jump(t) if t == h) {
+            continue;
+        }
+        // the natural loop of the back edge latch -> h
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut stack = vec![latch];
+        while let Some(b) = stack.pop() {
+            if !body[b] {
+                body[b] = true;
+                stack.extend(preds[b].iter().copied());
+            }
+        }
+        let entered_once = (0..n).all(|b| !body[b] || b == h || preds[b].iter().all(|&q| body[q]));
+        let ends = (0..n).any(|b| body[b] && matches!(st.exits[b], LaneExit::End | LaneExit::Indirect));
+        let leaving: Vec<(usize, usize)> = (0..n)
+            .filter(|&b| body[b])
+            .flat_map(|b| succ(b).into_iter().filter(|&t| !body[t]).map(move |t| (b, t)))
+            .collect();
+        let [(test, out)] = leaving[..] else { continue };
+        let LaneExit::Branch { taken, not_taken, .. } = st.exits[test] else { continue };
+        if !entered_once || ends || [taken, not_taken].iter().any(|&t| rpo[t] <= rpo[test]) {
+            continue;
+        }
+        // every way from the header to the latch passes the test
+        let mut seen = vec![false; n];
+        let mut stack = if test == h { Vec::new() } else { vec![h] };
+        while let Some(b) = stack.pop() {
+            if body[b] && b != test && !seen[b] {
+                seen[b] = true;
+                stack.extend(succ(b));
+            }
+        }
+        if !seen[latch] {
+            found.insert(test, (h, out));
+        }
+    }
+    found
+}
+
+/// The values made from the group id (`by_hash::GROUP_SCANS`): the inputs that hold it, and
+/// what scalar and vector ALU code and joins make of them (not through EXEC or VCC).
+pub(in crate::emit) fn group_derived(p: &Program, io: &Io) -> HashSet<Value> {
+    let mut found: HashSet<Value> =
+        io.inputs.iter().filter(|(_, i)| matches!(i, Input::GroupId(_))).map(|&(v, _)| v).collect();
+    let mask = |r: Reg| matches!(r, Reg::S(EXEC) | Reg::S(127));
+    let mut before = 0;
+    while !found.is_empty() && found.len() != before {
+        before = found.len();
+        for blk in &p.blocks {
+            for phi in &blk.phis {
+                if phi.args.iter().any(|a| found.contains(a)) {
+                    found.insert(phi.value);
+                }
+            }
+            for inst in &blk.insts {
+                if matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_))
+                    && inst.reads.iter().any(|&(r, v)| !mask(r) && found.contains(&v))
+                {
+                    found.extend(inst.writes.iter().filter(|&&(r, _)| !mask(r)).map(|&(_, v)| v));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Per IR block (`by_hash::GROUP_SCANS`): behind a loop each lane leaves on its own
+/// ([`after_own_loops`]), run by every lane (`every`), with a barrier of the console's own when
+/// `met`, and holding a whole-wave section that sums a prefix or reduces over the wave (but a
+/// sum of halves). None when there is no such block.
+pub(in crate::emit) fn scan_blocks(p: &Program, st: &Structured, every: &[bool], met: bool) -> Option<Vec<bool>> {
+    use crate::emit::wave::{Op, Shape};
+    let after = after_own_loops(st)?;
+    let scans = |b: usize| {
+        crate::emit::wave::sections(p, b).values().any(|sec| {
+            sec.shapes.values().any(|sh| match *sh {
+                Shape::Prefix(op, ..) => matches!(op, Op::AddU | Op::AddF),
+                Shape::Active(op, ..) => op != Op::AddH,
+                _ => false,
+            })
+        })
+    };
+    let meets = |b: usize| !met || p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier");
+    let found: Vec<bool> = (0..st.exits.len())
+        .map(|b| after[b] && every.get(b).copied().unwrap_or(false) && meets(b) && scans(b))
+        .collect();
+    found.contains(&true).then_some(found)
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads

@@ -35,6 +35,7 @@ use super::ieee_lane_branches;
 use super::lane_analysis::find_mesh_alloc;
 use super::lane_analysis::LOOP_BARRIERS;
 use super::lane_analysis::own_loop_blocks;
+use super::lane_analysis::{group_derived, guard_exits, scan_blocks};
 use super::switches::fence_only_barriers;
 
 impl<'a> Lower<'a> {
@@ -116,6 +117,11 @@ impl<'a> Lower<'a> {
         let mut alike: Option<crate::emit::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        // by hash (`by_hash::GROUP_SCANS`): wave reductions through LDS (`lds_reduction`), and
+        // LDS addresses made from the group id kept inside the console's LDS
+        let group_scans = crate::emit::by_hash::current_lowering().group_scans;
+        let mut scan: Option<(u32, u32, Vec<bool>)> = None;
+        let mut bounds: Option<(u32, HashSet<Value>)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -123,6 +129,12 @@ impl<'a> Lower<'a> {
             let own_barriers = crate::emit::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
+            }
+            if group_scans && s.lds_dwords > 0 {
+                let derived = group_derived(p, x.io);
+                if !derived.is_empty() {
+                    bounds = Some((s.lds_dwords, derived));
+                }
             }
             // each host wave on its own, with no barrier but the console's ([`crate::emit::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
@@ -142,7 +154,9 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // Pairing maps both logical thread IDs through the host lane.
+                || LANE_PAIRS.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -298,6 +312,23 @@ impl<'a> Lower<'a> {
                 {
                     exchange_extra = Some(s.lds_dwords);
                     s.lds_dwords += extra;
+                }
+            }
+            // by hash (`by_hash::GROUP_SCANS`): a dword per thread, rounded up to whole console
+            // waves, for the wave reductions behind the loops each lane leaves on its own
+            if group_scans && !own_barriers && !LOCAL_WAVES.get() {
+                let sized = console_lanes || one_wave && s.lds_dwords > 0;
+                let width = if exchange.is_some() { 64 } else { wave };
+                let every = match &exchange {
+                    Some((_, small, all)) => (!small).then(|| all.clone()),
+                    None => sized.then(|| fixed.whole_blocks(x.st).map(<[bool]>::to_vec)).flatten(),
+                };
+                if let Some(every) = every
+                    && let Some(blocks) = scan_blocks(p, x.st, &every, exchange.is_none())
+                    && s.lds_dwords.saturating_add(group.next_multiple_of(width)) <= MAX_CS_LDS_DWORDS
+                {
+                    scan = Some((s.lds_dwords, width, blocks));
+                    s.lds_dwords += group.next_multiple_of(width);
                 }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -474,6 +505,7 @@ impl<'a> Lower<'a> {
             lane_fail: FxHashMap::default(),
             vals: FxHashMap::default(),
             floats: FxHashMap::default(),
+            half_phis: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
@@ -590,6 +622,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             latch_next: HashMap::new(),
+            folds: HashMap::new(),
+            fold_next: HashMap::new(),
             budget: None,
             budget_latches: Vec::new(),
             abort: None,
@@ -610,6 +644,8 @@ impl<'a> Lower<'a> {
             wavewise,
             gone_slot,
             gone_own: None,
+            scan,
+            bounds,
             span: None,
             live_guards: HashMap::new(),
             float_modes: &fixed.float_modes,
@@ -935,6 +971,10 @@ impl<'a> Lower<'a> {
                 None => self.half_sum(x),
             };
         }
+        // by hash (`by_hash::GROUP_SCANS`): over the console's wave through LDS
+        if self.scans(self.cur_ir) && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF)) {
+            return Ok(self.lds_reduction(op, x, prefix, ident));
+        }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let arg = if float { self.as_float(x) } else { x };
@@ -1140,11 +1180,10 @@ impl<'a> Lower<'a> {
     /// ([`Self::f16_narrow`]).
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        let f32t = self.s.t.f32;
         let low = self.s.m.i32(0xFFFF);
         let wide = |l: &mut Self, x: V| {
             let h = l.s.m.bin(c, Bin::And, x, low);
-            l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
+            l.f16_to_f32(h)
         };
         let (fa, fb) = (wide(self, a), wide(self, b));
         let f = self.s.m.bin(c, Bin::Add, fa, fb);
@@ -1299,6 +1338,17 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        // by hash (`by_hash::GROUP_SCANS`): a loop with one exit test takes its limit there
+        if crate::emit::by_hash::current_lowering().group_scans
+            && self.s.threads.is_some()
+            && self.s.mesh.is_none()
+            && !self.s.pixel
+            && !crate::emit::loop_report()
+        {
+            let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+            headers.sort_unstable();
+            self.folds = guard_exits(self.x.st, &self.rpo, &headers);
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -1491,6 +1541,18 @@ impl<'a> Lower<'a> {
         {
             LOOP_BARRIERS.set(true);
         }
+        // CS_Visibility (369cbe906ea72764) uses separate shared counters for sort keys and
+        // base offsets. Keep the same lane order at both by pairing this form.
+        // Exempt returning LDS atomics only when their byte address is provably
+        // lane-private (injective over all 64 lanes of `threads` with >= 4-byte stride).
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && crate::emit::one_console_wave(self.x.native)
+            && super::has_two_shared_returning_lds_atomics(
+                self.x.p,
+                &self.x.io.inputs,
+                self.s.threads.unwrap_or([64, 1, 1]),
+            );
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -1531,6 +1593,7 @@ impl<'a> Lower<'a> {
             half_views: std::mem::take(&mut self.half_views).into_iter().collect(),
             half_accesses: self.half_accesses,
             lds_meetings: self.lds_counts,
+            split_lds_atomics,
             lds_fences: self.lds_fence_count,
             cs_group_size: self.cs_group_size,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),

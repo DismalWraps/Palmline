@@ -128,6 +128,15 @@ heap slot of a program that traces is bound to that empty top level, so the prog
 RT on runs the same way between its start and the first build. Below tier 1.1 the programs still cannot run and
 stay dropped: a neutral fill of their outputs is still to do there.
 
+2026-12-17: below tier 1.1 that fill is now the programs' own. The card's tier is known when the host device is made
+(`rt::inline_rt`), before any program is translated: there no program is translated with ray queries (the site
+table's six keep their walks), no replacement with ray queries is used (their `SFI0` says so; the translation
+runs), and every node test of a walk misses without reading (`emit/lower/intersect.rs`), so a walk ends at its
+first node and `walks_unbuilt` lets it run. Every ray misses and each output gets the title's own value for a
+miss, as `rt::Misses` gives on a card with the tier. The shadow traces stay dropped (`rt::shadow_trace_dropped`,
+the same list), so the two cases give the same picture. Cards with tier 1.1 are not changed, ray tracing on or
+off. Not yet run on a tier 1.0 card.
+
 The run that was to check this (lf-1, with a diagnostic that dropped the shadow programs again after 140 s) stayed
 at the start screen: 12 draws a frame for 180 s. Not keyboard input, as first written here: the build ran from its
 own target directory without the `D3D12` folder (the Agility runtime) next to it, so not one of the runs' pipeline

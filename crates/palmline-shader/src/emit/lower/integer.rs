@@ -512,7 +512,9 @@ impl<'a> Lower<'a> {
                     self.lane(inst, Some(op == "tru"));
                     return Ok(());
                 }
-                let (a, b) = if ty == "f16" {
+                let (a, b) = if ty == "f16" && self.native_f16() {
+                    (self.half_f16_src(inst, 0)?, self.half_f16_src(inst, 1)?)
+                } else if ty == "f16" {
                     (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)

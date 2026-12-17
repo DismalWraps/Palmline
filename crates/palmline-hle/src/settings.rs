@@ -565,8 +565,9 @@ fn env_with(
     match env_value(s, &text) {
         Some(v) => Some((text.trim().to_owned(), v)),
         // Blank (cmd keeps the space of `set PALMLINE_UPSCALER= && ...`): unset,
-        // as the start options' variables take it (`extra::env_chooses`).
-        None if text.trim().is_empty() => None,
+        // as the start options' variables take it (`extra::env_chooses`); so is
+        // `game`, the title's own value, said outright.
+        None if text.trim().is_empty() || text.trim().eq_ignore_ascii_case("game") => None,
         None => {
             rejected.push(format!(
                 "{var}={:?} (accepted: {})",
@@ -577,6 +578,9 @@ fn env_with(
         }
     }
 }
+
+/// The variable that fixes tree tessellation (`off`, `on`; `game` or unset: the title's own).
+const TREE_TESSELLATION: &str = "PALMLINE_TREE_TESSELLATION";
 
 /// The number a variable's text `text` gives option `s`, if it is one of
 /// the values the option takes.
@@ -656,6 +660,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
+        | Target::RayReconstruction
         | Target::AntiLag2 => switch_value(text),
         // Nits, any number of the variable's range (`palmline_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
@@ -744,6 +749,7 @@ fn env_values(s: &Setting) -> String {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::WeatherFix
+        | Target::RayReconstruction
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
@@ -780,6 +786,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => palmline_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => palmline_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => palmline_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::RayReconstruction => palmline_gpu::rr::ask(value.map(|v| v >= 0.5)),
         Target::Exposure => palmline_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => palmline_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => palmline_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -866,6 +873,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => palmline_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => palmline_gpu::dlss::status(),
         Target::Sharpening => palmline_gpu::sharpen::status(),
+        Target::RayReconstruction => palmline_gpu::rr::status(),
         Target::Exposure => palmline_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => palmline_gpu::dlssfg::status(),
@@ -1071,9 +1079,54 @@ pub fn console_from_command_line(given: bool) {
 
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    save_ini_with(path, text, |temp, destination| std::fs::rename(temp, destination))
+}
+
+/// Writes `text` to a file of its own beside `path` (named by the process
+/// and a count, made only if no such file is there, so a second writer
+/// never takes or overwrites this one's), then puts it in place with
+/// `publish` (a replacing rename, or a first save's). A publish refused for
+/// a moment by Windows (access denied, a sharing or lock violation: a
+/// scanner or indexer holding the file) is tried again after 1, 2 and 4 ms
+/// with the same staged file. The staged file is removed where the publish
+/// failed (and off Windows, where a first save links it rather than moves
+/// it).
+pub(crate) fn save_ini_with(
+    path: &Path,
+    text: &str,
+    mut publish: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    let mut attempt = 0u64;
+    let (temp, mut file) = loop {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!(".{}.{attempt}.new", std::process::id()));
+        let temp = PathBuf::from(name);
+        match std::fs::File::create_new(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => attempt += 1,
+            Err(error) => return Err(error),
+        }
+    };
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| {
+        const RETRY_MS: [u64; 3] = [1, 2, 4];
+        let mut delays = RETRY_MS.into_iter();
+        loop {
+            let Err(error) = publish(&temp, path) else { return Ok(()) };
+            if !cfg!(windows) || !matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+                return Err(error);
+            }
+            let Some(delay) = delays.next() else { return Err(error) };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    });
+    if result.is_err() || !cfg!(windows) {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -1545,6 +1598,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1605,6 +1659,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
+            | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1687,6 +1742,13 @@ pub unsafe fn applying(block: *mut u8) {
                         o.number(v),
                         o.number(was)
                     ));
+                }
+                if first && o.def.env == Some(TREE_TESSELLATION) && o.env.is_some() {
+                    println!(
+                        "settings       tree tessellation forced {} by {TREE_TESSELLATION} (the title's {})",
+                        o.number(v),
+                        o.number(was)
+                    );
                 }
                 if o.def.env == Some("PALMLINE_FRAME_RATE") && o.env.is_some() && was != v {
                     println!(
@@ -1775,6 +1837,7 @@ pub unsafe fn asking(manager: usize) {
     // SAFETY: the caller's.
     unsafe { hand_over(manager) };
     lod_scale_once();
+    crate::rt_ultra::frame();
 }
 
 /// [`asking`]'s hand-over of a waiting change to the manager's set.
@@ -1920,6 +1983,62 @@ mod tests {
         env_values, env_with, file, get, hand_over, legacy_ui_size, lod_hold, lod_say, menu, parse, put,
         apply_draw_scale, lod_want_value, render_scale, scaled_draw_value, state, test_globals,
     };
+
+    /// A publish refused for a moment is tried again with the same staged
+    /// file (access denied, sharing and lock violations, at most three
+    /// times more); any other refusal ends the save; the staged file is
+    /// gone either way.
+    #[test]
+    #[cfg(windows)]
+    fn ini_publication_retries_only_brief_refusals_with_the_same_staged_file() {
+        let path = std::env::temp_dir().join(format!("palmline-ini-retry-{}.ini", std::process::id()));
+        for (code, failures, expected) in [(5, 1, 2), (32, 2, 3), (33, 8, 4), (183, 1, 1)] {
+            let mut attempts = 0;
+            let mut staged = None;
+            let result = super::save_ini_with(&path, "ready", |temp, destination| {
+                assert_eq!(staged.get_or_insert_with(|| temp.to_owned()), temp);
+                assert_eq!(std::fs::read_to_string(temp).unwrap(), "ready");
+                attempts += 1;
+                if attempts <= failures {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                std::fs::rename(temp, destination)
+            });
+            assert_eq!(attempts, expected);
+            assert!(!staged.unwrap().exists());
+            if failures < expected {
+                result.unwrap();
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    /// Another writer's staged file (the old fixed `.ini.new` name) is left
+    /// alone, and a save that fails leaves no staged file behind.
+    #[test]
+    fn saving_settings_leaves_other_staged_writes_and_cleans_up_failures() {
+        let root = std::env::temp_dir().join(format!("palmline-settings-staging-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.ini");
+        let staged = root.join("settings.ini.new");
+        std::fs::write(&staged, "another writer").unwrap();
+        super::save(&path, "first").unwrap();
+        super::save(&path, "second").unwrap();
+        let other = std::fs::read_to_string(&staged).ok();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let blocked = root.join("blocked.ini");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = super::save(&blocked, "ignored");
+        let entries = std::fs::read_dir(&root).unwrap().count();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(other.as_deref(), Some("another writer"));
+        assert_eq!(contents, "second");
+        assert!(error.is_err());
+        assert_eq!(entries, 3);
+    }
 
     #[test]
     fn the_render_scale_left_to_the_title_reads_as_the_console_default() {
@@ -2542,6 +2661,20 @@ mod tests {
     }
 
     #[test]
+    fn tree_tessellation_is_the_titles_unless_its_variable_says_off_or_on() {
+        let def = SETTINGS.iter().find(|s| s.key == "tree_tessellation_enabled").unwrap();
+        assert_eq!(def.env, Some(crate::settings::TREE_TESSELLATION));
+        const VAR: &str = "PALMLINE_TEST_TREE_TESSELLATION";
+        let key = "tree_tessellation_enabled";
+        assert_eq!(from_env(key, VAR, "off"), Some(0.0));
+        assert_eq!(from_env(key, VAR, " OFF "), Some(0.0));
+        assert_eq!(from_env(key, VAR, "on"), Some(1.0));
+        assert_eq!(from_env(key, VAR, "game"), None);
+        assert_eq!(from_env(key, VAR, "Game"), None);
+        assert_eq!(from_env(key, VAR, ""), None);
+    }
+
+    #[test]
     fn the_hdr_switch_takes_off_and_on_from_its_variable() {
         {
             let key = "hdr";
@@ -2582,6 +2715,74 @@ mod tests {
         for word in ["on", "off", "1", "0", "true", "false", "yes", "no"] {
             assert!(hint.contains(word), "hint {:?} is missing {word:?}", hint);
         }
+    }
+
+    #[test]
+    fn ray_reconstruction_setting_parses_the_shared_switch_words() {
+        let s = SETTINGS.iter().find(|s| s.key == "ray_reconstruction").expect("the ray reconstruction option");
+        // `settings.ini` and the menu: the switch's own words or their numbers.
+        assert_eq!(parse(s, "off"), Some(Some(0)));
+        assert_eq!(parse(s, "on"), Some(Some(1)));
+        assert_eq!(parse(s, "0"), Some(Some(0)));
+        assert_eq!(parse(s, "1"), Some(Some(1)));
+        assert_eq!(parse(s, "boost"), None);
+        // No variable sets it, so the text is handed to `env_with` directly
+        // (no process-wide variable): its arm is the shared switch words.
+        assert_eq!(s.env, None);
+        let read = |text: &str, rejected: &mut Vec<String>| {
+            let text = text.to_owned();
+            env_with(s, "ray_reconstruction", &|_| Some(text.clone()), rejected).map(|(_, v)| v)
+        };
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(read(off, &mut Vec::new()), Some(0.0), "{off:?}");
+        }
+        for on in ["1", "on", "True", " yes\t"] {
+            assert_eq!(read(on, &mut Vec::new()), Some(1.0), "{on:?}");
+        }
+        let mut rejected = Vec::new();
+        for junk in ["2", "maybe", "0.5"] {
+            assert_eq!(read(junk, &mut rejected), None, "{junk:?}");
+        }
+        // A rejected value is named with the hint, which lists every word taken.
+        assert_eq!(rejected.len(), 3);
+        let hint = env_values(s);
+        for word in ["on", "off", "1", "0", "true", "false", "yes", "no"] {
+            assert!(hint.contains(word), "hint {hint:?} is missing {word:?}");
+        }
+        assert!(rejected.iter().all(|r| r.contains(&hint)), "{rejected:?}");
+    }
+
+    #[test]
+    fn ray_reconstruction_applied_is_what_the_menus_status_tells() {
+        // The layer's ask and the menu's language are the process's.
+        let _held = test_globals();
+        let s = SETTINGS.iter().find(|s| s.key == "ray_reconstruction").expect("the ray reconstruction option");
+        struct LeftAtDefault;
+        impl Drop for LeftAtDefault {
+            fn drop(&mut self) {
+                super::ours(Target::RayReconstruction, None);
+            }
+        }
+        let _guard = LeftAtDefault;
+        let status_of = |text: &str| {
+            let pick = parse(s, text).expect("a value of the option");
+            super::ours(s.target, pick.map(|i| s.choices[i].value));
+            super::ours_status(s.target)
+        };
+        let off = palmline_core::i18n::text("status.rr_off");
+        assert_eq!(status_of("default"), off);
+        // On tells what it lacks, waits for or does, by the host; never off.
+        let on = status_of("on");
+        assert!(!on.is_empty() && on != off, "{on:?}");
+        assert_eq!(status_of("off"), off);
+        // One of the layer's own options: the title's block has no value of it.
+        let mut block = [0u8; BLOCK_SIZE];
+        // SAFETY: a whole settings block of this test's own.
+        unsafe {
+            put(block.as_mut_ptr(), s.target, 1.0);
+            assert_eq!(get(block.as_ptr(), s.target), None);
+        }
+        assert!(block.iter().all(|b| *b == 0), "the title's block was written");
     }
 
     #[test]
@@ -2747,6 +2948,8 @@ mod tests {
     /// The only test of this module that switches `palmline_core::i18n`.
     #[test]
     fn display_text_localizes_title_defaults() {
+        // Held against the tests that compare text of the menu's language.
+        let _held = test_globals();
         struct RestoreEnglish;
         impl Drop for RestoreEnglish {
             fn drop(&mut self) {

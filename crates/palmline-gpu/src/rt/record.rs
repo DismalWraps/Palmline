@@ -28,7 +28,7 @@ use super::passes::{decoded_indices, instance_array, uav_barrier, uav_barrier_fo
 #[cfg(feature = "diagnostics")]
 use super::passes::count_instances;
 use super::pool::{POS, Range, X_ARRAYS, X_IN_PLACE, allocate, copy_len};
-use super::setup::buffer;
+use super::setup::{BufferUse, buffer};
 use super::slabs::Lease;
 use super::structures::{Kept, PostBuild, Refusal, SLOTS, Structure, gone, map, map_read, put_on};
 use super::views::shown_built;
@@ -254,8 +254,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     // call, which only the list holds.
     let keeps = |j: &Job| j.cached.is_none() && !j.top && j.flags & ALLOW_UPDATE != 0 && !j.decodes.is_empty();
     let keeping: u64 = jobs.iter().filter(|j| keeps(j)).map(Job::index_len).sum();
-    let kept_out =
-        (keeping > 0).then(|| buffer(keeping, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing kept indices")).flatten();
+    let kept_out = (keeping > 0).then(|| buffer(keeping, BufferUse::KeptIndices)).flatten();
     // (without that buffer, a structure's decoded indices are not kept: the call's buffer has them)
     let in_call = |j: &Job| j.cached.is_none() && !(kept_out.is_some() && keeps(j));
     let decoded: u64 = jobs
@@ -265,7 +264,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
         })
         .sum();
-    let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")).flatten();
+    let out = (decoded > 0).then(|| buffer(decoded, BufferUse::DecodedInputs)).flatten();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0 && out.is_none() {
@@ -351,8 +350,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
+        let Some(out) = buffer(u64::from(job.count) * 64, BufferUse::Instances) else {
             continue;
         };
         let live = live();
@@ -535,9 +533,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                         // meant to take, and the call's decodes passed it by: its own are
                         // decoded here, with the map let go, and the build chosen again.
                         drop(m);
-                        let Some(out) =
-                            buffer(job.index_len(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing kept indices")
-                        else {
+                        let Some(out) = buffer(job.index_len(), BufferUse::KeptIndices) else {
                             map().as_mut().and_then(|m| gone(m, job.dest));
                             continue 'jobs;
                         };
@@ -779,7 +775,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = buffer(scratch_len, BufferUse::Scratch) else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _, _) in &descs {

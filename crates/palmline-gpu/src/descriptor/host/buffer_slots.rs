@@ -252,7 +252,7 @@ impl HostHeap {
     }
 
     /// Lock-free read of `index`'s bit in `is_buffer` (updated under `buffers`).
-    fn is_buffer_bit(&self, index: u32) -> bool {
+    pub(super) fn is_buffer_bit(&self, index: u32) -> bool {
         let bit = 1u64 << (index & 63);
         self.is_buffer
             .get((index as usize) >> 6)
@@ -321,10 +321,7 @@ impl HostHeap {
         // `is_buffer` before we check it, and every later making observes the
         // hold bit through the same mutex rather than relying on fence
         // ordering. (`note_buffer` updates `is_buffer` only under this lock.)
-        let _stripe = self.made_locks[self.stripes.at(index)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = self.lock_stripe(index);
         if self.is_buffer_bit(index) {
             self.set_buffer_held(index, true);
         }

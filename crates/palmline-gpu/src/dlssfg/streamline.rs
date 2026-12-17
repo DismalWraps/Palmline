@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use super::{NO_CAMERA, TITLE_FRAMES};
 use super::asking::held;
-use super::camera::{View, single};
+use super::camera::{FAR_LIMIT, View, single};
 #[cfg(test)]
 use super::camera::mul;
 use super::inputs::SUBMITTED;
@@ -142,7 +142,6 @@ pub(super) struct StreamlineProjection {
 
 impl StreamlineProjection {
     pub(super) fn new(planes: [f32; 2], fov: f32, render: [u32; 2], depth_inverted: bool) -> Option<Self> {
-        const FAR_LIMIT: f32 = 1e30;
         // The title can list the two planes in reverse order. Keep the
         // far-plane constant finite when the projection extends to infinity.
         let near = planes[0].min(planes[1]);
@@ -300,6 +299,74 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     frame
 }
 
+/// A present the host skipped: the submission queued for it is let go and
+/// the camera history starts anew, on our presenting side and for
+/// Streamline alike. Recordings not submitted yet stay, and so does a
+/// presenting side kept after a timeout.
+pub(crate) fn discard_skipped_present() {
+    discard_skipped_present_with(
+        &super::presenting::PRESENTING,
+        |p| {
+            p.anew = true;
+            p.earlier = None;
+        },
+        for_streamline,
+    );
+}
+
+pub(super) fn discard_skipped_present_with<P, F>(
+    presenting: &Mutex<Option<P>>,
+    reset_presenting: impl FnOnce(&mut P),
+    take_streamline: impl FnOnce(bool) -> Option<F>,
+) {
+    if let Some(p) = held(presenting).as_mut() {
+        reset_presenting(p);
+    }
+    let _ = take_streamline(false);
+}
+
+#[cfg(test)]
+#[test]
+fn a_skipped_present_resets_both_histories_and_keeps_the_presenting_side() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Native {
+        id: u32,
+        anew: bool,
+        earlier: Option<u32>,
+    }
+    let presenting = Mutex::new(Some(Native { id: 7, anew: false, earlier: Some(19) }));
+    let submitted = Mutex::new(Some(101u32));
+    let earlier = Mutex::new(Some(19u32));
+    let mut asked = Vec::new();
+    discard_skipped_present_with(
+        &presenting,
+        |p| {
+            p.anew = true;
+            p.earlier = None;
+        },
+        |enabled| {
+            asked.push(enabled);
+            // As `for_streamline`: the submission is taken, and nothing given
+            // clears the earlier camera.
+            let taken = submitted.lock().unwrap().take();
+            *earlier.lock().unwrap() = None;
+            taken.filter(|_| enabled)
+        },
+    );
+    assert_eq!(*presenting.lock().unwrap(), Some(Native { id: 7, anew: true, earlier: None }));
+    assert_eq!(asked, [false]);
+    assert_eq!(*submitted.lock().unwrap(), None);
+    assert_eq!(*earlier.lock().unwrap(), None);
+    // Without a presenting side only Streamline's inputs go.
+    let none: Mutex<Option<Native>> = Mutex::new(None);
+    let mut asked = 0;
+    discard_skipped_present_with(&none, |_| panic!("no presenting side"), |_| -> Option<()> {
+        asked += 1;
+        None
+    });
+    assert_eq!(asked, 1);
+}
+
 fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     let inputs = held(&SUBMITTED).take()?;
     if !enabled {
@@ -402,6 +469,93 @@ impl ForStreamline {
             motion_vectors_dilated: abi::FALSE,
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod view_camera_tests {
+    use super::super::camera::{FAR_LIMIT, M4, View, mul};
+    use super::super::inputs::Camera;
+
+    const NEAR: f32 = 0.2;
+    const FAR: f32 = 900.0;
+    const FOV_DEGREES: f32 = 60.0;
+    const ASPECT: f32 = 16.0 / 9.0;
+    const AT: [f32; 3] = [10.0, 2.0, -5.0];
+
+    fn camera() -> Camera {
+        Camera {
+            matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [AT[0], AT[1], AT[2], 1.0]],
+            near: NEAR,
+            far: FAR,
+            fov_degrees: FOV_DEGREES,
+            aspect: ASPECT,
+        }
+    }
+
+    fn depth(view: &View, ahead: f32) -> f64 {
+        let p = [f64::from(AT[0]), f64::from(AT[1]), f64::from(AT[2] - ahead), 1.0];
+        let through = |m: &M4, v: [f64; 4]| [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum::<f64>());
+        let clip = through(&view.to_clip, through(&view.from_world, p));
+        clip[2] / clip[3]
+    }
+
+    #[test]
+    fn a_field_of_view_no_projection_has_names_no_camera() {
+        let seen = |fov: f32| View::of_dispatch(&camera(), [FAR, NEAR], fov, true).is_some();
+        assert!(seen(FOV_DEGREES.to_radians()), "positive control");
+        for fov in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -FOV_DEGREES.to_radians(), std::f32::consts::PI, 7.0] {
+            assert!(!seen(fov), "{fov}");
+        }
+    }
+
+    /// The record's two planes lie within the match's thousandth of each
+    /// other, so that a plane that is no number, which `min` and `max` pass
+    /// over, would leave the other one to match both.
+    #[test]
+    fn a_plane_that_is_no_distance_names_no_camera() {
+        let thin = Camera { near: 1.0, far: 1.0005, ..camera() };
+        let seen = |planes: [f32; 2]| View::of_dispatch(&thin, planes, FOV_DEGREES.to_radians(), true).is_some();
+        assert!(seen([1.0005, 1.0]), "positive control");
+        for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 0.0, -0.0, -1.0] {
+            assert!(!seen([bad, 1.0]) && !seen([1.0, bad]), "{bad}");
+        }
+        assert!(!seen([f32::NAN; 2]) && !seen([f32::INFINITY; 2]));
+    }
+
+    /// A far plane at infinity is close to no finite one: it matches only a
+    /// record that has it there too, whose projection then has none. By
+    /// hand, a point at distance z has depth near / z with inverted depth,
+    /// 1 - near / z without.
+    #[test]
+    fn an_infinite_far_plane_matches_only_an_infinite_one() {
+        let fov = FOV_DEGREES.to_radians();
+        let endless = Camera { far: f32::INFINITY, ..camera() };
+        for far in [f32::INFINITY, f32::MAX] {
+            assert!(View::of_dispatch(&camera(), [far, NEAR], fov, true).is_none(), "the record's is at {FAR}");
+            assert!(View::of_dispatch(&endless, [far, 2.0 * NEAR], fov, true).is_none(), "another near plane");
+            assert!(View::of_dispatch(&endless, [far, NEAR], 2.0 * fov, true).is_none(), "another field of view");
+            for inverted in [true, false] {
+                let planes = if inverted { [far, NEAR] } else { [NEAR, far] };
+                let view = View::of_dispatch(&endless, planes, fov, inverted).expect("the dispatch's camera");
+                assert!(view.to_clip.iter().chain(&view.from_world).flatten().all(|v| v.is_finite()));
+                for ahead in [NEAR, 2.0 * NEAR, 1e3] {
+                    let share = f64::from(NEAR) / f64::from(ahead);
+                    let want = if inverted { share } else { 1.0 - share };
+                    assert!((depth(&view, ahead) - want).abs() < 1e-4, "at {ahead}: {} for {want}", depth(&view, ahead));
+                }
+            }
+        }
+        assert!(View::of_dispatch(&endless, [FAR, NEAR], fov, true).is_none(), "the dispatch's is at {FAR}");
+        // What is handed on as the far distance stays a number, and the two
+        // projections undo each other.
+        let view = View::of_dispatch(&endless, [f32::INFINITY, NEAR], fov, true).expect("the dispatch's camera");
+        assert_eq!(view.far, FAR_LIMIT);
+        for (i, row) in mul(&view.to_clip, &view.from_clip).iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                assert!((v - f64::from(i == j)).abs() < 1e-9, "{i} {j}: {v}");
+            }
         }
     }
 }

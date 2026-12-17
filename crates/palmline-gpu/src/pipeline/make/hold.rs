@@ -10,7 +10,8 @@ use super::creation::{LISTED_QUEUED, QUAD_AT_CREATION, quad_prewarm};
 use super::priority::BOOSTS;
 use super::guard::PRELOAD_EXIT;
 use super::residency::{
-    DRAWN_COMMIT_LOW, GUARD_REFRESH, apply_drawn_commit_guard, commit_sample_wanted,
+    PRESSURE_SAMPLE_INTERVAL, note_commit_pressure,
+    DRAWN_COMMIT_LOW, DXIL_EVICTION_ASKED, GUARD_REFRESH, apply_drawn_commit_guard, commit_sample_wanted,
     COMMIT_SAMPLE_INTERVAL, KEPT_FOR_DRAWS, KEPT_PLAYED, LOW_COMMIT_HEADROOM_BYTES, SystemCommit,
     drawn_commit_headroom_low, keep_drawn_pipelines_enabled, keep_graphics_pipelines,
     refresh_drawn_commit_guard,
@@ -196,6 +197,9 @@ pub fn wait_until_all_made() {
     while WAITING.load(Ordering::Relaxed) > 0 && !STUCK.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(50));
     }
+    // Still on the loading screen, the watchdog fed: the driver's cache mapped now rather
+    // than at the world's first uncached pipeline (`crate::drivercache`).
+    crate::drivercache::warm_at_startup();
     AT_PHASES.store(false, Ordering::Relaxed);
     let still_waiting = WAITING.load(Ordering::Relaxed);
     if still_waiting > 0 {
@@ -207,6 +211,7 @@ pub fn wait_until_all_made() {
         );
     }
     PHASES_DONE.store(true, Ordering::Relaxed);
+    super::waits::GAMEPLAY.finish_load();
     super::contention::world_began();
     tracing::info!(
         queued_at_its_start = waiting,
@@ -273,6 +278,7 @@ pub(super) fn progress() {
         let began = Instant::now();
         let mut said_at = began;
         let mut last_commit_sample = Instant::now();
+        let mut last_pressure_sample = Instant::now();
         let mut commit_warning_active = false;
         // All that was made when one was last made, and when that was
         // ([`hold_stuck`]).
@@ -313,28 +319,57 @@ pub(super) fn progress() {
                 continue;
             }
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-            if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
-                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
-            {
-                last_commit_sample = Instant::now();
-                let _one = GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(commit) = SystemCommit::sample() {
-                    if keep_graphics_pipelines() {
-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                        if low && !commit_warning_active {
-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+            let guard_due = commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
+                && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL;
+            // Whatever the retention settings and whether pipelines are being
+            // made, when commit pressure is enabled: this thread runs for the
+            // whole session, so the level follows play.
+            let pressure_due = crate::commit_pressure::enabled()
+                && last_pressure_sample.elapsed() >= PRESSURE_SAMPLE_INTERVAL;
+            if guard_due || pressure_due {
+                // One reading for both when both are due.
+                let commit = {
+                    // The guard's reading is taken under its lock
+                    // ([`refresh_drawn_commit_guard`]); the pressure's alone
+                    // needs none.
+                    let _one = guard_due.then(|| GUARD_REFRESH.lock().unwrap_or_else(|e| e.into_inner()));
+                    let commit = SystemCommit::sample();
+                    if guard_due {
+                        last_commit_sample = Instant::now();
+                        if let Some(commit) = &commit {
+                            if keep_graphics_pipelines() {
+                                let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                                if low && !commit_warning_active {
+                                    commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
+                                }
+                                commit_warning_active = low;
+                            }
+                            // Every sample, not only a low one: a pause ends
+                            // once the headroom is back (#2446). A paused
+                            // guard is looked at whatever the settings: a
+                            // quad mask variant's worker pauses it with
+                            // drawn-pipeline retention off.
+                            if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+                                apply_drawn_commit_guard(commit, true);
+                            }
                         }
-                        commit_warning_active = low;
                     }
-                    // Every sample, not only a low one: a pause ends once
-                    // the headroom is back (#2446). A paused guard is
-                    // looked at whatever the settings: a quad mask variant's
-                    // worker pauses it with drawn-pipeline retention off.
-                    if keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-                        apply_drawn_commit_guard(&commit);
+                    commit
+                };
+                // The guard's lock is released: a rise of the level takes
+                // the mip handles' lock (`crate::mips::trim_kept`).
+                if pressure_due {
+                    last_pressure_sample = Instant::now();
+                    if let Some(commit) = &commit {
+                        note_commit_pressure(commit);
                     }
                 }
             }
+            // With `GUARD_REFRESH` released: the pause was seen here or elsewhere.
+            if DXIL_EVICTION_ASKED.swap(false, Ordering::Relaxed) {
+                crate::pipeline::evict_dxil();
+            }
+            crate::pipeline::blobs::report_writer_warnings();
             let waiting = WAITING.load(Ordering::Relaxed);
             let now = batch();
             let (made, of) = (now.finished, now.of);
@@ -399,15 +434,18 @@ pub(super) fn progress() {
                         loaded_with_blob = loaded,
                         skipped_with_blob = passed_over,
                         kept_for_play = KEPT_PLAYED.load(Ordering::Relaxed),
+                        preload_card_stopped = super::residency::PRELOAD_CARD_STOPPED.load(Ordering::Relaxed),
                         created_without_blob = compiled,
                         waited_for_a_twin = crate::pipeline::blobs::TWINS.load(Ordering::Relaxed),
                         manifest_skipped = crate::pipeline::manifest::SKIPPED.load(Ordering::Relaxed),
+                        amd_skipped_unasked = super::residency::AMD_SKIPPED_UNASKED.load(Ordering::Relaxed),
                         in_the_background = super::background::waiting(),
                         translating_s = format_args!("{:.1}", secs(&crate::pipeline::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&crate::pipeline::TRANSLATION_NS[1])),
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
                         pipeline_queue_peak = HOLD_PEAK.load(Ordering::Relaxed),
                         blob_writer_queue_peak = crate::pipeline::blobs::queue_peak(),
+                        blob_writer_skipped_full = crate::pipeline::blobs::skipped_full(),
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
@@ -434,6 +472,9 @@ pub(super) fn progress() {
                     if preload_asked(std::env::var("PALMLINE_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
+                    // The warmup's translations' code is read again only by a
+                    // pipeline made later, which translates it again.
+                    crate::pipeline::evict_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     begin_batch();
@@ -608,12 +649,27 @@ pub fn preload_done(made: u64) -> ! {
         std::thread::sleep(Duration::from_millis(100));
     }
     let not_written = crate::pipeline::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    let code = preload_exit_code(not_written);
+    crate::pipeline::blobs::report_writer_warnings();
+    tracing::info!(
+        made,
+        blobs_not_written = not_written,
+        blobs_skipped_full = crate::pipeline::blobs::skipped_full(),
+        exit_code = code,
+        "pipelines: preload done, leaving"
+    );
     // This exit skips the runner's cleanup after run() returns.
     if let Some(hook) = PRELOAD_EXIT.get() {
         hook();
     }
-    std::process::exit(0);
+    palmline_core::logging::flush();
+    std::process::exit(code);
+}
+
+/// The preload run's exit status: 1 when it left at its limit with blobs
+/// still queued for writing (a script chaining it with `&&` stops), else 0.
+pub(super) fn preload_exit_code(not_written: u64) -> i32 {
+    i32::from(not_written != 0)
 }
 
 pub(super) const PRELOAD_FLUSH_S: u64 = 120;

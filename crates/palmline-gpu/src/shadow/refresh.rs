@@ -29,12 +29,13 @@ impl Shadow {
     /// and what the title declared (diagnostics, `crate::askwhy`).
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         let _zone = palmline_tracy::zone_fine!("mirror: refresh asked");
+        let Some(offset) = self.offset_in(address) else { return };
         // The layer's card buffer: only held.
         if self.owned {
             self.owned_use(list, address, len, ask);
             return;
         }
-        let len = len.min(self.start + self.len - address);
+        let len = len.min(self.len - offset);
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
@@ -44,10 +45,11 @@ impl Shadow {
     /// or holds this copy whose card buffer is the layer's.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn refresh_asked(self: &Arc<Self>, list: &HostList, address: u64, len: u64) -> bool {
+        let Some(offset) = self.offset_in(address) else { return false };
         if self.owned {
             return list.holds_copy(self);
         }
-        let len = len.min(self.start + self.len - address);
+        let len = len.min(self.len - offset);
         list.refresh_asked(self, address as usize, len as usize)
     }
 

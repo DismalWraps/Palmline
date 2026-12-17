@@ -8,46 +8,245 @@ use std::sync::atomic::Ordering;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use super::failure::fail;
 use super::reuse::{FastMap, KEEP_BYTES};
+use super::scopes;
 
-/// A list of ours sent ahead of a submission, open, and the lease of the
-/// allocator it records from (`crate::allocators`).
-pub(super) type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
+/// A list of ours sent ahead of a submission, open, and what it records
+/// into.
+pub(super) type Small = (Backing, ID3D12GraphicsCommandList);
+
+/// What backs a [`Small`]: an allocator of the thread that opened it
+/// (`crate::allocators`), or the slot of a list opened ahead ([`ready`]),
+/// with an allocator of its own.
+pub(super) enum Backing {
+    Lease(crate::allocators::Lease),
+    Ready(super::ready::Slot),
+}
+
+/// When a list sent may be recorded again: once submission `number` has
+/// finished, and the copy queue's fence has reached `copies` (0 for a list
+/// of another queue). A copy list needs both: the submission it is numbered
+/// for goes behind its copies, but for those sent ahead of need
+/// ([`Host::try_feed_early`]) a frame of frame generation's, which waits for
+/// no copy, may take that number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct SentFor {
+    pub(super) number: u64,
+    pub(super) copies: u64,
+}
+
+impl SentFor {
+    /// Sent with or ahead of submission `number`, to a host queue.
+    pub(super) fn submission(number: u64) -> Self {
+        Self { number, copies: 0 }
+    }
+
+    /// Whether it has run, with the submissions up to `finished` finished
+    /// and the copy queue's fence at `copied`.
+    pub(super) fn done(self, finished: u64, copied: u64) -> bool {
+        self.number <= finished && self.copies <= copied
+    }
+}
+
+/// A list of [`SMALL_LISTS`] or [`COPY_LISTS`]: what it was sent for, and
+/// until that is done the lease of the allocator it was recorded from and
+/// the copies it names; then those go back and the list is used again.
+pub(super) struct Kept {
+    sent: SentFor,
+    lease: Option<crate::allocators::Lease>,
+    list: ID3D12GraphicsCommandList,
+    held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+}
 
 /// The graphics queue's lists of the layer's sends ([`Host::small_list`]:
 /// readback objects' bytes up to their copies, [`Host::small_send`]; the
-/// texture events' uploads; title lists' waits
-/// recorded anew), each with the submission it went in, the lease of the
-/// allocator it was recorded from and the copies it names, held until that
-/// submission has finished ([`FINISHED`]); then the lease goes back and the
-/// list is used again.
-type SmallList = (
-    u64,
-    Option<crate::allocators::Lease>,
-    ID3D12GraphicsCommandList,
-    Vec<std::sync::Arc<crate::shadow::Shadow>>,
-);
-pub(super) static SMALL_LISTS: Mutex<Vec<SmallList>> = Mutex::new(Vec::new());
+/// texture events' uploads; title lists' waits recorded anew).
+pub(super) static SMALL_LISTS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
-/// The copy queue's lists ([`Host::copy_send`]), each with the submission
-/// it went ahead of and the lease of the allocator it was recorded from:
-/// given back, and the list used again, once that submission has finished
-/// ([`FINISHED`]), which its queue ran behind the list's copies.
-type CopyList = (u64, Option<crate::allocators::Lease>, ID3D12GraphicsCommandList);
-pub(super) static COPY_LISTS: Mutex<Vec<CopyList>> = Mutex::new(Vec::new());
+/// The copy queue's lists ([`Host::copy_send`]).
+pub(super) static COPY_LISTS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
-pub(super) fn keep_small(number: u64, (lease, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
-    lease.closed();
-    SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
+pub(super) fn keep_small(number: u64, small: Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+    keep_sent(&SMALL_LISTS, SentFor::submission(number), small, held);
 }
 
-/// Keeps `copy`, closed and sent ahead of submission `number` on the copy
-/// queue ([`COPY_LISTS`]).
-pub(super) fn keep_copy(number: u64, (lease, list): Small) {
-    lease.closed();
-    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+/// Keeps `small`, closed and sent, until `sent` is done: in `pool`, or with
+/// the lists opened ahead where it is one of them.
+pub(super) fn keep_sent(pool: &Mutex<Vec<Kept>>, sent: SentFor, (backing, list): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+    match backing {
+        Backing::Lease(lease) => {
+            lease.closed();
+            pool.lock().unwrap_or_else(|e| e.into_inner()).push(Kept { sent, lease: Some(lease), list, held });
+        }
+        Backing::Ready(slot) => slot.rest(sent, held),
+    }
+}
+
+/// The lists of `pool` that have run give back what they hold, with `pool`
+/// unlocked: the last lease of an allocator resets it.
+pub(super) fn kept_give_back(pool: &Mutex<Vec<Kept>>, finished: u64, copied: u64) {
+    let back: Vec<_> = {
+        let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter_mut()
+            .filter(|kept| kept.lease.is_some() && kept.sent.done(finished, copied))
+            .map(|kept| (kept.lease.take(), std::mem::take(&mut kept.held)))
+            .collect()
+    };
+    drop(back);
+}
+
+/// A list of `pool` that has run, taken out to be opened again.
+pub(super) fn kept_take(pool: &Mutex<Vec<Kept>>, finished: u64, copied: u64) -> Option<ID3D12GraphicsCommandList> {
+    kept_give_back(pool, finished, copied);
+    let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let at = pool.iter().position(|kept| kept.lease.is_none())?;
+    Some(pool.swap_remove(at).list)
+}
+
+/// What a submission sends to the graphics queue ahead of its own lists
+/// (title bytes and textures), recorded into one list. Local to the
+/// submission, and gone to the queue before it ends: in a call of its own
+/// ([`Host::pre_send`]) or with the submission's lists, as the first of them
+/// ([`joins_lists`]). Its sends leave every texture in the state the next
+/// list finds it in, so either is the same to the lists.
+#[derive(Default)]
+pub(super) struct PreSend {
+    /// Open, from the first thing recorded on.
+    pub(super) list: Option<Small>,
+    /// The copies its list names, held until the submission has finished.
+    pub(super) held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// What its first send was (a `SEND_` place of `crate::queues`).
+    pub(super) kind: Option<usize>,
+    /// The title textures it writes, by host copy, and whether its first
+    /// barrier of each waits for nothing and its last leaves nothing
+    /// waiting, as [`Named::none`]: one of the submission's lists that names
+    /// the texture may need a call of its own for it ([`scopes`]).
+    pub(super) named: Vec<(usize, [bool; 2])>,
+    /// The mip handles whose uploads it has, told once they are on the queue:
+    /// from then on another thread may read the texture there
+    /// (`crate::mips::level_image`).
+    pub(super) handles: Vec<u64>,
+}
+
+/// Lists of [`PreSend`] since the last report: sent as the first of their
+/// submission's, and in a call of their own.
+pub(super) static PRE_SENDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl PreSend {
+    /// Whether the flight `t` names something it writes.
+    pub(super) fn touched_by(&self, t: &super::flights::Touch) -> bool {
+        self.named.iter().any(|(key, _)| t.textures.contains_key(key))
+            || self.held.iter().any(|copy| t.names(std::sync::Arc::as_ptr(copy) as usize))
+    }
+
+    /// Its list, closed.
+    pub(super) fn close(&self) -> Option<ID3D12CommandList> {
+        let (_, list) = self.list.as_ref()?;
+        // SAFETY: the open list of this submission; nothing records into it
+        // from here on.
+        if let Err(e) = crate::submitzones::host(|| unsafe { list.Close() }) {
+            fail(format_args!("the list sent ahead of a submission did not close: a command recorded into it was invalid ({e})"));
+        }
+        Some(ID3D12CommandList::clone(list))
+    }
+
+    /// Its list is on the graphics queue: kept until submission `number`,
+    /// with or ahead of whose lists it went, has finished.
+    pub(super) fn sent(&mut self, number: u64) {
+        let pre = std::mem::take(self);
+        if let Some(small) = pre.list {
+            keep_small(number, small, pre.held);
+        }
+        for handle in pre.handles {
+            crate::mips::sent(handle);
+        }
+    }
+}
+
+/// Whether what is sent ahead of a submission may go in one call with its
+/// lists, before them: they run on the graphics queue and are not waited for
+/// (`late`), no list of the card's own copies went ahead (`card`, which the
+/// compute queue's later lists must find a signal behind), and no compute
+/// flight is on the card (`compute`), behind which both would have to wait.
+pub(super) fn joins_lists(late: bool, queue: usize, card: bool, compute: bool) -> bool {
+    late && queue == crate::queues::GRAPHICS && !card && !compute
+}
+
+/// [`scopes::fence_groups`] for the lists from place `first` on, with `ends`
+/// and what `send` is told in places of all of `lists`.
+pub(super) fn groups_from<T, E>(
+    lists: &[T],
+    first: usize,
+    ends: &[usize],
+    mut send: impl FnMut(&[T], usize, bool) -> Result<u64, E>,
+) -> Result<(Vec<u64>, u64), E> {
+    let ends: Vec<usize> = ends.iter().map(|end| end - first).collect();
+    scopes::fence_groups(&lists[first..], &ends, |group, base, last| send(group, first + base, last))
+}
+
+#[cfg(test)]
+mod pre_send_tests {
+    use super::{groups_from, joins_lists};
+    use super::super::scopes::Scopes;
+    use crate::queues::{COMPUTE, GRAPHICS};
+
+    #[test]
+    fn it_joins_only_graphics_lists_with_nothing_else_to_order() {
+        assert!(joins_lists(true, GRAPHICS, false, false));
+        assert!(!joins_lists(false, GRAPHICS, false, false), "waited for");
+        assert!(!joins_lists(true, COMPUTE, false, false), "another queue");
+        assert!(!joins_lists(true, GRAPHICS, true, false), "card copies went ahead");
+        assert!(!joins_lists(true, GRAPHICS, false, true), "a compute flight runs");
+    }
+
+    /// The calls and signals made of `lists`, whose place 0 is the list sent
+    /// ahead, from `first` on; and the signals behind the closed groups.
+    fn calls(scopes: &Scopes, lists: &[&str], first: usize, ends: &[usize]) -> (Vec<String>, Vec<u64>) {
+        let mut out = Vec::new();
+        let mut value = 0;
+        let (marks, _) = groups_from(lists, first, ends, |group, base, _| {
+            scopes.execute(group, base, |call| out.push(call.join("+")));
+            value += 1;
+            out.push(format!("signal {value}"));
+            Ok::<_, std::convert::Infallible>(value)
+        })
+        .unwrap();
+        (out, marks)
+    }
+
+    #[test]
+    fn the_lists_are_grouped_the_same_with_it_or_without() {
+        let lists = ["pre", "a", "b", "c"];
+        let scopes = Scopes::default();
+        assert_eq!(calls(&scopes, &lists, 0, &[3]), (vec!["pre+a+b".into(), "signal 1".into(), "c".into(), "signal 2".into()], vec![1]));
+        assert_eq!(calls(&scopes, &lists, 1, &[3]), (vec!["a+b".into(), "signal 1".into(), "c".into(), "signal 2".into()], vec![1]));
+        // Nothing but the signal where every list was left out.
+        assert_eq!(calls(&scopes, &["pre"], 1, &[]), (vec!["signal 1".into()], vec![]));
+        assert_eq!(calls(&scopes, &["pre"], 0, &[]), (vec!["pre".into(), "signal 1".into()], vec![]));
+    }
+
+    #[test]
+    fn a_barrier_that_waits_for_nothing_ends_the_call_it_shares_with_it() {
+        let mut scopes = Scopes::default();
+        // It writes texture 7; the second list takes 7 from nothing.
+        scopes.title(0, [(7, [false; 2])]);
+        scopes.title(1, [(8, [false; 2])]);
+        scopes.title(2, [(7, [true, false])]);
+        let lists = ["pre", "a", "b"];
+        assert_eq!(calls(&scopes, &lists, 0, &[]).0, ["pre+a", "b", "signal 1"]);
+    }
+
+    #[test]
+    fn sent_on_its_own_it_leaves_no_empty_call_behind() {
+        let mut scopes = Scopes::default();
+        scopes.title(0, [(7, [false; 2])]);
+        scopes.title(1, [(7, [true, false])]);
+        assert_eq!(calls(&scopes, &["pre", "a"], 1, &[]).0, ["a", "signal 1"]);
+        assert_eq!(calls(&scopes, &["pre", "a"], 0, &[]).0, ["pre", "a", "signal 1"]);
+    }
 }
 
 /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence

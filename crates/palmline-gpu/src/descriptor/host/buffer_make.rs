@@ -13,25 +13,30 @@ use super::buffer_views::{
 };
 #[cfg(feature = "diagnostics")]
 use super::buffer_views::made_how;
+use crate::shadow::{BufferFailure, Shadow};
+
 use super::copy_memo::{copy_memo, find_in_list};
 use super::mirror::REFUSED_VIEWS;
 
+/// The host copy of title buffer memory at `address` (`len` bytes): from
+/// the list's memo where it keeps one, else as found now.
+pub(super) fn find_buffer(address: u64, len: u64) -> Option<crate::shadow::Found> {
+    if copy_memo() {
+        find_in_list(address, len).map(crate::shadow::Found::Shared)
+    } else {
+        crate::shadow::found(address, len)
+    }
+}
+
 pub(super) fn buffer_srv(
+    shadow: &Shadow,
     address: u64,
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    }) else {
-        null_buffer(buffer_null::NO_COPY);
-        return None;
-    };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+) -> Result<(Kept, u32), BufferFailure> {
+    let (on_grid, shift) = buffer_srv_on(shadow, address, len, desc, at)?;
+    Ok((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -104,7 +109,7 @@ fn buffer_srv_on(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Option<ID3D12Resource>, u32)> {
+) -> Result<(Option<ID3D12Resource>, u32), BufferFailure> {
     use buffer_null as w;
     let offset = shadow.offset(address);
     #[cfg(feature = "diagnostics")]
@@ -153,8 +158,7 @@ fn buffer_srv_on(
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
-            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
-            let Some((grid, at, bytes)) = grid else {
+            let (grid, at, bytes) = shadow.on_element(address, element).inspect_err(|_| {
                 once!(
                     offset,
                     element,
@@ -167,8 +171,7 @@ fn buffer_srv_on(
                 };
                 left_null(why, false, address, len, element, buffer.FirstElement);
                 null_buffer(why);
-                return None;
-            };
+            })?;
             #[cfg(feature = "diagnostics")]
             {
                 use crate::nullviews::{BUFFER_MADE, MADE_ON_GRID, MADE_ON_GRID_12};
@@ -201,7 +204,7 @@ fn buffer_srv_on(
             width,
             "buffer view: the title's view has no elements, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -217,13 +220,13 @@ fn buffer_srv_on(
             width,
             "buffer view: the host would refuse it, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
     // The console has no component mapping; one the host does not know is the default's.
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
+    let host = host().ok_or(BufferFailure::Retry)?;
     let on_grid = on_grid.map(|g| g.0);
     // The bytes of an element, as `buffer_view_ok` took them.
     let bytes = match () {
@@ -240,34 +243,27 @@ fn buffer_srv_on(
         window.map(|w| w.2),
         offset,
     );
-    Some((on_grid, shift))
+    Ok((on_grid, shift))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
-/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
+/// bytes) on its host copy, as [`buffer_srv`]; refused if the copy cannot be
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
 pub(super) fn buffer_uav(
+    shadow: &Shadow,
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
+) -> Result<(Kept, u32), BufferFailure> {
     use buffer_null as w;
-    let Some(shadow) = (if copy_memo() {
-        find_in_list(address, len).map(crate::shadow::Found::Shared)
-    } else {
-        crate::shadow::found(address, len)
-    }) else {
-        null_buffer(w::NO_COPY);
-        return None;
-    };
     let flags = shadow.host_shape().1;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered buffer view: shaders cannot write its host copy, left null");
         null_buffer(w::NOT_WRITABLE);
-        return None;
+        return Err(BufferFailure::Refused);
     }
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
@@ -305,7 +301,7 @@ pub(super) fn buffer_uav(
             once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
             left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
             null_buffer(w::OFF_ELEMENT);
-            return None;
+            return Err(BufferFailure::Refused);
         }
         buffer.FirstElement += offset / element;
     }
@@ -336,7 +332,7 @@ pub(super) fn buffer_uav(
             width,
             "unordered buffer view: the title's view has no elements, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -352,9 +348,9 @@ pub(super) fn buffer_uav(
             width,
             "unordered buffer view: the host would refuse it, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
-    let host = host()?;
+    let host = host().ok_or(BufferFailure::Retry)?;
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -369,5 +365,5 @@ pub(super) fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(shadow.buffer.clone()), shift))
+    Ok((Some(shadow.buffer.clone()), shift))
 }

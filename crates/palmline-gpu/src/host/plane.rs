@@ -91,16 +91,53 @@ impl PlaneSlots {
     }
 }
 
+/// Overflow counters of [`record_plane_pass`]: `[0]` overflow heaps made,
+/// `[1]` subresources drawn through one.
+pub(super) static PLANE_OVERFLOW: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A shader-visible view heap made for one pass when every slot of
+/// [`PLANE_VIEWS`] is still read by a list not yet run, so the rest of the
+/// pass's subresources are drawn rather than left out.
+struct PlaneOverflow {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    /// Views written in it so far.
+    used: u32,
+    capacity: u32,
+    #[cfg(feature = "diagnostics")]
+    step: u32,
+}
+
+// SAFETY: D3D12 descriptor heaps are free-threaded.
+unsafe impl Send for PlaneOverflow {}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for PlaneOverflow {
+    fn drop(&mut self) {
+        for i in 0..self.used {
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + (i * self.step) as usize };
+            crate::shows::wrote(cpu, None, "a pass's overflow heap was retired");
+        }
+    }
+}
+
 /// The slots one [`record_plane_pass`] took, held by its list
 /// ([`HostList::hold`]) until the list is reset; they are then given back
-/// fenced at the last submission started.
+/// fenced at the last submission started, and an overflow heap is dropped
+/// once every submission running then has finished.
 struct PlaneSlotsLease {
     pass: &'static PlanePass,
     slots: Vec<u32>,
+    overflow: Option<PlaneOverflow>,
 }
 
 impl Drop for PlaneSlotsLease {
     fn drop(&mut self) {
+        if let Some(overflow) = self.overflow.take() {
+            super::retiring::retire(overflow);
+        }
         if self.slots.is_empty() {
             return;
         }
@@ -342,24 +379,64 @@ pub(super) fn record_plane_pass(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
-    let mut lease = PlaneSlotsLease { pass, slots: Vec::new() };
+    let mut lease = PlaneSlotsLease { pass, slots: Vec::new(), overflow: None };
+    let total = slices * mips;
     'draws: for slice in 0..slices {
         for mip in 0..mips {
-            let taken = pass.slots.lock().unwrap_or_else(|e| e.into_inner()).take(FINISHED.load(Ordering::Acquire));
-            let Some(slot) = taken else {
-                // Every slot is read by a list not yet run: the rest of the
-                // pass is left out rather than overwrite a view in use.
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(
-                        slots = PLANE_VIEWS,
-                        "depth planes: every view slot of the plane pass is in use by a list not yet run; \
-                         the pass's draws are left out until one is free (said once)"
-                    );
-                });
+            // Once in an overflow heap, the pass stays there: the list's heap
+            // is set once at the switch.
+            let (cpu, gpu) = if let Some(o) = lease.overflow.as_mut().filter(|o| o.used < o.capacity) {
+                let at = o.used;
+                o.used += 1;
+                PLANE_OVERFLOW[1].fetch_add(1, Ordering::Relaxed);
+                (o.cpu + (at * pass.step) as usize, o.gpu + u64::from(at * pass.step))
+            } else if lease.overflow.is_some() {
                 break 'draws;
+            } else {
+                let taken = pass.slots.lock().unwrap_or_else(|e| e.into_inner()).take(FINISHED.load(Ordering::Acquire));
+                match taken {
+                    Some(slot) => {
+                        lease.slots.push(slot);
+                        (pass.cpu + (slot * pass.step) as usize, pass.gpu + u64::from(slot * pass.step))
+                    }
+                    None => {
+                        // Every slot is read by a list not yet run: the rest
+                        // of the pass is drawn through a heap made for it
+                        // rather than overwrite a view in use or be left out.
+                        let left = total - (slice * mips + mip);
+                        let Some(mut o) = plane_overflow(&host.device, left, pass.step) else {
+                            static SAID: std::sync::Once = std::sync::Once::new();
+                            SAID.call_once(|| {
+                                tracing::warn!(
+                                    slots = PLANE_VIEWS,
+                                    "depth planes: every view slot of the plane pass is in use by a list not yet \
+                                     run and no overflow heap could be made; the pass's draws are left out until \
+                                     one is free (said once)"
+                                );
+                            });
+                            break 'draws;
+                        };
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| {
+                            tracing::info!(
+                                slots = PLANE_VIEWS,
+                                "depth planes: every view slot of the plane pass is in use by a list not yet run; \
+                                 the rest of a pass is drawn through a heap made for it (said once)"
+                            );
+                        });
+                        PLANE_OVERFLOW[0].fetch_add(1, Ordering::Relaxed);
+                        PLANE_OVERFLOW[1].fetch_add(1, Ordering::Relaxed);
+                        o.used = 1;
+                        // SAFETY: an open list; the heap lives until every
+                        // submission running when the lease is dropped has
+                        // finished.
+                        unsafe { list.SetDescriptorHeaps(&[Some(o.heap.clone())]) };
+                        let at = (o.cpu, o.gpu);
+                        lease.overflow = Some(o);
+                        at
+                    }
+                }
             };
-            lease.slots.push(slot);
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -390,12 +467,8 @@ pub(super) fn record_plane_pass(
                 continue;
             };
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
             unsafe {
@@ -423,9 +496,35 @@ pub(super) fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
-    if !lease.slots.is_empty() {
+    if !lease.slots.is_empty() || lease.overflow.is_some() {
         host_list.hold(Box::new(lease));
     }
+}
+
+/// A shader-visible view heap of `count` views for the rest of a plane
+/// pass ([`PlaneOverflow`]); `None` where the host refused it.
+fn plane_overflow(device: &ID3D12Device, count: u32, _step: u32) -> Option<PlaneOverflow> {
+    // SAFETY: a valid description of a shader-visible view heap.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: count.max(1),
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+    }
+    .ok()?;
+    // SAFETY: a live heap.
+    let (cpu, gpu) = unsafe { (heap.GetCPUDescriptorHandleForHeapStart().ptr, heap.GetGPUDescriptorHandleForHeapStart().ptr) };
+    Some(PlaneOverflow {
+        heap,
+        cpu,
+        gpu,
+        used: 0,
+        capacity: count.max(1),
+        #[cfg(feature = "diagnostics")]
+        step: _step,
+    })
 }
 
 /// The subresources of a depth plane of `mips` by `slices` that a twin

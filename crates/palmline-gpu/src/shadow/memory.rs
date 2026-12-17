@@ -270,6 +270,16 @@ pub(crate) fn let_go_idle_from<T, F: Fn(&T) -> bool>(
     }
 }
 
+/// Lets a copy the tables gave up go once the submissions running now have
+/// finished. Its drop takes back counts and releases host objects, nothing a
+/// thread waits for, so the reaper does it; charged whole, whoever else holds
+/// the copy.
+pub(super) fn retire_copy(shadow: Arc<Shadow>) {
+    let card = shadow.card.as_ref().map_or(0, |card| card.size);
+    let bytes = usize::try_from(shadow.len.saturating_add(card)).unwrap_or(usize::MAX);
+    crate::host::retire_release(bytes, shadow);
+}
+
 fn retire_idle(gone: Vec<Arc<Shadow>>) {
     let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
     crate::host::trail(|| {

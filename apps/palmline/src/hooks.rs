@@ -68,12 +68,14 @@ pub use streaming::video_planes;
 #[cfg(feature = "diagnostics")]
 pub use streaming::mip_counts;
 pub use tables::{descriptor_tables, global_tables, view_pool_free};
-pub use title_guards::{fw_pool_worker, ground_check, pool_bounds, stall_break, world_unload};
+pub use title_guards::{
+    child_guard, frame_batch_take, fw_pool_worker, ground_check, pool_bounds, stall_break, worker_pools, world_unload,
+};
 pub use upscaler::{camera_source, frame_reset_for_hud, own_upscaler_sizes, upscaler_mode, upscaler_mode_pick_only};
 pub(crate) use upscaler::title_tls_block;
 pub use wcheap::wcheap_final;
 pub(crate) use wcheap::{lock_at, resource_at};
-pub use world::{first_person, lod_scale, rain_height_range, settings, stream_band_choice};
+pub use world::{first_person, lod_scale, rain_height_range, rt_ultra, settings, stream_band_choice};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have

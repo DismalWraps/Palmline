@@ -7,11 +7,16 @@
 //!   pool state.
 //! - [`stall_break`]: a watchdog's break for a debugger, which ends the
 //!   game on the PC.
+//! - [`frame_batch_take`]: a job batch's take of a context that breaks
+//!   when the small pool is empty instead of waiting for one.
 //! - [`world_unload`] and [`ground_check`]: null reads of the title's
 //!   (an object of the old world already gone when it is destroyed on a
 //!   save load or a mode change; a character's ground contacts gone at a
 //!   teleport), ported from sixm's native crash guards (traidy2222,
 //!   GPL-3.0-or-later). `PALMLINE_TITLE_NULL_GUARDS=0` leaves both out.
+//! - [`child_guard`]: a composite entity's child that is gone (a null
+//!   vtable) is skipped instead of called. `PALMLINE_CHILD_GUARD=0`
+//!   leaves it out.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -193,6 +198,8 @@ const NULL_GUARDS: &str = "PALMLINE_TITLE_NULL_GUARDS";
 static GONE_OBJECTS: AtomicU64 = AtomicU64::new(0);
 /// How often a ground check found a count of contacts and no list.
 static NO_CONTACT_LIST: AtomicU64 = AtomicU64::new(0);
+/// How often a composite entity met a child with no vtable and skipped it.
+static GONE_CHILDREN: AtomicU64 = AtomicU64::new(0);
 
 /// `jmp [rip+0]; <to>`.
 fn jump_to(to: usize) -> [u8; 14] {
@@ -289,10 +296,14 @@ fn report_guards() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("palmline-title-guards".into()).spawn(|| {
-            let mut said = (0, 0);
+            let mut said = (0, 0, 0);
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(10));
-                let now = (GONE_OBJECTS.load(Ordering::Relaxed), NO_CONTACT_LIST.load(Ordering::Relaxed));
+                let now = (
+                    GONE_OBJECTS.load(Ordering::Relaxed),
+                    NO_CONTACT_LIST.load(Ordering::Relaxed),
+                    GONE_CHILDREN.load(Ordering::Relaxed),
+                );
                 if now.0 != said.0 {
                     tracing::warn!(
                         "title guard: the world teardown met {} object(s) already gone and left them be (title+0x810bb0; the title would have stopped)",
@@ -303,6 +314,12 @@ fn report_guards() {
                     tracing::warn!(
                         "title guard: {} ground check(s) found contacts counted and no list, and took no ground (title+0x33ae923; the title would have read near 0)",
                         now.1
+                    );
+                }
+                if now.2 != said.2 {
+                    tracing::warn!(
+                        "title guard: composite entities met {} child(ren) with no vtable and skipped them (title+0xdab0ee / title+0xdab157; the title would have read 0x28)",
+                        now.2
                     );
                 }
                 said = now;
@@ -395,6 +412,277 @@ pub fn ground_check(blake3_hex: &str, base: usize, image_size: usize) {
             report_guards();
         }
         Err(e) => tracing::warn!("title guard: the ground check at title+{:#x} is left as it is ({e}): {WITHOUT}", g.rva),
+    }
+}
+
+// ------------------------------------------------------ worker-object pools
+
+/// The switch of [`worker_pools`]: on unless `0`.
+const POOL_ROOM: &str = "PALMLINE_POOL_ROOM";
+
+/// The most objects a worker pool may hold: its free list numbers them in 17 bits, and 0x1FFFE
+/// marks it empty.
+const POOL_MOST: u32 = 0x1_FFF0;
+
+/// How many times the size its configuration asks a worker pool takes.
+const POOL_TIMES: u32 = 2;
+
+/// The objects a pool whose configuration asks `asked` holds room for: [`POOL_TIMES`] as many,
+/// at most [`POOL_MOST`], and never fewer than asked.
+const fn pool_grown(asked: u32) -> u32 {
+    let wanted = asked.saturating_mul(POOL_TIMES);
+    let most = if asked > POOL_MOST { asked } else { POOL_MOST };
+    if wanted > most { most } else { wanted }
+}
+
+/// The table's worker pools and the image's base, once [`worker_pools`] found them.
+static WORKER_POOLS: std::sync::OnceLock<(palmline_game::hooks::WorkerPools, usize)> = std::sync::OnceLock::new();
+
+/// The size each pool's configuration asked, in the table's order (0: not asked yet).
+static POOL_ASKED: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// The most objects each pool held in use when looked at, in the table's order.
+static POOL_PEAKS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// In place of the title's configuration lookup at the three calls that make the worker pools:
+/// its answer, grown for a pool of the table (by the hash asked), and said.
+extern "system" fn pool_size(buckets: usize, count: u32, hash: u32, fallback: u32) -> u32 {
+    let Some(&(pools, base)) = WORKER_POOLS.get() else { return fallback };
+    // SAFETY: the title's lookup of this exact image (compared before the calls were changed),
+    // with the arguments its call passed.
+    let lookup: extern "system" fn(usize, u32, u32, u32) -> u32 =
+        unsafe { std::mem::transmute(base + pools.lookup_rva) };
+    let asked = lookup(buckets, count, hash, fallback);
+    let Some(at) = pools.pools.iter().position(|p| p.hash == hash) else { return asked };
+    let room = pool_grown(asked);
+    POOL_ASKED[at].store(asked, Ordering::Relaxed);
+    tracing::info!(
+        "title guard: the worker pool of {}-byte objects (hash {hash:#010x}) holds {room} objects, its configuration asked {asked} ({POOL_ROOM}=0 keeps that)",
+        pools.pools[at].bytes,
+    );
+    room
+}
+
+/// `N` bytes of this process at `address`; `None` where they cannot be read.
+#[cfg(windows)]
+fn peek<const N: usize>(address: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if address < 0x1_0000 {
+        return None;
+    }
+    let mut value = [0u8; N];
+    let mut done = 0usize;
+    // SAFETY: the kernel copies at most `N` bytes into `value`, and fails where nothing can be
+    // read.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), address as *const _, value.as_mut_ptr().cast(), N, &mut done) };
+    (ok != 0 && done == N).then_some(value)
+}
+
+#[cfg(not(windows))]
+fn peek<const N: usize>(_address: usize) -> Option<[u8; N]> {
+    None
+}
+
+/// One pool's objects in use and its room, read from the pool its global holds; `None` before
+/// the title made it.
+fn pool_now(base: usize, pool: &palmline_game::hooks::WorkerPool) -> Option<(u32, u32)> {
+    let made = usize::try_from(u64::from_le_bytes(peek::<8>(base + pool.global_rva)?)).ok()?;
+    let room = u32::from_le_bytes(peek::<4>(made.checked_add(0xC)?)?);
+    let used = u32::from_le_bytes(peek::<4>(made.checked_add(0x10)?)?);
+    Some((used, room))
+}
+
+/// The pool line: each pool's objects in use, the most seen in use since the start and its
+/// room, by the bytes of its objects, and the sizes their configuration asked. `-` for a pool
+/// not made yet.
+fn pool_line(pools: &palmline_game::hooks::WorkerPools, base: usize, grown: bool) -> Option<String> {
+    let mut any = false;
+    let parts: Vec<String> = pools
+        .pools
+        .iter()
+        .enumerate()
+        .map(|(at, p)| match pool_now(base, p) {
+            Some((used, room)) => {
+                any = true;
+                let most = POOL_PEAKS[at].fetch_max(used, Ordering::Relaxed).max(used);
+                format!("{} B {used}/{most}/{room}", p.bytes)
+            }
+            None => format!("{} B -", p.bytes),
+        })
+        .collect();
+    let asked: Vec<String> = POOL_ASKED.iter().map(|a| a.load(Ordering::Relaxed).to_string()).collect();
+    any.then(|| {
+        format!(
+            "title worker pools (in use/most/room): {}; asked {}; grown {grown} ({POOL_ROOM})",
+            parts.join(", "),
+            asked.join("/"),
+        )
+    })
+}
+
+/// Starts the thread of the pool line: every 10 s the pools are looked at for their peak, and
+/// every 60 s (and at the first look that finds them made) the line is said.
+fn report_pools(pools: palmline_game::hooks::WorkerPools, base: usize, grown: bool) {
+    let spawned = std::thread::Builder::new().name("palmline-worker-pools".into()).spawn(move || {
+        let mut looks = 0u32;
+        let mut said = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            looks = looks.wrapping_add(1);
+            let line = pool_line(&pools, base, grown);
+            if let Some(line) = line
+                && (!said || looks.is_multiple_of(6))
+            {
+                tracing::info!("{line}");
+                said = true;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::debug!("title guard: no thread for the worker pool line ({e})");
+    }
+}
+
+/// Grows the title's three worker-object pools in the image at `base`
+/// (`palmline_game::hooks::Hooks::worker_pools`) to twice the size their configuration asks,
+/// at most what their free lists can number: [`pool_size`] takes the place of the three calls
+/// asking it. A worker that finds one empty stops the title at its own assertion; a session ended
+/// so 27 minutes in, seven workers at once. Only for the build the table is for, and only when the
+/// lookup's start and each call with the `mov r8d` naming its hash are the table's, byte for
+/// byte; a pool whose call differs keeps its size. `PALMLINE_POOL_ROOM=0` leaves the sizes as
+/// asked; the pool line is said either way. Call before the title runs.
+pub fn worker_pools(blake3_hex: &str, base: usize, image_size: usize) {
+    let Some(w) = palmline_game::hooks::hooks(blake3_hex).and_then(|h| h.worker_pools) else {
+        tracing::debug!("hook: none for this build (worker pools)");
+        return;
+    };
+    let grown = !(std::env::var_os(POOL_ROOM).is_some() && !palmline_core::switch::on(POOL_ROOM));
+    let fits = inside(w.lookup_rva, w.lookup_start.len(), image_size)
+        && w.pools.iter().all(|p| inside(p.names_rva, 6, image_size) && inside(p.call.rva, 5, image_size))
+        && w.pools.iter().all(|p| inside(p.global_rva, 8, image_size));
+    if !fits {
+        tracing::warn!("hook: the worker pools' code lies outside the image; they keep the sizes their configuration asks");
+        return;
+    }
+    if WORKER_POOLS.set((w, base)).is_err() {
+        return;
+    }
+    report_pools(w, base, grown);
+    if !grown {
+        tracing::info!("hook: the title's worker pools keep the sizes their configuration asks ({POOL_ROOM}=0)");
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above), read only.
+    let lookup_same =
+        unsafe { std::slice::from_raw_parts((base + w.lookup_rva) as *const u8, w.lookup_start.len()) } == w.lookup_start;
+    if !lookup_same {
+        tracing::warn!("hook: the worker pools' size lookup at title+{:#x} is not the table's; they keep their sizes", w.lookup_rva);
+        return;
+    }
+    let mut placed = 0;
+    for p in &w.pools {
+        let mut names = vec![0x41, 0xB8];
+        names.extend_from_slice(&p.hash.to_le_bytes());
+        // SAFETY: inside the mapped image (checked above), read only.
+        let names_same = unsafe { std::slice::from_raw_parts((base + p.names_rva) as *const u8, names.len()) } == names;
+        if !names_same {
+            tracing::warn!("hook: the worker pool call at title+{:#x} does not name hash {:#010x}; that pool keeps its size", p.call.rva, p.hash);
+            continue;
+        }
+        // SAFETY: a direct call of this exact image to the lookup, compared by `call_site`;
+        // `pool_size` takes the lookup's arguments and calls it; no title code runs yet.
+        match unsafe { palmline_loader::call_site(base + p.call.rva, &p.call.bytes, pool_size as *const () as usize) } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!("hook: the worker pool call at title+{:#x} not changed: {e}; that pool keeps its size", p.call.rva),
+        }
+    }
+    tracing::info!("hook: {placed} of the title's 3 worker pools are made twice the size their configuration asks ({POOL_ROOM}=0 keeps it)");
+}
+
+/// Keeps the title's take of a frame batch context from breaking on an
+/// empty pool, in the image at `base`, if it is a build we have it for
+/// (`palmline_game::hooks::FrameBatchTake`, issue #2989): the take's breakpoint
+/// is caught and the take sent back to its test once a context is back
+/// (`palmline_loader::frame_batch_take`). Call before the title runs.
+/// Registration adds a process-wide exception callback, so it is placed only
+/// where the image's own code matches the table byte for byte, and the
+/// handler acts on that one breakpoint with the pool reading empty: every
+/// other exception goes on to the search as it would, including a debugger's
+/// breakpoint anywhere else.
+pub fn frame_batch_take(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "a take that finds the frame batch pool empty breaks the title (#2989)";
+    let Some(t) = palmline_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_batch_take.as_ref()) else {
+        tracing::debug!("hook: none for this build (frame batch take): {WITHOUT}");
+        return;
+    };
+    let (retest, breaks) = (base + t.retest.rva, base + t.breaks);
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the test's bytes and the int3 lie in its code.
+    let (test, int3) = unsafe { (std::slice::from_raw_parts(retest as *const u8, t.retest.old.len()), *(breaks as *const u8)) };
+    if test != t.retest.old || int3 != 0xCC {
+        tracing::warn!(
+            "hook: frame batch take at title+{:#x} not placed: the take's test or its int3 is not the code expected; {WITHOUT}",
+            t.retest.rva
+        );
+        return;
+    }
+    let take = palmline_loader::frame_batch_take::EmptyTake {
+        pool: base + t.pool,
+        free_head: t.free_head,
+        free_index: t.free_index,
+        free_none: t.free_none,
+        breaks,
+        retest,
+        empty_rsi: t.empty_rsi,
+    };
+    // SAFETY: the bytes just compared are the take's test of the head (rcx
+    // and rax only) and the int3 it jumps to; `pool` is the image's pointer
+    // to the pool, which once made stays committed.
+    use palmline_loader::frame_batch_take::Install;
+    match unsafe { palmline_loader::frame_batch_take::install(take) } {
+        Install::Done => tracing::info!(
+            site = format_args!("{:#x}", t.breaks),
+            "hook: a frame batch take that finds the pool empty waits for a context and tests again (#2989)"
+        ),
+        Install::AlreadyInstalled => tracing::debug!("hook: frame batch take already in place"),
+        Install::RegistrationFailed => tracing::warn!(
+            "hook: frame batch take at title+{:#x} not placed: the system did not register the exception handler; {WITHOUT}",
+            t.breaks
+        ),
+    }
+}
+
+#[cfg(test)]
+mod frame_batch_take_tests {
+    use crate::hooks::RETAIL_BUILD;
+
+    /// The table's test of the head says what its fields say: the load of
+    /// the pool's pointer (RIP-relative), the head's offset, the empty
+    /// index compared, and the `je` to the int3.
+    #[test]
+    fn the_takes_test_names_the_pool_the_head_and_the_int3() {
+        let t = palmline_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.frame_batch_take).expect("the build's entry");
+        let code = t.retest.old;
+        let rel = |at: usize| i32::from_le_bytes(code[at..at + 4].try_into().unwrap()) as i64;
+        assert_eq!(code.len(), 22);
+        // mov rcx, [rip+disp32]: the pointer to the pool.
+        assert_eq!(&code[..3], &[0x48, 0x8B, 0x0D]);
+        assert_eq!(t.retest.rva as i64 + 7 + rel(3), t.pool as i64);
+        // mov rax, [rcx+disp8]: the head. disp8 is signed, not a byte value.
+        assert_eq!(&code[7..10], &[0x48, 0x8B, 0x41]);
+        assert_eq!(code[10] as i8 as i64, t.free_head as i64);
+        // cmp eax, imm32: the empty index, inside the index bits. imm32 is an
+        // unsigned immediate, not a sign-extended number.
+        assert_eq!(code[11], 0x3D);
+        assert_eq!(
+            u32::from_le_bytes(code[12..16].try_into().unwrap()) as u64,
+            t.free_none
+        );
+        assert_eq!(t.free_none & t.free_index, t.free_none);
+        // je rel32 to the int3.
+        assert_eq!(&code[16..18], &[0x0F, 0x84]);
+        assert_eq!(t.retest.rva as i64 + 22 + rel(18), t.breaks as i64);
     }
 }
 
@@ -532,6 +820,19 @@ mod tests {
         assert_eq!(COUNT.load(Ordering::Relaxed), 1);
     }
 
+    /// A worker pool takes twice the size asked, at most what its free list can number, and
+    /// never less than asked.
+    #[test]
+    fn worker_pools_take_twice_the_size_asked() {
+        assert_eq!(pool_grown(0), 0);
+        assert_eq!(pool_grown(1), 2);
+        assert_eq!(pool_grown(20_000), 40_000);
+        assert_eq!(pool_grown(POOL_MOST / 2 + 1), POOL_MOST);
+        assert_eq!(pool_grown(POOL_MOST), POOL_MOST);
+        assert_eq!(pool_grown(POOL_MOST + 5), POOL_MOST + 5);
+        assert_eq!(pool_grown(u32::MAX), u32::MAX);
+    }
+
     /// The table's head of the world teardown is the one the stub test
     /// runs.
     #[test]
@@ -540,5 +841,125 @@ mod tests {
             .and_then(|h| h.world_unload)
             .expect("the retail build's world teardown");
         assert_eq!(w.bytes, WORLD_HEAD);
+    }
+}
+
+// ------------------------------------------------------------ child guard
+
+/// The switch of [`child_guard`]: on unless `0`.
+const CHILD_GUARD: &str = "PALMLINE_CHILD_GUARD";
+
+/// `add qword [rsp], <by>; ret`: back to the title `by` bytes past where
+/// the call over the site returns.
+fn skip_return(code: &mut Vec<u8>, by: u8) {
+    code.extend_from_slice(&[0x48, 0x83, 0x04, 0x24, by, 0xC3]);
+}
+
+/// The stub called over the first loop's `mov rax, [r15]; call [rax+28h]`
+/// (the table's `pass_on.bytes`): a child with a vtable gets the call as
+/// before (a jump, so the callee returns where the call would have); one
+/// with none is counted and the loop goes on at its test (`by` bytes past
+/// the return), past the copy of the state into the child. `rax` is free
+/// there (the test loads it again).
+fn pass_on_stub(by: u8, counter: &'static AtomicU64) -> Vec<u8> {
+    // mov rax, [r15]; test rax, rax; jz +3; jmp [rax+28h]
+    let mut code = vec![0x49, 0x8B, 0x07, 0x48, 0x85, 0xC0, 0x74, 0x03, 0xFF, 0x60, 0x28];
+    count(&mut code, counter);
+    skip_return(&mut code, by);
+    code
+}
+
+/// The stub called over the second loop's `mov edx, <type>` (the table's
+/// `ask.bytes`, kept): a child with a vtable is asked as before; one with
+/// none is counted and the loop goes on at its next child (`by` bytes past
+/// the return), with `rax` as it was.
+fn ask_stub(site: &[u8], by: u8, counter: &'static AtomicU64) -> Vec<u8> {
+    // cmp qword [rdi], 0; je <skip>
+    let mut code = vec![0x48, 0x83, 0x3F, 0x00, 0x74, site.len() as u8 + 1];
+    code.extend_from_slice(site); // mov edx, <type>
+    code.push(0xC3);
+    code.push(0x50); // push rax
+    count(&mut code, counter);
+    code.push(0x58); // pop rax
+    skip_return(&mut code, by);
+    code
+}
+
+/// Guards a composite entity's two loops over its children in the image at
+/// `base` (`palmline_game::hooks::Hooks::child_guard`): a child whose
+/// vtable is null (gone, its memory given back or cleared) is skipped,
+/// nothing is called on it and nothing is written to it, instead of the
+/// title faulting with a read of 0x28. Only for the build the table is for
+/// and only when the sites and the places they go on at are the table's,
+/// byte for byte; `PALMLINE_CHILD_GUARD=0` leaves both as they are. Call
+/// before the title runs.
+pub fn child_guard(blake3_hex: &str, base: usize, image_size: usize) {
+    const WITHOUT: &str = "a child with no vtable ends the game as before";
+    let Some(c) = palmline_game::hooks::hooks(blake3_hex).and_then(|h| h.child_guard) else {
+        tracing::debug!("title guard: none for this build (composite children)");
+        return;
+    };
+    if std::env::var_os(CHILD_GUARD).is_some() && !palmline_core::switch::on(CHILD_GUARD) {
+        tracing::info!("title guard: a composite entity's children are left as the title's ({CHILD_GUARD}=0)");
+        return;
+    }
+    let sites = [c.pass_on, c.ask];
+    for s in sites {
+        if !inside(s.rva, s.bytes.len(), image_size) || !inside(s.skip_rva, s.skip_bytes.len(), image_size) {
+            tracing::warn!("title guard: a composite entity's loop lies outside the image: {WITHOUT}");
+            return;
+        }
+        // SAFETY: inside the mapped image (checked above), read only.
+        let same = unsafe { std::slice::from_raw_parts((base + s.skip_rva) as *const u8, s.skip_bytes.len()) } == s.skip_bytes;
+        let by = s.skip_rva.checked_sub(s.rva + 5).and_then(|by| u8::try_from(by).ok()).filter(|&by| by < 0x80);
+        if !same || by.is_none() {
+            tracing::warn!("title guard: a composite entity's loop at title+{:#x} is not the table's: {WITHOUT}", s.rva);
+            return;
+        }
+    }
+    let by = |s: palmline_game::hooks::SkipSite| (s.skip_rva - (s.rva + 5)) as u8;
+    let stubs = [pass_on_stub(by(c.pass_on), &GONE_CHILDREN), ask_stub(c.ask.bytes, by(c.ask), &GONE_CHILDREN)];
+    let mut placed = 0;
+    for (s, stub) in sites.iter().zip(&stubs) {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`; `call_stub` compares the bytes (whole instructions, entered
+        // only at the first) before writing; the stub does what they did
+        // for a child with a vtable; no title code runs yet.
+        match unsafe { palmline_loader::call_stub(base + s.rva, s.bytes, stub) } {
+            Ok(()) => placed += 1,
+            Err(e) => tracing::warn!("title guard: a composite entity's loop at title+{:#x} is left as it is ({e})", s.rva),
+        }
+    }
+    if placed == sites.len() {
+        tracing::info!(
+            "title guard: composite entities skip a child with no vtable (title+{:#x}, title+{:#x}; {CHILD_GUARD}=0 leaves them out)",
+            c.pass_on.rva,
+            c.ask.rva
+        );
+        report_guards();
+    }
+}
+
+#[cfg(test)]
+mod child_guard_tests {
+    use super::*;
+
+    static NONE: AtomicU64 = AtomicU64::new(0);
+
+    /// The stubs are those of the disassembly: the call kept for a child
+    /// with a vtable, the way on `by` bytes past the return for one
+    /// without, and room in a stub slot.
+    #[test]
+    fn the_child_stubs_skip_by_the_tables_distance() {
+        let p = pass_on_stub(0x2C, &NONE);
+        assert_eq!(p[..11], [0x49, 0x8B, 0x07, 0x48, 0x85, 0xC0, 0x74, 0x03, 0xFF, 0x60, 0x28]);
+        assert_eq!(p[p.len() - 6..], [0x48, 0x83, 0x04, 0x24, 0x2C, 0xC3]);
+        let a = ask_stub(&[0xBA, 0x90, 0x82, 0x45, 0x1D], 0x3A, &NONE);
+        // cmp qword [rdi], 0; je over `mov edx, ..; ret`
+        assert_eq!(a[..6], [0x48, 0x83, 0x3F, 0x00, 0x74, 6]);
+        assert_eq!(a[6..12], [0xBA, 0x90, 0x82, 0x45, 0x1D, 0xC3]);
+        assert_eq!(a[12], 0x50);
+        assert_eq!(a[a.len() - 7..], [0x58, 0x48, 0x83, 0x04, 0x24, 0x3A, 0xC3]);
+        assert!(p.len() <= 48 && a.len() <= 48, "{} / {}", p.len(), a.len());
     }
 }

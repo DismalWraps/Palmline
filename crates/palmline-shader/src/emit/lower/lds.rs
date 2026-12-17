@@ -155,9 +155,20 @@ impl<'a> Lower<'a> {
             Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
             _ => None,
         };
+        // by hash (`by_hash::GROUP_SCANS`): an address made from the group id is kept inside
+        // the LDS the console allocates, as the console's own range check keeps it: a read
+        // past it gives 0, a write past it is dropped (`inside` below)
+        let title = match (&self.bounds, addr.as_ref()) {
+            (Some((title, derived)), Some(Operand::Vector { reg, .. }))
+                if inst.read(Reg::V(*reg)).is_some_and(|v| derived.contains(&v)) =>
+            {
+                Some(*title)
+            }
+            _ => None,
+        };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
         // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
@@ -167,8 +178,27 @@ impl<'a> Lower<'a> {
                 let z = l.s.m.i32(0);
                 index = l.s.m.select(c, g, index, z);
             }
+            let inside = title.map(|t| {
+                let (k, z) = (l.s.m.i32(t), l.s.m.i32(0));
+                let inside = l.s.m.cmp(c, pred::IULT, index, k);
+                index = l.s.m.select(c, inside, index, z);
+                inside
+            });
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            (l.s.m.element(c, lds, index), inside)
+        };
+        // a value read where `inside` says the address was past the console's LDS: 0
+        let kept = |l: &mut Self, x: V, inside: Option<V>| match inside {
+            Some(inside) => {
+                let z = l.s.m.i32(0);
+                l.s.m.select(l.cur, inside, x, z)
+            }
+            None => x,
+        };
+        // the lanes that write: those of `guard` whose address is inside
+        let within = |l: &mut Self, inside: Option<V>| match (guard, inside) {
+            (Some(g), Some(inside)) => Some(l.s.m.bin(l.cur, Bin::And, g, inside)),
+            (g, inside) => g.or(inside),
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -202,7 +232,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -212,6 +242,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = kept(self, w, inside);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -254,7 +285,8 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use crate::emit::bitcode::Rmw;
-                let at = self.begin_guarded(guard);
+                let write = within(self, inside);
+                let at = self.begin_guarded(write);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -273,8 +305,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, inside) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = kept(self, x, inside);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -307,9 +340,20 @@ impl<'a> Lower<'a> {
                     stores.push((off + 4 * k as u32, x));
                 }
             }
+            if title.is_some() {
+                // (each dword with its own check)
+                for (off, x) in stores {
+                    let (p, inside) = dword(self, off);
+                    let write = within(self, inside);
+                    let at = self.begin_guarded(write);
+                    self.s.m.store(self.cur, p, x);
+                    self.end_guarded(at, &[]);
+                }
+                return Ok(());
+            }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, _) = dword(self, off);
                 self.s.m.store(self.cur, p, x);
             }
             self.end_guarded(at, &[]);
@@ -345,7 +389,17 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p, inside) = dword(self, offset);
+        // (a lane whose address is past the console's LDS gets 0 back and changes nothing)
+        let outside = match (guard, inside) {
+            (Some(g), Some(_)) => {
+                let lost = kept(self, outside, inside);
+                self.s.m.select(self.cur, g, lost, outside)
+            }
+            (None, Some(_)) => kept(self, outside, inside),
+            _ => outside,
+        };
+        let guard = within(self, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
@@ -477,6 +531,98 @@ impl<'a> Lower<'a> {
         let qd = self.s.m.bin(c, Bin::Or, data, quiet);
         let sd = snan(self, data);
         self.s.m.select(c, sd, qd, r)
+    }
+
+    /// Whether IR block `b`'s wave reductions go through LDS ([`Self::lds_reduction`]).
+    pub(super) fn scans(&self, b: usize) -> bool {
+        !self.local && self.scan.as_ref().is_some_and(|(_, _, blocks)| blocks.get(b).copied().unwrap_or(false))
+    }
+
+    /// `by_hash::GROUP_SCANS`: the wave reduction `op` of `x` (`ident` for none), or its prefix
+    /// (`Some(inclusive)`, sums only), over the console's wave, through a dword per thread of
+    /// LDS between two group barriers: each thread writes its value, then reads its console
+    /// wave's (those past the group give `ident`) and combines them in a balanced tree.
+    /// Every thread of the group must get here (`lane_analysis::scan_blocks`). As i32 bits.
+    pub(super) fn lds_reduction(&mut self, op: crate::emit::wave::Op, x: V, prefix: Option<bool>, ident: u32) -> V {
+        let (slot, width) = self.scan.as_ref().map(|&(slot, width, _)| (slot, width)).expect("scans");
+        self.close_span();
+        let thread = self.console_thread();
+        let c = self.cur;
+        let lds = self.s.lds();
+        let base = self.s.m.i32(slot);
+        let own = self.s.m.bin(c, Bin::Add, base, thread);
+        let ptr = self.s.m.element(c, lds, own);
+        self.s.m.store(c, ptr, x);
+        self.group_sync(c);
+        let (high, low) = (self.s.m.i32(!(width - 1)), self.s.m.i32(width - 1));
+        let first = self.s.m.bin(c, Bin::And, thread, high);
+        let lane = self.s.m.bin(c, Bin::And, thread, low);
+        let start = self.s.m.bin(c, Bin::Add, base, first);
+        let group = self.s.threads.map_or(width, |t| t.iter().product());
+        let id = self.s.m.i32(ident);
+        let mut parts: Vec<V> = (0..width)
+            .map(|k| {
+                let kk = self.s.m.i32(k);
+                let index = self.s.m.bin(c, Bin::Add, start, kk);
+                let ptr = self.s.m.element(c, lds, index);
+                let v = self.s.m.load(c, ptr);
+                let v = match prefix {
+                    Some(inclusive) => {
+                        let keep = self.s.m.cmp(c, if inclusive { pred::IUGE } else { pred::IUGT }, lane, kk);
+                        self.s.m.select(c, keep, v, id)
+                    }
+                    None => v,
+                };
+                if group.is_multiple_of(width) {
+                    return v;
+                }
+                let at = self.s.m.bin(c, Bin::Add, first, kk);
+                let k_group = self.s.m.i32(group);
+                let there = self.s.m.cmp(c, pred::IULT, at, k_group);
+                self.s.m.select(c, there, v, id)
+            })
+            .collect();
+        while parts.len() > 1 {
+            parts = parts
+                .chunks(2)
+                .map(|two| match *two {
+                    [lo, hi] => self.scan_join(op, lo, hi),
+                    [one] => one,
+                    _ => unreachable!(),
+                })
+                .collect();
+        }
+        // (the dwords are read again by the next reduction)
+        self.group_sync(c);
+        parts[0]
+    }
+
+    /// `op` of two values' i32 bits, as i32 bits ([`Self::lds_reduction`]).
+    fn scan_join(&mut self, op: crate::emit::wave::Op, lo: V, hi: V) -> V {
+        use crate::emit::wave::Op;
+        let c = self.cur;
+        let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
+        let (a, b) = if float { (self.as_float(lo), self.as_float(hi)) } else { (lo, hi) };
+        let r = match op {
+            Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, a, b),
+            Op::Or => self.s.m.bin(c, Bin::Or, a, b),
+            Op::And => self.s.m.bin(c, Bin::And, a, b),
+            Op::Xor => self.s.m.bin(c, Bin::Xor, a, b),
+            _ => {
+                // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
+                let code = match op {
+                    Op::MaxF => 35,
+                    Op::MinF => 36,
+                    Op::MinU => 40,
+                    Op::MaxU => 39,
+                    Op::MinI => 38,
+                    _ => 37,
+                };
+                let (ty, sfx) = if float { (self.s.t.f32, "f32") } else { (self.s.t.i32, "i32") };
+                self.s.op(c, &format!("binary.{sfx}"), crate::emit::bitcode::Attr::ReadNone, ty, code, &[a, b])
+            }
+        };
+        if float { self.as_int(r) } else { r }
     }
 
     // ---- instructions ----

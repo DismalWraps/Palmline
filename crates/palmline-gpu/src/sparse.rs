@@ -674,6 +674,10 @@ pub(crate) fn send(host: &crate::host::Host) {
     }
     let now = crate::host::now_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
+    // (`PALMLINE_GEOMETRY_TILES_ON_COPY`) The pieces' buffers' mappings and unmappings, sent on
+    // the copy queue that writes them ([`geometry_on_copy`]).
+    let on_copy = geometry_on_copy();
+    let (mut copy_maps, mut copy_unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment), or among
     // the idle ones unmapped from a buffer still alive: the copy queue goes on writing that
     // buffer's other chunks, and its writes after this are to wait for the unmapping as for a
@@ -696,14 +700,16 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
+            let to_copy = on_copy && e.class == Class::Geometry;
+            geometry |= e.class == Class::Geometry && !to_copy;
             let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
+            let op = Op {
                 resource: e.resource.clone(),
                 tile: c * tiles,
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
-            });
+            };
+            if to_copy { copy_maps.push(op) } else { maps.push(op) }
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -725,9 +731,11 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
-            geometry |= e.class == Class::Geometry;
+            let to_copy = on_copy && e.class == Class::Geometry;
+            geometry |= e.class == Class::Geometry && !to_copy;
             let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+            let op = Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None };
+            if to_copy { copy_unmaps.push(op) } else { unmaps.push(op) }
             back.push(k.tiles);
             let class = e.class as usize;
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -747,8 +755,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             }
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+            let to_copy = on_copy && e.class == Class::Geometry;
             for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                let op = Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None };
+                if to_copy { copy_unmaps.push(op) } else { unmaps.push(op) }
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -791,6 +801,12 @@ pub(crate) fn send(host: &crate::host::Host) {
     if geometry {
         host.geometry_tiles_sent();
     }
+    if !copy_unmaps.is_empty() {
+        host.geometry_tiles_send(true, |queue| update(queue, &mut copy_unmaps));
+    }
+    if !copy_maps.is_empty() {
+        host.geometry_tiles_send(false, |queue| update(queue, &mut copy_maps));
+    }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
@@ -799,6 +815,24 @@ pub(crate) fn send(host: &crate::host::Host) {
 
 /// Whether new mappings of the pieces' buffers go behind the copy queue's writes ([`send`]):
 /// on unless `PALMLINE_TILES_AFTER_COPIES=0`.
+/// Whether the pieces' buffers ([`Class::Geometry`]) are mapped and unmapped on the copy queue
+/// that writes them instead of on the graphics queue (`PALMLINE_GEOMETRY_TILES_ON_COPY=1`; off
+/// by default). `UpdateTileMappings` and the copies into the pieces then run on one queue's
+/// timeline, so the copy queue no longer waits for the graphics queue's mappings; an unmapping
+/// goes behind the graphics and compute work in flight, and the host queues go behind the copy
+/// queue's mappings as behind its copies (`Host::geometry_tiles_send`). Batches with pieces are
+/// then never copied inline on the graphics queue.
+pub(crate) fn geometry_on_copy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("PALMLINE_GEOMETRY_TILES_ON_COPY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("streamed geometry: its tile mappings are sent on the copy queue (PALMLINE_GEOMETRY_TILES_ON_COPY=1)");
+        }
+        on
+    })
+}
+
 fn tiles_after_copies() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PALMLINE_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))

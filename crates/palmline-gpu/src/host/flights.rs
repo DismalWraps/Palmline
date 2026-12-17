@@ -94,11 +94,14 @@ impl FlightTouch {
 /// What a submission's own work beside the title's commands did, for the
 /// order between the host queues: the title textures its copies of
 /// textures read back (`crate::copyback::behind`) took to a copy layout
-/// and back (by host copy), and the host copies its fills on the card
-/// read.
+/// and back (by host copy), those the conversion of the title's G-buffer
+/// ahead of a list ([`HostList::rr_prelude`]) took to a shader's read and
+/// back or (`sampled`) read in the layout they were in, and the host copies
+/// its fills on the card read.
 #[derive(Default)]
 pub(super) struct PreludeNotes {
     pub(super) moves: Vec<usize>,
+    pub(super) sampled: Vec<usize>,
     pub(super) read: Vec<usize>,
 }
 
@@ -108,9 +111,11 @@ pub(super) struct TexUse {
     /// A list writes it ([`Named`]'s); else the lists only read it or
     /// state its layout.
     pub(super) write: bool,
-    /// The layer takes it to a copy layout and back behind the lists, for
-    /// the copy of a texture read back (`crate::copyback::behind`): the
-    /// one layout change that is not the title's.
+    /// The layer takes it to another layout and back: to a copy's behind
+    /// the lists, for the copy of a texture read back
+    /// (`crate::copyback::behind`), or to a shader's read ahead of one
+    /// ([`HostList::rr_prelude`]) or inside it ([`HostList::note_bracket`]).
+    /// The layout changes that are not the title's.
     pub(super) bracket: bool,
 }
 
@@ -165,7 +170,9 @@ impl Touch {
             t.rt_read |= list.rt_read.load(std::sync::atomic::Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(std::sync::atomic::Ordering::Relaxed);
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                let used = t.textures.entry(key).or_insert(TexUse { write: false, bracket: false });
+                used.write |= n.write;
+                used.bracket |= n.bracket;
             }
             {
                 let deferred = list.deferred();
@@ -180,7 +187,7 @@ impl Touch {
                         _ => {}
                     }
                 }
-                for &key in deferred.copies_held.keys() {
+                for &key in deferred.copies_held.keys().chain(deferred.refresh_holds.keys()) {
                     t.held.insert(key);
                 }
             }
@@ -195,9 +202,13 @@ impl Touch {
                 add(&mut t.steps, shadow, from, end);
             }
         }
-        // The layer's own: a texture taken to a copy layout and back.
+        // The layer's own: a texture taken to another layout and back, and
+        // one read in its own.
         for &key in &noted.moves {
             t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).bracket = true;
+        }
+        for &key in &noted.sampled {
+            t.textures.entry(key).or_insert(TexUse { write: false, bracket: false });
         }
         t.fills.extend(noted.read.iter().copied());
         if let Some(plan) = card {

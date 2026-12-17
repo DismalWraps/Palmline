@@ -44,7 +44,7 @@ use crate::native::UsedResource;
 use crate::resource::MEMORY;
 use crate::structure::Atom;
 use crate::structure::LaneExit;
-use lane_analysis::is_lane_branch;
+use lane_analysis::{has_two_shared_returning_lds_atomics, is_lane_branch};
 use switches::CONSOLE_BRANCHES;
 use switches::LANE_PAIRS;
 use switches::LOCAL_WAVES;
@@ -86,6 +86,9 @@ mod rayquery;
 mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 mod perm;
+/// Native 16-bit float (`half`) lowering, a child module likewise.
+#[path = "lower/fp16.rs"]
+mod fp16;
 /// `v_dot4_i32_i8` and `v_dot4c_i32_i8` lowering, a child module likewise.
 mod dot;
 
@@ -95,8 +98,10 @@ pub use switches::{
     barycentrics_emulated, host_is_intel, intel_forms, lds_wave_fence_on, set_emulate_barycentrics, set_host_intel,
     table_atomics,
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, heap_nonuniform_programs, host_float_bits,
-    host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_rdna2,
+    host_native16, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_native16,
+    set_host_rdna2,
     set_ps_keep_waterfall_default,
+    host_inline_rt, set_host_inline_rt,
 };
 #[cfg(test)]
 pub(super) use switches::{TEST_PS_KEEP_WATERFALL, ps_keep_waterfall_for};
@@ -112,6 +117,8 @@ pub(super) use lane_analysis::{
     needs_every_lane, scalar_escapes, take_live_quads, take_needs,
 };
 pub(super) use lane_analysis::{escaping_execz_branches, take_loop_barriers, unsafe_scalar_widening};
+#[cfg(test)]
+pub(super) use lane_analysis::{after_own_loops, group_derived, guard_exits};
 pub(super) use switches::host_max_wave_is_32;
 pub(super) use switches::{
     ONLY_DATA, lane_reads, made_on, reads_mask_as_data, with_console_branches, with_idle_lds_reads,
@@ -126,13 +133,16 @@ pub(super) use lane_analysis::with_split_joins;
 #[cfg(test)]
 pub(super) use switches::TEST_HOST_WAVE32;
 #[cfg(test)]
+pub(super) use switches::TEST_HOST_INLINE_RT;
+#[cfg(test)]
 pub(crate) use switches::{TEST_EMULATE_BARYCENTRICS, TEST_HOST_INTEL, barriers_a_thread_may_miss};
 #[cfg(test)]
 pub(crate) use lane_analysis::{TEST_DISABLE_UNIFORM_JOINS, push_need_for_test};
 #[cfg(test)]
 pub(in crate::emit) use lane_analysis::lane_uniform;
-#[cfg(test)]
 pub(crate) use rcp::f16_bits_rne_model;
+#[cfg(test)]
+pub(super) use switches::with_host_native16;
 #[cfg(test)]
 pub(super) use switches::{TEST_HOST_NVIDIA, TEST_USER_ZERO};
 #[cfg(test)]
@@ -209,6 +219,8 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
+    /// The two host waves can disagree on lane order across returning counters.
+    pub split_lds_atomics: bool,
     /// Shared-memory fences emitted before LDS accesses of an unsplit compute wave
     /// ([`lds_wave_fence_on`]). For tests: nothing else reads it.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1746,6 +1758,9 @@ struct Lower<'a> {
     lane_fail: FxHashMap<Value, Why>,
     vals: FxHashMap<Value, Val>,
     floats: FxHashMap<Value, V>,
+    /// Phis of `half` beside phis of dwords, by dword phi, half (`true`: high), and
+    /// whether guarded NaN payloads are kept (`keep_nan_payload`): see [`Module::packed_half`].
+    half_phis: FxHashMap<(V, bool, bool), V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1989,6 +2004,11 @@ struct Lower<'a> {
     /// counted header) whose one predecessor counted the iteration and folded the limit into
     /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
     latch_next: HashMap<usize, V>,
+    /// `by_hash::GROUP_SCANS`: loops whose limit is taken at their one exit test
+    /// ([`lane_analysis::guard_exits`]), by test block: (header, the block the test leaves to);
+    /// and by header, the count such a test carries back along the latch.
+    folds: HashMap<usize, (usize, usize)>,
+    fold_next: HashMap<usize, V>,
     /// The invocation's loop budget ([`super::loop_budget`]): its counter, once a counted back
     /// edge spent from it, and the DXIL blocks that spend from it.
     budget: Option<V>,
@@ -2022,6 +2042,13 @@ struct Lower<'a> {
     gone_slot: Option<u32>,
     /// This thread's dword of those (made in the entry block).
     gone_own: Option<V>,
+    /// `by_hash::GROUP_SCANS`: the first LDS dword of the slots wave reductions go through
+    /// ([`Self::lds_reduction`]), the console wave's width, and the blocks where they do
+    /// ([`lane_analysis::scan_blocks`]).
+    scan: Option<(u32, u32, Vec<bool>)>,
+    /// `by_hash::GROUP_SCANS`: the LDS dwords the console allocates and the values made from the
+    /// group id ([`lane_analysis::group_derived`]): an LDS address among them stays inside.
+    bounds: Option<(u32, HashSet<Value>)>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
     every: &'a Option<Vec<bool>>,
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and

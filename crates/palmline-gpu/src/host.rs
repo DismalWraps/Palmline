@@ -15,7 +15,7 @@
 //!   [`plane`] (passes the host records itself), [`buffers`],
 //!   [`target_views`] (the title's target views, checked)
 //! - sending: [`send`] (the layer's uploads), [`submit`] (the title's lists),
-//!   [`copies`]
+//!   [`copies`], [`ready`] (lists opened ahead of their sends)
 //! - landing: [`landing`] (submissions in the air), [`flights`] (what they
 //!   touch), [`card_order`], [`card`] and [`relay`] (work on the card and its
 //!   results), [`mapped`] (title memory mapped on the card)
@@ -48,12 +48,14 @@ mod landing;
 mod mapped;
 mod meter;
 mod moments;
+mod neutral;
 mod notes;
 mod pace;
 mod plane;
 mod present;
 mod relay;
 mod retiring;
+mod ready;
 mod reuse;
 mod scopes;
 mod scratch;
@@ -64,7 +66,7 @@ mod target_views;
 // What the rest of the crate takes from here (`crate::host::...`).
 use card_order::{join_copy_ranges, join_ranges, touches, touches_other};
 use deferred::Step;
-use landing::line;
+use landing::{in_flight_lists, line};
 pub(crate) use retiring::retire_release_many;
 pub(crate) use copies::{COPY_WAIT_SETS, copy_wait_classes_name};
 pub(crate) use buffers::legal_for;
@@ -76,7 +78,8 @@ pub(crate) use deferred::StepFrom;
 #[cfg(test)]
 pub(crate) use device::windows_pipeline_identity;
 pub(crate) use device::{host_is_uma, is_uma_if_ready, native_16bit_ops, raytracing_tier, tier_text};
-pub(crate) use failure::{fail, frame_thread};
+pub use device::{apply_host_native16, native16_env_override, probe_device_native16};
+pub(crate) use failure::{creation_lost, fail, frame_thread, lost};
 pub use failure::{on_every_report, on_failure, on_frame_thread, on_report, priority_switch};
 pub(crate) use host_list::{HostList, Repeat};
 #[cfg(feature = "diagnostics")]
@@ -106,12 +109,13 @@ pub use notes::{device_removed, log_removal_context};
 pub(crate) use notes::{let_go_at_null, shown_after_let_go, watch_shown};
 pub(crate) use plane::compile;
 pub(crate) use present::{
-    frames_generated, present_flags, presented, shown_client_size, shown_dpi, swap_format,
+    frames_generated, presented, shown_client_size, shown_dpi, swap_format,
 };
 pub use present::{is_title_window, on_window_gone, presentation_hwnd, window_destroyed};
 pub(crate) use retiring::{
     host_ram_ok,
-    finished, reap_now, references, retire, retire_release, retired_waiting, started,
+    finished, reap_now, references, retire, retire_reference, retire_release, retire_title_texture,
+    retired_waiting, started,
 };
 pub(crate) use reuse::{FastMap, FastSet, Reuse};
 
@@ -120,13 +124,17 @@ use device::create;
 use present::Presenter;
 use submit::GraphicsTurn;
 use retiring::{RETIRED_RELEASE, ReleaseEntry, Retired};
-use device::{note_native_16bit, refuse_unsupported_gpu, require_ray_queries, require_shader_caps};
+use device::{
+    EXIT_UNSUPPORTED_GPU, note_native_16bit, refuse_unsupported_gpu, require_ray_queries, require_shader_caps, write_fatal,
+};
 #[cfg(test)]
 use crate::hostmem::Pool;
 #[cfg(test)]
 pub(crate) use copies::{COPY_BEHIND_TILES, COPY_WAIT_TRUNCATED};
 #[cfg(test)]
 pub(crate) use mapped::constant_preview;
+#[cfg(test)]
+pub(crate) use submit::test_retirement_lock;
 
 pub(crate) mod sendprep;
 
@@ -372,6 +380,9 @@ pub(crate) struct Host {
     uma: Option<bool>,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
+    /// The 1x1 grey stand-in for waiting texture views (`neutral`), kept
+    /// for the whole run.
+    neutral: OnceLock<ID3D12Resource>,
     /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
     /// the count is not known ([`Host::graphics_queues`]).
     graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
@@ -837,11 +848,37 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
-/// The system's commit charge and its limit, in bytes: the commit of every
-/// process together, and what the physical memory and the page files can
-/// back. `None` when the system does not answer. Said beside
-/// [`private_bytes`] in the memory line, so the system's commit can be told
-/// from the process's own.
+/// Snapshot of installed and available physical RAM on the host (bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalMemory {
+    pub(crate) total_bytes: u64,
+    pub(crate) available_bytes: u64,
+}
+
+/// Installed and available physical RAM on the host in bytes, from
+/// `GlobalMemoryStatusEx`, or `None` if unavailable or zero total.
+pub(crate) fn physical_memory() -> Option<PhysicalMemory> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `MEMORYSTATUSEX` is plain Win32 data where zeroed bytes are valid.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(PhysicalMemory {
+            total_bytes: mem.ullTotalPhys,
+            available_bytes: mem.ullAvailPhys,
+        })
+    } else {
+        None
+    }
+}
+
+/// The system's commit charge and its limit, in bytes
+/// (`palmline_core::commit::system_commit`: the commit of every process
+/// together, and what the physical memory and the page files can back).
+/// `None` when the system does not answer. Said beside [`private_bytes`]
+/// in the memory line, so the system's commit can be told from the
+/// process's own.
 ///
 /// Not `K32GetPerformanceInfo`: it gives the same two but also counts every
 /// process, thread and handle, about 4 ms a call with 380 processes, and
@@ -849,15 +886,7 @@ pub(crate) fn private_bytes() -> u64 {
 /// `GlobalMemoryStatusEx` gives them (outside a job that caps commit) in
 /// about a microsecond.
 pub(crate) fn system_commit() -> Option<(u64, u64)> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 || m.ullTotalPageFile == 0 {
-        return None;
-    }
-    Some((m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile), m.ullTotalPageFile))
+    palmline_core::commit::system_commit().map(|c| (c.used, c.limit))
 }
 
 /// The memory line's commit fields, appended after its other fields (tools
@@ -989,6 +1018,12 @@ impl Host {
         &self,
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     ) {
+        // Most attempts end here, with a submission of the title's running:
+        // asked without the lock first, which submissions want.
+        if started() > finished() {
+            EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
+            return;
+        }
         let Ok(_lock) = self.submitted.try_lock() else {
             EARLY_FEED_SKIPS.with(|c| c.busy.fetch_add(1, Ordering::Relaxed));
             return;
@@ -1078,11 +1113,13 @@ fn written_triggers_early_feed_at_512_kib_body() {
     drop(heapfeed::take_for_send(1).unwrap());
     let before = h.copy_sent.load(Ordering::Acquire);
     for round in 0..2 {
-        let split = bytes.len() - 8192;
+        // Stay above the wide-mode small-write cap so this isolates the 512 KiB trigger.
+        let final_write = 64 << 10;
+        let split = bytes.len() - final_write;
         heapfeed::written(start, split, Event::WriteBack);
         assert_eq!(heapfeed::queued_bytes(), split as u64);
         assert_eq!(h.copy_sent.load(Ordering::Acquire), before + round);
-        heapfeed::written(start + split, 8192, Event::WriteBack);
+        heapfeed::written(start + split, final_write, Event::WriteBack);
         assert_eq!(heapfeed::queued_bytes(), 0);
         assert!(heapfeed::take_for_send(1).is_none());
         assert_eq!(h.copy_sent.load(Ordering::Acquire), before + round + 1);
@@ -1197,15 +1234,22 @@ fn early_feed_skips_without_host() {
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => {
+            failure::remove_device_for_test();
             // Shader capabilities first: a card refused for them is not
             // told that `PALMLINE_ALLOW_NO_RT` bypasses the ray-tracing check.
             let verdict =
                 require_shader_caps(&host.device).and_then(|()| require_ray_queries(&host.device));
             match verdict {
-                Ok(()) => {
-                    note_native_16bit(&host.device);
-                    Some(host)
-                }
+                Ok(()) => match note_native_16bit(&host) {
+                    Ok(()) => Some(host),
+                    Err(text) => {
+                        write_fatal(&text);
+                        if !cfg!(test) {
+                            std::process::exit(EXIT_UNSUPPORTED_GPU);
+                        }
+                        None
+                    }
+                },
                 Err(refusal) => {
                     refuse_unsupported_gpu(&refusal);
                     None
@@ -1576,6 +1620,12 @@ impl Host {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Simulate a single failed CreatePlacedResource on the calling thread.
+    pub(crate) static FAIL_NEXT_PLACEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 
 
 
@@ -1731,6 +1781,13 @@ mod borderless_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn touch_orders_lists(a: &HostList, b: &HostList) -> bool {
+    use flights::{PreludeNotes, Touch, meet};
+    let touch = |list: &HostList| Touch::of(&[list], None, &PreludeNotes::default(), 0);
+    meet(&touch(a), &touch(b)).order
+}
+
+#[cfg(test)]
 mod lazy_touch_and_submit_tests {
     use crate::host::flights::meet;
     use super::card_order::clone_step_shadow;
@@ -1793,6 +1850,77 @@ mod lazy_touch_and_submit_tests {
         assert!(!meet(&none, &none).order);
     }
 
+    /// The layer takes a texture the list only reads to another layout and
+    /// back, inside the list (such as temporary upscaler transitions or inline
+    /// guide conversion): the list's submission is ordered against another
+    /// queue's read of the texture, as for a bracket ahead of it.
+    #[test]
+    fn touch_orders_a_bracket_inside_a_list_against_another_queues_read() {
+        const COMPUTE_READ: u32 = 0x40;
+        let texture = crate::resource::copyback_tests::host_texture();
+        let key = std::sync::Arc::as_ptr(&texture) as usize;
+        let touch = |list: &HostList| Touch::of(&[list], None, &PreludeNotes::default(), 0);
+        let [(converts, _a), (reads, _b)] = std::array::from_fn(|_| pix_test_support::mock_host_list());
+        for list in [&converts, &reads] {
+            list.uses(std::ptr::null(), &texture, COMPUTE_READ);
+        }
+        // Read where it is, by both: nothing to order.
+        let used = |list: &HostList| touch(list).textures.get(&key).map(|u| (u.write, u.bracket));
+        assert_eq!(used(&converts), Some((false, false)));
+        assert!(!meet(&touch(&converts), &touch(&reads)).order);
+
+        converts.note_bracket(&texture);
+        assert_eq!(used(&converts), Some((false, true)));
+        assert_eq!(used(&reads), Some((false, false)));
+        assert!(meet(&touch(&converts), &touch(&reads)).order);
+        assert!(meet(&touch(&reads), &touch(&converts)).order);
+        assert!(!converts.writes(&texture), "a conversion's read is no write of the list's");
+        // A later use of the list's leaves it, whichever list is looked at first.
+        converts.uses(std::ptr::null(), &texture, COMPUTE_READ);
+        for lists in [[&converts, &reads], [&reads, &converts]] {
+            let both = Touch::of(&lists, None, &PreludeNotes::default(), 0);
+            assert!(both.textures[&key].bracket && !both.textures[&key].write);
+        }
+        // It goes with the recording.
+        converts.clear();
+        assert_eq!(used(&converts), None);
+        converts.uses(std::ptr::null(), &texture, COMPUTE_READ);
+        assert_eq!(used(&converts), Some((false, false)));
+    }
+
+    #[test]
+    fn rr_interfered_before_now_tracks_writes_and_subresource0_barriers() {
+        const COMPUTE_READ: u32 = 0x40;
+        const RENDER_TARGET: u32 = 0x4;
+        let (list, _log) = pix_test_support::mock_host_list();
+        let read_only = crate::resource::copyback_tests::host_texture();
+        let written = crate::resource::copyback_tests::host_texture();
+        let transitioned = crate::resource::copyback_tests::host_texture();
+        let post_eval = crate::resource::copyback_tests::host_texture();
+        let key = |t: &std::sync::Arc<crate::resource::HostTexture>| std::sync::Arc::as_ptr(t) as usize;
+
+        list.uses(std::ptr::null(), &read_only, COMPUTE_READ);
+        list.uses(std::ptr::null(), &written, RENDER_TARGET);
+        let barrier = crate::barriers::around(
+            &transitioned.texture,
+            crate::barriers::WHOLE,
+            crate::barriers::LAYOUT_COMMON,
+            crate::barriers::ACCESS_SHADER_RESOURCE,
+        )[0];
+        list.stated(&transitioned, &barrier, false, false);
+
+        let before = list.rr_interfered_before_now();
+        assert!(before.binary_search(&key(&read_only)).is_err(), "read-only use is not interference");
+        assert!(before.binary_search(&key(&written)).is_ok(), "local write must be recorded");
+        assert!(before.binary_search(&key(&transitioned)).is_ok(), "local barrier on subresource 0 must be recorded");
+        assert!(before.binary_search(&key(&post_eval)).is_err());
+
+        // A write recorded AFTER the snapshot must not appear in `before`.
+        list.uses(std::ptr::null(), &post_eval, RENDER_TARGET);
+        assert!(before.binary_search(&key(&post_eval)).is_err());
+        assert!(list.rr_interfered_before_now().binary_search(&key(&post_eval)).is_ok());
+    }
+
     fn linear_push_declared(out: &mut Vec<(usize, Vec<(usize, usize)>)>, key: usize, range: (usize, usize)) {
         match out.iter_mut().find(|(k, _)| *k == key) {
             Some((_, ranges)) => {
@@ -1850,7 +1978,7 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn flight_touch_pending_materializes_lazily_and_caches() {
         let touch = FlightTouch::Pending {
-            noted: PreludeNotes { moves: vec![11, 22], read: vec![33, 44] },
+            noted: PreludeNotes { moves: vec![11, 22], sampled: vec![22, 55], read: vec![33, 44] },
             from: 42,
             built: std::sync::OnceLock::new(),
         };
@@ -1867,6 +1995,7 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(first.from, 42);
         assert!(first.textures.get(&11).is_some_and(|u| u.bracket && !u.write));
         assert!(first.textures.get(&22).is_some_and(|u| u.bracket && !u.write));
+        assert!(first.textures.get(&55).is_some_and(|u| !u.bracket && !u.write));
         assert!(first.fills.contains(&33));
         assert!(first.fills.contains(&44));
 
@@ -2317,13 +2446,16 @@ pub(crate) mod pix_test_support {
             list,
             list7,
             deferred: Mutex::default(),
-            held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            held_lately: host_list::no_held_lately(),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            has_wrote_textures: std::sync::atomic::AtomicBool::new(false),
+            has_readback_writes: std::sync::atomic::AtomicBool::new(false),
+            has_open_uses: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
@@ -2332,7 +2464,9 @@ pub(crate) mod pix_test_support {
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
             behind: OnceLock::new(),
-            leases: Mutex::new([None, None, None]),
+            rr_prelude: OnceLock::new(),
+            leases: Mutex::new([None, None, None, None]),
+            behind_ready: Mutex::default(),
             pipelines: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
@@ -2344,6 +2478,7 @@ pub(crate) mod pix_test_support {
             rt_write: std::sync::atomic::AtomicBool::new(false),
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
+            rr: crate::rr::OnList::default(),
             card_fills: Mutex::default(),
             card_declared: Mutex::default(),
             card_closed: Mutex::default(),
@@ -2430,6 +2565,16 @@ pub(crate) mod pix_test_support {
         assert!(!host_list.skippable_after_steps());
 
         crate::query::reset(&host_list);
+        assert!(host_list.skippable_after_steps());
+
+        // A G-buffer pass noted for ray reconstruction goes with the list to the
+        // card: left out, every later list would miss it.
+        host_list.rr.records_for(0);
+        assert!(host_list.skippable_after_steps());
+        host_list.rr.note_gbuffer(crate::rr::gbuffer::candidate_for_test([64, 64]), 1, host_list.id());
+        assert!(host_list.untouched());
+        assert!(!host_list.skippable_after_steps());
+        host_list.clear();
         assert!(host_list.skippable_after_steps());
     }
 

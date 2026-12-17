@@ -7,6 +7,7 @@ use crate::object::{self, HEAP, HRESULT, Iid, RESOURCE, S_OK, Table, This};
 
 use super::{BUFFER, Backing, HeapProperties, RESOURCE_IIDS, Resource, ResourceDesc, resource};
 use super::memory::{heap_desc, heap_query, heap_release};
+use super::hosted::unlist;
 
 extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
@@ -18,7 +19,9 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 }
 
 pub(super) extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    // Out of the tables before a box owns it: [`held_texture`] and the
+    // tables' other readers refer to it under their locks until then.
+    object::release_boxed_after::<Resource>(this, unlist)
 }
 
 /// Memory is always mapped (subresources are not told apart yet); a null

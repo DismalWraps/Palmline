@@ -199,10 +199,23 @@ pub(crate) fn slot_freed(handle: u64) {
 /// showed is let go. After the push the pool may give the slot to a view on
 /// any thread, whose making finds no hold and is made as from nothing.
 pub(crate) fn slot_returning(handle: u64) {
+    let Some(f) = take_freed_hold(handle) else { return };
+    crate::descriptor::mirror_now(handle);
+    drop(f);
+}
+
+/// Guard keeping a returning freed slot's held texture alive until the host
+/// slot has been nulled ([`take_freed_hold`]).
+pub(crate) struct FreedHold(#[allow(dead_code)] Freed);
+
+/// Ends the registry hold on a returning freed slot at `handle` without
+/// mirroring yet, returning the dropped texture guard so the caller can null
+/// the host slot before dropping it.
+pub(crate) fn take_freed_hold(handle: u64) -> Option<FreedHold> {
     if FREED_COUNT.load(Relaxed) == 0 {
-        return;
+        return None;
     }
-    let Some(f) = freed().remove(&handle) else { return };
+    let f = freed().remove(&handle)?;
     FREED_COUNT.fetch_sub(1, Relaxed);
     add(FREED_ENDED, 1);
     #[cfg(feature = "diagnostics")]
@@ -214,8 +227,7 @@ pub(crate) fn slot_returning(handle: u64) {
         FREED_MOST[0].fetch_max(subs, Relaxed);
         FREED_MOST[1].fetch_max(frames, Relaxed);
     }
-    crate::descriptor::mirror_now(handle);
-    drop(f);
+    Some(FreedHold(f))
 }
 
 /// A title slot the title freed ([`slot_freed`]) while it showed a texture
@@ -238,7 +250,7 @@ pub(super) struct Freed {
 static FREED: Mutex<BTreeMap<u64, Freed>> = Mutex::new(BTreeMap::new());
 
 /// How many [`FREED`] has: with none, a making does not take its lock.
-static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
+pub(super) static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnostics, since the last line: the most submissions and frames a
 /// freed slot was held for.

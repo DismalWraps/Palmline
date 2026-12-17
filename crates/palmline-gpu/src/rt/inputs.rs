@@ -11,22 +11,23 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{
     C, C_PREBUILD_BOTTOM, C_PREBUILD_CONSOLE, C_PREBUILD_STREAM, C_PREBUILD_TOP, Ready, ready,
 };
-use super::calls::{Job, read};
+use super::calls::{Job, RawGeometryDesc, RawInputsHeader, read, read_slice_with, read_title_bytes, read_with};
 #[cfg(feature = "diagnostics")]
 use super::hits::Source;
 use super::shaders::HEADER;
 use super::record::geom_signature;
 use super::structures::Refusal;
 
-/// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
-/// structure at `dest`; `None` when refused (counted): the caller ends the structure there in
-/// the order of the call's builds ([`refuse_build`](super::calls::refuse_build)).
-pub(super) fn job(dest: u64, inputs: u64) -> Option<Job> {
+/// The host form of a structure's D3D12 inputs header, read ahead in a batch (type, flags,
+/// count, layout, pointer), for a structure at `dest`; `None` when refused (counted): the
+/// caller ends the structure there in the order of the call's builds
+/// ([`refuse_build`](super::calls::refuse_build)).
+pub(super) fn job_with_header(dest: u64, hdr: Result<Header, Refusal>) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
+    let Header { top, flags, count, descs: at } = match hdr {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
@@ -61,28 +62,28 @@ pub(super) fn job(dest: u64, inputs: u64) -> Option<Job> {
         return Some(job);
     }
     let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
-            Ok((g, decode, positions, transform, seen)) => {
-                if let Some((source, triangles, swap, bytes)) = decode {
-                    job.decodes.push((job.geometries.len(), source, triangles, swap, bytes));
-                }
-                if let Some((source, stride)) = positions {
-                    // SAFETY: triangle descriptions (`geometry` makes only those).
-                    let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
-                    job.positions.push((job.geometries.len(), source, vertices, stride));
-                }
-                if let Some((at, bytes)) = transform {
-                    job.transforms.push((job.geometries.len(), at, bytes));
-                }
-                job.geometries.push(g);
-                #[cfg(feature = "diagnostics")]
-                job.sources.push(seen);
-                #[cfg(not(feature = "diagnostics"))]
-                let () = seen;
-            }
-            Err(r) => return refuse(r),
+    let res = for_each_geometry_desc(at, count.min(MOST_GEOMETRIES), 0, |described| {
+        let (g, decode, positions, transform, seen) = geometry_from_described(described, &mut copies)?;
+        if let Some((source, triangles, swap, bytes)) = decode {
+            job.decodes.push((job.geometries.len(), source, triangles, swap, bytes));
         }
+        if let Some((source, stride)) = positions {
+            // SAFETY: triangle descriptions (`geometry_from_described` makes only those).
+            let vertices = unsafe { g.Anonymous.Triangles.VertexCount };
+            job.positions.push((job.geometries.len(), source, vertices, stride));
+        }
+        if let Some((at, bytes)) = transform {
+            job.transforms.push((job.geometries.len(), at, bytes));
+        }
+        job.geometries.push(g);
+        #[cfg(feature = "diagnostics")]
+        job.sources.push(seen);
+        #[cfg(not(feature = "diagnostics"))]
+        let () = seen;
+        Ok(())
+    });
+    if let Err(r) = res {
+        return refuse(r);
     }
     COPIES.with(|c| c.borrow_mut().extend(copies));
     Some(job)
@@ -156,29 +157,49 @@ const MOST_GEOMETRIES: u32 = 1 << 16;
 /// them: the level, the D3D12 build flags (the title's bits above them dropped), the count, the
 /// title address of the instance or geometry descriptions. A layout other than an array is
 /// refused (with descriptions to read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Header {
     pub(super) top: bool,
     pub(super) flags: u32,
     pub(super) count: u32,
-    descs: u64,
+    pub(super) descs: u64,
+}
+
+pub(super) fn decode_header(raw: RawInputsHeader) -> Result<Header, Refusal> {
+    if raw.count > 0 && raw.layout != 0 {
+        return Err(Refusal::Layout);
+    }
+    Ok(Header { top: raw.kind == 0, flags: raw.flags & 0x3F, count: raw.count, descs: raw.descs })
+}
+
+#[cfg(test)]
+pub(super) fn decode_header_bytes(bytes: &[u8]) -> Result<Header, Refusal> {
+    let b: &[u8; 24] = bytes.get(..24).and_then(|s| s.try_into().ok()).ok_or(Refusal::Unreadable)?;
+    decode_header(RawInputsHeader {
+        kind: u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        flags: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        count: u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        layout: u32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        descs: u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+    })
+}
+
+pub(super) fn header_with(
+    at: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Result<Header, Refusal> {
+    let raw = read_with::<RawInputsHeader>(at, read_bytes).ok_or(Refusal::Unreadable)?;
+    decode_header(raw)
 }
 
 pub(super) fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
-    if count > 0 && layout != 0 {
-        return Err(Refusal::Layout);
-    }
-    Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    header_with(at, &mut read_title_bytes)
 }
 
 /// A geometry description as the host builds it, from its 56 bytes alone ([`describe`]), and
 /// the title's side of it that the build reads buffers by.
-struct Described {
-    desc: D3D12_RAYTRACING_GEOMETRY_DESC,
+pub(super) struct Described {
+    pub(super) desc: D3D12_RAYTRACING_GEOMETRY_DESC,
     /// The title's index and vertex formats, the description's transform field (an address, or
     /// at a prebuild a marker: 0 none, else one), index and vertex counts, index and vertex
     /// buffers (title addresses), stride (the low 15 bits), corner swap (stride bit 15).
@@ -187,40 +208,28 @@ struct Described {
     pub(super) transform: u64,
     pub(super) indices: u32,
     pub(super) vertices: u32,
-    ib: u64,
-    vb: u64,
+    pub(super) ib: u64,
+    pub(super) vb: u64,
     pub(super) stride: u64,
     pub(super) swap: bool,
 }
 
-/// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
-/// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
-/// no buffer: what the build takes ([`geometry`] sets its addresses) and the prebuild sizes
-/// ([`prebuild`]), so that the title is told the sizes of what the host builds. The host's
-/// formats: format 16 (quantised positions) decoded to R32G32B32_FLOAT with a stride of 12,
-/// the packed index format 53 decoded to R16_UINT, three indices a triangle (what the title
-/// tells its prebuilds: 57 and that count). D3D12's prebuild may look at whether an address is
-/// null and at nothing behind it: each address the build will have (a transform where the
-/// field is not 0, an index buffer where there is an index format, a vertex buffer where there
-/// are vertices) is `stand_in` here, the others 0.
-fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+pub(super) fn decode_geometry(raw: RawGeometryDesc, stand_in: u64) -> Result<Described, Refusal> {
+    if raw.kind != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let flags = raw.flags;
+    let transform = raw.transform;
+    let (index_format, vertex_format) = (raw.index_format, raw.vertex_format);
+    let (indices, vertices) = (raw.indices, raw.vertices);
+    let (ib, vb) = (raw.ib, raw.vb);
+    let stride_word = raw.stride_word;
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
     let swap = stride_word & 0x8000 != 0;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    if vertices > 0 && stride % comp != 0 {
+    if vertices > 0 && !stride.is_multiple_of(comp) {
         return Err(Refusal::Alignment);
     }
     // What the build reads: the decoded positions of format 16, else the title's vertices.
@@ -252,6 +261,127 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         },
     };
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+}
+
+#[cfg(test)]
+pub(super) fn decode_geometry_bytes(bytes: &[u8], stand_in: u64) -> Result<Described, Refusal> {
+    if bytes.len() < size_of::<RawGeometryDesc>() {
+        if let Some(kind_bytes) = bytes.get(..4) {
+            let kind = u32::from_le_bytes([kind_bytes[0], kind_bytes[1], kind_bytes[2], kind_bytes[3]]);
+            if kind != 0 {
+                return Err(Refusal::Procedural);
+            }
+        }
+        return Err(Refusal::Unreadable);
+    }
+    let u32_at = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+    let u64_at = |off: usize| {
+        u64::from_le_bytes([
+            bytes[off],
+            bytes[off + 1],
+            bytes[off + 2],
+            bytes[off + 3],
+            bytes[off + 4],
+            bytes[off + 5],
+            bytes[off + 6],
+            bytes[off + 7],
+        ])
+    };
+    decode_geometry(
+        RawGeometryDesc {
+            kind: u32_at(0),
+            flags: u32_at(4),
+            transform: u64_at(8),
+            index_format: u32_at(16),
+            vertex_format: u32_at(20),
+            indices: u32_at(24),
+            vertices: u32_at(28),
+            ib: u64_at(32),
+            vb: u64_at(40),
+            stride_word: u64_at(48),
+        },
+        stand_in,
+    )
+}
+
+pub(super) fn describe_with(
+    g: u64,
+    stand_in: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Result<Described, Refusal> {
+    let Some(raw) = read_with::<RawGeometryDesc>(g, read_bytes) else {
+        // Preserve legacy error precedence when a procedural descriptor's type dword is
+        // readable at a page boundary even though the full 56-byte triangle layout is not.
+        if read_with::<u32>(g, read_bytes).is_some_and(|kind| kind != 0) {
+            return Err(Refusal::Procedural);
+        }
+        return Err(Refusal::Unreadable);
+    };
+    decode_geometry(raw, stand_in)
+}
+
+/// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
+/// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
+/// no buffer: what the build takes ([`geometry_from_described`] sets its addresses) and the
+/// prebuild sizes ([`prebuild`]), so that the title is told the sizes of what the host builds.
+/// The host's formats: format 16 (quantised positions) decoded to R32G32B32_FLOAT with a stride
+/// of 12, the packed index format 53 decoded to R16_UINT, three indices a triangle (what the
+/// title tells its prebuilds: 57 and that count). D3D12's prebuild may look at whether an
+/// address is null and at nothing behind it: each address the build will have (a transform where
+/// the field is not 0, an index buffer where there is an index format, a vertex buffer where
+/// there are vertices) is `stand_in` here, the others 0.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
+    describe_with(g, stand_in, &mut read_title_bytes)
+}
+
+pub(super) fn for_each_geometry_desc_with(
+    at: u64,
+    count: u32,
+    stand_in: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+    mut f: impl FnMut(Described) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    const CHUNK: usize = 64;
+    let total = count as usize;
+    let mut buf = [RawGeometryDesc::default(); CHUNK];
+    let mut done = 0usize;
+    while done < total {
+        let take = (total - done).min(CHUNK);
+        if at == 0 {
+            return Err(Refusal::Unreadable);
+        }
+        let Some(chunk_at) = (done as u64).checked_mul(56).and_then(|off| at.checked_add(off)) else {
+            return Err(Refusal::Unreadable);
+        };
+        let chunk_ok = chunk_at.checked_add((take as u64) * 56).is_some()
+            && read_slice_with(chunk_at, &mut buf[..take], read_bytes);
+        if chunk_ok {
+            for &raw in &buf[..take] {
+                f(decode_geometry(raw, stand_in)?)?;
+            }
+        } else {
+            for j in 0..take {
+                let Some(entry_at) = chunk_at.checked_add((j as u64) * 56) else {
+                    return Err(Refusal::Unreadable);
+                };
+                f(describe_with(entry_at, stand_in, read_bytes)?)?;
+            }
+        }
+        done += take;
+    }
+    Ok(())
+}
+
+/// Reads and decodes `count` contiguous 56-byte geometry descriptions at `at` in stack-buffered
+/// chunks of up to 64, falling back to per-entry [`describe`] if a chunk read fails.
+pub(super) fn for_each_geometry_desc(
+    at: u64,
+    count: u32,
+    stand_in: u64,
+    f: impl FnMut(Described) -> Result<(), Refusal>,
+) -> Result<(), Refusal> {
+    for_each_geometry_desc_with(at, count, stand_in, &mut read_title_bytes, f)
 }
 
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
@@ -308,9 +438,12 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
-                geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
-            }
+            let n = h.count.min(MOST_GEOMETRIES);
+            geometries.reserve(n as usize);
+            for_each_geometry_desc(h.descs, n, stand_in, |d| {
+                geometries.push(d.desc);
+                Ok(())
+            })?;
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         // (as a build is sized, [`size_job`]: without `PERFORM_UPDATE`)
@@ -348,8 +481,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
-pub(super) fn geometry(
-    g: u64,
+fn geometry_from_described(
+    described: Described,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
 ) -> Result<
     (
@@ -362,7 +495,7 @@ pub(super) fn geometry(
     Refusal,
 > {
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
-        describe(g, 0)?;
+        described;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;

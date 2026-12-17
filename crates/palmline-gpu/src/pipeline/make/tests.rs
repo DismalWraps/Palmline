@@ -1,20 +1,20 @@
 use super::*;
 use crate::pipeline::make::creation::FrameSpent;
-use crate::pipeline::make::residency::PageFile;
 use crate::pipeline::make::residency::cached;
 use crate::pipeline::make::residency::commit_sample_wanted;
 use crate::pipeline::make::residency::drawn_commit_paused;
-use crate::pipeline::make::residency::entry_offsets;
-use crate::pipeline::make::residency::growth_of;
-use crate::pipeline::make::residency::page_file_growth;
-use crate::pipeline::make::residency::page_file_volume;
+use crate::pipeline::make::residency::update_drawn_commit_guard_state;
 use crate::pipeline::make::residency::retain_built_graphics;
 use crate::pipeline::make::waits::DONE;
 use crate::pipeline::make::waits::InPlaySplit;
 use crate::pipeline::make::waits::parse_quad_variant_wait;
+use crate::pipeline::make::waits::prefetch_with;
 use crate::pipeline::make::waits::record_budget_miss;
 use crate::pipeline::make::waits::run_budgeted_wait;
+use crate::pipeline::make::claims::{claim_in, claim_unbounded_in};
 use crate::pipeline::make::workers::asked_workers;
+use crate::pipeline::make::workers::{Claimed, Lane, PermitLimits, next_in, parse_title_compile_limit};
+use std::sync::Condvar;
 use crate::pipeline::make::workers::resolve_asked_workers;
 use crate::pipeline::make::world_load::take_world_load_place;
 use crate::pipeline::make::world_load::world_load_cap;
@@ -318,14 +318,15 @@ fn world_load_window_needs_the_detour_and_closes() {
 
     #[test]
     pub(super) fn headroom_counts_what_the_page_file_can_still_grow() {
+        use palmline_core::commit::{PAGE_FILE_DRIVE_RESERVE, PageFile, usable_growth};
         const GIB: u64 = 1 << 30;
         // #2446: 32 GB RAM, page file 8 GB now of 24 GB at most, 37.4 of 40.1 GB committed.
         let pf = PageFile {
+            drive: Some(b'C'),
             size: 8 * GIB,
             most: 24 * GIB,
-            volume_free: 500 * GIB,
         };
-        let growable = growth_of(&[(pf, 'C')]);
+        let growable = usable_growth(&[pf], |_| Some(500 * GIB), PAGE_FILE_DRIVE_RESERVE);
         assert_eq!(growable, 16 * GIB);
         let commit = SystemCommit {
             used: 37_387 << 20,
@@ -335,61 +336,25 @@ fn world_load_window_needs_the_detour_and_closes() {
         assert!(commit.headroom() > 18 * GIB);
         assert!(!drawn_commit_headroom_low(commit.headroom()));
         assert_eq!(commit.growable(), 16 * GIB);
-
-        // A fixed page file (maximum = size) adds nothing; a full volume caps the growth.
-        assert_eq!(
-            growth_of(&[(
-                PageFile {
-                    most: 8 * GIB,
-                    ..pf
-                },
-                'C'
-            )]),
-            0
-        );
-        assert_eq!(
-            growth_of(&[(
-                PageFile {
-                    volume_free: 3 * GIB,
-                    ..pf
-                },
-                'C'
-            )]),
-            3 * GIB
-        );
-        // Two files on one volume share its free space; another volume adds its own.
-        let d = PageFile {
-            size: GIB,
-            most: 5 * GIB,
-            volume_free: 2 * GIB,
+        // A healthy drive with 25 GiB free still counts the full 16 GiB growth
+        // (25 - 2 = 23 GiB available past the 2 GiB reserve).
+        assert_eq!(usable_growth(&[pf], |_| Some(25 * GIB), PAGE_FILE_DRIVE_RESERVE), 16 * GIB);
+        // The same file on a nearly full drive with 5 GiB free: 3 GiB counted
+        // past the 2 GiB reserve, not 16, so the guard pauses once more than
+        // 39,060 MiB is committed (43,156 - 4,096) instead of 52,372.
+        let nearly_full = usable_growth(&[pf], |_| Some(5 * GIB), PAGE_FILE_DRIVE_RESERVE);
+        assert_eq!(nearly_full, 3 * GIB);
+        let commit = SystemCommit {
+            ceiling: (40_084 << 20) + nearly_full,
+            ..commit
         };
-        assert_eq!(
-            growth_of(&[
-                (
-                    PageFile {
-                        volume_free: 10 * GIB,
-                        ..pf
-                    },
-                    'C'
-                ),
-                (d, 'C')
-            ]),
-            10 * GIB
-        );
-        assert_eq!(growth_of(&[(pf, 'C'), (d, 'D')]), 18 * GIB);
-        // Nothing read: nothing added.
-        assert_eq!(growth_of(&[]), 0);
-    }
-
-    #[test]
-    pub(super) fn page_file_names_give_their_drive() {
-        assert_eq!(page_file_volume("\\??\\C:\\pagefile.sys"), Some('C'));
-        assert_eq!(page_file_volume("d:\\pagefile.sys"), Some('D'));
-        assert_eq!(
-            page_file_volume("\\Device\\HarddiskVolume3\\pagefile.sys"),
-            None
-        );
-        assert_eq!(page_file_volume(""), None);
+        assert_eq!(commit.headroom(), ((40_084 - 37_387) << 20) + 3 * GIB);
+        assert!(!drawn_commit_headroom_low(commit.headroom()));
+        let tighter = SystemCommit {
+            used: 41_000 << 20,
+            ..commit
+        };
+        assert!(drawn_commit_headroom_low(tighter.headroom()));
     }
 
     #[test]
@@ -415,35 +380,6 @@ fn world_load_window_needs_the_detour_and_closes() {
         };
         assert_eq!(raised.headroom(), 10 * GIB);
         assert_eq!(raised.growable(), 0);
-    }
-
-    #[test]
-    pub(super) fn the_page_file_list_is_walked_only_over_whole_entries() {
-        // Entries of 48 bytes; `next` gives each entry's offset to the next.
-        let chain = |nexts: &'static [(usize, u32)]| {
-            move |at: usize| nexts.iter().find(|n| n.0 == at).map_or(0, |n| n.1)
-        };
-        // Nothing written.
-        assert_eq!(entry_offsets(0, 48, chain(&[])), Vec::<usize>::new());
-        // Less than one entry.
-        assert_eq!(entry_offsets(40, 48, chain(&[])), Vec::<usize>::new());
-        // One entry, the last.
-        assert_eq!(entry_offsets(48, 48, chain(&[(0, 0)])), vec![0]);
-        // Three chained.
-        assert_eq!(entry_offsets(160, 48, chain(&[(0, 56), (56, 56), (112, 0)])), vec![0, 56, 112]);
-        // The second entry is cut off by the end of what was written.
-        assert_eq!(entry_offsets(80, 48, chain(&[(0, 56)])), vec![0]);
-        // An offset that does not move past its entry (a loop, an overlap).
-        assert_eq!(entry_offsets(200, 48, chain(&[(0, 8)])), vec![0]);
-        // An offset far past the end.
-        assert_eq!(entry_offsets(100, 48, chain(&[(0, u32::MAX)])), vec![0]);
-    }
-
-    #[test]
-    pub(super) fn the_page_file_query_reads_on_this_machine() {
-        // Whatever the setup, the query answers without fault; a system with
-        // a page file below its maximum reports some growth.
-        let _ = page_file_growth();
     }
 
 #[test]
@@ -632,6 +568,42 @@ fn drained(queue: &mut Queue) -> Vec<String> {
 }
 
 #[test]
+    fn bind_prefetch_can_be_promoted_or_released_without_recording_a_draw() {
+        let mut queue = Queue::new();
+        let p = pending("vertex", "first");
+        let other = pending("compute", "other");
+        assert_eq!(queue.push(&other, QUEUED), Some(true));
+        prefetch_with(&p, || true, |p, priority| {
+            assert_eq!(queue.push(p, priority), Some(true));
+        });
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), QUEUED);
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        prefetch_with(&p, || panic!(), |_, _| panic!());
+        assert_eq!(took(&mut queue, 0), "other");
+        assert_eq!(took(&mut queue, 0), "first");
+        assert!(p.release_if_unasked(false));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        prefetch_with(&p, || true, |p, priority| {
+            assert_eq!(queue.push(p, priority), Some(true));
+        });
+        p.asked.store(7, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(false));
+        assert_eq!(drained(&mut queue), ["first"]);
+        assert!(!p.release_if_unasked(false));
+    }
+
+    #[test]
+    fn bind_prefetch_never_builds_inline_or_schedules_lasting_or_finished_work() {
+        let p = pending("vertex", "first");
+        prefetch_with(&p, || false, |_, _| panic!());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(p.made.set(None).is_ok());
+        for excluded in [p, pending("compute", "cs"), pending("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])] {
+            prefetch_with(&excluded, || panic!(), |_, _| panic!());
+        }
+    }
+
+    #[test]
 fn queue_makes_asked_first_then_compute_then_graphics() {
     let mut queue = Queue::new();
     let [v1, c1, v2, c2] =
@@ -762,6 +734,461 @@ fn queue_passes_over_one_a_title_thread_claimed() {
     assert_eq!(drained(&mut queue), ["b"]);
 }
 
+    /// A queue limited to `total` compiles at once, as [`workers`] limits it.
+    fn limited(total: usize) -> Mutex<Queue> {
+        let mut queue = Queue::new();
+        queue.permits.limit(PermitLimits::for_total(total), total);
+        Mutex::new(queue)
+    }
+
+    /// What worker `worker` pops from `queue`, by its shader's name, under
+    /// a lock that is released before any permit is dropped.
+    fn popped(queue: &Mutex<Queue>, worker: usize) -> Option<String> {
+        let p = queue.lock().unwrap().pop(worker)?;
+        Some(p.shaders[0].hash.clone())
+    }
+
+    /// The permits taken now: in all, by queued work, by title threads.
+    fn taken(queue: &Mutex<Queue>) -> (usize, usize, usize) {
+        let held = queue.lock().unwrap();
+        (
+            held.permits.active,
+            held.permits.background,
+            held.permits.inline,
+        )
+    }
+
+    #[test]
+    fn permit_limits_keep_the_reserve_and_always_one_for_queued_work() {
+        // 12 at once: 2 kept for asked-for work, 10 for queued work, 1 for
+        // title threads so at least 1 urgent slot stays open for a worker.
+        let limits = |total, background, inline| PermitLimits {
+            total,
+            background,
+            inline,
+        };
+        assert_eq!(PermitLimits::for_total(12), limits(12, 10, 1));
+        assert_eq!(PermitLimits::for_total(3), limits(3, 1, 1));
+        // The reserve never takes the last permit from queued work, and
+        // title threads always keep one inline slot so idle pools and worker
+        // loss stay functional; live worker-reserve preservation is dynamic.
+        assert_eq!(PermitLimits::for_total(2), limits(2, 1, 1));
+        assert_eq!(PermitLimits::for_total(1), limits(1, 1, 1));
+        assert_eq!(PermitLimits::for_total(0), limits(1, 1, 1));
+    }
+
+    #[test]
+    fn two_workers_keep_an_urgent_slot_without_blocking_idle_or_worker_loss() {
+        // 1. Background worker active: inline cannot consume the last slot, so
+        // the second worker stays free for an urgent requested pipeline.
+        let (queue, available) = (limited(2), Condvar::new());
+        let background = pending("compute", "background");
+        queue.lock().unwrap().push(&background, QUEUED);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("background"));
+        assert_eq!(taken(&queue), (1, 1, 0));
+
+        let urgent = pending("pixel", "urgent");
+        queue.lock().unwrap().push(&urgent, REQUESTED);
+        assert!(matches!(
+            claim_in(&queue, &available, &urgent),
+            Claimed::NoPermit
+        ));
+        assert_eq!(popped(&queue, 1).as_deref(), Some("urgent"));
+        assert_eq!(taken(&queue), (2, 1, 0));
+        queue.lock().unwrap().done(0);
+        queue.lock().unwrap().done(1);
+        assert_eq!(taken(&queue), (0, 0, 0));
+
+        // 2. Idle two-worker pool: inline graphics compiles without waiting on
+        // a worker, while background work yields the second slot so an urgent
+        // compute worker can still run immediately alongside it.
+        let inline_gfx = pending("pixel", "inline_gfx");
+        let bg2 = pending("compute", "bg2");
+        let urgent_cs = pending("compute", "urgent_cs");
+        queue.lock().unwrap().push(&inline_gfx, REQUESTED);
+        let inline_permit = match claim_in(&queue, &available, &inline_gfx) {
+            Claimed::Here(p) => p,
+            _ => panic!("idle two-worker pool should allow inline compile"),
+        };
+        assert_eq!(taken(&queue), (1, 0, 1));
+        queue.lock().unwrap().push(&bg2, QUEUED);
+        assert_eq!(
+            popped(&queue, 0),
+            None,
+            "background must not consume the last slot while an inline compile runs"
+        );
+        queue.lock().unwrap().push(&urgent_cs, REQUESTED);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("urgent_cs"));
+        assert_eq!(taken(&queue), (2, 0, 1));
+        queue.lock().unwrap().done(0);
+        drop(inline_permit);
+        assert_eq!(taken(&queue), (0, 0, 0));
+
+        // 3. Worker loss (2 -> 1 -> 0): `limits.inline` stays 1 so title
+        // threads can still compile inline and never deadlock if all workers exit.
+        queue.lock().unwrap().leave(1);
+        queue.lock().unwrap().leave(0);
+        assert_eq!(queue.lock().unwrap().permits.live, 0);
+        assert_eq!(queue.lock().unwrap().permits.limits.inline, 1);
+        let fallback = pending("compute", "fallback_after_worker_loss");
+        queue.lock().unwrap().push(&fallback, REQUESTED);
+        let fallback_permit = match claim_in(&queue, &available, &fallback) {
+            Claimed::Here(p) => p,
+            _ => panic!("title thread must still claim inline once all workers exit"),
+        };
+        assert_eq!(taken(&queue), (1, 0, 1));
+        drop(fallback_permit);
+        assert_eq!(taken(&queue), (0, 0, 0));
+    }
+
+    #[test]
+    fn title_compile_limit_switch_defaults_on_and_unbounded_claim_ignores_permits() {
+        assert!(parse_title_compile_limit(None));
+        assert!(parse_title_compile_limit(Some(true)));
+        assert!(!parse_title_compile_limit(Some(false)));
+        let queue = limited(1);
+        let [w, c1, c2] = [
+            pending("compute", "w"),
+            pending("compute", "c1"),
+            pending("pixel", "c2"),
+        ];
+        for p in [&w, &c1, &c2] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        // Exhaust the single shared permit on a worker; unbounded claim still
+        // takes both compute and graphics pipelines without touching `active`.
+        assert_eq!(popped(&queue, 0).as_deref(), Some("w"));
+        assert_eq!(taken(&queue), (1, 1, 0));
+        assert!(claim_unbounded_in(&queue, &c1));
+        assert!(claim_unbounded_in(&queue, &c2));
+        assert!(!claim_unbounded_in(&queue, &c1), "already claimed");
+        assert_eq!(taken(&queue), (1, 1, 0));
+    }
+
+    #[test]
+    fn queued_work_stops_at_its_share_while_asked_for_work_takes_the_reserve() {
+        let queue = limited(12);
+        let background: Vec<_> = (0..12)
+            .map(|i| pending("compute", &format!("c{i}")))
+            .collect();
+        for p in &background {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        for worker in 0..10 {
+            assert_eq!(popped(&queue, worker), Some(format!("c{worker}")));
+        }
+        // Queued work holds its 10: the 11th worker does not take c10.
+        assert_eq!(popped(&queue, 10), None);
+        assert_eq!(taken(&queue), (10, 10, 0));
+        // Asked for: taken at once, in the reserve.
+        let [a1, a2, a3] = ["a1", "a2", "a3"].map(|n| pending("pixel", n));
+        for p in [&a1, &a2, &a3] {
+            queue.lock().unwrap().push(p, REQUESTED);
+        }
+        assert_eq!(popped(&queue, 10).as_deref(), Some("a1"));
+        assert_eq!(popped(&queue, 11).as_deref(), Some("a2"));
+        // All 12 taken: nothing more, asked for or queued.
+        assert_eq!(popped(&queue, 12), None);
+        assert_eq!(taken(&queue), (12, 10, 0));
+        // Worker 3 done with c3: its next pop gives its permit back and
+        // takes the asked-for one first, in the reserve's place.
+        assert_eq!(popped(&queue, 3).as_deref(), Some("a3"));
+        assert_eq!(taken(&queue), (12, 9, 0));
+        // Queued work has room in its share now, but none in the total.
+        assert_eq!(popped(&queue, 12), None);
+        // Worker 4 done with c4: its permit goes to the next queued one.
+        assert_eq!(popped(&queue, 4).as_deref(), Some("c10"));
+        assert_eq!(taken(&queue), (12, 9, 0));
+    }
+
+    /// Once the hold's extra workers leave ([`Queue::leave`]), queued work's
+    /// share shrinks with them: of 12 held, 9 left, 9 less the reserve of 2
+    /// take queued work and 2 stay free for asked-for work in play.
+    #[test]
+    fn workers_leaving_after_the_hold_keep_the_reserve_for_asked_for_work() {
+        let queue = limited(12);
+        for worker in 9..12 {
+            queue.lock().unwrap().leave(worker);
+        }
+        // The total and the title threads' share are the memory's: unchanged.
+        assert_eq!(
+            queue.lock().unwrap().permits.limits,
+            PermitLimits {
+                total: 12,
+                background: 7,
+                inline: 1,
+            }
+        );
+        let background: Vec<_> = (0..9)
+            .map(|i| pending("compute", &format!("c{i}")))
+            .collect();
+        for p in &background {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        for worker in 0..7 {
+            assert_eq!(popped(&queue, worker), Some(format!("c{worker}")));
+        }
+        // Two of the nine stay free: neither takes c7.
+        assert_eq!(popped(&queue, 7), None);
+        assert_eq!(popped(&queue, 8), None);
+        assert_eq!(taken(&queue), (7, 7, 0));
+        // Asked for: taken at once by one of them.
+        let asked = pending("pixel", "a");
+        queue.lock().unwrap().push(&asked, REQUESTED);
+        assert_eq!(popped(&queue, 7).as_deref(), Some("a"));
+        assert_eq!(taken(&queue), (8, 7, 0));
+        // Down to one worker, queued work still has it.
+        let queue = limited(3);
+        for worker in 1..3 {
+            queue.lock().unwrap().leave(worker);
+        }
+        assert_eq!(queue.lock().unwrap().permits.limits.background, 1);
+    }
+
+    /// A worker's permit records the lane it was taken in (urgent vs background),
+    /// and a title thread's permit counts against the inline share.
+    #[test]
+    fn a_permit_says_whether_it_is_for_asked_for_work() {
+        let (queue, available) = (limited(3), Condvar::new());
+        let [c, a, t] = [pending("compute", "c"), pending("pixel", "a"), pending("pixel", "t")];
+        queue.lock().unwrap().push(&c, QUEUED);
+        queue.lock().unwrap().push(&a, REQUESTED);
+        let (asked, _urgent) = next_in(&queue, &available, 0);
+        assert!(Arc::ptr_eq(&asked, &a));
+        assert_eq!(queue.lock().unwrap().permits.lane(0), Some(Lane::Urgent));
+        let (queued, _background) = next_in(&queue, &available, 1);
+        assert!(Arc::ptr_eq(&queued, &c));
+        assert_eq!(queue.lock().unwrap().permits.lane(1), Some(Lane::Background));
+        queue.lock().unwrap().push(&t, REQUESTED);
+        let Claimed::Here(_title) = claim_in(&queue, &available, &t) else {
+            panic!("a title thread gets a permit with 1 of 3 free");
+        };
+        assert_eq!(taken(&queue), (3, 1, 1));
+    }
+
+    #[test]
+    fn a_single_compile_still_makes_queued_work() {
+        let queue = limited(1);
+        let [c, a] = [pending("compute", "c"), pending("pixel", "a")];
+        queue.lock().unwrap().push(&c, QUEUED);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("c"));
+        // Asked for meanwhile: waits for the one permit.
+        queue.lock().unwrap().push(&a, REQUESTED);
+        assert_eq!(popped(&queue, 1), None);
+        assert_eq!(popped(&queue, 0).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn title_threads_compile_at_most_their_cap_and_never_past_the_total() {
+        let (queue, available) = (limited(12), Condvar::new());
+        let asked: Vec<_> = (0..4).map(|i| pending("pixel", &format!("t{i}"))).collect();
+        queue.lock().unwrap().push(&asked[0], REQUESTED);
+        queue.lock().unwrap().push(&asked[1], REQUESTED);
+        let first = claim_in(&queue, &available, &asked[0]);
+        assert!(matches!(first, Claimed::Here(_)));
+        assert_eq!(asked[0].queue_state.load(Ordering::Relaxed), MAKING);
+        // A second title thread: inline cap is 1 (leaving 1 urgent slot for
+        // a worker), so the pipeline stays asked for and a worker takes it.
+        assert!(matches!(
+            claim_in(&queue, &available, &asked[1]),
+            Claimed::NoPermit
+        ));
+        assert_eq!(asked[1].queue_state.load(Ordering::Relaxed), REQUESTED);
+        assert_eq!(taken(&queue), (1, 0, 1));
+        assert_eq!(popped(&queue, 0).as_deref(), Some("t1"));
+        // Even with all 10 background permits plus 1 inline graphics compile,
+        // 1 urgent worker slot remains free for an asked-for compute pipeline.
+        let bg: Vec<_> = (0..10).map(|i| pending("compute", &format!("b{i}"))).collect();
+        for p in &bg {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        queue.lock().unwrap().done(0);
+        for w in 0..10 {
+            assert_eq!(popped(&queue, w), Some(format!("b{w}")));
+        }
+        assert_eq!(taken(&queue), (11, 10, 1));
+        queue.lock().unwrap().push(&asked[2], REQUESTED);
+        assert_eq!(popped(&queue, 10).as_deref(), Some("t2"));
+        assert_eq!(taken(&queue), (12, 10, 1));
+        // One inline permit given back and worker 10 done: next title thread compiles.
+        queue.lock().unwrap().done(10);
+        drop(first);
+        assert_eq!(taken(&queue), (10, 10, 0));
+        queue.lock().unwrap().push(&asked[3], REQUESTED);
+        let second = claim_in(&queue, &available, &asked[3]);
+        assert!(matches!(second, Claimed::Here(_)));
+        // Made, being made or not queued: nothing to take, no permit taken.
+        assert!(matches!(
+            claim_in(&queue, &available, &asked[0]),
+            Claimed::NotQueued
+        ));
+        assert!(matches!(
+            claim_in(&queue, &available, &pending("pixel", "never")),
+            Claimed::NotQueued
+        ));
+        assert_eq!(taken(&queue), (11, 10, 1));
+        drop(second);
+        assert_eq!(taken(&queue), (10, 10, 0));
+
+        // The total holds with no title thread compiling: three asked-for
+        // compiles take all 3, and a title thread gets none.
+        let (queue, available) = (limited(3), Condvar::new());
+        let [c, a1, a2, t] = ["c", "a1", "a2", "t"].map(|n| pending("pixel", n));
+        queue.lock().unwrap().push(&c, QUEUED);
+        for p in [&a1, &a2, &t] {
+            queue.lock().unwrap().push(p, REQUESTED);
+        }
+        assert_eq!(popped(&queue, 0).as_deref(), Some("a1"));
+        assert_eq!(popped(&queue, 1).as_deref(), Some("a2"));
+        assert_eq!(popped(&queue, 2).as_deref(), Some("t"));
+        assert!(matches!(
+            claim_in(&queue, &available, &c),
+            Claimed::NoPermit
+        ));
+        assert_eq!(c.queue_state.load(Ordering::Relaxed), QUEUED);
+    }
+
+    /// With the writers' backlog at its pacing mark ([`WriterPace::Wait`])
+    /// no worker takes queued work, and one asked for is taken at once; past
+    /// the stall ([`WriterPace::Stalled`]) queued work goes on one at a time.
+    #[test]
+    fn writers_at_their_mark_hold_queued_work_but_never_asked_for_work() {
+        use crate::pipeline::blobs::WriterPace;
+        let queue = limited(8);
+        let background: Vec<_> = (0..4).map(|i| pending("compute", &format!("c{i}"))).collect();
+        for p in &background {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let wait = WriterPace::Wait(Duration::from_secs(1));
+        assert!(queue.lock().unwrap().pop_with(0, wait).is_none());
+        let asked = pending("compute", "asked");
+        queue.lock().unwrap().push(&asked, REQUESTED);
+        let p = queue.lock().unwrap().pop_with(0, wait).expect("asked-for work is never paced");
+        assert!(Arc::ptr_eq(&p, &asked));
+        assert_eq!(taken(&queue), (1, 0, 0));
+        // Stalled: one queued at a time, never more.
+        let first = queue.lock().unwrap().pop_with(1, WriterPace::Stalled).expect("one queued");
+        assert!(Arc::ptr_eq(&first, &background[0]));
+        assert!(queue.lock().unwrap().pop_with(2, WriterPace::Stalled).is_none());
+        assert_eq!(taken(&queue), (2, 1, 0));
+        // Open again: up to the share.
+        assert_eq!(queue.lock().unwrap().pop_with(2, WriterPace::Open).map(|p| p.shaders[0].hash.clone()).as_deref(), Some("c1"));
+        assert_eq!(taken(&queue), (3, 2, 0));
+    }
+
+    /// [`lost`] gives back the permit of a worker the compiler crashed under
+    /// ([`Queue::done`]); the guard on that thread never drops, and if
+    /// anything gave it back again, no other worker's permit is taken.
+    #[test]
+    fn a_crashed_workers_permit_is_given_back_once() {
+        let (queue, available) = (limited(2), Condvar::new());
+        let [c0, c1] = [pending("compute", "c0"), pending("compute", "c1")];
+        for p in [&c0, &c1] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let (made, crashed) = next_in(&queue, &available, 0);
+        assert!(Arc::ptr_eq(&made, &c0));
+        // Queued work has one permit at 2 at once: worker 1 waits.
+        assert_eq!(popped(&queue, 1), None);
+        // The compiler crashes under worker 0: `lost(0)`.
+        queue.lock().unwrap().done(0);
+        assert_eq!(taken(&queue), (0, 0, 0));
+        assert_eq!(popped(&queue, 1).as_deref(), Some("c1"));
+        // Given back a second time (as if the guard ever dropped): no change,
+        // and worker 1 keeps its permit.
+        drop(crashed);
+        queue.lock().unwrap().done(0);
+        assert_eq!(taken(&queue), (1, 1, 0));
+        assert_eq!(queue.lock().unwrap().permits.give_back(0), None);
+        assert_eq!(
+            queue.lock().unwrap().permits.give_back(1),
+            Some(Lane::Background)
+        );
+        assert_eq!(taken(&queue), (0, 0, 0));
+    }
+
+    /// A worker waiting for a permit ([`next_in`]) takes the next queued
+    /// pipeline once the permit is given back, also by a compile that panics.
+    /// A worker on its own thread waiting in [`next_in`] on `shared`, as
+    /// worker `worker`: it sends what it took. Not joined until it has sent,
+    /// so a wake that never comes fails the test instead of hanging it.
+    fn waiting_worker(
+        shared: &Arc<(Mutex<Queue>, Condvar)>,
+        worker: usize,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<String>,
+    ) {
+        let (sent, got) = std::sync::mpsc::channel();
+        let shared = shared.clone();
+        let thread = std::thread::spawn(move || {
+            let (p, _permit) = next_in(&shared.0, &shared.1, worker);
+            sent.send(p.shaders[0].hash.clone()).unwrap();
+        });
+        (thread, got)
+    }
+
+    #[test]
+    fn a_permit_given_back_on_unwinding_wakes_a_waiting_worker() {
+        let shared = Arc::new((limited(1), Condvar::new()));
+        let (queue, available) = (&shared.0, &shared.1);
+        let [a, b] = [pending("compute", "a"), pending("compute", "b")];
+        for p in [&a, &b] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let (first, permit) = next_in(queue, available, 0);
+        assert!(Arc::ptr_eq(&first, &a));
+        let (worker, got) = waiting_worker(&shared, 1);
+        // Whether or not it waits yet, it cannot take `b` while the one
+        // permit is held.
+        assert!(got.try_recv().is_err());
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _permit = permit;
+            std::panic::resume_unwind(Box::new("simulated compile panic"));
+        }));
+        assert!(unwound.is_err());
+        let next = got.recv_timeout(Duration::from_secs(30));
+        assert_eq!(next.as_deref(), Ok("b"), "the waiting worker was not woken");
+        worker.join().expect("the worker panicked");
+        assert_eq!(taken(queue), (0, 0, 0));
+    }
+
+    /// A worker held back from queued work (its share is taken) is woken by
+    /// an ask ([`start`] queues it and notifies under the lock) and takes it
+    /// while the queued work still holds its share.
+    #[test]
+    fn a_worker_held_back_from_queued_work_takes_an_asked_for_one_at_once() {
+        let shared = Arc::new((limited(3), Condvar::new()));
+        let (queue, available) = (&shared.0, &shared.1);
+        let [c0, c1, asked] = [
+            pending("compute", "c0"),
+            pending("compute", "c1"),
+            pending("pixel", "asked"),
+        ];
+        for p in [&c0, &c1] {
+            queue.lock().unwrap().push(p, QUEUED);
+        }
+        let (_c0, busy) = next_in(queue, available, 0);
+        let (worker, got) = waiting_worker(&shared, 1);
+        // Queued work's one permit is held: `c1` is not taken.
+        assert!(got.try_recv().is_err());
+        {
+            let mut held = queue.lock().unwrap();
+            held.push(&asked, REQUESTED);
+            available.notify_one();
+        }
+        let next = got.recv_timeout(Duration::from_secs(30));
+        assert_eq!(
+            next.as_deref(),
+            Ok("asked"),
+            "the waiting worker did not take the ask"
+        );
+        worker.join().expect("the worker panicked");
+        assert_eq!(c1.queue_state.load(Ordering::Relaxed), QUEUED);
+        drop(busy);
+        assert_eq!(taken(queue), (0, 0, 0));
+    }
+
 #[test]
 fn counts_are_grouped_by_thousands() {
     assert_eq!(group_digits(0, "."), "0");
@@ -819,6 +1246,12 @@ fn a_preload_run_leaves_when_the_writer_has_none_queued_or_at_its_limit() {
 }
 
 #[test]
+fn a_preload_run_that_leaves_with_blobs_unwritten_fails() {
+    assert_eq!(preload_exit_code(0), 0);
+    assert_eq!(preload_exit_code(5), 1);
+}
+
+#[test]
 fn a_wait_is_said_only_when_long_and_in_play() {
     assert!(long_in_play(LONG_WAIT, false));
     assert!(long_in_play(Duration::from_secs(5), false));
@@ -828,8 +1261,10 @@ fn a_wait_is_said_only_when_long_and_in_play() {
 
     #[test]
     pub(super) fn a_wait_out_of_frame_budget_does_not_mark_the_pipeline_waited_for() {
-        // Frames no other test uses: `wait_budgeted`'s budget is per frame.
-        let frame = u64::MAX - 7;
+        // Frames no other test uses, newer than any used before:
+        // `wait_budgeted`'s budget is per frame, and the newest frame's.
+        let frames = super::testing::budget_frames();
+        let frame = frames.nth(0);
         let p = Pending::new(Vec::new(), None);
         // The frame's budget is used up: it returns without waiting, so a
         // worker's creation of `p` is not counted in play.
@@ -837,13 +1272,14 @@ fn a_wait_is_said_only_when_long_and_in_play() {
         assert!(!p.waited.load(Ordering::Relaxed));
         // A newer frame begins a budget of its own, so it waits (here until
         // the budget runs out, as nothing makes `p`): marked.
-        wait_budgeted(&p, frame + 1, Duration::from_millis(2));
+        wait_budgeted(&p, frames.nth(1), Duration::from_millis(2));
         assert!(p.waited.load(Ordering::Relaxed));
     }
 
     #[test]
     pub(super) fn a_same_frame_repeat_after_a_budget_miss_does_not_mark_the_pipeline_waited_for() {
-        let frame = u64::MAX - 20;
+        let frames = super::testing::budget_frames();
+        let frame = frames.nth(0);
         let p = Pending::new(Vec::new(), None);
         let ask = |p: &Pending, frame| {
             run_budgeted_wait(
@@ -912,6 +1348,31 @@ fn drawn_pipeline_residency_defaults_on_with_opt_out_and_commit_guard() {
     assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
     assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
     assert!(!drawn_commit_headroom_low(16 << 30));
+}
+
+#[test]
+fn drawn_pipelines_stop_being_kept_at_six_tenths_of_the_card_budget() {
+    use crate::pipeline::make::residency::{PRELOAD_CARD_TENTHS, card_allows_preload, parse_preload_card_tenths};
+    const GIB: u64 = 1 << 30;
+    // An 8 GB card's budget, as the system gives it.
+    let budget = 71 * GIB / 10;
+    let ceiling = budget / 10 * PRELOAD_CARD_TENTHS;
+    assert!(card_allows_preload(Some((budget, 2 * GIB)), PRELOAD_CARD_TENTHS));
+    assert!(card_allows_preload(Some((budget, ceiling)), PRELOAD_CARD_TENTHS));
+    assert!(!card_allows_preload(Some((budget, ceiling + 1)), PRELOAD_CARD_TENTHS));
+    assert!(!card_allows_preload(Some((budget, budget)), PRELOAD_CARD_TENTHS));
+    // The world's copies keep a fifth of the budget under their own cap.
+    assert_eq!(budget / 10 * 8 - ceiling, budget / 10 * 2);
+    assert!(card_allows_preload(None, PRELOAD_CARD_TENTHS), "no figures: the commit guard alone decides");
+    assert!(card_allows_preload(Some((budget, budget)), 0), "0: no ceiling");
+    // The switch.
+    assert_eq!(parse_preload_card_tenths(None), 6);
+    assert_eq!(parse_preload_card_tenths(Some(" ")), 6);
+    assert_eq!(parse_preload_card_tenths(Some("8")), 8);
+    assert_eq!(parse_preload_card_tenths(Some("12")), 10);
+    assert_eq!(parse_preload_card_tenths(Some("0")), 0);
+    assert_eq!(parse_preload_card_tenths(Some("off")), 0);
+    assert_eq!(parse_preload_card_tenths(Some("x")), 6);
 }
 
 #[test]
@@ -1023,6 +1484,45 @@ fn a_first_compiler_crash_is_a_strike_that_leaves_nothing_out() {
     let both = format!("{strike}\n{}\n", format_bad_entry(key, fp, "ended the compiler in two runs"));
     assert_eq!(parse_bad_keys(&both, fp), HashSet::from([key.to_owned()]));
 }
+
+    /// The host code is let go as the guard pauses, and again at each of
+    /// the progress thread's samples while it stays paused; a pipeline's own
+    /// refresh while paused asks nothing more, and a resume asks nothing.
+    #[test]
+    fn host_code_is_let_go_again_at_each_sample_while_the_guard_stays_paused() {
+        const GIB: u64 = 1 << 30;
+        let low = AtomicBool::new(false);
+        let evict_asked = AtomicBool::new(false);
+
+        assert_eq!(update_drawn_commit_guard_state(8 * GIB, &low, &evict_asked, true), None);
+        assert!(!low.load(Ordering::Relaxed));
+        assert!(!evict_asked.load(Ordering::Relaxed));
+
+        // The pause, seen by a pipeline's refresh: asked at once.
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, &low, &evict_asked, false), Some(true));
+        assert!(low.load(Ordering::Relaxed));
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+
+        // Another refresh while paused: not again.
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, &low, &evict_asked, false), None);
+        assert!(!evict_asked.load(Ordering::Relaxed));
+
+        // The progress thread's samples while paused, under the floor and in
+        // the band between 4 and 6 GiB: asked each time.
+        assert_eq!(update_drawn_commit_guard_state(3 * GIB, &low, &evict_asked, true), None);
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+        assert_eq!(update_drawn_commit_guard_state(5 * GIB, &low, &evict_asked, true), None);
+        assert!(low.load(Ordering::Relaxed));
+        assert!(evict_asked.swap(false, Ordering::Relaxed));
+
+        // The samples go on while paused, retention switches off or not.
+        assert!(commit_sample_wanted(false, false, low.load(Ordering::Relaxed)));
+
+        // Back at 6 GiB: resumed, nothing asked.
+        assert_eq!(update_drawn_commit_guard_state(6 * GIB, &low, &evict_asked, true), Some(false));
+        assert!(!low.load(Ordering::Relaxed));
+        assert!(!evict_asked.load(Ordering::Relaxed));
+    }
 
     #[test]
     pub(super) fn the_commit_pause_ends_once_headroom_is_back_above_the_band() {
@@ -1552,6 +2052,31 @@ fn a_worker_raises_itself_for_a_pipeline_asked_for_before_it_took_it() {
     assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
 }
 
+/// On AMD under Windows only unasked graphics pipelines made for their blob
+/// are left for their first draw; a preload run, compute pipelines and quad
+/// mask variants keep their warm-up, and no other card skips any.
+#[test]
+fn amd_skips_only_unasked_graphics_pipelines_made_for_their_blob() {
+    assert!(skips_blob_only_on_amd(true, false, false, true, false));
+    assert!(!skips_blob_only_on_amd(true, false, false, false, false));
+    assert!(!skips_blob_only_on_amd(true, false, false, true, true));
+    assert!(!skips_blob_only_on_amd(true, true, false, true, false));
+    assert!(!skips_blob_only_on_amd(true, false, true, true, false));
+    for compute in [false, true] {
+        for quad in [false, true] {
+            for warming in [false, true] {
+                for preload in [false, true] {
+                    assert!(!skips_blob_only_on_amd(false, compute, quad, warming, preload));
+                }
+            }
+        }
+    }
+    // The switch: on unless an off word.
+    assert!(amd_skip_unasked_wanted(None));
+    assert!(amd_skip_unasked_wanted(Some(true)));
+    assert!(!amd_skip_unasked_wanted(Some(false)));
+}
+
 /// The warm manifest passes a pipeline over for its blob (`warming`
 /// decided while nothing had asked for it); a draw that asks before it is
 /// released makes the release refuse, and the pipeline is made, not left
@@ -1574,6 +2099,23 @@ fn a_pipeline_the_manifest_passes_over_is_made_if_a_draw_asks_meanwhile() {
     );
     assert_eq!(made, Some(Some("host pipeline")));
     assert!(!p.warmed.load(Ordering::Relaxed), "not released");
+
+    // The AMD blob-only skip goes through the same release: a draw racing the
+    // skip still gets a live pipeline on the host path.
+    let amd_skip = skips_blob_only_on_amd(true, false, false, true, false);
+    assert!(amd_skip);
+    let amd = pending("pixel", "AMD skip raced by draw");
+    let made = warm_or_make(
+        amd_skip,
+        || panic!("the AMD skip describes no blob-only pipeline"),
+        || {
+            amd.asked.store(4, Ordering::Relaxed);
+            amd.release_if_unasked(false)
+        },
+        || Some("host pipeline"),
+    );
+    assert_eq!(made, Some(Some("host pipeline")));
+    assert!(!amd.warmed.load(Ordering::Relaxed), "the racing draw prevents the release");
 
     // Nothing asked: released, nothing made.
     let q = pending("pixel", "warm unasked");

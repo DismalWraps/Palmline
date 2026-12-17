@@ -19,11 +19,13 @@ use super::table::{
 };
 #[cfg(feature = "diagnostics")]
 use super::table::KEPT_ASKS;
+#[cfg(feature = "diagnostics")]
+use super::table::{MIRRORED_SLAB_COUNTS, note_mirrored_slab_in};
 use super::uploads::{Upload, first_sends, no_upload, owned_upload_held};
 
 /// The title buffer holding `address`, as (start, length), without making
 /// its copy (diagnostics: which buffer a dropped program's root view names).
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     buffers()
         .range(..=(address, usize::MAX))
@@ -525,7 +527,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 None => {}
             }
             if let Some(old) = old {
-                crate::host::retire(old);
+                super::memory::retire_copy(old);
             }
             note_small(&copy);
             return Some(copy);
@@ -589,7 +591,29 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let host = host()?;
+    let mut slab = None;
+    let placed = crate::ownedslab::place_shared(size).and_then(|(heap, offset, placed)| {
+        let (buffer, data) = host
+            .shared_buffer_from(&heap, offset, size)
+            .filter(|(buffer, _)| crate::poolheap::hold(buffer, &heap, None))?;
+        crate::host::note_buffer("shared", &buffer, size);
+        slab = Some(placed);
+        Some((buffer, data))
+    });
+    let (buffer, data) = match placed {
+        Some(made) => {
+            #[cfg(feature = "diagnostics")]
+            note_mirrored_slab_in(&MIRRORED_SLAB_COUNTS, true);
+            made
+        }
+        None => {
+            let made = host.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+            #[cfg(feature = "diagnostics")]
+            note_mirrored_slab_in(&MIRRORED_SLAB_COUNTS, false);
+            made
+        }
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -616,6 +640,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.slab = slab;
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);

@@ -120,16 +120,24 @@ mod streamline;
 pub use asking::{ask, ask_generator, generated_each, running, status, unavailable};
 pub(crate) use asking::{asked_count, display_most};
 pub use availability::prepare;
-pub(crate) use frames::{before_resize, present};
+pub(crate) use frames::{before_resize, before_swap_chain_recreate, present};
 pub(crate) use midframe::graphics_submitted;
 pub use inputs::{Camera, set_camera_source};
+pub(crate) use camera::{DispatchView, dispatch_view};
+
+/// Test seam: whether `d`'s forwarded camera planes, field of view and depth
+/// direction match `camera` under [`camera::View::of_dispatch`].
+#[cfg(test)]
+pub(crate) fn dispatched_matches_camera(camera: &Camera, d: &Dispatched) -> bool {
+    camera::View::of_dispatch(camera, d.planes, d.fov, d.depth_inverted).is_some()
+}
 pub(crate) use inputs::camera_now;
 pub(crate) use inputs::{Dispatched, discard_recording, dispatched, submitted, texture};
 #[cfg(test)]
 pub(crate) use inputs::CARD_INPUTS;
 #[cfg(feature = "diagnostics")]
 pub(crate) use report::report;
-pub(crate) use streamline::for_streamline;
+pub(crate) use streamline::{discard_skipped_present, for_streamline};
 pub(crate) use intel::{XEFG_INPUT_STATE, XefgInputs, take_for_xefg};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.

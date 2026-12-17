@@ -14,7 +14,7 @@ use super::{
     C_UNPLACED, made, ready,
 };
 use super::passes::arrays_end;
-use super::setup::buffer;
+use super::setup::{BufferUse, buffer};
 use super::slabs::slabs;
 use super::structures::{Structure, end_at, ended, gone, map};
 
@@ -112,7 +112,7 @@ pub(super) fn structure_buffer(size: u64, what: &'static str, reserved: bool) ->
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                (buffer(size, STATE, what)?, None)
+                (buffer(size, BufferUse::Structure(what))?, None)
             }
         };
         // SAFETY: a live buffer.
@@ -190,7 +190,7 @@ pub(crate) fn freed(at: u64) -> bool {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
-    if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+    if crate::bvh::arena_place(at).is_some_and(|handed| handed != 0) {
         end_at(at);
         arrays_end(at, 1);
         return true;
@@ -259,14 +259,13 @@ impl BlockRange {
 /// reserved buffer and `dest`'s offset in it. `None`: in no block of ours. Calls the arena's
 /// entries, which take a lock of the title's: with no lock of the layer held.
 pub(super) fn range_at(dest: u64) -> Option<BlockRange> {
-    let in_arena = crate::bvh::in_arena(dest);
-    let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
+    let arena_handed = crate::bvh::arena_place(dest);
     let mut b = blocks();
     let (&base, block) = b.by_gpu.range_mut(..=dest).next_back()?;
     if dest >= base + block.len {
         return None;
     }
-    let range = if in_arena {
+    let range = if let Some(handed) = arena_handed {
         block.arena = true;
         handed
     } else if dest == base {

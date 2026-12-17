@@ -127,7 +127,12 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
-    end_other_threads(&[watchdog]);
+    // The queued log lines are written first, and later lines at once: the
+    // log thread is spared, as one ended inside a write would leave
+    // stderr's lock taken.
+    palmline_core::logging::shutdown();
+    let logger = palmline_core::logging::worker_thread_id().unwrap_or(0);
+    end_other_threads(&[watchdog, logger]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
         // tells the entry points the process is ending.

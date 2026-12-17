@@ -30,12 +30,26 @@ pub(super) const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 pub(super) const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 
 pub(super) const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the progress thread reads the system's commit for
+/// `crate::commit_pressure` when enabled (`PALMLINE_COMMIT_PRESSURE`, off by
+/// default under Wine), whatever the retention settings: one
+/// `GlobalMemoryStatusEx` call on that thread, the page files' growth kept
+/// for [`COMMIT_SAMPLE_INTERVAL`] as for the guard.
+pub(super) const PRESSURE_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+/// Set when the commit guard pauses retention, and again at each of the
+/// progress thread's samples while it stays paused ([`apply_drawn_commit_guard`]):
+/// the progress thread then lets go of the translations' host code
+/// (`crate::pipeline::evict_dxil`), also of those translated again since the
+/// pause. Not done where the pause is seen, which can be the title's thread
+/// creating a pipeline ([`world_load_admits`]) or a worker under
+/// [`GUARD_REFRESH`]. Relaxed: a request only, it publishes no data.
+pub(super) static DXIL_EVICTION_ASKED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
@@ -106,21 +120,48 @@ pub(super) fn refresh_drawn_commit_guard() {
     let Some(commit) = SystemCommit::sample() else {
         return;
     };
-    apply_drawn_commit_guard(&commit);
+    apply_drawn_commit_guard(&commit, false);
 }
 
 /// Serializes [`refresh_drawn_commit_guard`].
 pub(super) static GUARD_REFRESH: Mutex<()> = Mutex::new(());
 
-/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
-/// the log when it changes. Called with [`GUARD_REFRESH`] held.
-pub(super) fn apply_drawn_commit_guard(commit: &SystemCommit) {
-    let was = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
-    let paused = drawn_commit_paused(was, commit.headroom());
+/// Moves the guard (`low`) by `headroom_bytes` ([`drawn_commit_paused`]),
+/// asking for the host code to be let go (`evict_asked`) as it pauses and,
+/// at the progress thread's samples (`at_sample`), at each one while it stays
+/// paused: code translated again meanwhile is let go too, not only at the
+/// next pause. A pipeline's own refresh asks only on the pause. The new state
+/// if it changed.
+pub(super) fn update_drawn_commit_guard_state(
+    headroom_bytes: u64,
+    low: &AtomicBool,
+    evict_asked: &AtomicBool,
+    at_sample: bool,
+) -> Option<bool> {
+    let was = low.load(Ordering::Relaxed);
+    let paused = drawn_commit_paused(was, headroom_bytes);
     if paused == was {
-        return;
+        if paused && at_sample {
+            evict_asked.store(true, Ordering::Relaxed);
+        }
+        return None;
     }
-    DRAWN_COMMIT_LOW.store(paused, Ordering::Relaxed);
+    low.store(paused, Ordering::Relaxed);
+    if paused {
+        evict_asked.store(true, Ordering::Relaxed);
+    }
+    Some(paused)
+}
+
+/// The pause or resume [`drawn_commit_paused`] gives for `commit`, said in
+/// the log when it changes; `at_sample` for the progress thread's samples
+/// ([`update_drawn_commit_guard_state`]). Called with [`GUARD_REFRESH`] held.
+pub(super) fn apply_drawn_commit_guard(commit: &SystemCommit, at_sample: bool) {
+    let Some(paused) =
+        update_drawn_commit_guard_state(commit.headroom(), &DRAWN_COMMIT_LOW, &DXIL_EVICTION_ASKED, at_sample)
+    else {
+        return;
+    };
     if paused && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
         tracing::warn!(
             used_mib = commit.used >> 20,
@@ -144,6 +185,19 @@ pub(super) fn apply_drawn_commit_guard(commit: &SystemCommit) {
             }
         );
     }
+}
+
+/// Moves `crate::commit_pressure`'s level by `commit`. Called from the
+/// progress thread alone, so the readings it is given are in order, and
+/// with no lock held: a rise of the level takes the mip handles' lock
+/// (`crate::mips::trim_kept`).
+pub(super) fn note_commit_pressure(commit: &SystemCommit) {
+    crate::commit_pressure::note(crate::commit_pressure::Reading {
+        used: commit.used,
+        limit: commit.limit,
+        growth: commit.growable(),
+        headroom: commit.headroom(),
+    });
 }
 
 /// The keys of the graphics pipelines draws of earlier runs asked for
@@ -184,7 +238,83 @@ pub(super) fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 pub(super) fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+    keep_drawn_pipelines_enabled()
+        && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+        && drawn_before(key)
+        && drawn_card_room()
+}
+
+/// The card's use, in tenths of its budget, past which no more pipelines
+/// drawn in earlier runs are kept resident: the rest load on demand
+/// (`PALMLINE_PRELOAD_CARD_TENTHS`, 1 to 10; `0` or an off word turns the
+/// ceiling off). A kept host pipeline's code lies in the card's memory in
+/// no pool, and the commit guard above never sees it. `drawn-pipelines.txt`
+/// grows with every session, so a warm start keeps thousands more than the
+/// first (12 kept on one start, 3,804 after a 2.5 h session) before the
+/// world loads. They take the room the world's copies are placed in
+/// (`crate::cardmem`, under four fifths), which then go to the PC's memory;
+/// with frame generation's context on top, 8 to 12 GB AMD cards were
+/// removed (0x887A0006) on the warm start only. Six tenths leaves the
+/// copies a fifth of the budget under their own cap.
+pub(super) const PRELOAD_CARD_TENTHS: u64 = 6;
+
+/// The card ceiling stopped the drawn pipelines' retention
+/// ([`drawn_card_room`]); it stays stopped for the run.
+pub(super) static PRELOAD_CARD_STOPPED: AtomicBool = AtomicBool::new(false);
+static PRELOAD_CARD_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// [`PRELOAD_CARD_TENTHS`] as `PALMLINE_PRELOAD_CARD_TENTHS` sets it: `0`
+/// is off; above 10 is 10; unset or unreadable the default.
+pub(super) fn parse_preload_card_tenths(value: Option<&str>) -> u64 {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return PRELOAD_CARD_TENTHS;
+    };
+    if matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no") {
+        return 0;
+    }
+    v.parse::<u64>().map_or(PRELOAD_CARD_TENTHS, |n| n.min(10))
+}
+
+fn preload_card_tenths() -> u64 {
+    static TENTHS: OnceLock<u64> = OnceLock::new();
+    *TENTHS.get_or_init(|| parse_preload_card_tenths(std::env::var("PALMLINE_PRELOAD_CARD_TENTHS").ok().as_deref()))
+}
+
+/// Whether the card's `(budget, used)` leaves room to keep another drawn
+/// pipeline under `tenths` of the budget. With no figures, it does.
+pub(super) fn card_allows_preload(card: Option<(u64, u64)>, tenths: u64) -> bool {
+    match card {
+        Some((budget, used)) if tenths > 0 => used <= budget / 10 * tenths,
+        _ => true,
+    }
+}
+
+/// Whether the card's memory still lets a drawn pipeline be kept: sampled
+/// every 32nd ask, and once past the ceiling ([`card_allows_preload`]) not
+/// again this run.
+fn drawn_card_room() -> bool {
+    const SAMPLE_STRIDE: u64 = 32;
+    if PRELOAD_CARD_STOPPED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let tenths = preload_card_tenths();
+    if tenths == 0 || !PRELOAD_CARD_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+        return true;
+    }
+    let card = crate::cardmem::figures().map(|f| (f.budget, f.used));
+    if card_allows_preload(card, tenths) {
+        return true;
+    }
+    if !PRELOAD_CARD_STOPPED.swap(true, Ordering::Relaxed) {
+        let (budget_mb, used_mb) = card.map_or((0, 0), |(b, u)| (b >> 20, u >> 20));
+        tracing::info!(
+            card_used_mb = used_mb,
+            card_budget_mb = budget_mb,
+            ceiling_mb = budget_mb / 10 * tenths,
+            "pipelines: card memory reached the preload ceiling; the remaining drawn pipelines load on demand (PALMLINE_PRELOAD_CARD_TENTHS)"
+        );
+    }
+    false
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -225,7 +355,7 @@ pub(super) struct SystemCommit {
     pub(super) used: u64,
     pub(super) limit: u64,
     /// The commit limit the page files can grow to: the limit and what
-    /// they can still grow ([`page_file_growth`]), read at one moment.
+    /// they can still grow ([`commit_ceiling_cached`]), read at one moment.
     /// Windows extends a page file below its maximum on demand, so part of
     /// it is commit the limit does not show yet (#2446); and as a file
     /// grows, the limit takes what the growth gives up, so the sum stays
@@ -233,57 +363,29 @@ pub(super) struct SystemCommit {
     pub(super) ceiling: u64,
 }
 
-/// One page file: its size now, the most Windows may grow it to, and the
-/// free space on its volume (all bytes).
-#[derive(Clone, Copy, Debug)]
-pub(super) struct PageFile {
-    pub(super) size: u64,
-    pub(super) most: u64,
-    pub(super) volume_free: u64,
-}
-
-/// How much `files` can still grow: per file, its maximum less its size
-/// now, never more than its volume's free space (a volume shared by two
-/// files is counted once).
-pub(super) fn growth_of(files: &[(PageFile, char)]) -> u64 {
-    let mut per_volume: Vec<(char, u64, u64)> = Vec::new();
-    for &(f, volume) in files {
-        let grows = f.most.saturating_sub(f.size);
-        match per_volume.iter_mut().find(|v| v.0 == volume) {
-            Some(v) => v.1 = v.1.saturating_add(grows),
-            None => per_volume.push((volume, grows, f.volume_free)),
-        }
-    }
-    per_volume.iter().fold(0u64, |sum, &(_, grows, free)| {
-        sum.saturating_add(grows.min(free))
-    })
-}
-
-/// The drive letter of a page file named as the system names it
-/// (`\??\C:\pagefile.sys`).
-pub(super) fn page_file_volume(name: &str) -> Option<char> {
-    let path = name.strip_prefix("\\??\\").unwrap_or(name);
-    let mut chars = path.chars();
-    match (chars.next(), chars.next()) {
-        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
-            Some(letter.to_ascii_uppercase())
-        }
-        _ => None,
-    }
-}
-
-/// [`SystemCommit::ceiling`], `limit` (read now) and [`page_file_growth`]
-/// added, read at most once every [`COMMIT_SAMPLE_INTERVAL`]: the guard is
-/// refreshed from pipeline workers every [`DRAWN_COMMIT_CHECK_STRIDE`]
-/// pipelines kept, and the page files' query with a free-space query per
-/// volume is not for every one of those. The sum, not the growth, is kept:
-/// a page file that grows after the reading moves commit from the growth
-/// to the limit, and a kept growth added to the fresh limit would count it
-/// twice.
+/// [`SystemCommit::ceiling`], `limit` (read now) and what the page files
+/// can still grow added, read at most once every [`COMMIT_SAMPLE_INTERVAL`]:
+/// the guard is refreshed from pipeline workers every
+/// [`DRAWN_COMMIT_CHECK_STRIDE`] pipelines kept, and the page files' query
+/// with a free-space query per drive is not for every one of those. The
+/// sum, not the growth, is kept: a page file that grows after the reading
+/// moves commit from the growth to the limit, and a kept growth added to the
+/// fresh limit would count it twice.
+///
+/// The growth counted leaves each drive
+/// [`palmline_core::commit::PAGE_FILE_DRIVE_RESERVE`] free
+/// (`palmline_core::commit::page_file_growth`): Windows does not extend
+/// `pagefile.sys` down to the last byte of a volume, while a smaller
+/// reserve than the DirectStorage store's 10 GiB keeps healthy drives from
+/// losing a world-load tier. None is counted if the page files cannot be
+/// read (including under Wine, where class 144 is unimplemented): the
+/// reading without growth, the safe side.
 pub(super) fn commit_ceiling_cached(limit: u64) -> u64 {
     static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     cached(&LAST, Instant::now(), COMMIT_SAMPLE_INTERVAL, || {
-        limit.saturating_add(page_file_growth())
+        limit.saturating_add(palmline_core::commit::page_file_growth(
+            palmline_core::commit::PAGE_FILE_DRIVE_RESERVE,
+        ))
     })
 }
 
@@ -305,150 +407,6 @@ pub(super) fn cached<T: Copy>(
             value
         }
     }
-}
-
-/// How much the system's page files can still grow (`SystemPageFileInformationEx`:
-/// each file's size now and maximum, a system-managed one's included),
-/// capped by its volume's free space. 0 if it cannot be read: the reading
-/// without it, the safe side.
-pub(super) fn page_file_growth() -> u64 {
-    #[repr(C)]
-    struct UnicodeString {
-        length: u16,
-        maximum_length: u16,
-        buffer: *const u16,
-    }
-    #[repr(C)]
-    struct PageFileInformationEx {
-        next_entry_offset: u32,
-        total_size: u32,
-        total_in_use: u32,
-        peak_usage: u32,
-        page_file_name: UnicodeString,
-        minimum_size: u32,
-        maximum_size: u32,
-    }
-    const SYSTEM_PAGE_FILE_INFORMATION_EX: u32 = 144;
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtQuerySystemInformation(
-            class: u32,
-            info: *mut std::ffi::c_void,
-            length: u32,
-            returned: *mut u32,
-        ) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(
-            root: *const u16,
-            free_to_caller: *mut u64,
-            total: *mut u64,
-            free: *mut u64,
-        ) -> i32;
-    }
-    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
-    // SAFETY: a plain query into a local.
-    let page = unsafe {
-        let mut info: SYSTEM_INFO = std::mem::zeroed();
-        GetSystemInfo(&mut info);
-        u64::from(info.dwPageSize)
-    };
-    /// `STATUS_INFO_LENGTH_MISMATCH`: the buffer is too small for the list.
-    const LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
-    // u64s keep the entries (pointers inside) aligned. 4 KiB holds about a
-    // hundred files; a longer list is asked for again in a buffer its size.
-    let mut buffer = vec![0u64; 512];
-    let mut returned = 0u32;
-    let mut status = 0;
-    for _ in 0..3 {
-        // SAFETY: the buffer and its byte length describe writable memory.
-        status = unsafe {
-            NtQuerySystemInformation(
-                SYSTEM_PAGE_FILE_INFORMATION_EX,
-                buffer.as_mut_ptr().cast(),
-                (buffer.len() * 8) as u32,
-                &mut returned,
-            )
-        };
-        if status != LENGTH_MISMATCH {
-            break;
-        }
-        let wanted = (returned as usize).div_ceil(8).max(buffer.len() * 2);
-        buffer = vec![0u64; wanted];
-    }
-    if status < 0 || returned == 0 || page == 0 {
-        tracing::debug!(
-            status = format_args!("{status:#x}"),
-            returned,
-            "pipelines: the page files' sizes are not read; the commit guard counts no growth"
-        );
-        return 0;
-    }
-    let bytes = (returned as usize).min(buffer.len() * 8);
-    let base = buffer.as_ptr().cast::<u8>();
-    let mut files = Vec::new();
-    let entries = entry_offsets(bytes, size_of::<PageFileInformationEx>(), |at| {
-        // SAFETY: inside the buffer: `entry_offsets` asks only where a whole
-        // entry fits; its first field, 8-aligned.
-        unsafe { base.add(at).cast::<u32>().read() }
-    });
-    for at in entries {
-        // SAFETY: an entry the system wrote inside the buffer, 8-aligned.
-        let entry = unsafe { &*base.add(at).cast::<PageFileInformationEx>() };
-        // SAFETY: the name the system points the entry at, `length` bytes.
-        let name = unsafe {
-            String::from_utf16_lossy(std::slice::from_raw_parts(
-                entry.page_file_name.buffer,
-                usize::from(entry.page_file_name.length) / 2,
-            ))
-        };
-        if let Some(volume) = page_file_volume(&name) {
-            let root: Vec<u16> = format!("{volume}:\\").encode_utf16().chain([0]).collect();
-            let mut free = 0u64;
-            // SAFETY: a NUL-terminated root and a local to write.
-            let known = unsafe {
-                GetDiskFreeSpaceExW(
-                    root.as_ptr(),
-                    &mut free,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            } != 0;
-            let file = PageFile {
-                size: u64::from(entry.total_size) * page,
-                most: u64::from(entry.maximum_size) * page,
-                volume_free: if known { free } else { 0 },
-            };
-            files.push((file, volume));
-        } else if !UNNAMED_SAID.swap(true, Ordering::Relaxed) {
-            // The system names page files `\??\X:\...`; one named another
-            // way (a volume device path) has its growth not counted.
-            tracing::debug!(name = %name, "pipelines: a page file named without a drive letter; its growth is not counted");
-        }
-    }
-    growth_of(&files)
-}
-
-pub(super) static UNNAMED_SAID: AtomicBool = AtomicBool::new(false);
-
-/// Where the entries of a list the system wrote lie: `bytes` long, entries
-/// of `entry` bytes, each giving (`next`, from its place) how far on the
-/// next one begins (0: the last). Only entries that fit whole are given;
-/// an offset that would not move past the entry (a loop or an overlap)
-/// ends the walk.
-pub(super) fn entry_offsets(bytes: usize, entry: usize, next: impl Fn(usize) -> u32) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut at = 0usize;
-    while at.checked_add(entry).is_some_and(|end| end <= bytes) {
-        out.push(at);
-        let step = next(at) as usize;
-        if step < entry {
-            break;
-        }
-        at += step;
-    }
-    out
 }
 
 /// The process's peak committed private memory and peak working set, for
@@ -517,13 +475,18 @@ impl SystemCommit {
 }
 
 /// Graphics pipelines kept for draws, including those retained at warmup, compute
-/// pipelines (all kept), and the graphics pipelines released as soon as
-/// made because nothing had asked ([`Pending::make`]).
+/// pipelines kept resident (all by default; previously dispatched with
+/// `PALMLINE_KEEP_COMPUTE=dispatched`), and pipelines released as soon as made
+/// because nothing had asked ([`Pending::make`]).
 pub(super) static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+/// Unasked graphics pipelines left unmade on AMD under Windows for their first
+/// draw (`skips_blob_only_on_amd`).
+pub(crate) static AMD_SKIPPED_UNASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Of those kept for draws, the ones made and kept because an earlier
 /// run's draws first asked for them in play (`Pending::played`).

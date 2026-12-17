@@ -320,8 +320,12 @@ impl<'a> Lower<'a> {
     // set it differently join, or a write of a register), rounds to nearest even; the
     // title has neither.
     pub(super) fn f16_narrow(&mut self, f: V) -> V {
-        let rtz = self.float_mode.round16 == Some(3);
-        self.f16_bits(f, rtz)
+        match self.float_mode.round16 {
+            Some(0) => self.f16_bits(f, false),
+            Some(3) => self.f16_bits(f, true),
+            // Not known to be to nearest: no native operation either ([`Self::native_rne`]).
+            _ => self.f16_bits_rne(f),
+        }
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -331,6 +335,9 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     pub(super) fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if !rtz {
+            if let Some(h) = self.f16_bits_native(f) {
+                return h;
+            }
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
             return self.f16_bits_rne(f);

@@ -46,21 +46,16 @@ Palmline\
 ### Step 1 — Point Palmline to your game folder
 Double-click **`configure.cmd`** inside your `Palmline\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
 
-### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
-By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
+### Step 2 — Leave the NVIDIA shader heap at the driver's default (NVIDIA GPUs only)
+Nothing to do on a fresh install: keep NVIDIA's shader heap at the driver's default of **512 MiB**. Older guides and launchers raised it to 1024 or 2048 MiB; On testers' RTX 40 cards a heap raised to 2048 MiB lost the device in every run (3 of 3), and with the driver's default the same runs held.
 
-With Palmline's `palmline.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Palmline\bin\palmline.exe` path):
+If an older launcher or guide raised it on your PC, go back to the default once: in the `Palmline\bin` folder, from an **Administrator** command prompt, run
 
-- **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
-  ```powershell
-  & "C:\path\to\Palmline\bin\palmline.exe" nv-profile --mb 2048
-  ```
-- **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
-  ```powershell
-  & "C:\path\to\Palmline\bin\palmline.exe" nv-profile --mb 1024
-  ```
+```
+palmline.exe nv-profile --remove
+```
 
-*(You can check the current setting anytime without admin rights using `& "C:\path\to\Palmline\bin\palmline.exe" nv-profile`.)*
+(It removes palmline's NVIDIA driver profile.) `palmline.exe nv-profile` shows the current setting without admin rights; the startup `[advisor]` line also says when the heap is not at the default.
 
 ### Step 3 — Laptop / Dual-GPU Users: Dedicated GPU Selection
 Since **v1.1.8 (#852)**, `palmline.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `palmline.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:

@@ -152,8 +152,9 @@ pub struct Line {
 /// What the layer does not set itself: said, never done.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Advice {
-    /// NVIDIA's shader heap is at the driver's default: `palmline nv-profile --mb`.
-    Heap(u32),
+    /// palmline's NVIDIA profile sets the shader heap (MiB) away from the
+    /// driver's default: `palmline nv-profile --remove` brings it back.
+    HeapBack(u32),
     /// Multi frame generation tools are the player's to install.
     ThirdPartyFrameGeneration,
     /// OptiScaler on Radeon: known crashes.
@@ -180,7 +181,7 @@ impl Advice {
     pub fn text(&self) -> String {
         let t = palmline_core::i18n::text;
         match self {
-            Advice::Heap(mb) => palmline_core::i18n::format("recommend.advice.heap", &[mb]),
+            Advice::HeapBack(mb) => palmline_core::i18n::format("recommend.advice.heap_back", &[mb]),
             Advice::ThirdPartyFrameGeneration => t("recommend.advice.fg_third_party").to_owned(),
             Advice::OptiScalerOnAmd => t("recommend.advice.optiscaler_amd").to_owned(),
             Advice::AmdMenus => t("recommend.advice.amd_menus").to_owned(),
@@ -298,8 +299,12 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
             lines.push(line(Settings, "global_illumination_quality", "high", Is("ultra"), "recommend.why.gi_high", "v1.3.0 release notes: triangle artifacts on cars at ultra on the RX 9070 XT"));
         }
         // Advice: what the layer does not set.
-        if hw.vendor == Vendor::Nvidia && heap.is_some_and(|h| h.is_none_or(|mb| mb < 1024)) {
-            advice.push(Advice::Heap(if hw.vram_mb < 11000 { 1024 } else { 2048 }));
+        // Never a larger heap: on our testers' RTX 40 cards 2048 MiB lost the
+        // device in 3 of 3 runs; the driver's default is the one to keep.
+        if hw.vendor == Vendor::Nvidia
+            && let Some(mb) = heap.flatten().filter(|&mb| mb != 512)
+        {
+            advice.push(Advice::HeapBack(mb));
         }
         if matches!(family, Family::Rtx20 | Family::Rtx30) {
             advice.push(Advice::ThirdPartyFrameGeneration);
@@ -930,20 +935,21 @@ mod tests {
         assert_eq!(p.advice.first(), Some(&Advice::SteamDeck));
     }
 
-    /// The shader heap is advice (it needs Administrator), by the card's
-    /// memory, and only while the driver's default or less is set.
+    /// The shader heap is advice (it needs Administrator) only to go back to
+    /// the driver's default from a size a profile set; never to raise it.
     #[test]
-    fn the_shader_heap_is_advice_by_the_cards_memory() {
+    fn the_shader_heap_is_advice_only_back_to_the_default() {
         let eight = pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192);
         let twelve = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
-        assert!(propose(&eight, Some(None)).advice.contains(&Advice::Heap(1024)));
-        assert!(propose(&eight, Some(Some(512))).advice.contains(&Advice::Heap(1024)));
-        assert!(propose(&twelve, Some(None)).advice.contains(&Advice::Heap(2048)));
-        for read in [None, Some(Some(1024)), Some(Some(2048))] {
-            assert!(!propose(&eight, read).advice.iter().any(|a| matches!(a, Advice::Heap(_))), "{read:?}");
+        let heap_advice = |p: &Proposal| p.advice.iter().find(|a| matches!(a, Advice::HeapBack(_))).cloned();
+        for read in [None, Some(None), Some(Some(512))] {
+            assert_eq!(heap_advice(&propose(&eight, read)), None, "{read:?}");
+            assert_eq!(heap_advice(&propose(&twelve, read)), None, "{read:?}");
         }
+        assert_eq!(heap_advice(&propose(&twelve, Some(Some(2048)))), Some(Advice::HeapBack(2048)));
+        assert_eq!(heap_advice(&propose(&eight, Some(Some(1024)))), Some(Advice::HeapBack(1024)));
         let amd = pc("AMD Radeon RX 6600", Vendor::Amd, 8176);
-        assert!(!propose(&amd, Some(None)).advice.iter().any(|a| matches!(a, Advice::Heap(_))));
+        assert_eq!(heap_advice(&propose(&amd, Some(Some(2048)))), None);
     }
 
     #[test]

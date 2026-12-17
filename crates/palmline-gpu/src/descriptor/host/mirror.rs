@@ -1,30 +1,49 @@
 //! A host slot made from the record the title has at its handle, made
 //! again, or made null; and the lock every making holds over its read.
 
+use std::sync::Arc;
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::{VIEW_TAG, View, view_at};
 use crate::host::host;
+use crate::shadow::{BufferFailure, Shadow};
 
 use super::{By, HostHeap, REMADE_AWAY, buffer_range};
+use super::buffer_make::find_buffer;
+use super::buffer_views::{BufferWatch, buffer_watch};
+use super::rebind::{BufferPass, BufferPick, HAS_PENDING_REBINDS, Installed, Pending, Refreshes, Selection};
 #[cfg(feature = "diagnostics")]
 use super::drawstat;
-use super::make::{make, sampler_in_views};
-use super::null_views::{NULL_KIND_DEFAULT_SRV, NULL_KIND_OTHER, null_for, null_kind_for, null_view};
+use super::make::{make_with, sampler_in_views};
+use super::null_views::{NULL_KIND_DEFAULT_SRV, NULL_KIND_OTHER, neutral_for, null_kind_for, null_view};
 use super::texture_views::make_event_found;
 
 /// Whether a making of a title slot takes the slot's record for changed
 /// ([`HostHeap::make_from`]).
-#[derive(Clone, Copy)]
-pub(crate) enum Again<'a> {
+pub(crate) enum Again<'a, T = Shadow> {
     /// Only if the record is not the one the slot was last made from.
     No,
     /// Whether it is or not ([`HostHeap::remake`]).
     Yes,
+    /// Mirror and check the backing even when the record did not change.
+    Pick(&'a mut BufferPick),
+    /// An unchanged record whose previous backing was in flight.
+    Rebind(Pending, &'a mut Refreshes<T>),
     /// As `Yes`, for a slot that has to let go of a resource placed in one
     /// of these heaps of replaced layouts of the alias pool
     /// ([`HostHeap::lets_go`]); nothing is made of any other.
-    Placed(&'a [usize]),
+    Placed(&'a [usize], &'a mut Refreshes<T>),
+}
+
+impl<'a, T> Again<'a, T> {
+    /// The reads a submission's drain refreshes, for a making by it.
+    pub(super) fn batch(self, by: By) -> Option<&'a mut Refreshes<T>> {
+        match (by, self) {
+            (By::Drain, Self::Placed(_, batch) | Self::Rebind(_, batch)) => Some(batch),
+            _ => None,
+        }
+    }
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
@@ -97,6 +116,50 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl HostHeap {
+    /// Acquires `index`'s making stripe, yielding the stripe mutex if the
+    /// slot-upkeep worker currently has `index` reserved for an off-lock D3D12
+    /// descriptor write (`AheadSlot`). Other slots sharing the same stripe
+    /// never wait.
+    pub(super) fn lock_stripe(&self, index: u32) -> std::sync::MutexGuard<'_, Installed<Shadow>> {
+        self.lock_stripe_for(index, false)
+    }
+
+    /// [`HostHeap::lock_stripe`]; for a draw (`for_draw`) its wait is timed
+    /// in the diagnostics.
+    fn lock_stripe_for(&self, index: u32, for_draw: bool) -> std::sync::MutexGuard<'_, Installed<Shadow>> {
+        let stripe = &self.made_locks[self.stripes.at(index)].0;
+        loop {
+            #[cfg(not(feature = "diagnostics"))]
+            let guard = {
+                let _ = for_draw;
+                stripe.lock().unwrap_or_else(|e| e.into_inner())
+            };
+            // For a draw, the wait is timed only when another thread holds
+            // the lock.
+            #[cfg(feature = "diagnostics")]
+            let guard = {
+                let free = if for_draw {
+                    drawstat::add(drawstat::LOOKED, 1);
+                    stripe.try_lock().ok()
+                } else {
+                    None
+                };
+                free.unwrap_or_else(|| {
+                    let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                    stripe.lock().unwrap_or_else(|e| e.into_inner())
+                })
+            };
+            if self.ahead_slot.is_reserved(index) {
+                drop(guard);
+                #[cfg(feature = "diagnostics")]
+                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
+                self.ahead_slot.wait_not(index);
+                continue;
+            }
+            return guard;
+        }
+    }
+
     /// Makes host slot `index` (title slot `handle`) null again if it shows
     /// `texture` (a texture of `crate::texevents` whose memory the title
     /// released), at the end of its linger. True if it did.
@@ -113,10 +176,7 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
-        let _stripe = self.made_locks[self.stripes.at(index)]
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _stripe = self.lock_stripe(index);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
@@ -169,7 +229,7 @@ impl HostHeap {
             if !placed {
                 continue;
             }
-            let _stripe = self.made_locks[self.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let _stripe = self.lock_stripe(index);
             let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
             let [tag, i, generation] = crate::descriptor::read_record::<3>(handle(index));
             let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -184,12 +244,12 @@ impl HostHeap {
     /// still has to let go of a resource placed in one of `heaps`
     /// ([`HostHeap::lets_go`]): which heap's it let go of. No submission in
     /// flight may read the slot.
-    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize]) -> Option<usize> {
+    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize], fresh: &mut Refreshes) -> Option<usize> {
         let shown = || self.kept[index as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
         let before = shown()?;
         let heap = crate::poolheap::heap_of(&before)?;
         let which = heaps.iter().position(|&h| h == heap)?;
-        let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps));
+        let _ = self.make_from(index, handle, By::Drain, Again::Placed(heaps, fresh));
         (shown().as_ref() != Some(&before)).then_some(which)
     }
 
@@ -220,14 +280,27 @@ impl HostHeap {
     /// (`crate::descriptor::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
         let lock = &self.made_locks[self.stripes.at(index)].0;
-        let _made = match lock.try_lock() {
-            Ok(made) => made,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
+        let _made = loop {
+            let guard = match lock.try_lock() {
+                Ok(made) => made,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::descriptor::RECORDS[crate::descriptor::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lock.lock().unwrap_or_else(|e| e.into_inner())
+                }
+            };
+            // The slot-upkeep worker makes this very slot with the stripe let
+            // go: the write waits for that making, with the stripe free for
+            // the stripe's other slots.
+            if self.ahead_slot.is_reserved(index) {
+                drop(guard);
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::RECORDS[crate::descriptor::EVENT_WRITES_WAITED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                lock.lock().unwrap_or_else(|e| e.into_inner())
+                self.ahead_slot.wait_not(index);
+                continue;
             }
+            break guard;
         };
         f()
     }
@@ -277,19 +350,26 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
+        // A plain 2D texture's slot samples grey, not zeros: zeros read through the
+        // title's YCoCg and two-channel normals are green, and a car painted
+        // from them in that frame stays green (`crate::host::neutral`).
+        let stand_in = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
-                null_for(&view, self.cpu(index));
                 self.null_kind[index as usize]
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
+                neutral_for(&view, self.cpu(index))
             }
             None => {
                 null_view(self.cpu(index));
                 self.null_kind[index as usize]
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+                None
             }
+        };
+        match stand_in {
+            Some(texture) => self.keep_shown(index, texture),
+            None => self.keep(index, None),
         }
-        self.keep(index, None);
     }
 
     /// Why slot `index` reads nothing although made from a placed texture
@@ -335,6 +415,26 @@ impl HostHeap {
         let _ = self.make_from(index, handle, by, Again::Yes);
     }
 
+    pub(crate) fn rebind_pending(&self, heap: &crate::descriptor::Heap, fresh: &mut Refreshes) {
+        // Release pending_rebinds before acquiring any making stripe.
+        for (index, pending) in self.buffer_users.pending() {
+            if let Some(handle) = heap.handle(index) {
+                self.make_from(index, handle, By::Drain, Again::Rebind(pending, fresh));
+            }
+        }
+    }
+
+    /// Keep the shared slots and their resources through this list's last
+    /// execution, including lists that skip the once-per-frame pass.
+    pub(crate) fn hold_buffers<'a>(&'a self, list: &'a crate::host::HostList) -> Option<BufferPass<'a>> {
+        if !list.first(Arc::as_ptr(&self.buffer_users) as usize) {
+            return None;
+        }
+        list.hold_buffers(self.buffer_users.read());
+        list.hold(Box::new(self.kept.clone()));
+        Some(BufferPass(self))
+    }
+
     /// [`HostHeap::mirror_by`] for a draw (`for_draw`), else as at the
     /// title's write of the record.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
@@ -344,7 +444,8 @@ impl HostHeap {
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
-    /// data: a host copy of a buffer is made on first use.
+    /// data: a host copy of a buffer is made on first use. `None` too for a
+    /// slot [`By::Ahead`] leaves to the drain.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
         self.make_from(index, handle, by, Again::No)
     }
@@ -391,31 +492,17 @@ impl HostHeap {
             }
             return None;
         }
-        let stripe = &self.made_locks[self.stripes.at(index)].0;
-        #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
-        // For a draw, the wait is timed only when another thread holds
-        // the lock.
-        #[cfg(feature = "diagnostics")]
-        let _made_guard = {
-            let free = if for_draw {
-                drawstat::add(drawstat::LOOKED, 1);
-                stripe.try_lock().ok()
-            } else {
-                None
-            };
-            free.unwrap_or_else(|| {
-                let _blocked = for_draw.then(|| drawstat::span(drawstat::LOCK_WAITS, drawstat::LOCK_T));
-                stripe.lock().unwrap_or_else(|e| e.into_inner())
-            })
-        };
+        if by == By::Ahead {
+            return self.make_ahead(index, handle);
+        }
+        let mut installed = self.lock_stripe_for(index, for_draw);
         let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = crate::descriptor::read_record::<3>(handle);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let placed_pass = matches!(again, Again::Placed(_));
-        if let Again::Placed(heaps) = again {
+        let placed_pass = matches!(again, Again::Placed(..));
+        if let Again::Placed(heaps, _) = again {
             // (Asked under the lock: the slot may have been made again, by
             // the title's write or a draw, since it was found.)
             self.lets_go(index, prev_made == key, view.as_ref(), heaps)?;
@@ -430,7 +517,87 @@ impl HostHeap {
         // stands behind it, so what it says names no object of the title's.)
         #[cfg(feature = "diagnostics")]
         let pass = placed_pass;
-        let again = !matches!(again, Again::No);
+        let force = matches!(again, Again::Yes | Again::Placed(..));
+        let mut selected = None;
+        // A submission holds no title object alive. Revalidate the key under
+        // the stripe and use the captured address for object-backed views.
+        // Placed views can have a different padded extent since recording.
+        #[cfg(feature = "diagnostics")]
+        let pending_rebind = matches!(again, Again::Rebind(..));
+        if let Again::Rebind(pending, _) = again {
+            if key != pending.key || prev_made != key || self.buffer_slot_held(index) {
+                return None;
+            }
+            view = Some(pending.for_submit(view?)?);
+        }
+        let (mut pick, fresh) = match again {
+            Again::Pick(out) => (Some(out), None),
+            other => (None, other.batch(by)),
+        };
+        let drain_watch = if fresh.is_some() {
+            view.as_ref().and_then(buffer_watch)
+        } else {
+            None
+        };
+        if let Some((base, width)) = drain_watch.and_then(|w| w.extent) {
+            let wanted = crate::shadow::find(base, width);
+            if !placed_pass && installed.current(index, key, wanted.as_ref()) {
+                return view;
+            }
+            selected = Some(wanted);
+        }
+        let mut replacement = None;
+        // A placed create forces a remake even for the same record. Its
+        // normal write path would install a null until the next draw. Keep
+        // the live slot instead and report the write to the next pass.
+        // Lock order: making stripe, then admission or the changed set.
+        if force && by == By::Write && prev_made == key && view.is_some() && self.is_buffer_bit(index) {
+            replacement = self.buffer_users.try_replace(0);
+            if (replacement.is_none() || installed.refused.contains_key(&index))
+                && let Some(watch @ BufferWatch { extent: Some((base, width)), .. }) = view.as_ref().and_then(buffer_watch)
+            {
+                let wanted = crate::shadow::find(base, width);
+                if installed.refused(index, key, wanted.as_ref().map(Arc::as_ptr)) {
+                    return view;
+                }
+                if replacement.is_none() && installed.shown.get(&index).map(Arc::as_ptr) != wanted.as_ref().map(Arc::as_ptr) {
+                    self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
+                }
+            }
+            if replacement.is_none() {
+                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+                return view;
+            }
+        }
+        if let Some(out) = pick.as_deref_mut() {
+            if self.buffer_slot_held(index) {
+                out.held = true;
+                return None;
+            }
+            out.entry = crate::descriptor::entry_of([tag, i, generation]);
+            out.watch = view.as_ref().and_then(buffer_watch);
+            if prev_made == key && let Some(watch @ BufferWatch { extent: Some((base, width)), .. }) = out.watch {
+                // A table bind may have made this slot before the very first
+                // pass. Compare against what was installed, never a prior pass.
+                let wanted = crate::shadow::find(base, width);
+                // Lock order: making stripe, then the short admission lock.
+                match self.buffer_users.pick(&mut installed, index, Pending { key, watch }, wanted, &HAS_PENDING_REBINDS) {
+                    Selection::Keep { shadow, retry } => {
+                        out.shadow = shadow;
+                        out.retry = retry;
+                        return view;
+                    }
+                    Selection::Replace(permit, wanted) => {
+                        replacement = Some(permit);
+                        selected = Some(wanted);
+                    }
+                }
+            }
+        }
+        let backing = selected.is_some() && !placed_pass;
+        let again = force || backing;
+        // Keep admission closed through every return path, including nulls.
+        let _replacement = replacement;
         // A buffer view slot the title freed keeps what it shows, and its
         // stride, until the title's pool has it back, for the lists that may
         // pick it by an index from before the free
@@ -448,7 +615,12 @@ impl HostHeap {
         // by `crate::slotfree`). Asked only of a making that would change
         // the slot.
         let current = if view.is_some() { key } else { 0 };
-        if (again || prev_made != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
+        if (again || prev_made != current)
+            && crate::texevents::freed_held(handle, view.as_ref(), for_draw)
+        {
+            if let Some(out) = pick {
+                out.held = true;
+            }
             return view;
         }
         let Some(view) = view else {
@@ -539,6 +711,7 @@ impl HostHeap {
                 // (`HostHeap::stride_word`).
                 self.note_buffer(index, None);
                 self.make_null(index);
+                self.buffer_users.publish(&mut installed, index, None, fresh, None);
                 crate::texevents::not_shown(handle);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -567,7 +740,8 @@ impl HostHeap {
             // the slot is made of it.)
             let mut judged = None;
             if event {
-                match crate::texevents::hold(handle, key, &view, for_draw) {
+                match crate::texevents::hold(handle, key, &view, by) {
+                    crate::texevents::Hold::Leave => return None,
                     crate::texevents::Hold::Keep => {
                         // Made again and kept: the slot shows what it was
                         // made of from this record, which names another
@@ -598,7 +772,13 @@ impl HostHeap {
             // The table of strides says "no buffer" before a descriptor that
             // is none is written, and "buffer" only after a buffer view's
             // descriptor (or its null) is (`HostHeap::stride_word`).
-            let stride_word = self.note_buffer_slot(index, Some(&view));
+            // A rebind changes neither membership nor stride. Reporting it
+            // as a title write would bypass stale-slot deferral next pass.
+            let stride_word = if backing {
+                self.stride_word(Some(&view))
+            } else {
+                self.note_buffer_slot(index, Some(&view))
+            };
             if stride_word == 0 {
                 self.write_stride(index, 0);
             }
@@ -647,7 +827,7 @@ impl HostHeap {
                     crate::descriptor::stated_late(texture);
                 }
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = !for_draw && drain_watch.is_none() && (view.is_buffer() || waiting.is_some());
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -661,6 +841,8 @@ impl HostHeap {
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
             // With the bytes a raw buffer view begins early by.
+            let mut shown = None;
+            let mut failure = None;
             let kept = if later {
                 None
             } else if let Some(title) = crate::descriptor::structure_address(&view) {
@@ -693,9 +875,18 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                let extent = drain_watch.or_else(|| pick.as_ref()?.watch).and_then(|w| w.extent);
+                make_with(&view, self.cpu(index), extent, &mut failure, |address, len| {
+                    let shadow = match selected {
+                        Some(wanted) => wanted.map(crate::shadow::Found::Shared),
+                        None => find_buffer(address, len),
+                    }?;
+                    shown = Some(Arc::clone(&shadow));
+                    Some(shadow)
+                })
             };
             let mut skip_keep_none = false;
+            let mut stand_in: Option<&'static ID3D12Resource> = None;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
                 if crate::perf_flags::opt_view_mirror()
@@ -705,7 +896,9 @@ impl HostHeap {
                 {
                     skip_keep_none = true;
                 } else {
-                    null_for(&view, self.cpu(index));
+                    // A plain 2D texture waiting for its upload samples grey meanwhile,
+                    // not zeros (see `unmake`).
+                    stand_in = neutral_for(&view, self.cpu(index));
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
                 }
             } else if kept.is_some() {
@@ -730,8 +923,47 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            // A null slot shows no copy. Only a validation failure is stable
+            // for this record and backing. Another slot may place the alias
+            // before the next pass, without any change to the registry.
+            let refused = match failure {
+                Some(BufferFailure::Refused) => shown.take(),
+                Some(BufferFailure::Retry) => {
+                    shown = None;
+                    if let Some(out) = pick.as_deref_mut() {
+                        out.retry = true;
+                    } else if let Some(watch) = drain_watch {
+                        // A repeated submission need not record another draw.
+                        // Retry under the next drain, without reporting a title write.
+                        self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
+                    }
+                    None
+                }
+                None => None,
+            };
             if !skip_keep_none {
-                self.keep(index, kept.flatten());
+                match (kept.flatten(), stand_in) {
+                    (Some(resource), _) => self.keep(index, Some(resource)),
+                    (None, Some(texture)) => self.keep_shown(index, texture),
+                    (None, None) => self.keep(index, None),
+                }
+            }
+            // Publish only after the actual make (including null/refusal).
+            // A change during the make is in the next pass's event interval.
+            if let Some(out) = pick {
+                out.shadow = shown.clone();
+            }
+            let read = drain_watch.and_then(|watch| {
+                let shadow = shown.as_ref()?;
+                watch.checked_read(|address| shadow.offset_in(address))
+            });
+            self.buffer_users.publish(&mut installed, index, shown, fresh, read);
+            if let Some(copy) = refused {
+                installed.refused.insert(index, (key, Arc::downgrade(&copy)));
+                #[cfg(feature = "diagnostics")]
+                if pending_rebind {
+                    drawstat::add(drawstat::REBIND_REFUSED, 1);
+                }
             }
         }
         Some(view)

@@ -161,9 +161,28 @@ fn border_component(value: f32) -> f32 {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 ///
+/// The host's bias is the sum of both biases ([`level_bias`]): the title puts
+/// the bias of its own upscaler (about `log2(render / output) - 1`) into the
+/// secondary one, and without it every texture read through such a sampler
+/// takes a mip one to two levels coarser than the console does (small text,
+/// the phone's screen and distant detail softer). `PALMLINE_SECOND_LOD_BIAS=0`
+/// leaves the secondary bias out, as before.
+///
 /// `aniso_point_mip`: as [`aniso_point_mip`] reports.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
+    let second = words[12];
+    if second != 0 {
+        static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LAST.swap(second, std::sync::atomic::Ordering::Relaxed) != second {
+            tracing::info!(
+                first = f(11),
+                second = f(12),
+                taken = second_bias_on(),
+                "samplers: a console sampler with a secondary LOD bias (PALMLINE_SECOND_LOD_BIAS)"
+            );
+        }
+    }
     Fields {
         mag: words[1],
         min: words[2],
@@ -172,12 +191,37 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12), second_bias_on()),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
     .host(aniso_point_mip)
+}
+
+/// The host's LOD bias from the console's two: the secondary one held to the
+/// range its field can carry (-2 to 1.9375), a value that is not finite taken
+/// as 0. The sum is clamped to the host's limits by [`Fields::host`].
+fn level_bias(first: f32, second: f32, with_second: bool) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let second = if with_second { finite(second).clamp(-2.0, 1.9375) } else { 0.0 };
+    finite(first) + second
+}
+
+/// Whether the secondary LOD bias is taken (`PALMLINE_SECOND_LOD_BIAS`, on
+/// unless `0` or `off`).
+fn second_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("PALMLINE_SECOND_LOD_BIAS")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+            .unwrap_or(true);
+        tracing::info!(
+            on,
+            "samplers: the console's secondary LOD bias reaches the host's (PALMLINE_SECOND_LOD_BIAS)"
+        );
+        on
+    })
 }
 
 #[cfg(test)]
@@ -236,6 +280,22 @@ mod tests {
         w[16] = 8;
         assert_eq!(console(&w, true).Filter.0, 0x5);
         assert_eq!(console(&w, true).ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+    }
+
+    #[test]
+    fn the_secondary_bias_is_added_and_held_to_its_range() {
+        assert_eq!(level_bias(0.5, -1.5, true), -1.0);
+        assert_eq!(level_bias(0.5, -1.5, false), 0.5);
+        assert_eq!(level_bias(0.0, -5.0, true), -2.0);
+        assert_eq!(level_bias(0.0, 4.0, true), 1.9375);
+        assert_eq!(level_bias(f32::NAN, f32::INFINITY, true), 0.0);
+        let mut w = [0u32; 27];
+        w[11] = 0.25f32.to_bits();
+        w[12] = (-1.25f32).to_bits();
+        // On by default (the test process sets no PALMLINE_SECOND_LOD_BIAS).
+        if std::env::var("PALMLINE_SECOND_LOD_BIAS").is_err() {
+            assert_eq!(console(&w, true).MipLODBias, -1.0);
+        }
     }
 
     #[test]

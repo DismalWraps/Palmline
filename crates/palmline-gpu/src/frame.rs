@@ -71,6 +71,21 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What the title last asked of [`set_interval`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Asked {
+    interval: Duration,
+    period: u32,
+    flags: u32,
+}
+
+static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
+
+/// Keeps `now` in `last`; whether it differs from what was there.
+fn asked_anew(last: &mut Option<Asked>, now: Asked) -> bool {
+    last.replace(now) != Some(now)
+}
+
 /// The interval of the clock's own for a frame-rate cap of `rate` frames a
 /// second, where the title's table gives another: 40 (the table's is 60's)
 /// and the others between 30 and 60, above 60 (up to its 1000) the cap's,
@@ -131,22 +146,34 @@ pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
     length: u32,
-    _period: u32,
-    _flags: u32,
+    period: u32,
+    flags: u32,
 ) -> HRESULT {
     let title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
     let rate = RATE.load(Ordering::Relaxed);
-    match cap_interval(rate) {
-        Some(ours) => tracing::info!(
-            interval = ?ours,
-            title = ?title,
-            rate,
-            "frame interval: the frame-rate cap's own in place of the title's (its table is its 60 Hz display's)"
-        ),
-        None => tracing::info!(interval = ?title, "frame interval: asked by the title"),
+    // Said only when something of what the title asks changes.
+    let asked = Asked { interval: title, period, flags };
+    if asked_anew(&mut ASKED.lock().unwrap_or_else(|e| e.into_inner()), asked) {
+        match cap_interval(rate) {
+            Some(ours) => tracing::info!(
+                interval = ?ours,
+                title = ?title,
+                rate,
+                period,
+                flags = format_args!("{flags:#x}"),
+                "frame interval: the frame-rate cap's own in place of the title's (its table is its 60 Hz display's; \
+                 period: the intervals a frame may take to the display)"
+            ),
+            None => tracing::info!(
+                interval = ?title,
+                period,
+                flags = format_args!("{flags:#x}"),
+                "frame interval: asked by the title (period: the intervals a frame may take to the display)"
+            ),
+        }
     }
     // A new interval starts from now, after the last tick handed out.
     restart(&mut clock(), cap_interval(rate).unwrap_or(title), title);
@@ -400,6 +427,23 @@ mod cap_tests {
         assert_eq!(cap_interval(120), Some(Duration::from_nanos(8_333_333)));
         assert_eq!(cap_interval(1000), Some(Duration::from_millis(1)));
         assert_eq!(cap_interval(0), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn an_interval_asked_for_is_new_only_when_something_of_it_changed() {
+        let first = Asked { interval: SIXTIETH, period: 2, flags: 0 };
+        let mut last = None;
+        assert!(asked_anew(&mut last, first));
+        assert!(!asked_anew(&mut last, first));
+        for changed in [
+            Asked { interval: 2 * SIXTIETH, ..first },
+            Asked { period: 3, ..first },
+            Asked { flags: 1, ..first },
+        ] {
+            assert!(asked_anew(&mut last, changed), "{changed:?}");
+            assert!(!asked_anew(&mut last, changed), "{changed:?}");
+            assert!(asked_anew(&mut last, first), "back from {changed:?}");
+        }
     }
 
     /// A wait sleeps all but the spin margin and spins the rest, to a deadline

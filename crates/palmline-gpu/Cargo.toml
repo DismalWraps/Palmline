@@ -16,7 +16,7 @@ palmline-tracy.workspace = true
 anyhow.workspace = true
 palmline-formats.workspace = true
 palmline-pipeline.workspace = true
-palmline-shader.workspace = true
+palmline-shader = { workspace = true, features = ["host"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 windows = { workspace = true, features = [
     "Win32_Devices_Display",
@@ -40,7 +40,6 @@ cc = "1"
 blake3.workspace = true
 
 [dev-dependencies]
-palmline-shader = { workspace = true, features = ["host"] }
 loom = "0.7"
 # Turns `test-shim` on for this crate's tests and for nothing else.
 palmline-gpu = { path = ".", features = ["test-shim"] }

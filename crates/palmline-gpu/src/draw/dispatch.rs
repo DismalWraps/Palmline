@@ -8,7 +8,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
 use super::{DISPATCHED, DRAWN, DROPPED, Prepare, Root, State};
-use super::indirect::group_base;
+use super::indirect::{group_base, order_compute_output};
 #[cfg(feature = "diagnostics")]
 use super::report::dropped;
 
@@ -95,6 +95,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        order_compute_output(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -189,6 +190,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.gbuffer_drawn(list, x != 0);
         }
         self.queried(list, ran);
         if !ran {

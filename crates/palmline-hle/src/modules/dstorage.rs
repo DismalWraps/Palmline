@@ -646,7 +646,7 @@ fn available_memory_cap(available_gib: Option<u64>) -> usize {
 /// A second cap uses currently available physical RAM at first scheduler use:
 /// 1 worker below 2 GiB, 2 below 4 GiB, and 4 below 8 GiB. If that query
 /// fails, the installed-memory cap remains in effect (vanya890, larpcity/larp
-/// 09e19ac). Workers run at `THREAD_PRIORITY_BELOW_NORMAL`. Explicit
+/// 09e19ac). Workers run at normal priority ([`work`]). Explicit
 /// `PALMLINE_DSTORAGE_WORKERS` / `DARNER_DSTORAGE_WORKERS` overrides stay
 /// uncapped by RAM (`clamp(1, 64)`).
 fn dstorage_workers_for(ram_gib: Option<u64>, available_gib: Option<u64>, parallelism: usize) -> usize {
@@ -749,16 +749,42 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// `PALMLINE_DSTORAGE_PRIORITY`: `below` (or `below_normal`) puts the workers below normal
+/// priority as before; unset or anything else leaves them at normal ([`work`]).
+fn workers_below_normal(set: Option<&str>) -> bool {
+    set.map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("below") || v.eq_ignore_ascii_case("below_normal"))
+}
+
 /// A worker: runs the next read of the most deserving queue.
+///
+/// It runs at normal priority, a new thread's, not below: below normal, the title's threads and
+/// our own busy ones (deferred lists, frame generation) left a CPU of few cores (6 threads) no
+/// time for it, reads queued for up to 0.2 s in play, and the title's scripts skipped or
+/// mistimed what a late read carried (a line of dialogue, a message on screen); at normal the
+/// same setup ran clean 3 times in 3, against 2 broken in 3. `PALMLINE_DSTORAGE_PRIORITY=below`
+/// goes back to below normal.
 fn work(scheduler: &'static Scheduler) {
+    static BELOW: OnceLock<bool> = OnceLock::new();
+    let below = *BELOW.get_or_init(|| {
+        let below = workers_below_normal(std::env::var("PALMLINE_DSTORAGE_PRIORITY").ok().as_deref());
+        if below {
+            tracing::info!("DirectStorage workers run below normal priority (PALMLINE_DSTORAGE_PRIORITY=below)");
+        }
+        below
+    });
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if below {
+        // SAFETY: pseudo-handle is valid for the current thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
     }
+    #[cfg(not(windows))]
+    let _ = below;
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -1812,21 +1838,79 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_all_with(
+        out,
+        request.offset,
+        |buf, at| file.seek_read(buf, at),
+        if pressure_retry() { REFUSED_TRIES } else { 0 },
+        std::thread::sleep,
+    );
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read
+}
+
+/// Windows' errors of a read refused for want of memory for a moment: not enough memory
+/// (8), no system resources (1450), the working set's quota (1453), the commit limit (1455).
+const REFUSED_FOR_MEMORY: [i32; 4] = [8, 1450, 1453, 1455];
+
+/// How many times in a row a read refused so is asked again, after 5 ms more each time (some
+/// 1 s in all), before the request fails.
+const REFUSED_TRIES: u32 = 20;
+
+/// `PALMLINE_READ_PRESSURE_RETRY` (on unless `0`/`off`): archive reads Windows refuses for
+/// want of memory are asked again ([`read_all_with`]); off, such a read fails its request at
+/// once, as before.
+fn pressure_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pressure_retry_of(std::env::var("PALMLINE_READ_PRESSURE_RETRY").ok().as_deref());
+        if !on {
+            tracing::info!("dstorage: archive reads refused for want of memory fail at once (PALMLINE_READ_PRESSURE_RETRY=0)");
+        }
+        on
+    })
+}
+
+fn pressure_retry_of(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// Reads all of `out` from `offset` by `read` (how many bytes came, 0 at the end). A read
+/// Windows refuses for want of memory ([`REFUSED_FOR_MEMORY`]: a PC whose memory is full, even
+/// for a read of under a KiB) is asked again at the first byte not read, after `wait`ing 5 ms
+/// more each time, up to `tries` times in a row; the first refusal of a request is said. Any
+/// other error, the end of the file, or the tries used up fail the request.
+fn read_all_with(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    tries: u32,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<(), HRESULT> {
+    let mut done = 0;
+    let mut refused = 0;
+    while done < out.len() {
+        match read(&mut out[done..], offset + done as u64) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => {
+                done += n;
+                refused = 0;
+            }
+            Err(error)
+                if refused < tries && error.raw_os_error().is_some_and(|e| REFUSED_FOR_MEMORY.contains(&e)) =>
+            {
+                refused += 1;
+                if refused == 1 {
+                    tracing::warn!(%error, done, "dstorage: an archive read refused for want of memory: asked again");
+                }
+                wait(std::time::Duration::from_millis(5 * u64::from(refused)));
+            }
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1938,11 +2022,87 @@ mod file_read_tests {
         assert!(most.load(Ordering::SeqCst) <= 2);
         assert_eq!(*limit.available.lock().unwrap(), 2);
     }
+
+    #[test]
+    fn the_pressure_retry_is_on_unless_switched_off() {
+        assert!(pressure_retry_of(None));
+        assert!(pressure_retry_of(Some("1")));
+        assert!(!pressure_retry_of(Some("0")));
+        assert!(!pressure_retry_of(Some(" OFF ")));
+    }
+
+    /// A read refused for want of memory is asked again at the first byte not read.
+    #[test]
+    fn a_refused_read_resumes_at_the_unread_byte() {
+        let mut out = [0; 4];
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let result = read_all_with(
+            &mut out,
+            17,
+            |buf, at| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(at, 17);
+                        buf[..2].copy_from_slice(b"ab");
+                        Ok(2)
+                    }
+                    2 | 3 => Err(std::io::Error::from_raw_os_error(if calls == 2 { 1450 } else { 1455 })),
+                    4 => {
+                        assert_eq!(at, 19);
+                        buf.copy_from_slice(b"cd");
+                        Ok(2)
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            REFUSED_TRIES,
+            |d| waits.push(d.as_millis()),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(&out, b"abcd");
+        assert_eq!(waits, [5, 10]);
+    }
+
+    /// The tries are counted in a row and bounded; other errors and the end pass through.
+    #[test]
+    fn refusals_are_bounded_and_other_errors_fail_at_once() {
+        let mut out = [0; 4];
+        let mut waits = 0;
+        let result = read_all_with(
+            &mut out,
+            0,
+            |_, _| Err(std::io::Error::from_raw_os_error(1450)),
+            REFUSED_TRIES,
+            |_| waits += 1,
+        );
+        assert_eq!(result, Err(0x8007_05aa_u32 as i32));
+        assert_eq!(waits, REFUSED_TRIES);
+        let mut waits = 0;
+        let denied = read_all_with(&mut out, 0, |_, _| Err(std::io::Error::from_raw_os_error(5)), REFUSED_TRIES, |_| waits += 1);
+        assert_eq!(denied, Err(0x8007_0005_u32 as i32));
+        assert_eq!(waits, 0);
+        let end = read_all_with(&mut out, 0, |_, _| Ok(0), REFUSED_TRIES, |_| ());
+        assert_eq!(end, Err(END_OF_FILE));
+        // Switched off: no try.
+        let off = read_all_with(&mut out, 0, |_, _| Err(std::io::Error::from_raw_os_error(1450)), 0, |_| panic!("waited"));
+        assert_eq!(off, Err(0x8007_05aa_u32 as i32));
+    }
 }
 
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn the_workers_run_at_normal_priority_unless_asked_below() {
+        assert!(!workers_below_normal(None));
+        assert!(!workers_below_normal(Some("normal")));
+        assert!(!workers_below_normal(Some("")));
+        assert!(workers_below_normal(Some(" below ")));
+        assert!(workers_below_normal(Some("BELOW_NORMAL")));
+    }
 
     #[test]
     fn invalid_source_errors_include_a_repair_hint() {

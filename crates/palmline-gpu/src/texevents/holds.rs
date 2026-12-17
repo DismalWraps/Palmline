@@ -11,11 +11,13 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 use crate::descriptor::View;
+use crate::descriptor::host::By;
 use super::at::*;
 
-use super::{add, address, with_registry};
+use super::{Registry, add, address, with_registry};
 use super::hosted::Hosted;
 use super::lookup::{Found, Miss, find};
+use super::releases::{FREED_COUNT, freed};
 use super::same::{same_but_place, same_texture};
 
 /// The title slot at `handle`, noted by [`hold`] as showing the texture it
@@ -156,6 +158,10 @@ pub(crate) enum Hold {
     /// it when that was decided ([`Found`]); with a texture of the registry
     /// to show, counted once it is made ([`slot_made`]).
     Make(Option<Making>, Found),
+    /// A making ahead of the drain ([`By::Ahead`]) that may not make the slot
+    /// yet ([`ready_ahead`]): the slot, its hold and the registry are as they
+    /// were, and the drain decides.
+    Leave,
 }
 
 /// A making [`hold`] let through: what the slot showed (`SHOWED_SAME` and
@@ -250,7 +256,9 @@ fn copy_before(new: &Hosted) -> u64 {
 /// from the record `key` naming `view` (a record of the registry's,
 /// [`takes`]), keeps showing what it shows instead (`crate::descriptor::
 /// host` `HostHeap::mirror`, every path that makes a slot: the drain's,
-/// a bind's (`for_draw`), a copy's).
+/// a bind's ([`By::Draw`]), a copy's). One made ahead of the drain
+/// ([`By::Ahead`]) begins no hold: what is not ready is left
+/// ([`ready_ahead`], [`Hold::Leave`]).
 ///
 /// The host writes a slot from the CPU, and the root signatures declare
 /// their tables' descriptors volatile: a list reads the slot when it runs.
@@ -315,9 +323,13 @@ fn copy_before(new: &Hosted) -> u64 {
 /// `HostHeap::unmake_shown`), which the making holds until the slot is
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
-pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
-    let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
-    if HOLDING.load(Relaxed) > 0
+pub(crate) fn hold(handle: u64, key: u64, view: &View, by: By) -> Hold {
+    let (for_draw, ahead) = (by == By::Draw, by == By::Ahead);
+    let View::Placed(false, resource, desc) = view else {
+        return if ahead { Hold::Leave } else { Hold::Make(None, Found::none(Miss::Other, None)) };
+    };
+    if !ahead
+        && HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)
         && h.key == key
         && !h.due
@@ -330,16 +342,22 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
     // The view the slot would be made of exists from here on, and is judged
-    // below with its age ([`view_age`]).
-    if view_age()
+    // below with its age ([`view_age`]). (Not ahead: a view made now would
+    // only have the slot wait, which is the drain's to begin.)
+    if !ahead
+        && view_age()
         && let Ok((hosted, words)) = with_registry(|r| find(r, view)).texture
     {
         crate::descriptor::host::preview(&hosted, &words, Maker::Slot);
     }
-    let (texture, found) = with_registry(|r| {
+    let judged = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let texture = find(r, view);
+        // Before anything is noted or counted.
+        if ahead && !ready_ahead(r, handle, key, address, &texture) {
+            return None;
+        }
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
@@ -353,7 +371,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             if !released {
                 r.show(handle, view, &texture);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -428,12 +446,13 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             VIEW_UNNOTED.fetch_add(1, Relaxed);
         }
         let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
-        let keep = early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
+        let keep = !ahead && early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
         if !keep {
             r.show(handle, view, &texture);
         }
-        (texture, Ok((new, class, early, keep, diag)))
+        Some((texture, Ok((new, class, early, keep, diag))))
     });
+    let Some((texture, found)) = judged else { return Hold::Leave };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -504,10 +523,49 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     Hold::Make(Some(Making { class, early, diag }), texture)
 }
 
+/// Whether the slot at `handle` may be made from its record `key` ahead of
+/// the drain ([`By::Ahead`]), of the texture `found` the registry `r` has for
+/// it at `address`: asked under the registry's lock the slot is then noted
+/// under, inside the lock every making holds over its slot.
+///
+/// The making must need nothing from the title and give no list less than
+/// the drain's would:
+/// - The record is the slot's own still ([`slot_writing`]), or the one its
+///   hold is from. The title may have written the slot again since it was
+///   handed over, for a texture of its own that it can release meanwhile, or
+///   have freed it ([`slot_freed`] takes the record's note away under this
+///   lock).
+/// - The texture is made ([`Hosted::made`]): none is placed here, and no make
+///   in progress is waited for.
+/// - Its copy runs before every list that can read the slot
+///   ([`Hosted::copied_before_any_reader`]), so no hold is needed, and the
+///   very view the slot gets is as old ([`view_age`]).
+/// - No newer texture of the handle waits ([`handle_shows`]): the drain that
+///   sends it makes the handle's slots, so one made now would be made twice.
+///
+/// Lock order: the registry's, then [`HELD`]'s or [`FREED`]'s.
+fn ready_ahead(r: &Registry, handle: u64, key: u64, address: u64, found: &Found) -> bool {
+    let Ok((hosted, words)) = &found.texture else { return false };
+    let held_from_it = || HOLDING.load(Relaxed) > 0 && held().get(&handle).is_some_and(|h| h.key == key);
+    let given_back = || FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle);
+    !r.waiting.contains_key(&address)
+        && hosted.made().is_some()
+        && hosted.copied_before_any_reader()
+        && !(view_age() && view_young_at(hosted.view_note(words), crate::host::finished()))
+        && (r.written.get(&handle) == Some(&key) || held_from_it())
+        && !given_back()
+}
+
 /// The held slots whose texture's copy now runs before every list that can
 /// read them, or whose texture left the registry, marked due: the drain
 /// makes each again (`Host::texture_send`, at every submission), and
 /// [`hold`] decides it from its record.
+///
+/// The slot-upkeep worker may have made some of them since the landing that
+/// let them go ([`held_copied`]); those are not held any more. One it makes
+/// after this, before the drain comes to it, the drain finds made and
+/// [`tried`] finds not held. The worker marks nothing due, so the mark is
+/// always this drain's own.
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
@@ -520,6 +578,64 @@ pub(crate) fn due() -> Vec<u64> {
         ));
     }
     due
+}
+
+/// Whether any slot is held ([`hold`]), with no lock taken: a hint, which may
+/// miss a hold begun just now. The next drain asks again ([`due`]).
+pub(crate) fn any_held() -> bool {
+    HOLDING.load(Relaxed) > 0
+}
+
+/// Puts into `slots`, emptied first, the held slots whose texture's copy now
+/// runs before every list that can read them, for the slot-upkeep worker to
+/// make ahead of the drain (`crate::descriptor` `upkeep`). Marks nothing and
+/// ends no hold: each is judged again as it is made ([`ready_ahead`]), and
+/// what that leaves, with the slots whose texture left the registry, is the
+/// drain's ([`due`]).
+pub(crate) fn held_copied(slots: &mut Vec<u64>) {
+    slots.clear();
+    if any_held() {
+        let copied = |h: &Held| !h.hosted.left.load(Relaxed) && h.hosted.copied_before_any_reader();
+        slots.extend(held().iter().filter(|(_, h)| copied(h)).map(|(&handle, _)| handle));
+    }
+}
+
+/// Runs `f` while one slot is held. The caller holds [`HOLDS_TEST_LOCK`].
+#[cfg(test)]
+pub(crate) fn test_holding(f: impl FnOnce()) {
+    let (slot, hosted) = (0x7e57_0000, Hosted::never_made());
+    let held_from = Held { key: 1, hosted, started: 0, frame: 0, due: false, nothing: true };
+    held().insert(slot, held_from);
+    HOLDING.fetch_add(1, Relaxed);
+    f();
+    not_held(slot);
+}
+
+/// Held by every test that begins a hold or asks [`any_held`], [`held_copied`]
+/// or [`due`], which read all the run's holds, and by those that have a freed
+/// slot wait in `crate::slotfree`.
+#[cfg(test)]
+pub(crate) static HOLDS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Forgets the slot at `handle` whole, as a test that is done with it leaves
+/// it: nothing of it, and no texture it showed, is left for the next drain.
+#[cfg(test)]
+pub(crate) fn test_forget(handle: u64) {
+    not_shown(handle);
+    let left = super::uploads::with_queue(|q| q.unbind.extract_if(.., |(slot, _)| *slot == handle).collect::<Vec<_>>());
+    drop(left);
+}
+
+/// Whether the slot at `handle` is held, and if so whether a drain has it due.
+#[cfg(test)]
+pub(crate) fn test_hold(handle: u64) -> Option<bool> {
+    held().get(&handle).map(|h| h.due)
+}
+
+/// Whether the slot at `handle` is kept as the title freed it ([`freed_held`]).
+#[cfg(test)]
+pub(crate) fn test_freed(handle: u64) -> bool {
+    freed().contains_key(&handle)
 }
 
 /// A making of the slot at `handle` off a bind found its record as the slot

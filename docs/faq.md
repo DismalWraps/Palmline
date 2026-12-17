@@ -39,12 +39,12 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 ---
 
 ### 5. Do I still need NVIDIA Profile Inspector? Why did Profile Inspector not stop my crashes?
-- **With Palmline's `palmline.exe`:** **No** — just run `& "C:\path\to\Palmline\bin\palmline.exe" nv-profile --mb 2048` (or `1024` on 8 GB GPUs) once from an **Administrator PowerShell**.
+- **No.** Keep NVIDIA's shader heap at the driver's default (512 MiB). On testers' RTX 40 cards a heap raised to 2048 MiB lost the device in every run (3 of 3), and with the driver's default the same runs held. If a profile raised it on your PC, run `palmline.exe nv-profile --remove` once from an **Administrator** command prompt in the `Palmline\bin` folder, or delete the profile in Profile Inspector.
 - **Why manual Profile Inspector failed for many people:** Early guides copied from older builds told users to add `victory.exe` in step 10 instead of **`palmline.exe`**! Because the executable is named **`palmline.exe`**, adding `victory.exe` leaves `palmline.exe` at the default 512 MiB heap (our startup `[advisor]` warns you if `palmline.exe` is still at 512 MiB).
 - **Manual NVIDIA Profile Inspector steps (if using stock `palmline.exe`):**
   1. Open `nvidiaProfileInspector.exe`, click **Create new profile** (sun/star icon), name it `palmline`.
   2. Enable the **Show unknown settings** filter icon (top bar) so hidden driver hex keys appear.
-  3. Find **`0x001ABC0F`** and set it to **`0x80000000`** (2 GB, for 12 GB+ GPUs) or **`0x40000000`** (1 GB, for 8–10 GB GPUs).
+  3. Find **`0x001ABC0F`**: it should be at its default (512 MiB). If a guide had you set it to `0x80000000` or `0x40000000`, set it back to the default.
   4. Click **Add application to current profile** and select **`Palmline\bin\palmline.exe`** *(NOT `victory.exe`!)*.
   5. Click **Apply changes** (top right).
 - **If an NVIDIA device-removal crash persists after correcting the shader heap:** follow the [D3D12 device-removal diagnostics](troubleshooting-and-crashes.md#2-detailed-fixes-for-common-errors). `PALMLINE_D3D12_DRED=1` records the command list and faulting GPU address. In older logs, `no breadcrumbs (0x887A0004)` means DRED data was unavailable; it is not necessarily the device-removal reason.
@@ -53,7 +53,7 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
-  1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`palmline.exe`** (`& "C:\path\to\Palmline\bin\palmline.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
+  1. Check the NVIDIA shader heap (`0x001ABC0F`) for **`palmline.exe`** is at the driver's default: `palmline.exe nv-profile` should say `512 MiB`. If it says more, run `palmline.exe nv-profile --remove` once as Administrator (a raised heap lost the device on RTX 40 cards).
   2. Open `Palmline\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
   3. Press **`F1`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).

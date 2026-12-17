@@ -4,12 +4,14 @@
 use std::sync::atomic::Ordering;
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::Interface;
 
 use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 use super::{ALIVE, PREPARING, host, name, transition};
+use super::copies::SentFor;
+use super::mapped::fill_run;
+use super::ready;
 use super::card_order::{CARD_COPIES, CARD_ORDER, CardCopy, PLANNED, Planned};
 use super::failure::fail;
 use super::host_list::{HostList, LEASE_BEHIND};
@@ -114,9 +116,16 @@ pub(super) struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     pub(super) copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// GPU-owned copies acquired while appending this execution's heap reads.
+    /// A late submission moves the list, including these holds, into Flight.
+    pub(super) refresh_holds: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     pub(super) held: Vec<Box<dyn std::any::Any + Send>>,
+    /// Indexed heaps and the generation this recording first observed.
+    pub(super) buffer_reads: Vec<crate::descriptor::host::BufferRead>,
+    /// First refresh appended for this submission, after all recorded steps.
+    pub(super) rebound_from: Option<usize>,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     pub(super) refreshed: FastSet<(usize, usize, usize)>,
@@ -193,7 +202,10 @@ impl Deferred {
             kept_ids,
             bound_pipelines,
             copies_held,
+            refresh_holds,
             held,
+            buffer_reads,
+            rebound_from,
             refreshed,
             textures,
             writes,
@@ -221,7 +233,10 @@ impl Deferred {
         kept_ids.reuse();
         bound_pipelines.reuse();
         copies_held.reuse();
+        refresh_holds.reuse();
         held.reuse();
+        buffer_reads.reuse();
+        *rebound_from = None;
         refreshed.reuse();
         textures.reuse();
         writes.reuse();
@@ -460,9 +475,11 @@ impl HostList {
         unsafe {
             if group == CARD_GROUP_NONE {
                 if lead_transition {
-                    self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    // One call for the pair.
+                    self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST), uav]);
+                } else {
+                    self.list.ResourceBarrier(&[uav]);
                 }
-                self.list.ResourceBarrier(&[uav]);
             } else if lead_transition {
                 // One call for the pair.
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST), uav]);
@@ -626,10 +643,17 @@ impl HostList {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
-    /// For `crate::copyback`: the textures the list moved into a write
-    /// state since its reset, by resource, with their host copies.
-    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    /// For `crate::copyback`: visits every texture the list moved into a write
+    /// state since its reset, by resource, with its host copy, without copying
+    /// the map. `f` runs with the list's deferred work locked, so `f` must not
+    /// ask this list for more.
+    pub(crate) fn for_each_wrote(&self, mut f: impl FnMut(usize, &std::sync::Arc<crate::resource::HostTexture>)) {
+        if !self.has_wrote_textures.load(Ordering::Relaxed) {
+            return;
+        }
+        for (&resource, copy) in &self.deferred().wrote {
+            f(resource, copy);
+        }
     }
 
     /// For `crate::copyback`: records the list that runs behind the
@@ -637,21 +661,39 @@ impl HostList {
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
     pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
-        // SAFETY: as above; the caller records commands on live objects.
-        let recorded = unsafe {
-            self.open_side(LEASE_BEHIND, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
-                record(list);
-                crate::cardzones::layer_close(list);
-                list.Close()
-            })
+        let ready = ready::take(crate::allocators::DIRECT);
+        let list = match &ready {
+            Some(slot) => &slot.list,
+            None => self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?,
         };
+        let opened = if ready.is_some() { Ok(()) } else { self.open_side(LEASE_BEHIND, list) };
+        // SAFETY: an open list of ours that is not executing; the caller
+        // records commands on live objects.
+        let recorded = opened.and_then(|()| unsafe {
+            crate::cardzones::layer(list, false, "layer: copies back behind the lists");
+            record(list);
+            crate::cardzones::layer_close(list);
+            list.Close()
+        });
         if let Err(e) = recorded {
             fail(format_args!("a host list of texture copies back did not record ({e})"));
         }
-        self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
+        if ready.is_none() {
+            self.closed_side(LEASE_BEHIND);
+        }
+        let out = ID3D12CommandList::clone(list);
+        self.keep_behind(ready);
+        Some(out)
+    }
+
+    /// The list behind is `slot` from now on, if one opened ahead was taken
+    /// for it; the one kept until now goes back to be opened again. Only
+    /// once the list's last submission has finished, and with it that one's.
+    pub(super) fn keep_behind(&self, slot: Option<ready::Slot>) {
+        let last = std::mem::replace(&mut *self.behind_ready.lock().unwrap_or_else(|e| e.into_inner()), slot);
+        if let Some(last) = last {
+            last.rest(SentFor::submission(0), Vec::new());
+        }
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
@@ -677,6 +719,7 @@ impl HostList {
                     shadow: shadow.clone(),
                     ranges: vec![(address, end)],
                 });
+                self.has_readback_writes.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -684,6 +727,9 @@ impl HostList {
     /// For `crate::copyback`: the readback objects' ranges the list
     /// declared written since its reset ([`HostList::note_readback`]).
     pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
+        if !self.has_readback_writes.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         self.deferred().readbacks.clone()
     }
 
@@ -756,6 +802,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.refresh_holds.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -786,8 +833,17 @@ impl HostList {
         if !had_deferred {
             return false;
         }
-        for step in &self.deferred().copies {
-            // The profiler's zone of the step, by kind (fine zones).
+        let deferred = self.deferred();
+        let steps = &deferred.copies;
+        // Asked once a list: most submissions have no step for the card, and
+        // then no step is looked up.
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
+        let mut next = 0;
+        while let Some(step) = steps.get(next) {
+            let at = next;
+            next += 1;
+            // The profiler's zone of the step, by kind (fine zones); one for
+            // fills done together.
             let _zone = if palmline_tracy::fine() {
                 use palmline_tracy::location as at;
                 palmline_tracy::Zone::at(match step {
@@ -822,10 +878,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -852,19 +910,22 @@ impl HostList {
                     crate::watch::wrote(dst, len);
                     len
                 }
-                &Step::Fill(dst, src, len, made) => {
-                    #[cfg(feature = "diagnostics")]
-                    {
-                        add(C::Copies, 1);
-                        add(C::CopyBytes, len as u64);
-                    }
+                &Step::Fill(_, src, len, made) => {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
+                    let planned = |step: &Step| {
+                        PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    };
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned && let Some((shadow, chunk, at, from)) = planned(step) {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            add(C::Copies, 1);
+                            add(C::CopyBytes, len as u64);
+                        }
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -876,15 +937,18 @@ impl HostList {
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
                         continue;
                     }
+                    // With the fills right behind it that the CPU does too:
+                    // the clock and the locks are asked once for all of them.
+                    // No other step is passed over, so each still runs
+                    // between the fills it was recorded between.
+                    while let Some(behind) = steps.get(next)
+                        && matches!(behind, Step::Fill(..))
+                        && !(has_planned && planned(behind).is_some())
+                    {
+                        next += 1;
+                    }
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
-                    // Its source in place where views the runtime mapped
-                    // show it (`crate::safecopy::read`).
-                    let read = crate::safecopy::step();
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    #[cfg(feature = "diagnostics")]
-                    crate::safecopy::count_step(made, read.how(), len);
-                    drop(read);
-                    len
+                    fill_run(&steps[at..next])
                 }
                 Step::Refresh(shadow, address, len, ask) => {
                     #[cfg(feature = "diagnostics")]
@@ -898,7 +962,9 @@ impl HostList {
                     // refresh leaves them as they are), until this flight
                     // lands.
                     PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                        if has_planned
+                            && let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize))
+                        {
                             for (source, a, b) in pieces {
                                 if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
                                     {

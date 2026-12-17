@@ -170,6 +170,9 @@ struct File {
     bindings: Vec<Binding>,
     /// Its program uses native 16-bit types ([`uses_native_16bit`]).
     native_16bit: bool,
+    /// Its program has ray queries (ray-tracing tier 1.1, [`needs_rays`]): not used on a
+    /// card below that tier ([`entry`]), where the translation runs, its rays missing.
+    rays: bool,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -335,8 +338,53 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    let key = ReplacementHash::parse(hash)?;
+    let file = files().get(&(key, stage))?;
+    usable_rays(file.rays, palmline_shader::emit::host_inline_rt(), hash, stage).then_some(file)
+}
+
+/// Whether a replacement runs on this card as to its ray queries: one with them (`rays`) not
+/// on a card without inline ray queries (below ray-tracing tier 1.1, `inline_rt` false). Its
+/// queries would not compile there, and nothing builds structures for them: the program's
+/// translation runs in its place, its walks missing every ray (`crate::rt::inline_rt`).
+fn usable_rays(rays: bool, inline_rt: bool, hash: &str, stage: &str) -> bool {
+    if !rays || inline_rt {
+        return true;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            "shader replacements with ray queries: not used below ray-tracing tier 1.1, the translations run, every ray a miss"
+        );
+    });
+    tracing::debug!(hash, stage, "shader replacement with ray queries: not used below ray-tracing tier 1.1");
+    false
+}
+
+#[cfg(test)]
+mod ray_query_tests {
+    use super::usable_rays;
+
+    /// A replacement with ray queries is used only on a card with inline ray queries; one
+    /// without them everywhere.
+    #[test]
+    fn a_replacement_with_ray_queries_waits_for_a_card_with_them() {
+        assert!(usable_rays(false, false, "0", "compute"));
+        assert!(usable_rays(false, true, "0", "compute"));
+        assert!(usable_rays(true, true, "0", "compute"));
+        assert!(!usable_rays(true, false, "0", "compute"));
+    }
+}
+
+/// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1` among a container's `SFI0` feature flags.
+const SFI0_RAYTRACING_TIER_1_1: u64 = 0x10_0000;
+
+/// Whether a container's program needs ray-tracing tier 1.1 (its `SFI0` feature flags):
+/// it has ray queries.
+fn needs_rays(c: &Container) -> bool {
+    c.part(FourCC::SFI0)
+        .and_then(|p| p.data.get(..8))
+        .is_some_and(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")) & SFI0_RAYTRACING_TIER_1_1 != 0)
 }
 
 /// The build of a replacement for the host's view heap. Every 1M-slot build
@@ -577,8 +625,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
     let (structured, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "structured"));
+    // The folder's own files may be built without a digest (zero): one is set
+    // in memory, as before, and never refused for it; the PSV checks still hold.
+    let bundled = false;
     for path in paths {
-        match load(&path) {
+        match load(&path, bundled) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -658,7 +709,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement marker ignored: {why}");
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(dir, &mut files, &mut refused, bundled);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -674,11 +725,11 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     Ok(files)
 }
 
-fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64, bundled: bool) -> Option<File> {
     if !path.is_file() {
         return None;
     }
-    match load(path) {
+    match load(path, bundled) {
         Ok((_, mut variant)) => {
             variant.views.clone_from(&base.views);
             variant.interface.clone_from(&base.interface);
@@ -708,27 +759,28 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64, bundled: bool) {
     for file in files.values_mut() {
         let fname = file
             .path
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
-        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
-        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
+        file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused, bundled).map(Box::new);
+        if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused, bundled) {
             od.wide = load_variant(
                 &dir.join("nvidia-od").join("heap-2097152").join(&fname),
                 file,
                 "-Od wide",
                 refused,
+                bundled,
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
         let at = dir.join(INTEL_XE2);
-        if let Some(mut intel) = load_variant(&at.join(&fname), file, "Intel", refused) {
-            intel.wide = load_variant(&at.join("heap-2097152").join(&fname), file, "Intel wide", refused).map(Box::new);
+        if let Some(mut intel) = load_variant(&at.join(&fname), file, "Intel", refused, bundled) {
+            intel.wide = load_variant(&at.join("heap-2097152").join(&fname), file, "Intel wide", refused, bundled).map(Box::new);
             if binds_as(&intel, file) {
                 file.intel = Some(Box::new(intel));
             } else {
@@ -741,9 +793,9 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
         }
         if opaque_rays_asked() {
             let at = dir.join(OPAQUE_RAYS);
-            if let Some(mut opaque) = load_variant(&at.join(&fname), file, "opaque-ray", refused) {
+            if let Some(mut opaque) = load_variant(&at.join(&fname), file, "opaque-ray", refused, bundled) {
                 opaque.wide =
-                    load_variant(&at.join("heap-2097152").join(&fname), file, "opaque-ray wide", refused).map(Box::new);
+                    load_variant(&at.join("heap-2097152").join(&fname), file, "opaque-ray wide", refused, bundled).map(Box::new);
                 if binds_as(&opaque, file) {
                     file.opaque = Some(Box::new(opaque));
                 } else {
@@ -956,9 +1008,23 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// Returns whether a custom file needed an in-memory digest repair.
+fn check_digest(bytes: &mut [u8], bundled: bool) -> Result<bool, String> {
+    let digest = palmline_shader::emit::container_digest(bytes);
+    let stored = bytes.get_mut(4..20).ok_or("missing DXIL digest")?;
+    if stored == digest {
+        return Ok(false);
+    }
+    if bundled {
+        return Err("invalid DXIL digest, restore shader-replace from the matching release".to_owned());
+    }
+    stored.copy_from_slice(&digest);
+    Ok(true)
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path) -> Result<((String, &'static str), File), String> {
+fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -980,17 +1046,15 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let bindings = bindings(&c)?;
     let native_16bit = uses_native_16bit(&c);
-    let digest = palmline_shader::emit::container_digest(&bytes);
-    let digest_set = bytes[4..20] != digest;
-    if digest_set {
-        bytes[4..20].copy_from_slice(&digest);
-    }
+    let rays = needs_rays(&c);
+    let digest_set = check_digest(&mut bytes, bundled)?;
     let file = File {
         path: path.to_owned(),
         bytes,
         digest_set,
         bindings,
         native_16bit,
+        rays,
         views: Vec::new(),
         heap: false,
         interface: None,
@@ -1034,6 +1098,10 @@ fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
 /// version 1 (24-byte records) then the resource kind and flags).
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    psv_bindings(psv)
+}
+
+fn psv_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -1047,6 +1115,10 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
     let stride = word(8 + info)? as usize;
     if stride < 16 {
         return Err(format!("PSV0 resource records of {stride} bytes"));
+    }
+    // The last record must include even the fields the host does not read.
+    if count > psv.len().saturating_sub(12 + info) / stride {
+        return Err("PSV0 resource table extends past the part".to_owned());
     }
     (0..count)
         .map(|i| {
@@ -1616,6 +1688,30 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn corrupt_bundled_shader_is_rejected_without_rewriting_its_digest() {
+        let mut bytes = [0u8; 32];
+        let digest = palmline_shader::emit::container_digest(&bytes);
+        bytes[4..20].copy_from_slice(&digest);
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+        bytes[31] ^= 1;
+        assert!(super::check_digest(&mut bytes, true).is_err());
+        assert_eq!(&bytes[4..20], &digest);
+        assert_eq!(super::check_digest(&mut bytes, false), Ok(true));
+        assert_eq!(super::check_digest(&mut bytes, true), Ok(false));
+    }
+
+    #[test]
+    fn psv_requires_the_entire_declared_record_including_flags() {
+        let mut bytes = [0u8; 36];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&24u32.to_le_bytes());
+        assert_eq!(super::psv_bindings(&bytes).unwrap().len(), 1);
+        assert!(super::psv_bindings(&bytes[..35]).is_err());
+        bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(super::psv_bindings(&bytes).is_err());
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {

@@ -152,7 +152,8 @@ pub(crate) use inputs::prebuild;
 pub(crate) use pool::{SLOT_INSTANCES, SLOT_POOL, instances_view, is_positions_slot};
 #[cfg(feature = "diagnostics")]
 pub(crate) use report::report;
-pub(crate) use setup::rays;
+pub(crate) use misses::shadow_trace_dropped;
+pub(crate) use setup::{inline_rt, rays};
 pub(crate) use structures::{released, size_copied, structure};
 pub(crate) use views::{counters, heap_structures, pool, show, walks_bound, walks_unbuilt};
 
@@ -226,7 +227,10 @@ fn ready() -> Option<&'static Ready> {
                 Some(r)
             }
             Err(why) => {
-                let then = if misses().is_some() {
+                let then = if !palmline_shader::emit::host_inline_rt() {
+                    "the programs that trace run their own walks, where every ray misses, but the shadow traces \
+                     are dropped (the shadow maps' result stays)"
+                } else if misses().is_some() {
                     "the programs that trace run against an empty structure, where every ray misses, \
                      but the shadow traces are dropped (the shadow maps' result stays)"
                 } else {
@@ -2017,5 +2021,461 @@ mod barrier_after_copies_tests {
         assert!(emit_post_build_query(true, true, false));
         assert!(!emit_post_build_query(false, false, true));
         assert!(!emit_post_build_query(false, true, false));
+    }
+}
+
+#[cfg(test)]
+mod batched_read_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    use super::calls::{
+        POST_BUILD_ACTIVE_BYTES, RawBuildDesc, RawBuildDescPrefix, RawGeometryDesc, RawInputsHeader, RawPostBuildDesc, RawRehydrateDesc, decode_build_prefix_bytes, decode_post_build_entry, decode_rehydrate_bytes, post_asks_from, post_asks_from_with, read_build_batch_with, read_rehydrate_batch_with,
+    };
+    use super::inputs::{
+        Described, Header, decode_geometry, decode_geometry_bytes, decode_header, decode_header_bytes, describe, describe_with, for_each_geometry_desc, for_each_geometry_desc_with, header,
+    };
+    use super::structures::Refusal;
+
+    fn bounded_reader<'a>(base: u64, backing: &'a [u8]) -> impl FnMut(u64, &mut [u8]) -> bool + 'a {
+        move |at, dst| {
+            let Some(off) = at.checked_sub(base) else { return false };
+            let Ok(off) = usize::try_from(off) else { return false };
+            let Some(end) = off.checked_add(dst.len()) else { return false };
+            let Some(src) = backing.get(off..end) else { return false };
+            dst.copy_from_slice(src);
+            true
+        }
+    }
+
+    fn legacy_decode_header(bytes: &[u8]) -> Result<Header, Refusal> {
+        let r32 = |off: usize| -> Option<u32> {
+            let s = bytes.get(off..off + 4)?;
+            Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        };
+        let r64 = |off: usize| -> Option<u64> {
+            let s = bytes.get(off..off + 8)?;
+            Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+        };
+        let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
+            (r32(0), r32(4), r32(8), r32(12), r64(16))
+        else {
+            return Err(Refusal::Unreadable);
+        };
+        if count > 0 && layout != 0 {
+            return Err(Refusal::Layout);
+        }
+        Ok(Header { top: kind == 0, flags: flags & 0x3F, count, descs })
+    }
+
+    fn assert_described_eq(a: &Described, b: &Described) {
+        assert_eq!(a.index_format, b.index_format);
+        assert_eq!(a.vertex_format, b.vertex_format);
+        assert_eq!(a.transform, b.transform);
+        assert_eq!(a.indices, b.indices);
+        assert_eq!(a.vertices, b.vertices);
+        assert_eq!(a.ib, b.ib);
+        assert_eq!(a.vb, b.vb);
+        assert_eq!(a.stride, b.stride);
+        assert_eq!(a.swap, b.swap);
+        assert_eq!(a.desc.Type, b.desc.Type);
+        assert_eq!(a.desc.Flags, b.desc.Flags);
+        // SAFETY: `decode_geometry` always populates the `Triangles` union arm.
+        let (ta, tb) = unsafe { (a.desc.Anonymous.Triangles, b.desc.Anonymous.Triangles) };
+        assert_eq!(ta.Transform3x4, tb.Transform3x4);
+        assert_eq!(ta.IndexFormat, tb.IndexFormat);
+        assert_eq!(ta.VertexFormat, tb.VertexFormat);
+        assert_eq!(ta.IndexCount, tb.IndexCount);
+        assert_eq!(ta.VertexCount, tb.VertexCount);
+        assert_eq!(ta.IndexBuffer, tb.IndexBuffer);
+        assert_eq!(ta.VertexBuffer.StartAddress, tb.VertexBuffer.StartAddress);
+        assert_eq!(ta.VertexBuffer.StrideInBytes, tb.VertexBuffer.StrideInBytes);
+    }
+
+    fn make_raw_geometry_bytes(
+        kind: u32,
+        flags: u32,
+        transform: u64,
+        index_format: u32,
+        vertex_format: u32,
+        indices: u32,
+        vertices: u32,
+        ib: u64,
+        vb: u64,
+        stride_word: u64,
+    ) -> [u8; 56] {
+        let mut buf = [0u8; 56];
+        buf[0..4].copy_from_slice(&kind.to_le_bytes());
+        buf[4..8].copy_from_slice(&flags.to_le_bytes());
+        buf[8..16].copy_from_slice(&transform.to_le_bytes());
+        buf[16..20].copy_from_slice(&index_format.to_le_bytes());
+        buf[20..24].copy_from_slice(&vertex_format.to_le_bytes());
+        buf[24..28].copy_from_slice(&indices.to_le_bytes());
+        buf[28..32].copy_from_slice(&vertices.to_le_bytes());
+        buf[32..40].copy_from_slice(&ib.to_le_bytes());
+        buf[40..48].copy_from_slice(&vb.to_le_bytes());
+        buf[48..56].copy_from_slice(&stride_word.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn header_contiguous_read_matches_legacy_reads_across_valid_error_and_short_cases() {
+        let cases = [
+            // Top level with high title flag bits masked to 0x3F.
+            (0u32, 0xFFFF_FF3Fu32, 128u32, 0u32, 0x0000_1234_5678_9ABCu64),
+            // Bottom level with array layout.
+            (1u32, 0x15u32, 17u32, 0u32, 0x0000_DEAD_BEEF_0000u64),
+            // Count == 0 ignores non-zero layout.
+            (1u32, 0x04u32, 0u32, 1u32, 0u64),
+            // Count > 0 with non-zero layout -> Refusal::Layout.
+            (0u32, 0x01u32, 4u32, 1u32, 0x1000u64),
+        ];
+        for (kind, flags, count, layout, descs) in cases {
+            let mut raw_bytes = [0u8; 24];
+            raw_bytes[0..4].copy_from_slice(&kind.to_le_bytes());
+            raw_bytes[4..8].copy_from_slice(&flags.to_le_bytes());
+            raw_bytes[8..12].copy_from_slice(&count.to_le_bytes());
+            raw_bytes[12..16].copy_from_slice(&layout.to_le_bytes());
+            raw_bytes[16..24].copy_from_slice(&descs.to_le_bytes());
+
+            let expected = legacy_decode_header(&raw_bytes);
+            assert_eq!(decode_header_bytes(&raw_bytes), expected);
+
+            let raw_struct = RawInputsHeader { kind, flags, count, layout, descs };
+            assert_eq!(decode_header(raw_struct), expected);
+            assert_eq!(header(&raw_struct as *const RawInputsHeader as usize as u64), expected);
+        }
+
+        // Null pointer and every short slice 0..24 fail with Refusal::Unreadable.
+        assert_eq!(header(0), Err(Refusal::Unreadable));
+        let full = [0u8; 24];
+        for short in 0..24 {
+            assert_eq!(decode_header_bytes(&full[..short]), Err(Refusal::Unreadable));
+            assert_eq!(legacy_decode_header(&full[..short]), Err(Refusal::Unreadable));
+        }
+    }
+
+    #[test]
+    fn geometry_contiguous_read_matches_field_offsets_and_error_precedence() {
+        let stand_in = 0x0000_0000_CAFE_0000u64;
+
+        // Quantised positions (format 16 -> R32G32B32_FLOAT, stride 12) + packed indices
+        // (format 53 -> R16_UINT, count rounded down to multiple of 3) + corner swap bit 15.
+        let raw_bytes = make_raw_geometry_bytes(
+            0,
+            0xFFFF_FF03, // masked to & 3
+            0x0000_0010_0000_1000,
+            53,
+            16,
+            101, // 101 / 3 * 3 == 99
+            42,
+            0x0000_0020_0000_2000,
+            0x0000_0030_0000_3000,
+            0xFFFF_8008, // stride = 8 (aligned to 4), swap = true
+        );
+        let by_bytes = decode_geometry_bytes(&raw_bytes, stand_in).expect("valid quantised+packed geometry");
+        let by_mem = describe(raw_bytes.as_ptr() as usize as u64, stand_in).expect("live memory read");
+        assert_described_eq(&by_bytes, &by_mem);
+        assert_eq!(by_bytes.stride, 8);
+        assert!(by_bytes.swap);
+        assert_eq!(by_bytes.desc.Flags, D3D12_RAYTRACING_GEOMETRY_FLAGS(3));
+        // SAFETY: triangles arm.
+        let tri = unsafe { by_bytes.desc.Anonymous.Triangles };
+        assert_eq!(tri.Transform3x4, stand_in);
+        assert_eq!(tri.IndexFormat, DXGI_FORMAT_R16_UINT);
+        assert_eq!(tri.VertexFormat, DXGI_FORMAT_R32G32B32_FLOAT);
+        assert_eq!(tri.IndexCount, 99);
+        assert_eq!(tri.VertexCount, 42);
+        assert_eq!(tri.IndexBuffer, stand_in);
+        assert_eq!(tri.VertexBuffer.StartAddress, stand_in);
+        assert_eq!(tri.VertexBuffer.StrideInBytes, 12);
+
+        // Non-indexed R32G32B32_FLOAT (format 6), zero transform and zero vertices.
+        let plain_bytes = make_raw_geometry_bytes(0, 1, 0, 0, 6, 0, 0, 0, 0x4000, 16);
+        let plain = decode_geometry_bytes(&plain_bytes, stand_in).expect("valid empty plain geometry");
+        assert!(!plain.swap);
+        assert_eq!(plain.stride, 16);
+        // SAFETY: triangles arm.
+        let ptri = unsafe { plain.desc.Anonymous.Triangles };
+        assert_eq!(ptri.Transform3x4, 0);
+        assert_eq!(ptri.IndexFormat, DXGI_FORMAT_UNKNOWN);
+        assert_eq!(ptri.VertexFormat, DXGI_FORMAT_R32G32B32_FLOAT);
+        assert_eq!(ptri.IndexBuffer, 0);
+        assert_eq!(ptri.VertexBuffer.StartAddress, 0);
+        assert_eq!(ptri.VertexBuffer.StrideInBytes, 16);
+
+        // Refusal cases match legacy checks.
+        let proc_bytes = make_raw_geometry_bytes(1, 0, 0, 0, 6, 0, 3, 0, 0, 12);
+        assert!(matches!(decode_geometry_bytes(&proc_bytes, stand_in), Err(Refusal::Procedural)));
+        // Procedural error precedence preserved even on a short slice (>= 4 bytes).
+        assert!(matches!(decode_geometry_bytes(&proc_bytes[..4], stand_in), Err(Refusal::Procedural)));
+        assert!(matches!(decode_geometry_bytes(&proc_bytes[..3], stand_in), Err(Refusal::Unreadable)));
+
+        let bad_vfmt = make_raw_geometry_bytes(0, 0, 0, 0, 999, 0, 3, 0, 0, 12);
+        assert!(matches!(decode_geometry_bytes(&bad_vfmt, stand_in), Err(Refusal::VertexFormat)));
+
+        let bad_align = make_raw_geometry_bytes(0, 0, 0, 0, 6, 0, 3, 0, 0, 10); // comp=4, stride=10
+        assert!(matches!(decode_geometry_bytes(&bad_align, stand_in), Err(Refusal::Alignment)));
+
+        let bad_ifmt = make_raw_geometry_bytes(0, 0, 0, 99, 6, 3, 3, 0, 0, 12);
+        assert!(matches!(decode_geometry_bytes(&bad_ifmt, stand_in), Err(Refusal::IndexFormat)));
+
+        // Every short triangle slice 0..56 returns Refusal::Unreadable.
+        for short in 0..56 {
+            assert!(
+                matches!(decode_geometry_bytes(&raw_bytes[..short], stand_in), Err(Refusal::Unreadable)),
+                "short geometry len {short} must fail"
+            );
+        }
+        assert!(matches!(describe(0, stand_in), Err(Refusal::Unreadable)));
+    }
+
+    #[test]
+    fn for_each_geometry_desc_spans_multiple_64_entry_chunks_with_exact_parity() {
+        let count = 135usize; // > 2 chunks of 64
+        let raw_list: Vec<RawGeometryDesc> = (0..count)
+            .map(|i| RawGeometryDesc {
+                kind: 0,
+                flags: (i as u32) & 3,
+                transform: if i % 3 == 0 { 0x1000 + i as u64 } else { 0 },
+                index_format: if i % 2 == 0 { 57 } else { 42 },
+                vertex_format: 6,
+                indices: (i as u32 + 1) * 3,
+                vertices: (i as u32 + 1) * 3,
+                ib: 0x2000 + (i as u64) * 64,
+                vb: 0x3000 + (i as u64) * 128,
+                stride_word: 12,
+            })
+            .collect();
+
+        let stand_in = 0xABCD_0000u64;
+        let mut collected = Vec::new();
+        for_each_geometry_desc(raw_list.as_ptr() as usize as u64, count as u32, stand_in, |d| {
+            collected.push(d);
+            Ok(())
+        })
+        .expect("multi-chunk geometry batch succeeds");
+
+        assert_eq!(collected.len(), count);
+        for (i, d) in collected.iter().enumerate() {
+            let expected = decode_geometry(raw_list[i], stand_in).unwrap();
+            assert_described_eq(d, &expected);
+        }
+    }
+
+    #[test]
+    fn build_postbuild_and_rehydrate_layouts_match_offsets_and_reject_short_slices() {
+        // 80-byte RawBuildDesc layout parity.
+        let mut build_bytes = [0u8; 80];
+        build_bytes[0x00..0x08].copy_from_slice(&0x1111_2222_3333_4444u64.to_le_bytes());
+        build_bytes[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes()); // kind = bottom
+        build_bytes[0x0C..0x10].copy_from_slice(&0x05u32.to_le_bytes()); // flags
+        build_bytes[0x10..0x14].copy_from_slice(&7u32.to_le_bytes()); // count
+        build_bytes[0x14..0x18].copy_from_slice(&0u32.to_le_bytes()); // layout
+        build_bytes[0x18..0x20].copy_from_slice(&0x5555_6666_7777_8888u64.to_le_bytes()); // descs
+        build_bytes[0x20..0x28].copy_from_slice(&0x9999_AAAA_BBBB_CCCCu64.to_le_bytes()); // source
+        build_bytes[0x28..0x30].copy_from_slice(&0xDDDD_EEEE_0000_1000u64.to_le_bytes()); // scratch
+        build_bytes[0x30..0x34].copy_from_slice(&2u32.to_le_bytes()); // post_count
+        build_bytes[0x38..0x40].copy_from_slice(&0x0000_0000_FEED_F000u64.to_le_bytes()); // post_at
+
+        let p = decode_build_prefix_bytes(&build_bytes).expect("valid 80-byte build desc");
+        assert_eq!(p.dest, 0x1111_2222_3333_4444);
+        assert_eq!(p.inputs.kind, 1);
+        assert_eq!(p.inputs.flags, 0x05);
+        assert_eq!(p.inputs.count, 7);
+        assert_eq!(p.inputs.layout, 0);
+        assert_eq!(p.inputs.descs, 0x5555_6666_7777_8888);
+        assert_eq!(p.source, 0x9999_AAAA_BBBB_CCCC);
+        assert_eq!(p.scratch, 0xDDDD_EEEE_0000_1000);
+        assert_eq!(p.post_count, 2);
+        assert_eq!(p.post_at, 0x0000_0000_FEED_F000);
+        assert!(decode_build_prefix_bytes(&build_bytes[..63]).is_none());
+        assert_eq!(size_of::<RawBuildDesc>(), 80);
+        assert_eq!(size_of::<RawBuildDescPrefix>(), 64);
+
+        // 16-byte post-build descriptor entry decoding (12 active bytes) and live batch read.
+        let compact_kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
+        let mut pb_entry = [0u8; 16];
+        pb_entry[0..8].copy_from_slice(&0x0000_0001_0000_0200u64.to_le_bytes());
+        pb_entry[8..12].copy_from_slice(&compact_kind.to_le_bytes());
+        assert_eq!(decode_post_build_entry(&pb_entry), Some((0x0000_0001_0000_0200, compact_kind)));
+        assert_eq!(
+            decode_post_build_entry(&pb_entry[..POST_BUILD_ACTIVE_BYTES]),
+            Some((0x0000_0001_0000_0200, compact_kind))
+        );
+        for short in 0..POST_BUILD_ACTIVE_BYTES {
+            assert_eq!(decode_post_build_entry(&pb_entry[..short]), None);
+        }
+
+        let pb_array = [
+            RawPostBuildDesc { dest: 0x1000, kind: compact_kind, _pad: 0xDEAD_BEEF },
+            RawPostBuildDesc { dest: 0, kind: compact_kind, _pad: 0 }, // zero dest skipped
+            RawPostBuildDesc { dest: 0x2000, kind: compact_kind, _pad: 0xCAFE_BABE },
+        ];
+        let asks = post_asks_from(pb_array.len() as u32, pb_array.as_ptr() as usize as u64);
+        assert_eq!(asks, vec![0x1000, 0x2000]);
+        assert!(post_asks_from(0, pb_array.as_ptr() as usize as u64).is_empty());
+        assert!(post_asks_from(3, 0).is_empty());
+
+        // 48-byte RawRehydrateDesc layout parity.
+        let mut reh_bytes = [0u8; 48];
+        reh_bytes[0x00..0x08].copy_from_slice(&0x0000_ABCD_0000_1234u64.to_le_bytes());
+        reh_bytes[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+        reh_bytes[0x0C..0x10].copy_from_slice(&0x24u32.to_le_bytes());
+        reh_bytes[0x10..0x14].copy_from_slice(&3u32.to_le_bytes());
+        reh_bytes[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+        reh_bytes[0x18..0x20].copy_from_slice(&0x0000_0000_8888_0000u64.to_le_bytes());
+        let r = decode_rehydrate_bytes(&reh_bytes).expect("valid 48-byte rehydrate desc");
+        assert_eq!(r.dest, 0x0000_ABCD_0000_1234);
+        assert_eq!(
+            decode_header(r.inputs),
+            Ok(Header { top: false, flags: 0x24, count: 3, descs: 0x0000_0000_8888_0000 })
+        );
+        assert!(decode_rehydrate_bytes(&reh_bytes[..31]).is_none());
+        assert_eq!(size_of::<RawRehydrateDesc>(), 48);
+    }
+
+    #[test]
+    fn production_describe_with_and_chunk_fallback_preserve_procedural_precedence_and_order() {
+        const BASE: u64 = 0x10_0000;
+        let stand_in = 0xABCD_0000u64;
+        let valid_bytes = make_raw_geometry_bytes(0, 1, 0, 57, 6, 3, 3, 0x2000, 0x3000, 12);
+        let proc_bytes = make_raw_geometry_bytes(1, 0, 0, 0, 6, 0, 3, 0, 0, 12);
+
+        // Production describe_with at page boundary: 4 readable bytes with kind=1 -> Procedural,
+        // 3 readable bytes -> Unreadable; 55-byte valid triangle -> Unreadable.
+        assert!(matches!(
+            describe_with(BASE, stand_in, &mut bounded_reader(BASE, &proc_bytes[..4])),
+            Err(Refusal::Procedural)
+        ));
+        assert!(matches!(
+            describe_with(BASE, stand_in, &mut bounded_reader(BASE, &proc_bytes[..3])),
+            Err(Refusal::Unreadable)
+        ));
+        assert!(matches!(
+            describe_with(BASE, stand_in, &mut bounded_reader(BASE, &valid_bytes[..55])),
+            Err(Refusal::Unreadable)
+        ));
+
+        // 3-entry chunk truncated at 56 + 4 bytes (entry 0 valid, entry 1 kind=1 4 bytes, entry 2 unreadable):
+        // chunk read fails and per-entry fallback must visit entry 0 then stop on entry 1 with Procedural.
+        let mut backing = Vec::with_capacity(60);
+        backing.extend_from_slice(&valid_bytes);
+        backing.extend_from_slice(&proc_bytes[..4]);
+        let mut visited = 0usize;
+        let res = for_each_geometry_desc_with(
+            BASE,
+            3,
+            stand_in,
+            &mut bounded_reader(BASE, &backing),
+            |d| {
+                visited += 1;
+                assert_eq!(d.indices, 3);
+                Ok(())
+            },
+        );
+        assert_eq!(visited, 1);
+        assert!(matches!(res, Err(Refusal::Procedural)));
+
+        // Address overflow returns Err(Refusal::Unreadable) rather than wrapping around 0.
+        let mut zero_reader = |_: u64, dst: &mut [u8]| {
+            dst.fill(0);
+            true
+        };
+        assert!(matches!(
+            for_each_geometry_desc_with(u64::MAX - 16, 3, stand_in, &mut zero_reader, |_| Ok(())),
+            Err(Refusal::Unreadable)
+        ));
+        assert!(matches!(
+            for_each_geometry_desc_with(u64::MAX - 2, 1, stand_in, &mut zero_reader, |_| Ok(())),
+            Err(Refusal::Unreadable)
+        ));
+    }
+
+    #[test]
+    fn production_build_rehydrate_and_postbuild_fallbacks_handle_page_boundaries() {
+        const BASE: u64 = 0x20_0000;
+        const POST_BASE: u64 = 0x30_0000;
+        let compact_kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
+
+        let make_build_entry = |dest: u64, kind: u32, count: u32, scratch: u64, post_count: u32, post_at: u64| {
+            let mut b = [0u8; 80];
+            b[0x00..0x08].copy_from_slice(&dest.to_le_bytes());
+            b[0x08..0x0C].copy_from_slice(&kind.to_le_bytes());
+            b[0x0C..0x10].copy_from_slice(&0x05u32.to_le_bytes());
+            b[0x10..0x14].copy_from_slice(&count.to_le_bytes());
+            b[0x14..0x18].copy_from_slice(&0u32.to_le_bytes());
+            b[0x18..0x20].copy_from_slice(&0x5555_0000u64.to_le_bytes());
+            b[0x28..0x30].copy_from_slice(&scratch.to_le_bytes());
+            b[0x30..0x34].copy_from_slice(&post_count.to_le_bytes());
+            b[0x38..0x40].copy_from_slice(&post_at.to_le_bytes());
+            b
+        };
+
+        // Post-build batch of 2 entries truncated after 16 bytes (entry 0's 12 active bytes + 4 pad,
+        // entry 1 unmapped): batch fails, per-entry 12-byte fallback recovers entry 0.
+        let mut pb_backing = [0u8; 16];
+        pb_backing[0..8].copy_from_slice(&0x9000_1000u64.to_le_bytes());
+        pb_backing[8..12].copy_from_slice(&compact_kind.to_le_bytes());
+        assert_eq!(
+            post_asks_from_with(2, POST_BASE, &mut bounded_reader(POST_BASE, &pb_backing)),
+            vec![0x9000_1000]
+        );
+
+        // Case A: 2 build entries where entry 1 ends right after its 64-byte RawBuildDescPrefix.
+        let e0 = make_build_entry(0x1111_0000, 1, 4, 0xA000, 2, POST_BASE);
+        let e1 = make_build_entry(0x2222_0000, 0, 2, 0xB000, 0, 0);
+        let mut build_backing = Vec::with_capacity(144);
+        build_backing.extend_from_slice(&e0);
+        build_backing.extend_from_slice(&e1[..64]);
+        let mut combined_reader = |at: u64, dst: &mut [u8]| -> bool {
+            bounded_reader(BASE, &build_backing)(at, dst)
+                || bounded_reader(POST_BASE, &pb_backing)(at, dst)
+        };
+        let (scratches, entries) = read_build_batch_with(BASE, 2, &mut combined_reader);
+        assert_eq!(scratches, vec![0xA000, 0xB000]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, 0);
+        assert_eq!(entries[0].1, 0x1111_0000);
+        assert_eq!(entries[0].2, Ok(Header { top: false, flags: 5, count: 4, descs: 0x5555_0000 }));
+        assert_eq!(entries[0].3, vec![0x9000_1000]);
+        assert_eq!(entries[1].0, 1);
+        assert_eq!(entries[1].1, 0x2222_0000);
+        assert_eq!(entries[1].2, Ok(Header { top: true, flags: 5, count: 2, descs: 0x5555_0000 }));
+        assert!(entries[1].3.is_empty());
+
+        // Case B: 32-byte partial prefix (dest + 24-byte inputs readable, post/scratch unreadable).
+        let (scratches_short, entries_short) =
+            read_build_batch_with(BASE, 1, &mut bounded_reader(BASE, &e0[..32]));
+        assert_eq!(scratches_short, vec![0]);
+        assert_eq!(entries_short.len(), 1);
+        assert_eq!(entries_short[0].1, 0x1111_0000);
+        assert_eq!(entries_short[0].2, Ok(Header { top: false, flags: 5, count: 4, descs: 0x5555_0000 }));
+        assert!(entries_short[0].3.is_empty());
+
+        // Rehydrate: 2 entries where entry 1 ends after 32 bytes (dest + 24-byte inputs, _tail unmapped).
+        const REH_BASE: u64 = 0x40_0000;
+        let make_reh_entry = |dest: u64, count: u32| {
+            let mut r = [0u8; 48];
+            r[0x00..0x08].copy_from_slice(&dest.to_le_bytes());
+            r[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes());
+            r[0x0C..0x10].copy_from_slice(&0x24u32.to_le_bytes());
+            r[0x10..0x14].copy_from_slice(&count.to_le_bytes());
+            r[0x18..0x20].copy_from_slice(&0x8888_0000u64.to_le_bytes());
+            r
+        };
+        let r0 = make_reh_entry(0xCAFE_0000, 3);
+        let r1 = make_reh_entry(0xBEEF_0000, 9);
+        let mut reh_backing = Vec::with_capacity(80);
+        reh_backing.extend_from_slice(&r0);
+        reh_backing.extend_from_slice(&r1[..32]);
+        let reh = read_rehydrate_batch_with(REH_BASE, 2, &mut bounded_reader(REH_BASE, &reh_backing));
+        assert_eq!(
+            reh,
+            vec![
+                (0, REH_BASE, 0xCAFE_0000, Ok(Header { top: false, flags: 0x24, count: 3, descs: 0x8888_0000 })),
+                (1, REH_BASE + 48, 0xBEEF_0000, Ok(Header { top: false, flags: 0x24, count: 9, descs: 0x8888_0000 })),
+            ]
+        );
     }
 }

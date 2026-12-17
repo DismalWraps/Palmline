@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
-use super::{LEAD, Lines, NOT_WATCHED, Shadow};
+use super::{BufferFailure, LEAD, Lines, NOT_WATCHED, Shadow};
 use super::memory::{LIVE, OWNED_LIVE, TAKEN_LIVE, UPLOADED_LIVE};
 
 /// For a view `offset` bytes into a copy placed `lead` bytes into its host
@@ -264,6 +264,15 @@ impl Shadow {
         Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
     }
 
+    /// Give an isolated descriptor test a registered copy with real alias grids.
+    #[cfg(test)]
+    pub(crate) fn register_test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
+        let copy = Self::test_fed(bytes);
+        super::register::register(1, copy.start, bytes.len() as u64);
+        super::table::buffers_mut().get_mut(&(copy.start, 1)).unwrap().shadow = Some(copy.clone());
+        copy
+    }
+
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
     /// zeroed, that no CPU maps, placed over a host heap of its own
@@ -296,7 +305,7 @@ impl Shadow {
     /// A host buffer showing the copy's bytes in which title address
     /// `address` lies a whole number of `element`s from the buffer's first
     /// byte: the buffer, the offset of `address` in it, and its bytes.
-    /// `None` if the copy has no such buffer.
+    /// A missing grid is permanent. Failure to place its buffer is retryable.
     ///
     /// A host typed buffer view begins a whole number of elements into its
     /// buffer (`FirstElement`); the console's begins at any address on 4
@@ -325,21 +334,21 @@ impl Shadow {
     /// copy is a buffer of its own with no heap to place in: its views off
     /// its elements are left null. Unordered views off an element are not
     /// made here at all (`crate::descriptor::host` `buffer_uav`).
-    pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
-        let lines = self.lines.as_ref()?;
-        let offset = address.checked_sub(self.start)?;
-        let from = grid_start(offset, element, LEAD)?;
+    pub(crate) fn on_element(&self, address: u64, element: u64) -> Result<(ID3D12Resource, u64, u64), BufferFailure> {
+        let lines = self.lines.as_ref().ok_or(BufferFailure::Refused)?;
+        let offset = address.checked_sub(self.start).ok_or(BufferFailure::Refused)?;
+        let from = grid_start(offset, element, LEAD).ok_or(BufferFailure::Refused)?;
         let end = LEAD + lines.bytes;
         if from >= end {
-            return None;
+            return Err(BufferFailure::Refused);
         }
         let bytes = end - from;
         let at = LEAD + offset - from;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(buffer) = made.iter().find(|m| m.0 == from) {
-            return Some((buffer.1.clone(), at, bytes));
+            return Ok((buffer.1.clone(), at, bytes));
         }
-        let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
+        let buffer = host().and_then(|h| h.uav_buffer_from(&lines.heap, from, bytes)).ok_or(BufferFailure::Retry)?;
         crate::host::name(&buffer, || {
             format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
         });
@@ -350,7 +359,7 @@ impl Shadow {
             end >> 20
         );
         made.push((from, buffer.clone()));
-        Some((buffer, at, bytes))
+        Ok((buffer, at, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).

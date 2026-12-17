@@ -3,14 +3,14 @@
 
 use crate::descriptor::host::buffer_slots::table_atomics;
 use crate::descriptor::host::stripes::mode_from;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::host;
 use super::stripes::Stripes;
 
-use super::{HostHeap, MadeStripe, SAMPLERS, SINGLES, STAGED, title_end};
+use super::{AheadSlot, HostHeap, MadeStripe, SAMPLERS, SINGLES, STAGED, title_end};
 use super::buffer_slots::{Shifts, TableStrides};
 use super::null_views::{NULL_KIND_DEFAULT_SRV, NULL_KIND_OTHER, null_view};
 
@@ -48,6 +48,52 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+fn view_heap_caps(device: &ID3D12Device) -> (Option<i32>, Option<u32>) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: options is the correctly sized writable options structure.
+    let reported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: limits is the correctly sized writable options19 structure.
+    let limits_reported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    };
+    (
+        reported.ok().map(|_| options.ResourceBindingTier.0),
+        limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
+    )
+}
+
+/// Returns whether a shader-visible view heap of `wanted` descriptors can fit
+/// within the reported D3D12 caps before calling `CreateDescriptorHeap` (which
+/// emits D3D12 debug layer ID 645 on 1,000,000-capped adapters).
+fn wide_view_heap_fits_caps(
+    tier: Option<i32>,
+    max_view_descriptors: Option<u32>,
+    wanted: u32,
+) -> bool {
+    if let Some(max) = max_view_descriptors
+        && max > 0
+    {
+        return max >= wanted;
+    }
+    if let Some(t) = tier
+        && t < D3D12_RESOURCE_BINDING_TIER_3.0
+    {
+        return false;
+    }
+    true
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -77,29 +123,12 @@ pub(crate) fn probe_view_limit() {
                     })
             };
             if let Err(error) = &made {
-                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-                // SAFETY: options is the correctly sized writable options structure.
-                let reported = unsafe {
-                    host.device.CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                };
-                let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-                // SAFETY: limits is the correctly sized writable options19 structure.
-                let limits_reported = unsafe {
-                    host.device.CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS19,
-                        (&raw mut limits).cast(),
-                        size_of_val(&limits) as u32,
-                    )
-                };
+                let (resource_binding_tier, max_view_descriptors) = view_heap_caps(&host.device);
                 tracing::info!(
                     views = count,
                     hresult = format_args!("{:#010x}", error.code().0 as u32),
-                    resource_binding_tier = ?reported.ok().map(|_| options.ResourceBindingTier.0),
-                    max_view_descriptors = ?limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
+                    resource_binding_tier = ?resource_binding_tier,
+                    max_view_descriptors = ?max_view_descriptors,
                     "host shader-visible descriptor heap allocation failed"
                 );
             }
@@ -123,9 +152,20 @@ pub(crate) fn probe_view_limit() {
             );
         }
         let (views, uncapped_probe_hresult) = if uncapped || wide_ok {
-            match fits(UNCAPPED_VIEWS) {
-                Ok(()) => (UNCAPPED_VIEWS, None),
-                Err(error) => (PORTABLE_VIEWS, Some(error.code())),
+            let (tier, max_view_descriptors) = view_heap_caps(&host.device);
+            if !wide_view_heap_fits_caps(tier, max_view_descriptors, UNCAPPED_VIEWS) {
+                tracing::info!(
+                    views = UNCAPPED_VIEWS,
+                    resource_binding_tier = ?tier,
+                    max_view_descriptors = ?max_view_descriptors,
+                    "host shader-visible descriptor heap capped below wide size; skipping wide probe"
+                );
+                (PORTABLE_VIEWS, None)
+            } else {
+                match fits(UNCAPPED_VIEWS) {
+                    Ok(()) => (UNCAPPED_VIEWS, None),
+                    Err(error) => (PORTABLE_VIEWS, Some(error.code())),
+                }
             }
         } else {
             (PORTABLE_VIEWS, None)
@@ -367,7 +407,8 @@ impl HostHeap {
             dynamic_base,
             sampler,
             heap_view: Default::default(),
-            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::default())).collect(),
+            ahead_slot: AheadSlot::new(),
             stripes,
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -375,7 +416,8 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: Arc::new((0..slots_end).map(|_| Mutex::new(None)).collect()),
+            buffer_users: Arc::default(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -614,5 +656,60 @@ mod tests {
         }
         // SAFETY: the device made above.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod view_limit_tests {
+    use super::{PORTABLE_VIEWS, UNCAPPED_VIEWS, wide_view_heap_fits_caps};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BINDING_TIER_1, D3D12_RESOURCE_BINDING_TIER_2, D3D12_RESOURCE_BINDING_TIER_3,
+    };
+
+    #[test]
+    fn nvidia_tier3_one_million_cap_skips_wide_probe() {
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            Some(PORTABLE_VIEWS),
+            UNCAPPED_VIEWS,
+        ));
+    }
+
+    #[test]
+    fn wide_tier3_cap_allows_wide_probe() {
+        assert!(wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            Some(UNCAPPED_VIEWS),
+            UNCAPPED_VIEWS,
+        ));
+        assert!(wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            Some(u32::MAX),
+            UNCAPPED_VIEWS,
+        ));
+    }
+
+    #[test]
+    fn tier1_and_tier2_skip_wide_probe_when_options19_unavailable() {
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_1.0),
+            None,
+            UNCAPPED_VIEWS,
+        ));
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_2.0),
+            Some(0),
+            UNCAPPED_VIEWS,
+        ));
+    }
+
+    #[test]
+    fn tier3_without_options19_keeps_fallback_probe() {
+        assert!(wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            None,
+            UNCAPPED_VIEWS,
+        ));
+        assert!(wide_view_heap_fits_caps(None, Some(0), UNCAPPED_VIEWS));
     }
 }

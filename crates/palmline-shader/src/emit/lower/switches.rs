@@ -473,6 +473,77 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host runs inline ray queries (DXR tier 1.1); see [`set_host_inline_rt`].
+/// True until the host says otherwise, so a translation without a host (`palmline translate`,
+/// tests) is as it was.
+static HOST_INLINE_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_inline_rt`] as given, whatever [`set_host_inline_rt`]
+    /// said.
+    pub(crate) static TEST_HOST_INLINE_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU runs inline ray queries (DXR tier 1.1), said once the host is made and
+/// before any program is translated. Without them no program is translated with host queries
+/// (`emit::sites`): a query would not compile there, and the dispatch of one would be dropped,
+/// leaving what it writes as garbage. Every program then keeps its walks, and each node test of
+/// a walk misses without reading the node ([`host_inline_rt`], `intersect.rs`): nothing builds
+/// the console's structures for it to read, so every ray misses, a defined result.
+pub fn set_host_inline_rt(on: bool) {
+    HOST_INLINE_RT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_inline_rt`].
+pub fn host_inline_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_INLINE_RT.get() {
+        return on;
+    }
+    HOST_INLINE_RT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// See [`set_host_native16`].
+static HOST_NATIVE16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether shaders may compute 16-bit floats in SM 6.2 `half`: the host device has native 16-bit
+/// operations and rounds them as the console does, which its feature bit alone does not say
+/// ([`super::fp16_probe`] asks the device). Off until a host is known.
+pub fn set_host_native16(on: bool) {
+    HOST_NATIVE16.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NATIVE16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The answer of [`set_host_native16`].
+pub fn host_native16() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NATIVE16.with(std::cell::Cell::get) {
+        return on;
+    }
+    HOST_NATIVE16.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Runs `f` as on a host whose native 16-bit operations may (`on`) or may not be used, with the
+/// opt-in pass bit set when on.
+#[cfg(test)]
+pub(in crate::emit) fn with_host_native16<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_NATIVE16.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_NATIVE16.with(|c| c.replace(Some(on)));
+    let _guard = Reset(prev);
+    let bit = if on { crate::emit::bitcode::opt::NATIVE_F16 } else { 0 };
+    crate::emit::with_shader_opt(crate::emit::shader_opt() | bit, f)
+}
+
 thread_local! {
     /// See [`take_needs`].
     pub(super) static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };

@@ -24,8 +24,10 @@
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
 //!
-//! No allocator is ever released or taken anew in its place: once made it
-//! is reset and kept. An Intel Arc B-series card loses its device when
+//! A reset allocator goes back to its thread's pool while that pool keeps
+//! fewer than [`home_most`] of its kind; past that it is released (a burst
+//! of lists at the start is not kept for the run). Otherwise no allocator is
+//! released or taken anew in its place. An Intel Arc B-series card loses its device when
 //! command allocators are released while lists run (Darner's
 //! `DARNER_ALLOCATOR_TRIM`, which renews them after a while to give their
 //! memory back, takes none anew on such a card for it; `crate::arc`). A trim
@@ -88,6 +90,50 @@ fn per_list() -> bool {
     })
 }
 
+/// The most reset allocators of one kind a thread's [`Home`] keeps by
+/// default: above what a thread opens at once in a frame times the frames
+/// whose lists are still on the card, so steady recording takes them all
+/// back from its pool; a burst (hundreds of lists open at the start) is not
+/// kept for the run. A dropped allocator is made again at the next need.
+const HOME_MOST: usize = 16;
+
+/// `PALMLINE_ALLOCATOR_HOME_MOST` (a count; `0` or `off`: keep every one, as
+/// before 2026-12-16), else [`HOME_MOST`]; on an Intel card under Windows
+/// every one is kept whatever is set, as no allocator may be released while
+/// lists run there (the module's notes, `crate::arc`).
+fn home_most_for(env: Option<&str>, intel: bool) -> usize {
+    if intel {
+        return usize::MAX;
+    }
+    match env.map(str::trim) {
+        Some("0" | "off" | "false") => usize::MAX,
+        Some(v) => v.parse().ok().filter(|&n: &usize| n > 0).unwrap_or(HOME_MOST),
+        None => HOME_MOST,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_home_keeps_sixteen_unless_asked_and_intel_keeps_all() {
+    assert_eq!(home_most_for(None, false), 16);
+    assert_eq!(home_most_for(Some(" 32 "), false), 32);
+    assert_eq!(home_most_for(Some("0"), false), usize::MAX);
+    assert_eq!(home_most_for(Some("off"), false), usize::MAX);
+    assert_eq!(home_most_for(Some("many"), false), 16);
+    assert_eq!(home_most_for(Some("4"), true), usize::MAX);
+}
+
+/// [`home_most_for`] of this host, read once.
+fn home_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        home_most_for(
+            std::env::var("PALMLINE_ALLOCATOR_HOME_MOST").ok().as_deref(),
+            crate::arc::intel_windows() || crate::arc::command_memory_kept(),
+        )
+    })
+}
+
 /// The kinds of allocator: for direct lists (both host queues run them,
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
@@ -104,9 +150,22 @@ impl<T> Home<T> {
         Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
     }
 
+    #[cfg(test)]
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
+        assert!(self.keep(kind, item, usize::MAX, free_count).is_none());
+    }
+
+    /// Keeps `item` for a later [`Home::pop`] while fewer than `most` of its
+    /// kind are kept, else gives it back: the caller drops it once the pool
+    /// is unlocked.
+    fn keep(&self, kind: usize, item: T, most: usize, free_count: &AtomicUsize) -> Option<T> {
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        if by_kind[kind].len() >= most {
+            return Some(item);
+        }
+        by_kind[kind].push(item);
         free_count.fetch_add(1, Relaxed);
+        None
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
@@ -228,7 +287,12 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    home.push(kind, pooled, &FREE_COUNT);
+    if let Some(over) = home.keep(kind, pooled, home_most(), &FREE_COUNT) {
+        // Let go with the pool unlocked. Reset, with no lease and no list
+        // on it: the card runs nothing recorded from it.
+        COUNTS[DROPPED].fetch_add(1, Relaxed);
+        drop(over);
+    }
 }
 
 /// A thread's allocators for the frame, by kind, and its affine free pool.
@@ -285,6 +349,21 @@ mod tests {
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
         assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
         assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_home_gives_back_what_it_has_no_room_for_per_kind() {
+        let free_count = AtomicUsize::new(0);
+        let home = Home::new();
+        assert_eq!(home.keep(DIRECT, 1, 2, &free_count), None);
+        assert_eq!(home.keep(DIRECT, 2, 2, &free_count), None);
+        assert_eq!(home.keep(DIRECT, 3, 2, &free_count), Some(3));
+        // The other kind has its own room.
+        assert_eq!(home.keep(COPY, 4, 2, &free_count), None);
+        assert_eq!(free_count.load(Relaxed), 3);
+        assert_eq!(home.pop(DIRECT, &free_count), Some(2));
+        assert_eq!(home.keep(DIRECT, 5, 2, &free_count), None);
+        assert_eq!(free_count.load(Relaxed), 3);
     }
 
     #[test]
@@ -466,11 +545,13 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const DROPPED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and reset allocators let go as their
+/// thread kept enough ([`home_most`]).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -493,7 +574,8 @@ pub(crate) fn skipped_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, dropped] =
+        [USED, RESET, LISTS, SKIPPED, DROPPED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE_COUNT.load(Relaxed);
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -511,12 +593,14 @@ pub(crate) fn log(frames: f64) {
     };
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}{arc}",
+         {} alive, {free} of them reset and free, {:.1} let go past PALMLINE_ALLOCATOR_HOME_MOST; \
+         host lists not sent as they held nothing {:.1}{untouched}{arc}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        dropped as f64 / frames,
         skipped as f64 / frames,
     );
 }

@@ -157,7 +157,7 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
-            self.targets_viewed(list);
+            self.targets_viewed(list, false);
         } else {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).

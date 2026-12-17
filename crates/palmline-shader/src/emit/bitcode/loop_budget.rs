@@ -181,6 +181,7 @@ pub(crate) fn run(m: &Module, max_steps: u64) -> Run {
                 _ => Val::I(*v as u64),
             },
             Const::Float(bits) => Val::F(f64::from(f32::from_bits(*bits))),
+            Const::Half(bits) => Val::F(f64::from(super::opt::f16_to_f32(*bits))),
             Const::Undef => zero(m, *ty),
             Const::Aggregate(ids) => Val::Agg(ids.iter().map(|&i| constant(m, i)).collect()),
         }
@@ -293,6 +294,8 @@ pub(crate) fn run(m: &Module, max_steps: u64) -> Run {
                         Cast::FpToUi => Val::I(mask(width(ty), float(&a) as u64)),
                         Cast::FpToSi => Val::I(mask(width(ty), float(&a) as i64 as u64)),
                         Cast::UiToFp => Val::F(int(&a) as f64),
+                        // (a half's range and steps do not change a loop's pass count here)
+                        Cast::FpTrunc | Cast::FpExt => Val::F(float(&a)),
                         Cast::SiToFp => Val::F(signed(width(from_ty), int(&a)) as f64),
                         Cast::Bitcast => match m.types[ty.0 as usize] {
                             TypeDef::Float => Val::F(f64::from(f32::from_bits(int(&a) as u32))),

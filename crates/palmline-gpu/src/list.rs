@@ -376,6 +376,24 @@ pub(crate) fn with_recording<R>(
     Some(f(host, &mut state))
 }
 
+/// The type the title made its list `this` with (a D3D12 command list type;
+/// 0: the graphics queue's), if it is one of ours (its function table is
+/// ours). The host's lists are all of one type, so only this tells which of
+/// the title's queues runs it.
+pub(crate) fn kind_of(this: This) -> Option<u32> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a command list, ours or not: an object whose first field is
+    // its function table.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+        return None;
+    }
+    // SAFETY: one of our lists, by its table; its type is fixed when it is made.
+    Some(unsafe { (*this.cast::<List>()).kind })
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
@@ -389,6 +407,11 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn for_test(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: None }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }

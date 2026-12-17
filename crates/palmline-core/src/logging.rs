@@ -6,6 +6,14 @@
 //! feature can log every level and by default logs the layer's own debug
 //! lines too.
 //!
+//! Lines are formatted on the thread that logs them and written to stderr
+//! by a background thread of their own (`palmline-log`), so a slow stderr
+//! (a full pipe, a console) never holds up a frame. Its queue is bounded:
+//! a line that finds it full is dropped and counted, and the count is said
+//! in the log. An error line waits up to 250 ms for its write. Exits call
+//! [`flush`] or [`shutdown`] first; `PALMLINE_SYNC_LOG=1` writes every line
+//! at once on the thread that logs it.
+//!
 //! # Levels
 //!
 //! - `error`: something failed and has consequences the layer cannot
@@ -40,9 +48,15 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
-use std::io::Write;
+use std::io::{self, BufWriter, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -67,15 +81,307 @@ pub fn init() {
         std::env::var("PALMLINE_LOG").ok(),
         std::env::var("RUST_LOG").ok(),
     );
-    let _ = tracing_subscriber::registry()
-        .with(CAP)
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_writer(std::io::stderr),
-        )
-        .try_init();
+    let writer = AsyncMakeWriter::new(!crate::switch::on("PALMLINE_SYNC_LOG"));
+    let queue = writer.queue.clone();
+    if with_writer(filter, writer).try_init().is_ok()
+        && let Some(queue) = queue
+    {
+        let _ = ACTIVE.set(queue);
+    }
+}
+
+fn with_writer(filter: EnvFilter, writer: AsyncMakeWriter) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::registry().with(CAP).with(filter).with(
+        tracing_subscriber::fmt::layer()
+            .with_target(true)
+            .with_writer(writer),
+    )
+}
+
+/// Lines the queue holds at most ([`Queue`]); one past them is dropped.
+const QUEUE_CAP: usize = 1024;
+/// Lines the drainer writes before it flushes stderr.
+const BATCH_SIZE: usize = 64;
+/// How long [`flush`] and [`shutdown`] wait for the queue to empty.
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long an error line waits for its write.
+const ERROR_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The queue of the subscriber [`init`] installed.
+static ACTIVE: OnceLock<Arc<Queue>> = OnceLock::new();
+
+/// Waits up to 500 ms for the lines logged before this call to be written.
+/// For an exit that ends the process at once (`TerminateProcess`), a panic
+/// hook or the end of `main`. Not in an exception handler ([`wait_drained_lockfree`]).
+pub fn flush() {
+    if let Some(queue) = ACTIVE.get()
+        && queue.submitted.load(Ordering::Relaxed) & DIRECT_MODE == 0
+    {
+        queue.flush(FLUSH_TIMEOUT);
+    }
+}
+
+/// Stops queueing (every later line is written at once, on the thread that
+/// logs it) and waits up to 500 ms for the queue to empty. For the process's
+/// last steps, before other threads are ended. A second call waits no more.
+pub fn shutdown() {
+    if let Some(queue) = ACTIVE.get() {
+        queue.shutdown(FLUSH_TIMEOUT);
+    }
+}
+
+/// For a crash handler: waits up to `max_ms` (150 at most) for the queued
+/// lines to be written, without allocating, locking or sending, as the
+/// faulting thread may have been stopped inside any of those.
+pub fn wait_drained_lockfree(max_ms: u64) {
+    if let Some(queue) = ACTIVE.get() {
+        queue.wait_drained(Duration::from_millis(max_ms.min(150)));
+    }
+}
+
+/// The drainer thread's id, for an exit that ends the other threads: ended
+/// in the middle of a write, it would leave stderr's lock taken.
+#[cfg(windows)]
+pub fn worker_thread_id() -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    let worker = ACTIVE.get()?.worker.0.as_ref()?;
+    // SAFETY: the queue keeps the thread's handle for the process's life.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(worker.as_raw_handle()) };
+    (id != 0).then_some(id)
+}
+
+enum LogMsg {
+    Line(Vec<u8>),
+    /// An error line; its logger takes it back to write itself if the
+    /// drainer has not taken it in time.
+    Error(Arc<Mutex<Option<Vec<u8>>>>),
+    Flush(SyncSender<()>),
+}
+
+/// Set in [`Queue::submitted`] by [`shutdown`]: no more lines are queued.
+/// Set in the same operation that reads the count, so no line slips in
+/// between.
+const DIRECT_MODE: u64 = 1 << 63;
+
+struct Queue {
+    // Fields drop in order: the channel closes before its reader is joined.
+    tx: SyncSender<LogMsg>,
+    dropped: Arc<AtomicU64>,
+    /// Lines queued (and their reservations), with [`DIRECT_MODE`].
+    submitted: AtomicU64,
+    /// Lines written by the drainer.
+    written: Arc<AtomicU64>,
+    worker: ShutdownGuard,
+}
+
+struct ShutdownGuard(Option<JoinHandle<()>>);
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Queue {
+    fn start(out: impl Write + Send + 'static) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(QUEUE_CAP);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let count = dropped.clone();
+        let written = Arc::new(AtomicU64::new(0));
+        let completed = written.clone();
+        let worker = thread::Builder::new()
+            .name("palmline-log".into())
+            .spawn(move || drain(rx, &count, &completed, out))?;
+        Ok(Self { tx, dropped, submitted: AtomicU64::new(0), written, worker: ShutdownGuard(Some(worker)) })
+    }
+
+    /// Counts a line about to be queued, unless the queue is shut.
+    fn reserve(&self) -> bool {
+        self.submitted
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n & DIRECT_MODE == 0).then_some(n + 1))
+            .is_ok()
+    }
+
+    fn enqueue_line(&self, buf: Vec<u8>) {
+        if self.tx.try_send(LogMsg::Line(buf)).is_err() {
+            self.submitted.fetch_sub(1, Ordering::Relaxed);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Spins until the drainer has written what was queued, at most `timeout`.
+    fn wait_drained(&self, timeout: Duration) -> bool {
+        let mut target = self.submitted.load(Ordering::Relaxed) & !DIRECT_MODE;
+        let start = Instant::now();
+        while self.written.load(Ordering::Relaxed) < target {
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            thread::yield_now();
+            // A drop or a taken-back error lowers the count during the wait;
+            // lines queued since are not waited for.
+            target = target.min(self.submitted.load(Ordering::Relaxed) & !DIRECT_MODE);
+        }
+        true
+    }
+
+    fn shutdown(&self, timeout: Duration) {
+        if self.submitted.fetch_or(DIRECT_MODE, Ordering::Relaxed) & DIRECT_MODE == 0 {
+            self.wait_drained(timeout);
+        }
+    }
+
+    /// Asks the drainer to say when it has written what is queued; waits for
+    /// a slot and the answer within `timeout` together.
+    fn flush(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (ack, done) = mpsc::sync_channel(1);
+        let mut msg = LogMsg::Flush(ack);
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => return done.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok(),
+                Err(TrySendError::Full(retry)) if Instant::now() < deadline => {
+                    msg = retry;
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+}
+
+/// The fmt layer's writer: each line goes to the drainer ([`Queue`]), or to
+/// stderr at once without one.
+struct AsyncMakeWriter {
+    queue: Option<Arc<Queue>>,
+}
+
+impl AsyncMakeWriter {
+    fn new(queued: bool) -> Self {
+        let queue = if queued {
+            match Queue::start(io::stderr()) {
+                Ok(queue) => Some(Arc::new(queue)),
+                Err(error) => {
+                    let _ = writeln!(io::stderr(), "logging: no log thread ({error}); lines are written at once");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Self { queue }
+    }
+
+    fn direct(buf: &[u8]) {
+        let _ = io::stderr().write_all(buf);
+    }
+
+    fn submit(&self, buf: Vec<u8>, urgent: bool) {
+        let Some(queue) = &self.queue else {
+            return Self::direct(&buf);
+        };
+        if !queue.reserve() {
+            return Self::direct(&buf);
+        }
+        if !urgent {
+            queue.enqueue_line(buf);
+            return;
+        }
+        let pending = Arc::new(Mutex::new(Some(buf)));
+        let queued = queue.tx.try_send(LogMsg::Error(pending.clone())).is_ok();
+        if !queued || !queue.flush(ERROR_TIMEOUT) {
+            let buf = pending.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(buf) = buf {
+                // The drainer skips an error taken back.
+                Self::direct(&buf);
+                queue.submitted.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for AsyncMakeWriter {
+    type Writer = LineWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LineWriter { output: self, buf: Vec::with_capacity(256), urgent: false }
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        let mut writer = self.make_writer();
+        writer.urgent = *meta.level() == tracing::Level::ERROR;
+        writer
+    }
+}
+
+/// One event's line, handed on when the layer lets it go.
+struct LineWriter<'a> {
+    output: &'a AsyncMakeWriter,
+    buf: Vec<u8>,
+    urgent: bool,
+}
+
+impl Write for LineWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buf.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LineWriter<'_> {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            self.output.submit(std::mem::take(&mut self.buf), self.urgent);
+        }
+    }
+}
+
+/// The drainer: writes the lines in the order queued, flushing after each
+/// batch, an error line and an asked flush; says how many were dropped.
+fn drain(rx: Receiver<LogMsg>, dropped: &AtomicU64, written: &AtomicU64, out: impl Write) {
+    let mut out = BufWriter::new(out);
+    loop {
+        let first = rx.recv().ok();
+        let closed = first.is_none();
+        let mut ack = None;
+        let mut events = 0;
+        for msg in first.into_iter().chain(rx.try_iter()).take(BATCH_SIZE) {
+            let line = match msg {
+                LogMsg::Line(buf) => buf,
+                LogMsg::Error(pending) => {
+                    let Some(buf) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                        continue;
+                    };
+                    events += 1;
+                    let _ = out.write_all(&buf);
+                    break;
+                }
+                LogMsg::Flush(done) => {
+                    ack = Some(done);
+                    break;
+                }
+            };
+            events += 1;
+            let _ = out.write_all(&line);
+        }
+        let count = dropped.swap(0, Ordering::Relaxed);
+        if count != 0 {
+            let _ = writeln!(out, "logging: dropped {count} lines while stderr was slow");
+        }
+        let _ = out.flush();
+        written.fetch_add(events, Ordering::Relaxed);
+        if let Some(done) = ack {
+            let _ = done.send(());
+        }
+        if closed {
+            return;
+        }
+    }
 }
 
 /// The filter `PALMLINE_LOG`'s value asks for, else `RUST_LOG`'s, else
@@ -360,5 +666,132 @@ mod tests {
         let (_, warning) = read_warning(Some(&long), None);
         assert!(!warning.contains(&"x".repeat(201)), "value not truncated");
         assert!(warning.contains('…'), "{warning}");
+    }
+}
+
+#[cfg(test)]
+mod drainer_tests {
+    use super::*;
+
+    /// A sink whose first write waits at `gate` twice (the drainer stalled
+    /// until the test lets it go), keeping every byte.
+    struct Sink {
+        gate: Option<Arc<std::sync::Barrier>>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(gate) = self.gate.take() {
+                gate.wait();
+                gate.wait();
+            }
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A queued writer whose drainer is stalled in its first write ("stall").
+    fn stalled() -> (AsyncMakeWriter, Arc<std::sync::Barrier>, Arc<Mutex<Vec<u8>>>) {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let queue = Queue::start(Sink { gate: Some(gate.clone()), bytes: bytes.clone() }).unwrap();
+        let writer = AsyncMakeWriter { queue: Some(Arc::new(queue)) };
+        writer.submit(b"stall\n".to_vec(), false);
+        gate.wait();
+        (writer, gate, bytes)
+    }
+
+    fn text(bytes: &Mutex<Vec<u8>>) -> String {
+        String::from_utf8(bytes.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn a_full_queue_drops_lines_without_blocking_and_says_how_many() {
+        let (writer, gate, bytes) = stalled();
+        let queue = writer.queue.clone().unwrap();
+        let start = Instant::now();
+        for _ in 0..QUEUE_CAP + 50 {
+            writer.make_writer().write_all(b"info\n").unwrap();
+        }
+        let took = start.elapsed();
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 50);
+        gate.wait();
+        assert!(queue.flush(FLUSH_TIMEOUT));
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        let log = text(&bytes);
+        assert_eq!(log.matches("info\n").count(), QUEUE_CAP);
+        assert_eq!(log.matches("logging: dropped 50 lines while stderr was slow\n").count(), 1);
+        assert!(queue.wait_drained(Duration::ZERO));
+    }
+
+    #[test]
+    fn an_error_line_waits_a_bounded_time_and_is_written_once() {
+        let (writer, gate, bytes) = stalled();
+        let queue = writer.queue.clone().unwrap();
+        let start = Instant::now();
+        // The drainer is stalled: the line is taken back and written at once
+        // (to the real stderr here), not by the drainer later.
+        writer.submit(b"pending error\n".to_vec(), true);
+        assert!(start.elapsed() < ERROR_TIMEOUT + Duration::from_millis(500));
+        gate.wait();
+        assert!(queue.flush(FLUSH_TIMEOUT));
+        assert!(queue.wait_drained(Duration::ZERO));
+        assert_eq!(text(&bytes).matches("pending error").count(), 0);
+        // With the drainer running, an error line is written by it before
+        // the logger goes on.
+        writer.submit(b"later error\n".to_vec(), true);
+        assert_eq!(text(&bytes).matches("later error").count(), 1);
+    }
+
+    #[test]
+    fn flush_writes_every_line_queued_before_it() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::new(Queue::start(Sink { gate: None, bytes: bytes.clone() }).unwrap());
+        let writer = AsyncMakeWriter { queue: Some(queue.clone()) };
+        for i in 0..200 {
+            writer.submit(format!("line {i}\n").into_bytes(), false);
+        }
+        assert!(queue.flush(FLUSH_TIMEOUT));
+        let log = text(&bytes);
+        assert_eq!(log.lines().count(), 200);
+        assert!(log.starts_with("line 0\n") && log.ends_with("line 199\n"), "in order");
+    }
+
+    #[test]
+    fn shutdown_takes_no_more_lines_and_a_second_waits_no_more() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let queue = Queue::start(Sink { gate: None, bytes: bytes.clone() }).unwrap();
+        assert!(queue.reserve());
+        queue.enqueue_line(b"before\n".to_vec());
+        queue.shutdown(FLUSH_TIMEOUT);
+        assert!(text(&bytes).contains("before\n"));
+        assert!(!queue.reserve());
+        let start = Instant::now();
+        queue.shutdown(Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(queue.submitted.load(Ordering::Relaxed), DIRECT_MODE | 1);
+    }
+
+    #[test]
+    fn a_subscriber_with_the_writer_hands_its_lines_on() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::new(Queue::start(Sink { gate: None, bytes: bytes.clone() }).unwrap());
+        let writer = AsyncMakeWriter { queue: Some(queue.clone()) };
+        let sub = with_writer(EnvFilter::new("info"), writer);
+        tracing::subscriber::with_default(sub, || {
+            tracing::debug!("filtered out");
+            tracing::info!("drainer: an info line");
+            tracing::error!("drainer: an error line");
+        });
+        assert!(queue.flush(FLUSH_TIMEOUT));
+        let log = text(&bytes);
+        assert!(log.contains("drainer: an info line"));
+        assert!(log.contains("drainer: an error line"));
+        assert!(!log.contains("filtered out"));
     }
 }

@@ -60,6 +60,51 @@ fn null_kind_buf_uav(view: &View) -> u8 {
     }
 }
 
+/// Whether `view` can use `Host`'s cached 1x1 mid-grey stand-in. Only a live,
+/// plain 2D `R8G8B8A8_UNORM` SRV is compatible; null resources, other formats
+/// and other dimensions must retain their matching null descriptor.
+fn neutral_compatible(view: &View) -> bool {
+    const TEXTURE2D: u32 = 4;
+    let format = u32::try_from(DXGI_FORMAT_R8G8B8A8_UNORM.0)
+        .expect("DXGI format fits the view descriptor word");
+    match view {
+        View::Shader(resource, Some(desc)) => {
+            *resource != 0 && desc[0] == format && desc[1] == TEXTURE2D
+        }
+        View::Placed(false, resource, desc) if resource[0] != 0 && resource[0] != 1 => {
+            desc[0] == format && desc[1] == TEXTURE2D
+        }
+        _ => false,
+    }
+}
+
+pub(in crate::descriptor) fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
+    if !neutral_compatible(view) {
+        null_for(view, at);
+        return None;
+    }
+    let Some(host) = host() else {
+        null_for(view, at);
+        return None;
+    };
+    let Some(texture) = host.neutral_texture() else {
+        null_for(view, at);
+        return None;
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    // SAFETY: a slot of our heap, a live `'static` texture in shader-read state.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    crate::shows::wrote(at, Some(texture), "neutral");
+    Some(texture)
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -433,6 +478,40 @@ mod tests {
     use crate::descriptor::host::mirror::still_shows;
     use crate::descriptor::host::slots::dynamic_refusal_due;
     use super::*;
+
+    #[test]
+    fn neutral_stand_in_requires_a_live_rgba8_2d_srv() {
+        const TEXTURE2D: u32 = 4;
+        const TEXTURE2D_ARRAY: u32 = 5;
+        let rgba8 = u32::try_from(DXGI_FORMAT_R8G8B8A8_UNORM.0)
+            .expect("DXGI format fits the view descriptor word");
+        let r32 = u32::try_from(DXGI_FORMAT_R32_UINT.0)
+            .expect("DXGI format fits the view descriptor word");
+        let srv = |resource, format, dimension| {
+            View::Shader(resource, Some([format, dimension, 0, 0, 0, 0, 0, 0, 0, 0]))
+        };
+        assert!(neutral_compatible(&srv(0x10, rgba8, TEXTURE2D)));
+        assert!(!neutral_compatible(&srv(0, rgba8, TEXTURE2D)));
+        assert!(!neutral_compatible(&srv(0x10, r32, TEXTURE2D)));
+        assert!(!neutral_compatible(&srv(0x10, rgba8, TEXTURE2D_ARRAY)));
+
+        let mut texture_resource = [0; 14];
+        texture_resource[0] = 3;
+        let mut texture_desc = [0; 16];
+        texture_desc[0] = rgba8;
+        texture_desc[1] = TEXTURE2D;
+        assert!(neutral_compatible(&View::Placed(
+            false,
+            texture_resource,
+            texture_desc,
+        )));
+
+        let null_resource = [0; 14];
+        let mut null_desc = [0; 16];
+        null_desc[0] = rgba8;
+        null_desc[1] = TEXTURE2D;
+        assert!(!neutral_compatible(&View::Placed(false, null_resource, null_desc)));
+    }
 
     /// A view of an object shows it until it ends; one of an address only
     /// while the slot's resource is still the copy of what lies there.

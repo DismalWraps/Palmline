@@ -429,6 +429,18 @@ pub(super) fn presented() {
 
 /// The report's line (`palmline_gpu::on_every_report`).
 pub(super) fn report() {
+    // In every build: the reading's age at the game's ticks and the
+    // key taps' backlog (`fresh`, `taps`).
+    let ticks = super::fresh::report();
+    let taps = super::taps::backlog();
+    if ticks.is_some() || taps.is_some() {
+        tracing::info!(
+            "input since the last line: {}; key taps {}: {}",
+            ticks.as_deref().unwrap_or("no game ticks"),
+            super::taps::mode().word(),
+            taps.as_deref().unwrap_or("no presses"),
+        );
+    }
     if !collecting() {
         return;
     }

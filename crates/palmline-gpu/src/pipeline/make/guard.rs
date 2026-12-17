@@ -484,6 +484,11 @@ fn watch() {
 
 /// The worker at `slot` is gone with the pipeline it was making.
 fn lost(slot: usize) {
+    // It never returns to give back its compile permit ([`CompilePermit`]
+    // is not dropped on its thread): given back here, once, as a worker that
+    // leaves gives its back, and the workers waiting for one are woken.
+    super::workers::QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+    super::workers::AVAILABLE.notify_all();
     let job = {
         let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
         jobs.get_mut(slot).and_then(Option::take)
@@ -491,9 +496,9 @@ fn lost(slot: usize) {
     let Some(p) = job else {
         return;
     };
-    // Its shaders are no longer being compiled by it ([`Queue::done`]): its
-    // replacement has a slot of its own and never pops for this one.
-    super::workers::QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
+    // (Its shaders are no longer being compiled by it either, by the
+    // `done` above: its replacement has a slot of its own and never pops
+    // for this one.)
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
     tracing::error!(
         key = p.key,
@@ -548,6 +553,11 @@ fn lost(slot: usize) {
              and a pipeline that crashes it in two runs is left out from then on (PALMLINE_COMPILER_GUARD is on)"
         ));
     } else if !(if background { super::workers::spawn_background_worker() } else { spawn_worker() }) {
+        if !background {
+            // One fewer takes compile permits ([`super::workers::PermitState::worker_left`]).
+            super::workers::QUEUE.lock().unwrap_or_else(|e| e.into_inner()).permits.worker_left();
+            super::workers::AVAILABLE.notify_all();
+        }
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }

@@ -8,10 +8,12 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 use crate::host::host;
+use crate::shadow::BufferFailure;
 
 #[cfg(test)]
 use super::{By, HostHeap};
-use super::buffer_make::{buffer_srv, buffer_uav};
+use super::buffer_make::{buffer_srv, buffer_uav, find_buffer};
+use super::buffer_views::{buffer_null, null_buffer};
 use super::buffer_views::{Kept, buffer_extent, srv_desc, uav_desc};
 use super::copy_memo::find_in_list;
 use super::texture_views::{fits, in_texture, make_event, placed_texture_with, twin_uav, view_words};
@@ -51,8 +53,33 @@ pub(super) fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(in crate::descriptor) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with(view, at, None, &mut None, find_buffer)
+}
+
+/// [`make`] of a buffer view on the copy `find` gives (with `extent` the
+/// buffer a placed view pads, as the caller read it), and why it was not
+/// made where it can be told (`failure`).
+pub(super) fn make_with(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    extent: Option<(u64, u64)>,
+    failure: &mut Option<BufferFailure>,
+    find: impl FnOnce(u64, u64) -> Option<crate::shadow::Found>,
+) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
+    let buffer = |unordered: bool, address, len, words: &[u32; 10]| {
+        let Some(shadow) = find(address, len) else {
+            null_buffer(buffer_null::NO_COPY);
+            return None;
+        };
+        let made = if unordered {
+            buffer_uav(&shadow, address, len, uav_desc(words), at)
+        } else {
+            buffer_srv(&shadow, address, len, srv_desc(words), at)
+        };
+        made.map_err(|why| *failure = Some(why)).ok()
+    };
     match view {
         &View::Constant(address, size) => {
             let shadow = find_in_list(address, u64::from(size))?;
@@ -123,7 +150,7 @@ pub(in crate::descriptor) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) 
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                buffer(false, data as u64, len, desc)
             } else {
                 None
             }
@@ -133,7 +160,7 @@ pub(in crate::descriptor) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) 
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer(true, data as u64, len, desc)
                     }
                     _ => None,
                 };
@@ -238,13 +265,9 @@ pub(in crate::descriptor) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) 
             }
             // The resource description's width, after the alignment, cut
             // to the buffer it pads ([`buffer_extent`]).
-            let (address, len) = buffer_extent(view)?;
+            let (address, len) = extent.or_else(|| buffer_extent(view))?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
-            if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
-            } else {
-                buffer_srv(address, len, srv_desc(words), at)
-            }
+            buffer(*unordered, address, len, words)
         }
     }
 }

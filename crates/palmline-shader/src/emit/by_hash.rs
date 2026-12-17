@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`], [`GROUP_SCANS`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule_of`], [`idle_lds_reads`],
 //!   [`lowering_of`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -462,6 +462,14 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Compute programs that scan a group-wide histogram after loops each lane leaves on its own
+/// (`lower`): their wave reductions and prefix sums in the blocks behind such a loop go through
+/// LDS over the console's wave (`Lower::lds_reduction`), a loop with one exit test takes its
+/// iteration limit at that test (`lower::guard_exits`), and their LDS addresses made from the
+/// group id stay inside the LDS the console allocates (`lower::group_derived`). What the
+/// program sorts and how its waves part: with the entries.
+const GROUP_SCANS: &[u64] = include!("by_hash/group_scans.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -487,6 +495,8 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`GROUP_SCANS`].
+    pub group_scans: bool,
 }
 
 #[cfg(test)]
@@ -521,6 +531,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        group_scans: GROUP_SCANS.contains(&h),
     }
 }
 
@@ -539,6 +550,7 @@ thread_local! {
             bounded_scalar_reads: false,
             rounded_points: false,
             uint_buffer: None,
+            group_scans: false,
         }) };
 }
 
@@ -662,7 +674,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer,
+            bounded_scalar_reads, rounded_points, uint_buffer, group_scans,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -691,6 +703,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // digests as a program on the other)
         if rounded_points {
             f.u64(10);
+        }
+        // (likewise)
+        if group_scans {
+            f.u64(11);
         }
         any = true;
     }
@@ -777,7 +793,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -792,6 +808,7 @@ mod tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("GROUP_SCANS", GROUP_SCANS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -823,6 +840,17 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// The two radix sorts, and no other program, scan through LDS behind their lane loops.
+    #[test]
+    fn group_scans_name_the_two_sorts_only() {
+        for h in [0xa1bf_269d_5b19_f025, 0xb131_7a69_b110_72be] {
+            let on = Lowering { group_scans: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xa1bf_269d_5b19_f024).group_scans);
+        assert_eq!(GROUP_SCANS.len(), 2);
     }
 }
 

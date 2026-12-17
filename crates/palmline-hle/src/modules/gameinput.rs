@@ -32,6 +32,7 @@ pub mod modkeys;
 pub mod mouse;
 mod padmap;
 mod drop_pause;
+mod fresh;
 mod haptics;
 mod taps;
 mod playstation;
@@ -42,6 +43,14 @@ mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+
+/// Just before a game tick, after the driver's latency sleep: a fresh
+/// reading of the host, waited for at most 2 ms
+/// (`PALMLINE_INPUT_POLL_AT_TICK`, on by default), so the tick reads
+/// the host's state of that moment. Nothing before the hub polls.
+pub fn before_tick() {
+    fresh::before_tick();
+}
 
 /// What can be bound in the controls file, for a launcher's editor
 /// (`palmline controls --list`; `docs/controls-list.md`).
@@ -1370,12 +1379,15 @@ impl Hub {
         palmline_gpu::on_every_report(stats::report);
         palmline_gpu::queue::on_present(stats::presented);
         hub.poll();
+        fresh::POLLING.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             palmline_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             loop {
-                std::thread::sleep(POLL);
+                // Every period, and at once when a game tick asks (`fresh`).
+                let turn = fresh::FRESH.next_turn(POLL);
                 hub.poll();
+                fresh::FRESH.served(turn);
             }
         });
         std::thread::spawn(move || {
@@ -1440,6 +1452,7 @@ impl Hub {
         // the settings overlay, the mod menu or pipeline prewarm owns input.
         let blocked = menu_input(&held, &keys) || palmline_gpu::pipeline::holding_input() || mod_menu;
         let events = self.state().poll(&self.devices, pads, keys, blocked);
+        fresh::published(now());
         stats::polled();
         self.deliver(events);
     }
@@ -1515,6 +1528,8 @@ impl State {
             mouse::discard_motion();
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        // What a wheel notch pressed in them: queued in every taps mode.
+        let wheel = mouse::take_wheel_buttons();
         for (slot, v) in TYPED.iter().zip([typed.right_trigger, typed.left_trigger, typed.left_y]) {
             slot.store(v.to_bits(), Ordering::Relaxed);
         }
@@ -1527,13 +1542,15 @@ impl State {
         let fallback = (offers_stand_in(any_pad, mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed))
             && !held_back)
             .then(PadState::default);
+        // The title's reads of every pad: a short tap goes stale only while it reads.
+        let reads: u64 = self.taps.iter().map(taps::Taps::reads).sum();
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let keys = self.taps[slot].poll_keys(typed, wheel, capture && pad.is_some(), now, reads);
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }

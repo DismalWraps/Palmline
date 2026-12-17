@@ -148,7 +148,11 @@ pub(crate) const OWNED_OBJECT: usize = 73;
 pub(crate) const UNORDERED_DECLARED: usize = 74;
 pub(crate) const RESOLVED_FED: usize = 75;
 pub(crate) const TEXTURE_KEPT: usize = 76;
-    const N: usize = 78;
+pub(super) const REBIND_QUEUED: usize = 78;
+pub(super) const REBIND_DRAINED: usize = 79;
+pub(super) const REBIND_REFUSED: usize = 80;
+pub(super) const SWAP_REPLAYED: usize = 81;
+    const N: usize = SWAP_REPLAYED + 1;
 
     /// The bucket for a call to `readable`: empty views return before any
     /// other classification; otherwise keep the classification found.
@@ -204,7 +208,7 @@ impl Drop for Span {
 }
 
 /// The thread's counts into the totals.
-fn flush() {
+pub(crate) fn flush() {
     BASE.get_or_init(|| (std::time::Instant::now(), ticks()));
     LOCAL.with(|l| {
         for (cell, total) in l.iter().zip(&TOTAL) {
@@ -355,6 +359,10 @@ pub(crate) fn line(frames: f64) {
         v[COPIES_HELD_AGAIN],
         v[REPEAT_COMPARED],
         v[REPEAT_DIFFERENT],
+    );
+    tracing::debug!(
+        "indexed buffer rebinds per frame: {:.1} queued, {:.1} drained, {:.1} refused, {:.1} swaps replayed",
+        v[REBIND_QUEUED], v[REBIND_DRAINED], v[REBIND_REFUSED], v[SWAP_REPLAYED],
     );
     let [highest, past] = super::DEVICE_WRITES.each_ref().map(|c| c.load(Relaxed));
     tracing::debug!(

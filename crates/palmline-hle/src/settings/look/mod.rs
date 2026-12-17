@@ -110,6 +110,9 @@ pub(super) enum Item {
     /// The recommended settings for this PC, reviewed before anything changes
     /// (`super::recommend`).
     Recommend,
+    /// Closes the game, on a second press: the end [`Button::Quit`] gives,
+    /// as a row of the Menu section.
+    CloseGame,
 }
 
 /// The buttons under the list.
@@ -189,7 +192,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.upscaler",
-                &["upscaler_sharpening", "PALMLINE_DLSS_PRESET", "PALMLINE_DLSS_PATH", "PALMLINE_XESS_PATH"],
+                &["upscaler_sharpening", "ray_reconstruction", "PALMLINE_DLSS_PRESET", "PALMLINE_DLSS_PATH", "PALMLINE_XESS_PATH"],
             ),
             (
                 "look.section.generation",
@@ -214,7 +217,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["PALMLINE_PERF_OVERLAY", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"],
             ),
             ("look.section.language", &["language"]),
-            ("look.section.menu", &["*style", "PALMLINE_MENU_LOOK", "PALMLINE_MENU_PAUSE", "*see", "*text", "*export", "*import", "*recommend"]),
+            ("look.section.menu", &["*style", "PALMLINE_MENU_LOOK", "PALMLINE_MENU_PAUSE", "*see", "*text", "*export", "*import", "*recommend", "*close_game"]),
             ("look.section.content", &["PALMLINE_NO_NUDITY"]),
         ],
     ),
@@ -269,6 +272,7 @@ fn special(name: &str) -> Vec<Item> {
         "export" => one(Item::Export),
         "import" => one(Item::Import),
         "recommend" => one(Item::Recommend),
+        "close_game" => one(Item::CloseGame),
         "profile" => one(Item::Control(ControlRow::Profile)),
         "enabled" => one(Item::Control(ControlRow::Enabled)),
         "sensitivity" => one(Item::Control(ControlRow::Sensitivity)),
@@ -414,8 +418,9 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
-            let now = extra::asked().or(extra::heap().flatten());
-            Some((extra::HEAPS.len(), extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
+            let now = extra::asked().unwrap_or_else(extra::heap_now);
+            let sizes = extra::heaps();
+            Some((sizes.len(), sizes.iter().position(|&mb| mb == now).unwrap_or(0)))
         }
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         _ => None,
@@ -470,14 +475,18 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
         Item::Heap => {
-            let mb = extra::HEAPS[to];
-            let now = extra::asked().or(extra::heap().flatten());
-            if Some(mb) != now && !extra::set_heap(mb) {
+            // Only the way back to the driver's default is taken; the size a
+            // profile set is shown, never asked for again.
+            let now = extra::asked().unwrap_or_else(extra::heap_now);
+            if extra::heaps().get(to) == Some(&extra::DRIVER_HEAP_MB)
+                && now != extra::DRIVER_HEAP_MB
+                && !extra::reset_heap()
+            {
                 s.menu.note = Some(t("look.heap.refused").to_owned());
             }
         }
         Item::See => menu::set_see(s, menu::SEES[to]),
-        Item::Export | Item::Import | Item::Recommend => {}
+        Item::Export | Item::Import | Item::Recommend | Item::CloseGame => {}
     }
 }
 
@@ -893,6 +902,18 @@ fn act_now(s: &mut State, act: u32) {
             }
             return;
         }
+        Item::CloseGame => {
+            if act & CONFIRM != 0 {
+                if armed == Some(Button::Quit) {
+                    s.menu.note = Some(t("look.button.quit.going").to_owned());
+                    extra::close_game();
+                } else {
+                    s.menu.look.armed = Some(Button::Quit);
+                    s.menu.note = Some(t("look.quit.again").to_owned());
+                }
+            }
+            return;
+        }
         Item::Control(ControlRow::Bind(i)) => {
             if act & CONFIRM != 0 {
                 menu::start_rebind(s, i);
@@ -1080,6 +1101,35 @@ pub(in crate::settings) mod tests {
         }
         for (sw, n) in switches::SWITCHES.iter().zip(seen) {
             assert_eq!(n, usize::from(!scaler::FOLDED.contains(&sw.var)), "{}", sw.var);
+        }
+    }
+
+    /// The upscaler section has Ray Reconstruction's row behind the
+    /// sharpening, an option of the file, with its texts in every language.
+    #[test]
+    fn the_upscaler_section_has_the_ray_reconstruction_row_after_the_sharpening() {
+        let upscaling = LAYOUT.iter().find(|(c, _)| *c == "look.cat.upscaling").expect("upscaling");
+        let rows = upscaling.1.iter().find(|(title, _)| *title == "look.section.upscaler").map(|(_, keys)| *keys);
+        let rows = rows.expect("upscaler section");
+        assert!(rows.starts_with(&["upscaler_sharpening", "ray_reconstruction"]), "{rows:?}");
+        assert!(
+            palmline_game::settings::SETTINGS.iter().any(|s| s.key == "ray_reconstruction"),
+            "ray_reconstruction is no option"
+        );
+        for key in [
+            "setting.ray_reconstruction.label",
+            "setting.ray_reconstruction.about",
+            "status.rr_off",
+            "status.rr_no_rtx",
+            "status.rr_no_dlss",
+            "status.rr_no_runtime",
+            "status.rr_stopped",
+            "status.rr_on",
+            "status.rr_waiting",
+        ] {
+            for tag in ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"] {
+                assert!(palmline_core::i18n::lookup_exact(tag, key).is_some(), "{key} has no {tag} text");
+            }
         }
     }
 

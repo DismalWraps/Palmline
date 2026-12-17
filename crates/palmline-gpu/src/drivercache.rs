@@ -19,6 +19,11 @@
 //! views alone, `report` only measures (see [`switch`]), a number of seconds (2 or more) trims
 //! with that many seconds between looks. Each look says one line: the views found, the MiB
 //! taken out of the working set, the pieces skipped.
+//!
+//! On an NVIDIA card the cache is also warm-mapped at the title's loading screen
+//! ([`warm_at_startup`], `PALMLINE_DRIVER_CACHE_WARM`): the driver maps its cache file at its
+//! first compile that misses the cache, and done at the first uncached pipeline of the world
+//! that froze the game 4 to 12 s.
 
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -76,6 +81,101 @@ pub(crate) fn start() {
         {
             tracing::warn!(%error, "driver shader cache: the trimmer did not start");
         }
+    });
+}
+
+/// A view at least this long is the driver's cache file mapped whole.
+const WHOLE_VIEW: usize = 1 << 30;
+
+/// Whether no view of `views` is the cache file mapped whole: the driver maps it at its first
+/// compile that misses its cache, and that mapping froze the first uncached pipeline in the
+/// world for 4 to 12 s.
+fn needs_probe(views: &[CacheView]) -> bool {
+    !views.iter().any(|v| v.len >= WHOLE_VIEW)
+}
+
+/// `PALMLINE_DRIVER_CACHE_WARM` (on unless `0`/`off`): [`warm_at_startup`].
+fn warm_asked(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// A compute pipeline of our own, never dispatched, whose literal changes with every launch, so
+/// the driver finds it in no cache and compiles it (the shader writes the literal to its UAV, so
+/// the compiler keeps it).
+fn compile_probe() -> windows::core::Result<()> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_SHADER_BYTECODE, ID3D12PipelineState,
+    };
+    use windows::core::s;
+    let device = &crate::host::host().ok_or_else(windows::core::Error::empty)?.device;
+    let literal = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u32;
+    let source =
+        format!("RWByteAddressBuffer u : register(u0); [numthreads(1,1,1)] void main() {{ u.Store(0, {literal}u); }}");
+    let code = crate::host::compile(&source, s!("main"), s!("cs_5_1"))?;
+    let root = crate::host::root_signature_from_params(
+        device,
+        &[crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
+    )?;
+    // SAFETY: the description points at the live code and root signature through the call.
+    let made: windows::core::Result<ID3D12PipelineState> = unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    };
+    made.map(drop)
+}
+
+/// [`compile_probe`] on a thread of its own, waited for up to 15 s: a driver call cannot be
+/// cut short, and the thread owns all it uses, so it may end after the wait did.
+fn probe() -> &'static str {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (send, recv) = channel();
+    let spawned = std::thread::Builder::new().name("palmline-cache-probe".into()).spawn(move || {
+        let _ = send.send(compile_probe().is_ok());
+    });
+    if spawned.is_err() {
+        return "no thread for it";
+    }
+    match recv.recv_timeout(Duration::from_secs(15)) {
+        Ok(true) => "compiled",
+        Ok(false) => "did not compile",
+        Err(RecvTimeoutError::Timeout) => "still compiling after 15 s",
+        Err(RecvTimeoutError::Disconnected) => "its thread ended",
+    }
+}
+
+/// On the title's loading screen, once (`crate::pipeline` `wait_until_all_made`, the title's
+/// watchdog fed meanwhile), on an NVIDIA card: if the driver's cache file is not mapped whole
+/// yet, a pipeline no cache holds is compiled ([`compile_probe`]) so that the driver maps it
+/// now, not at the first uncached pipeline of the world, which froze the game 4 to 12 s.
+/// `PALMLINE_DRIVER_CACHE_WARM=0` leaves it out. One line says what was found and done.
+pub(crate) fn warm_at_startup() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let nvidia = crate::host::host().and_then(|h| h.adapter_ids()).is_some_and(|(vendor, _)| vendor == 0x10de);
+        if !nvidia {
+            return;
+        }
+        if !warm_asked(std::env::var("PALMLINE_DRIVER_CACHE_WARM").ok().as_deref()) {
+            tracing::info!("driver shader cache: no warm-map at the loading screen (PALMLINE_DRIVER_CACHE_WARM=0)");
+            return;
+        }
+        let started = Instant::now();
+        let before = find();
+        let forced = needs_probe(&before);
+        let (status, after) = if forced { (probe(), find()) } else { ("already mapped", before) };
+        let mapped: u64 = after.iter().map(|v| v.len as u64).sum();
+        tracing::info!(
+            "driver shader cache: warm-map at the loading screen (PALMLINE_DRIVER_CACHE_WARM): probe {}; {} views of {} MiB \
+             mapped, the cache file whole {}; {} ms",
+            if forced { status } else { "not needed" },
+            after.len(),
+            mapped >> 20,
+            !needs_probe(&after),
+            started.elapsed().as_millis(),
+        );
     });
 }
 
@@ -573,6 +673,26 @@ mod tests {
     fn every_piece_is_skipped_if_the_views_end_overflows() {
         let view = CacheView { base: usize::MAX - PAGE + 1, len: PIECE + PAGE, path: String::new() };
         assert_eq!(take_out(&view), (2, 0));
+    }
+
+    #[test]
+    fn the_probe_is_needed_until_a_view_is_the_whole_cache() {
+        let view = |len| CacheView { base: PAGE, len, path: String::new() };
+        assert!(needs_probe(&[]));
+        assert!(needs_probe(&[view(16 << 20)]));
+        assert!(needs_probe(&[view(16 << 20), view(WHOLE_VIEW - PAGE)]));
+        assert!(!needs_probe(&[view(16 << 20), view(WHOLE_VIEW)]));
+        assert!(!needs_probe(&[view(WHOLE_VIEW + PAGE)]));
+    }
+
+    #[test]
+    fn the_warm_map_is_on_unless_switched_off() {
+        assert!(warm_asked(None));
+        assert!(warm_asked(Some("1")));
+        assert!(warm_asked(Some("")));
+        assert!(!warm_asked(Some("0")));
+        assert!(!warm_asked(Some(" off ")));
+        assert!(!warm_asked(Some("OFF")));
     }
 
     #[test]

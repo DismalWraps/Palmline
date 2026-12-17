@@ -1536,24 +1536,9 @@ fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut attempt = 0;
-    let (tmp, mut file) = loop {
-        let mut name = path.as_os_str().to_owned();
-        name.push(format!(".{}.{attempt}.new", std::process::id()));
-        let tmp = PathBuf::from(name);
-        match std::fs::File::create_new(&tmp) {
-            Ok(file) => break (tmp, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
-            Err(e) => return Err(e),
-        }
-    };
-    let written = std::io::Write::write_all(&mut file, text.as_bytes());
-    drop(file);
-    let result = written.and_then(|()| {
-        if can_replace { std::fs::rename(&tmp, path) } else { publish_new(&tmp, path) }
-    });
-    let _ = std::fs::remove_file(tmp);
-    result
+    crate::settings::save_ini_with(path, text, |temp, destination| {
+        if can_replace { std::fs::rename(temp, destination) } else { publish_new(temp, destination) }
+    })
 }
 
 fn parse_soft_trigger_scale(entries: &HashMap<String, String>) -> f32 {
@@ -3643,21 +3628,21 @@ pub fn handle_window_message(
         let _ = register_raw_mouse_if_unset(target);
     }
 
-    // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
+    // Fast path for high-rate captured `WM_INPUT` packets: skip the map activity check
     // when the 8 ms poll recently confirmed the map is closed.
     let hint_fresh = {
         let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
         last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
     };
-    let on_map = if message == wm::WM_INPUT
+    let map_generation = if message == wm::WM_INPUT
         && owns_capture(target)
         && !MAP_RELEASED.load(Ordering::Relaxed)
         && hint_fresh
         && !MAP_OPEN_HINT.load(Ordering::Relaxed)
     {
-        false
+        None
     } else {
-        crate::mapmouse::is_map_active()
+        crate::mapmouse::active_input_generation()
     };
     // The F1 settings menu or the F2 mod menu: whichever is open has the mouse (F1 never opens
     // over F2).
@@ -3695,7 +3680,7 @@ pub fn handle_window_message(
     {
         return swallowed;
     }
-    if on_map {
+    if let Some(generation) = map_generation {
         let pad_active = pad_last_active();
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) && !pad_active {
@@ -3725,13 +3710,13 @@ pub fn handle_window_message(
                 set_capture(hwnd, false);
                 MAP_RELEASED.store(true, Ordering::Relaxed);
                 if route.to_map {
-                    let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                    let _ = crate::mapmouse::on_message(generation, hwnd, message, wparam, lparam);
                 }
                 return false;
             }
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-            if crate::mapmouse::on_message(hwnd, message, wparam, lparam) {
+            if crate::mapmouse::on_message(generation, hwnd, message, wparam, lparam) {
                 note_kbm_activity();
                 if pad_active && owns_capture(target) {
                     set_capture(hwnd, false);
@@ -4942,6 +4927,15 @@ fn wheel_press() -> i32 {
 /// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
 const WHEEL_BACKLOG: i32 = 8;
 
+/// The pad buttons the last `mnk_pad` pressed for a wheel notch.
+static WHEEL_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+/// The pad buttons a wheel notch pressed at the last poll, taken: `taps`
+/// queues those presses in every mode (`PALMLINE_KEY_TAPS`).
+pub(super) fn take_wheel_buttons() -> u32 {
+    WHEEL_BUTTONS.swap(0, Ordering::Relaxed)
+}
+
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
 /// mouse button frees the hard mouse button; in the pilot's seat, any key or
@@ -5110,7 +5104,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = wheel_press();
-    buttons |= wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
+    let wheel_buttons = wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
+    WHEEL_BUTTONS.store(wheel_buttons, Ordering::Relaxed);
+    buttons |= wheel_buttons;
 
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger

@@ -71,11 +71,25 @@ const RUNTIME_ONLY: &[&str] = &[
     // lists, the shader dumps, and the view-age switch (`texevents`): read at
     // run or record time, none reaches a pipeline's description.
     "PALMLINE_COMMITTED_RT_PLACED_TEST",
+    // A test that removes the host device after some seconds (`crate::host`).
+    "PALMLINE_TEST_REMOVE_DEVICE",
+    // The samplers' secondary LOD bias: heap samplers, made at run time.
+    "PALMLINE_SECOND_LOD_BIAS",
     // Barriers of a bind's card copies: host-side only.
     "PALMLINE_CARD_COPY_GROUP",
+    // Global barriers of one call sent as one: recorded on lists only.
+    "PALMLINE_BARRIER_MERGE",
+    // Diagnostic waits around the indirect clamp: recorded on lists only.
+    "PALMLINE_CLAMP_DRAIN",
+    "PALMLINE_CLAMP_LEGACY",
+    // How many reset command allocators a thread keeps: host-side only.
+    "PALMLINE_ALLOCATOR_HOME_MOST",
     "PALMLINE_COPY_ENHANCED_BARRIER",
     "PALMLINE_COPY_MEMO",
     "PALMLINE_DESCRIPTOR_STRIPES",
+    // Fed-heap copy coalescing (`heapfeed`): how uploads are batched on
+    // the CPU, never a pipeline's description or a translation.
+    "PALMLINE_HEAP_COALESCE_WIDE",
     "PALMLINE_OPT_RECORD_PRIORITY",
     "PALMLINE_OPT_SKIP_UNTOUCHED_LISTS",
     "PALMLINE_SHADER_SAVE",
@@ -89,16 +103,28 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_KEEP_GRAPHICS_PIPELINES",
     "PALMLINE_KEEP_DRAWN_PIPELINES",
     "PALMLINE_KEEP_WORLD_LOAD",
+    "PALMLINE_KEEP_COMPUTE",
     "PALMLINE_QUAD_PREWARM",
     "PALMLINE_QUAD_VARIANT_WAIT",
     "PALMLINE_PIPELINE_WAIT_MS",
+    "PALMLINE_ASYNC_PIPELINES",
     "PALMLINE_PIPELINE_HOLD_PRIORITY",
     "PALMLINE_PIPELINE_BLOBS_MEMORY_MB",
+    // Host-only pipeline compile scheduling and post-warmup DXIL memory
+    // release: neither alters shader translations or PSO descriptions, so A/B
+    // toggling either keeps the warm manifest.
+    "PALMLINE_RELEASE_SHADER_CODE",
+    "PALMLINE_TITLE_COMPILE_LIMIT",
     "PALMLINE_WORKER_STACK_MB",
     "PALMLINE_LOG",
+    // Whether log lines are written by a thread of their own (`palmline_core::logging`).
+    "PALMLINE_SYNC_LOG",
     "PALMLINE_CARD_TIMES",
+    "PALMLINE_CARD_SPLIT",
+    "PALMLINE_CARD_HEAP_MB",
     "PALMLINE_TRACY_FINE",
     "PALMLINE_TRACY_WAIT",
+    "PALMLINE_ZONE_TRACE",
     "PALMLINE_WARM_MANIFEST",
     "PALMLINE_TITLE_TEXTURES_IN_HEAPS",
     "PALMLINE_STALL_S",
@@ -114,6 +140,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_RT_NO_HITS",
     // When a title view heap that goes is let go (`descriptor` `heap_retired`).
     "PALMLINE_HEAP_RETIRE",
+    // How long a title texture's host copy stands after the title lets it
+    // go (`host::retiring` `texture_grace`): when it is freed.
+    "PALMLINE_TEXTURE_GRACE",
+    // How many threads make the heap pass's burst of buffer views (`crate::heappass`).
+    "PALMLINE_HEAP_PASS_HELPERS",
     // A/B switches of memory, queue order and frame pacing, the menu's
     // input during the warm-up, and the benchmark: none reaches a
     // pipeline's description.
@@ -133,11 +164,14 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_FG_MIDFRAME",
     // Which queue Streamline's swap chain presents on (`crate::slfg`).
     "PALMLINE_SL_PRESENT_QUEUE",
-    // How many unused mip levels are kept (`mips` `kept_cap`): a residency
-    // ceiling. A texture is made with the same description at any ceiling,
-    // so no pipeline's description or translation follows from it, and a
-    // change of it must not throw the kept pipelines away.
+    // How many unused mip levels are kept (`mips` `kept_cap`) and whether low
+    // Windows commit headroom trims them and empty texture heaps
+    // (`commit_pressure`): residency ceilings only. A texture is made with the
+    // same description at any ceiling, so no pipeline's description or
+    // translation follows from either, and a change of them must not throw
+    // the kept pipelines away.
     "PALMLINE_KEPT_MIPS_MB",
+    "PALMLINE_COMMIT_PRESSURE",
     // Whether typeless sRGB textures are made castable to their family's
     // formats on AMD (`formatviews` `amd_srgb_casts`): how a texture is
     // made, not a pipeline's description.
@@ -163,6 +197,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_UMA_SINGLE_COPY",
     "PALMLINE_ANTILAG2",
     "PALMLINE_SUBRENDER_WORKERS",
+    // The opt-in subrender scheduler (`apps/palmline` `subrender::schedule`):
+    // recording order and phase splits name no blob.
+    "PALMLINE_REA_SCHED",
     // A lock per block of the title's global tables, or one (`hooks::tables`).
     "PALMLINE_TABLE_LOCKS",
     "PALMLINE_DEFER_LISTS",
@@ -235,6 +272,11 @@ const INPUT_AND_PLAY_ONLY: &[&str] = &[
     "PALMLINE_DS_HAPTICS",
     "PALMLINE_DS_LIGHTBAR",
     "PALMLINE_DS_TOUCHPAD",
+    // The water disturbers' order (`palmline_hle::water_order`): hooks on the
+    // title's CPU code that order its disturber records and count reads. It
+    // reaches no pipeline's description, and its off and on runs must start
+    // from the same warm manifest to be compared at all.
+    "PALMLINE_WATER_DISTURBER_ORDER",
     "PALMLINE_DS_TRIGGERS",
     "PALMLINE_DS_TRIGGER_RUMBLE",
     "PALMLINE_DS_TRIGGER_STRENGTH",
@@ -247,6 +289,8 @@ const INPUT_AND_PLAY_ONLY: &[&str] = &[
     "PALMLINE_INPUT_RECORD",
     "PALMLINE_INPUT_REPLAY",
     "PALMLINE_INPUT_SCRIPT",
+    "PALMLINE_INPUT_POLL_AT_TICK",
+    "PALMLINE_KEY_TAPS",
     "PALMLINE_FPS_MODE",
     "PALMLINE_MENU_LOOK",
     "PALMLINE_MENU_PAUSE",
@@ -277,9 +321,14 @@ const INPUT_AND_PLAY_ONLY: &[&str] = &[
     "PALMLINE_RAXU_MENU",
     "PALMLINE_NO_ADVISOR",
     "PALMLINE_MENU_SHOTS",
+    // The title guard over a composite entity's children, placed by `palmline`.
+    "PALMLINE_CHILD_GUARD",
     // The console the launcher starts the title as (`--console`): read by
     // the launcher and the settings alone.
     "PALMLINE_CONSOLE",
+    // MMCSS registration of the title's sound threads (`palmline_hle`'s audio):
+    // thread priorities only.
+    "PALMLINE_SOUND_THREADS",
 ];
 
 /// The settings of the picture, the window and the game that the F1 menu
@@ -316,9 +365,11 @@ const PICTURE_AND_GAME_SETTINGS: &[&str] = &[
     "PALMLINE_EXPOSURE",
     "PALMLINE_SHARPENING",
     "PALMLINE_TEXTURE_DETAIL",
+    "PALMLINE_TREE_TESSELLATION",
     "PALMLINE_FIRST_PERSON",
     "PALMLINE_NO_NUDITY",
     "PALMLINE_WEATHER_FIX",
+    "PALMLINE_RT_ULTRA_GUARDS",
     "PALMLINE_AMBIENT",
     "PALMLINE_AMBIENT_AIR",
     "PALMLINE_CVV",
@@ -1116,8 +1167,10 @@ mod tests {
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
             "PALMLINE_PRELOAD", "PALMLINE_PRELOAD_FLUSH_S", "PALMLINE_KEEP_GRAPHICS_PIPELINES", "PALMLINE_KEEP_DRAWN_PIPELINES",
+            "PALMLINE_KEEP_COMPUTE",
             "PALMLINE_KEEP_WORLD_LOAD", "PALMLINE_QUAD_PREWARM", "PALMLINE_QUAD_VARIANT_WAIT", "PALMLINE_PIPELINE_BLOBS_MEMORY_MB",
-            "PALMLINE_PIPELINE_WAIT_MS", "PALMLINE_PIPELINE_HOLD_PRIORITY", "PALMLINE_WORKER_STACK_MB", "PALMLINE_LOG",
+            "PALMLINE_PIPELINE_WAIT_MS", "PALMLINE_PIPELINE_HOLD_PRIORITY", "PALMLINE_RELEASE_SHADER_CODE",
+            "PALMLINE_TITLE_COMPILE_LIMIT", "PALMLINE_WORKER_STACK_MB", "PALMLINE_LOG",
             "PALMLINE_LOG_FILE", "PALMLINE_CARD_TIMES", "PALMLINE_WARM_MANIFEST", "palmline_log", "PATH", "PALMLINEX",
             "PALMLINE_SHADER_REPLACE", "VKD3D_CONFIG", "PALMLINE_PRELOADX", "Palmline_Pipeline_Blobs",
         ];
@@ -1130,7 +1183,13 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), &base.named(), vec![(name(1), name(2))]);
-        for (key, value) in [("PALMLINE_TRACY_FINE", "1"), ("PALMLINE_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("PALMLINE_TRACY_FINE", "1"),
+            ("PALMLINE_TRACY_WAIT", "10"),
+            ("PALMLINE_ZONE_TRACE", "1"),
+            ("PALMLINE_RELEASE_SHADER_CODE", "0"),
+            ("PALMLINE_TITLE_COMPILE_LIMIT", "0"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
@@ -1232,6 +1291,56 @@ mod tests {
         assert_eq!(with(Some(("PALMLINE_RESOLUTION", "3840x2160"))), base);
         assert_eq!(with(Some(("PALMLINE_FRAME_RATE", "60"))), base);
         assert_ne!(with(Some(("PALMLINE_SHADER_OPT", "0"))), base);
+    }
+
+    /// The water disturbers' order switch hooks title CPU code only, so its
+    /// off, on and probe runs share one warm manifest and can be compared. A
+    /// description input still changes the identity.
+    #[test]
+    fn water_order_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("PALMLINE_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0", "probe"] {
+            assert_eq!(with(Some(("PALMLINE_WATER_DISTURBER_ORDER", value))), base, "PALMLINE_WATER_DISTURBER_ORDER={value}");
+        }
+        assert_ne!(with(Some(("PALMLINE_SHADER_OPT", "0"))), base);
+    }
+
+    #[test]
+    fn card_split_keeps_the_warm_manifest() {
+        let identity = |key: &str, value: &str| {
+            let mut p = parts();
+            p.env = blob_env(std::iter::once((OsString::from(key), OsString::from(value))));
+            p.identity()
+        };
+        let mut base = parts();
+        base.env.clear();
+        for value in ["0", "1"] {
+            assert_eq!(identity("PALMLINE_CARD_SPLIT", value), base.identity());
+        }
+        assert_ne!(identity("PALMLINE_CARD_SPLIT_EXTRA", "1"), base.identity());
+    }
+
+    /// Enabling or disabling the opt-in subrender scheduler keeps the warm
+    /// manifest: recording queue order and phase splits name no blob.
+    #[test]
+    fn rea_sched_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("PALMLINE_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(with(Some(("PALMLINE_REA_SCHED", value))), base, "PALMLINE_REA_SCHED={value} changed the identity");
+        }
+        assert_ne!(with(Some(("PALMLINE_REA_SCHED_2", "1"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

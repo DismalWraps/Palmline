@@ -520,6 +520,35 @@ pub struct PoolBounds {
     pub getter: &'static [u8],
 }
 
+/// The title's three pools of the objects its worker threads take (of 192, 544 and 224 bytes),
+/// made at start, each from the size the title's configuration lookup (`lookup`, `fn(buckets,
+/// count: u32, hash: u32, fallback: u32) -> u32`) gives for the hash of the pool's name. A worker
+/// finding one's free list empty (its head the empty mark 0x1FFFE) stops the title at its own
+/// assertion: a session ended so 27 minutes in, seven workers at once.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerPools {
+    /// The lookup's offset and first bytes, compared before any call is changed.
+    pub lookup_rva: usize,
+    pub lookup_start: &'static [u8],
+    pub pools: [WorkerPool; 3],
+}
+
+/// One of [`WorkerPools`]' pools.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerPool {
+    /// The call of the lookup that asks its size, retargeted.
+    pub call: CallSite,
+    /// The `mov r8d, <hash>` (`41 B8 <hash>`) before the call that names the pool's hash,
+    /// compared too.
+    pub names_rva: usize,
+    pub hash: u32,
+    /// The global that holds the pool once made: the pool keeps its room (objects) at +0xC and
+    /// its objects in use at +0x10.
+    pub global_rva: usize,
+    /// The bytes of each of its objects.
+    pub bytes: u32,
+}
+
 /// The world's teardown (a save loaded, or the mode changed): the function
 /// at `rva` destroys one object of a list by its handle. It first asks the
 /// object registry whether the handle is still live and breaks (`int3`)
@@ -534,6 +563,33 @@ pub struct WorldUnload {
     pub bytes: &'static [u8],
     /// The registry's check its call names (`fn(handle: u32) -> bool`).
     pub registered_rva: usize,
+}
+
+/// One instruction run of a guarded site: where it is, its bytes, and
+/// where a skipped one goes on (`skip_rva`, whose first bytes are
+/// `skip_bytes`).
+#[derive(Debug, Clone, Copy)]
+pub struct SkipSite {
+    pub rva: usize,
+    pub bytes: &'static [u8],
+    pub skip_rva: usize,
+    pub skip_bytes: &'static [u8],
+}
+
+/// A composite entity's two loops over its children (an array at `+0x170`,
+/// their count at `+0x16c`): the first passes its state on to each child
+/// with a virtual call (`mov rax, [r15]; call [rax+28h]`, `pass_on`), the
+/// second asks each child what it is (`mov edx, <type>` before `call
+/// [rax+90h]`, `ask`). A child whose first eight bytes are zero (gone, its
+/// memory given back or cleared, which the console, where freed memory
+/// keeps its contents, never shows) reads a null vtable there: `0xc0000005
+/// (read 0x28)`. `pass_on.skip_rva` is the first loop's test, past the
+/// copy of the state into the child; `ask.skip_rva` the second loop's next
+/// child.
+#[derive(Debug, Clone, Copy)]
+pub struct ChildGuard {
+    pub pass_on: SkipSite,
+    pub ask: SkipSite,
 }
 
 /// A character's ground check: it takes the contacts under the feet, a
@@ -1596,6 +1652,9 @@ pub struct Hooks {
     /// once), whose runs the layer serialises (see `apps/palmline`'s
     /// `hooks::title_guards`).
     pub fw_pool_worker: Option<Function>,
+    /// The worker-object pools whose sizes the layer grows (`apps/palmline`
+    /// `hooks::title_guards::worker_pools`).
+    pub worker_pools: Option<WorkerPools>,
     /// The frame-stall watchdog's break: when three or more frames in a
     /// row were slow and none of the jobs it lists explains it, the
     /// watchdog breaks for a debugger and then jumps to its normal return
@@ -1608,6 +1667,12 @@ pub struct Hooks {
     pub world_unload: Option<WorldUnload>,
     /// A character's ground check (`hooks::title_guards::ground_check`).
     pub ground_check: Option<GroundCheck>,
+    /// Where the take of a frame batch context breaks on an empty pool
+    /// (issue #2989, `apps/palmline` `hooks.rs` `frame_batch_take`).
+    pub frame_batch_take: Option<FrameBatchTake>,
+    /// A composite entity's loops over its children
+    /// (`hooks::title_guards::child_guard`).
+    pub child_guard: Option<ChildGuard>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2578,6 +2643,36 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48],
         rip_relative: &[],
     }),
+    // Each call: `mov r8d, <hash>; mov r9d, 1; mov rcx, [rax+8]; mov edx, [rax+10h]; call
+    // lookup` (the `mov r8d` 0x13 bytes before the call). The lookup starts `test edx, edx; jz;
+    // mov r10d, edx`. Read from the build's image.
+    worker_pools: Some(WorkerPools {
+        lookup_rva: 0x50C_EF40,
+        lookup_start: &[0x85, 0xD2, 0x74, 0x2A, 0x41, 0x89],
+        pools: [
+            WorkerPool {
+                call: CallSite { rva: 0x5AB_B940, bytes: [0xE8, 0xFB, 0x35, 0x61, 0xFF] },
+                names_rva: 0x5AB_B92D,
+                hash: 0x1EFC_75E3,
+                global_rva: 0x98F_14D0,
+                bytes: 0xC0,
+            },
+            WorkerPool {
+                call: CallSite { rva: 0x5AB_BA40, bytes: [0xE8, 0xFB, 0x34, 0x61, 0xFF] },
+                names_rva: 0x5AB_BA2D,
+                hash: 0xDA79_3F18,
+                global_rva: 0x98F_14D8,
+                bytes: 0x220,
+            },
+            WorkerPool {
+                call: CallSite { rva: 0x5AB_BE40, bytes: [0xE8, 0xFB, 0x30, 0x61, 0xFF] },
+                names_rva: 0x5AB_BE2D,
+                hash: 0x89FD_A7D2,
+                global_rva: 0x98F_14E0,
+                bytes: 0xE0,
+            },
+        ],
+    }),
     // test bl, 1; jz back; int3; jmp short back (eb 94), at the end of the
     // watchdog's function (.pdata: 0x227_9A30 to 0x227_9DAD).
     stall_break: Some(0x227_9DAA),
@@ -2600,6 +2695,45 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         none_rva: 0x33A_E9D3,
         none_bytes: &[0x66, 0x85, 0xDB, 0x0F, 0x95, 0xC0],
+    }),
+    frame_batch_take: Some(FrameBatchTake {
+        pool: 0x99A_AD38,
+        free_head: 0x20,
+        free_index: 0x1_FFFF,
+        free_none: 0x1_FFFE,
+        // mov rcx, [rip+90B472Ah] (the pool); mov rax, [rcx+20h]; cmp eax, 1FFFEh;
+        // je +0x8F67E7.
+        retest: Load {
+            rva: 0x8F_6607,
+            old: &[
+                0x48, 0x8B, 0x0D, 0x2A, 0x47, 0x0B, 0x09, 0x48, 0x8B, 0x41, 0x20, 0x3D, 0xFE, 0xFF, 0x01, 0x00, 0x0F, 0x84,
+                0xCA, 0x01, 0x00, 0x00,
+            ],
+            new: &[],
+        },
+        breaks: 0x8F_67E7,
+        empty_rsi: 0xFFFF_FFFF_0000_0000,
+    }),
+    // Checked against the disassembly of this build: the first loop
+    // 0xDA_B0C0..0xDA_B128 (`jb` back from its test at 0xDA_B11F), the
+    // second 0xDA_B153..0xDA_B19D (its next child at 0xDA_B196).
+    child_guard: Some(ChildGuard {
+        // mov rax, [r15]; call [rax+28h]
+        pass_on: SkipSite {
+            rva: 0xDA_B0EE,
+            bytes: &[0x49, 0x8B, 0x07, 0xFF, 0x50, 0x28],
+            // mov eax, [rsi+16Ch]
+            skip_rva: 0xDA_B11F,
+            skip_bytes: &[0x8B, 0x86, 0x6C, 0x01, 0x00, 0x00],
+        },
+        // mov edx, 1D458290h
+        ask: SkipSite {
+            rva: 0xDA_B157,
+            bytes: &[0xBA, 0x90, 0x82, 0x45, 0x1D],
+            // add r15, 8
+            skip_rva: 0xDA_B196,
+            skip_bytes: &[0x49, 0x83, 0xC7, 0x08],
+        },
     }),
 }];
 
@@ -2773,6 +2907,39 @@ impl Population {
     }
 }
 
+/// The title's take of a frame batch context (issue #2989). Each parallel
+/// batch of its job graph takes one of a fixed pool's contexts (three on
+/// the Series S profile) in `+0x8F65B0`, which pops the pool's lock-free
+/// free list and, when the list is empty, jumps to an `int3`: on the
+/// console the pool never runs dry, under Proton it does (the pool is at
+/// capacity most seconds of play, and a batch begun in a hitch finds it
+/// empty while the contexts held come back within a few milliseconds). The
+/// breakpoint is caught and the take sent back to test the list again once
+/// a context is back (`palmline_loader::frame_batch_take`).
+#[derive(Debug, Clone, Copy)]
+pub struct FrameBatchTake {
+    /// Offset in the image of the pointer to the pool, and in the pool of
+    /// its free list's head (u64, changed with `lock cmpxchg`): the first
+    /// free context's index in the `free_index` bits, `free_none` there
+    /// when none is free.
+    pub pool: usize,
+    pub free_head: usize,
+    pub free_index: u64,
+    pub free_none: u64,
+    /// The take's test of the head, from the load of the pool's pointer to
+    /// the `je` to `breaks` (`old`, compared before the handler goes in;
+    /// `new` unused): the take resumes at its first byte. Between the two
+    /// only `rcx` and `rax` change.
+    pub retest: Load,
+    /// Offset in the image of the `int3` (padding after the take's tail
+    /// jump), and `rsi` on the way from the test: `movabs rsi,
+    /// 0xFFFFFFFF00000000` at `+0x8F65D6`, which `+0x8F6650` replaces with
+    /// the contexts' storage. The take's other jump there (no storage, after
+    /// a context was taken) has `rsi` 0, and is left alone.
+    pub breaks: usize,
+    pub empty_rsi: u64,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2800,6 +2967,21 @@ mod tests {
         assert_eq!(to, 0x50E_73E6);
     }
 
+    /// Each worker pool's call names the lookup the table gives, and its `mov r8d` the pool's
+    /// hash, 0x13 bytes before it.
+    #[test]
+    fn the_worker_pool_calls_name_the_lookup_and_their_hash() {
+        let w = HOOKS[0].worker_pools.expect("the retail build's worker pools");
+        for p in w.pools {
+            assert_eq!(p.call.bytes[0], 0xE8);
+            let rel = i32::from_le_bytes(p.call.bytes[1..5].try_into().unwrap());
+            assert_eq!((p.call.rva + 5).wrapping_add_signed(rel as isize), w.lookup_rva);
+            assert_eq!(p.call.rva - p.names_rva, 0x13);
+        }
+        let hashes: Vec<u32> = w.pools.iter().map(|p| p.hash).collect();
+        assert_eq!(hashes, [0x1EFC_75E3, 0xDA79_3F18, 0x89FD_A7D2]);
+    }
+
     /// The world teardown's call names the registry check the table gives,
     /// and its break follows the check's `jne +1`; the ground check's `je`
     /// lands on its own way out.
@@ -2815,6 +2997,20 @@ mod tests {
         let rel = i32::from_le_bytes(g.bytes[9..13].try_into().unwrap());
         assert_eq!((g.rva + 13).wrapping_add_signed(rel as isize), g.none_rva);
         assert_eq!(g.bytes.len(), 21);
+    }
+
+    /// The child guard's sites are whole instructions of five bytes or more
+    /// (a call goes over them), and each way on lies behind its site.
+    #[test]
+    fn the_child_guard_sites_take_a_call() {
+        let c = HOOKS[0].child_guard.expect("the retail build's child guard");
+        for s in [c.pass_on, c.ask] {
+            assert!(s.bytes.len() >= 5);
+            assert!(s.skip_rva > s.rva + s.bytes.len());
+            assert!(!s.skip_bytes.is_empty());
+        }
+        assert_eq!(c.pass_on.skip_rva - (c.pass_on.rva + 5), 0x2C);
+        assert_eq!(c.ask.skip_rva - (c.ask.rva + 5), 0x3A);
     }
 
     /// Each full test of the render-phase ring is `mov eax, [queued]`,

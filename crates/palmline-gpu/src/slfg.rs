@@ -47,7 +47,7 @@ pub(crate) mod abi;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -141,6 +141,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
     reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
@@ -690,18 +691,22 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         tracing::warn!("Streamline: slSetD3DDevice failed: {} ({code}); frame generation through it stays off", abi::result_name(code));
         return None;
     }
+    const REFLEX_GET_STATE: &CStr = c"slReflexGetState";
     let function = |feature: u32, name: &CStr| -> Option<*mut c_void> {
         let mut f = std::ptr::null_mut();
         // SAFETY: a NUL-terminated name and an out pointer.
         let code = unsafe { (sl.get_feature_function)(feature, name.as_ptr(), &mut f) };
         if code != 0 || f.is_null() {
-            tracing::warn!("Streamline: no {} ({}, {code})", name.to_string_lossy(), abi::result_name(code));
+            // Only the meter needs GetState. Its absence leaves Reflex and DLSS-G usable.
+            if name != REFLEX_GET_STATE {
+                tracing::warn!("Streamline: no {} ({}, {code})", name.to_string_lossy(), abi::result_name(code));
+            }
             return None;
         }
         Some(f)
     };
     macro_rules! f {
-        ($feature:expr, $name:literal, $t:ty) => {
+        ($feature:expr, $name:expr, $t:ty) => {
             // SAFETY: the function of that name has the header's signature.
             function($feature, $name).map(|f| unsafe { std::mem::transmute::<*mut c_void, $t>(f) })
         };
@@ -710,6 +715,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         dlssg_set_options: f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
         dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
+        reflex_get_state: f!(abi::FEATURE_REFLEX, REFLEX_GET_STATE, abi::SlReflexGetState),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
@@ -821,6 +827,25 @@ fn index(frame: u64) -> u32 {
 // Reflex through Streamline, for `crate::reflex` (same frame numbers, same
 // marker kinds: SL's PCL markers are NVAPI's).
 
+// GetState writes lowLatencyAvailable, which PCL markers read via Reflex.
+// Sleep and SetOptions also share plugin state, but markers must not wait for Sleep.
+// Order: reflex::GIVING (SetOptions and markers) -> REFLEX_STATE_GATE.read()
+// -> REFLEX_DIRECT.lock() (SetOptions and Sleep). GetState takes only
+// REFLEX_STATE_GATE.try_write() and skips a busy sample.
+static REFLEX_STATE_GATE: RwLock<Option<ReflexBuffer>> = RwLock::new(None);
+static REFLEX_DIRECT: Mutex<()> = Mutex::new(());
+
+fn with_reflex_direct<R>(call: impl FnOnce() -> R) -> R {
+    let _state = REFLEX_STATE_GATE.read().unwrap_or_else(|e| e.into_inner());
+    let _direct = REFLEX_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    call()
+}
+
+fn with_pcl_marker<R>(call: impl FnOnce() -> R) -> R {
+    let _state = REFLEX_STATE_GATE.read().unwrap_or_else(|e| e.into_inner());
+    call()
+}
+
 /// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
 pub(crate) fn reflex_set(mode: u32) -> i32 {
     let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
@@ -832,24 +857,85 @@ pub(crate) fn reflex_set(mode: u32) -> i32 {
         virtual_key: 0,
         id_thread: 0,
     };
-    // SAFETY: filled options.
-    unsafe { set(&options) }
+    with_reflex_direct(|| {
+        // SAFETY: initialized options, serialized with Sleep and GetState.
+        unsafe { set(&options) }
+    })
+}
+
+// Keep Send and Sync local to this unchained output buffer. Other SL structures
+// may point to a caller's extensions through BaseStructure::next.
+struct ReflexBuffer(Box<abi::ReflexState>);
+
+// SAFETY: all next pointers are initialized to null before each synchronous
+// query, never followed by us, and the plugin retains no reference.
+unsafe impl Send for ReflexBuffer {}
+
+// SAFETY: readers never dereference the extension pointers. Only reports()
+// passes the storage to the plugin, with exclusive access for the entire call.
+unsafe impl Sync for ReflexBuffer {}
+
+impl ReflexBuffer {
+    fn new() -> Self {
+        // SAFETY: integers, bools and raw pointers all admit zero. Construct
+        // directly on the heap, including in unoptimized builds.
+        Self(unsafe { Box::<abi::ReflexState>::new_zeroed().assume_init() })
+    }
+
+    fn reports(&mut self, query: impl FnOnce(&mut abi::ReflexState) -> i32) -> Option<Vec<crate::reflex::FrameTiming>> {
+        let state = self.0.as_mut();
+        state.base = abi::BaseStructure::new(abi::REFLEX_STATE, 2);
+        state.low_latency_available = false;
+        state.latency_report_available = false;
+        state.stats_window_message = 0;
+        state.flash_indicator_driver_controlled = false;
+        state.frame_report.fill(abi::ReflexReport::default());
+        state.frame_report2.fill(abi::ReflexReport2::default());
+        if query(state) != abi::RESULT_OK || !state.latency_report_available {
+            return None;
+        }
+        Some(state.frame_report.iter().map(crate::reflex::FrameTiming::from).collect())
+    }
+}
+
+/// Latest driver reports for the periodic frame meter, if the plugin has them.
+pub(crate) fn reflex_latency_reports() -> Option<Vec<crate::reflex::FrameTiming>> {
+    let get = FUNCTIONS.get()?.reflex_get_state?;
+    try_reflex_reports(|state| {
+        // SAFETY: the live plugin gets exclusive, initialized v2 storage.
+        unsafe { get(state) }
+    })
+}
+
+fn try_reflex_reports(query: impl FnOnce(&mut abi::ReflexState) -> i32) -> Option<Vec<crate::reflex::FrameTiming>> {
+    let mut buffer = match REFLEX_STATE_GATE.try_write() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return None,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let reports = buffer.get_or_insert_with(ReflexBuffer::new).reports(query);
+    drop(buffer);
+    reports
 }
 
 /// `slReflexSleep` for frame `frame`.
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
     let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
-    // SAFETY: a live frame token.
-    unsafe { sleep(token) }
+    with_reflex_direct(|| {
+        // SAFETY: a live frame token, serialized with SetOptions and GetState.
+        unsafe { sleep(token) }
+    })
 }
 
 /// `slPCLSetMarker` of `kind` (NVAPI's numbering) for frame `frame`.
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
     let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
-    // SAFETY: a live frame token.
-    unsafe { marker(kind, token) }
+    with_pcl_marker(|| {
+        // SAFETY: a live frame token, serialized with GetState.
+        unsafe { marker(kind, token) }
+    })
 }
 
 // Frame generation at the present.
@@ -869,6 +955,58 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// When the last present was made.
+    last_present: Option<std::time::Instant>,
+    /// Presents in a row that [`State::watch`] counted as stalled.
+    stalled: u32,
+    /// Restarts since a generated frame was last shown.
+    restarts: u32,
+    /// The next [`switch`] turns frame generation off for one present.
+    restart: bool,
+}
+
+/// So many presents in a row without a generated frame, with the game in front
+/// and DLSS-G's status 0: the generator has stopped and is restarted.
+const STALLED_PRESENTS: u32 = 90;
+/// Restarts tried until a generated frame is shown again.
+const MOST_RESTARTS: u32 = 3;
+/// After a longer gap between presents the last frame's history is not used.
+const HISTORY_GAP: std::time::Duration = std::time::Duration::from_millis(100);
+
+impl State {
+    /// The last usable present's sizes, for a present made at `now`: none after
+    /// a gap, so that DLSS-G is told to start its history anew.
+    fn take_previous(&mut self, now: std::time::Instant) -> Option<[[u32; 2]; 3]> {
+        let last = self.last_present.replace(now);
+        let late = last.is_some_and(|last| now.saturating_duration_since(last) > HISTORY_GAP);
+        self.previous_sizes.take().filter(|_| !late)
+    }
+
+    /// One present at which DLSS-G said `status` and `shown` frames. `counts`:
+    /// the game is in front (DLSS-G generates nothing behind other windows) and
+    /// the count is DLSS-G's own. True when it asks for a restart.
+    fn watch(&mut self, status: u32, shown: u32, counts: bool) -> bool {
+        if shown > 1 {
+            self.restarts = 0;
+        }
+        if shown > 1 || status != 0 || !counts || !self.on {
+            self.stalled = 0;
+            return false;
+        }
+        self.stalled = self.stalled.saturating_add(1);
+        if self.stalled < STALLED_PRESENTS || self.restarts >= MOST_RESTARTS {
+            return false;
+        }
+        self.stalled = 0;
+        self.restarts += 1;
+        self.restart = true;
+        true
+    }
+}
+
+/// Streamline did what was asked: its warning that memory runs low is no failure.
+fn accepted(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -951,7 +1089,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], hudless: Option<(ID3D12
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
-    let previous_sizes = state.previous_sizes.take();
+    let previous_sizes = state.take_previous(std::time::Instant::now());
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -1084,7 +1222,13 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = on && wanted != 0;
+    if wanted == 0 {
+        state.restarts = 0;
+    }
+    // A restart is this present with frame generation off and its resources
+    // released; the next one turns it on again.
+    let restart = std::mem::take(&mut state.restart) && state.on;
+    let on = on && wanted != 0 && !restart;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -1095,7 +1239,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if accepted(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -1116,7 +1260,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let try_set = |enable: bool, gen_count: u32| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = if restart { 0 } else { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF };
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
@@ -1127,8 +1271,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let was_on = state.on;
     let code = try_set(on, generated);
     tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
-    if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+    if accepted(code) {
         if on && !was_on {
+            state.stalled = 0;
             crate::mfg::try_unlock_loaded_providers();
         }
         state.on = on;
@@ -1166,7 +1311,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
                 result = abi::result_name(code),
                 "Streamline: slDLSSGSetOptions stepped down generated frames"
             );
-            if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
+            if accepted(code) {
                 state.on = true;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
@@ -1216,7 +1361,7 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !accepted(code) {
         apply_after_present_state(&FG_PER, None);
         return;
     }
@@ -1237,6 +1382,17 @@ pub(crate) fn after_present() {
         tracing::warn!(
             status = format_args!("{:#x}", state.status),
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
+        );
+    }
+    let shown = state.num_frames_actually_presented;
+    let counts = shown <= 1 && crate::mfg::optiscaler().is_none() && crate::overlay::perf::in_front();
+    if let Some(s) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && s.watch(state.status, shown, counts)
+    {
+        tracing::warn!(
+            attempt = s.restarts,
+            most = MOST_RESTARTS,
+            "Streamline: no generated frame shown for {STALLED_PRESENTS} presents: DLSS Frame Generation is turned off for one present and on again"
         );
     }
 }
@@ -1407,6 +1563,75 @@ mod tests {
     }
 
     #[test]
+    fn reflex_latency_skips_direct_calls_and_markers_without_delaying_markers() {
+        std::thread::scope(|scope| {
+            let probe = |also_mark: bool| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    if also_mark {
+                        assert!(matches!(REFLEX_DIRECT.try_lock(), Err(TryLockError::WouldBlock)));
+                    }
+                    let mut called = false;
+                    let reports = try_reflex_reports(|state| {
+                        called = true;
+                        state.latency_report_available = true;
+                        abi::RESULT_OK
+                    });
+                    let marker = also_mark.then(|| with_pcl_marker(|| abi::RESULT_OK));
+                    let _ = tx.send((called, reports.is_some(), marker));
+                });
+                // Release the outer gate before joining even if a call blocks.
+                rx.recv_timeout(std::time::Duration::from_secs(5))
+            };
+            let direct = with_reflex_direct(|| probe(true));
+            assert_eq!(direct, Ok((false, false, Some(abi::RESULT_OK))), "marker during Sleep");
+            let marker = with_pcl_marker(|| probe(false));
+            assert_eq!(marker, Ok((false, false, None)), "GetState during a PCL marker");
+        });
+
+        let mut reports = try_reflex_reports(|state| {
+            state.latency_report_available = true;
+            state.frame_report[63].frame_id = 79;
+            state.frame_report[63].gpu_render_start_time = 1_000;
+            state.frame_report[63].gpu_render_end_time = 2_250;
+            abi::RESULT_OK
+        }).expect("GetState after all readers release");
+        assert_eq!(reports.len(), 64);
+        let mut last = 78;
+        let line = crate::reflex::latency_line_for_test(&mut reports, &mut last);
+        assert_eq!(last, 79);
+        assert_eq!(line.as_deref(), Some("frames=1, gpu n=1 avg=1.25 ms max=1.25 ms"));
+        assert!(crate::reflex::latency_line_for_test(&mut reports, &mut last).is_none());
+    }
+
+    #[test]
+    fn reflex_latency_requires_success_and_available_reports_on_each_query() {
+        let mut buffer = ReflexBuffer::new();
+        let failed = buffer.reports(|state| {
+            assert_eq!(state.base.kind, abi::REFLEX_STATE);
+            assert_eq!(state.base.version, 2);
+            assert!(state.base.next.is_null());
+            assert_eq!(state.frame_report[63].base.kind, abi::REFLEX_REPORT);
+            assert_eq!(state.frame_report2[63].base.kind, abi::REFLEX_REPORT2);
+            state.latency_report_available = true;
+            state.frame_report[63].frame_id = 77;
+            -1
+        });
+        assert!(failed.is_none());
+        assert!(buffer.reports(|state| {
+            assert_eq!(state.frame_report[63].frame_id, 0);
+            state.frame_report[0].frame_id = 78;
+            abi::RESULT_OK
+        }).is_none());
+        let reports = buffer.reports(|state| {
+            assert_eq!(state.frame_report[0].frame_id, 0);
+            state.latency_report_available = true;
+            abi::RESULT_OK
+        });
+        assert!(reports.is_some());
+    }
+
+    #[test]
     fn a_barred_picture_is_its_part_of_the_back_buffer() {
         // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.
         let w = 2560.0 * (2560.0 / 1440.0) / (3440.0 / 1440.0);
@@ -1473,6 +1698,93 @@ mod tests {
         assert_eq!(quiet_step(quiet, 3), (0, false));
         assert_eq!(quiet_step(QUIET_PRESENTS - 1, 1), (QUIET_PRESENTS, true));
         assert_eq!(quiet_step(u32::MAX, 1), (u32::MAX, false));
+    }
+
+    #[test]
+    fn a_stall_asks_for_a_restart_only_in_front_and_three_times_at_most() {
+        let mut state = State { on: true, generated: 1, ..State::default() };
+        let asked = |state: &mut State, presents: u32, status, shown, counts| {
+            (0..presents).filter(|_| state.watch(status, shown, counts)).count()
+        };
+        // Behind other windows, with OptiScaler, or with a status of its own: no stall.
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 5, 0, 1, false), 0);
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 5, 2, 1, true), 0);
+        // The presents must follow one another.
+        assert_eq!(asked(&mut state, STALLED_PRESENTS - 1, 0, 1, true), 0);
+        assert_eq!(asked(&mut state, 1, 0, 1, false), 0);
+        assert_eq!(asked(&mut state, STALLED_PRESENTS - 1, 0, 1, true), 0);
+        assert!(!state.restart);
+        assert_eq!(asked(&mut state, 1, 0, 1, true), 1);
+        assert!(state.restart);
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 10, 0, 1, true), 2);
+        // A generated frame gives the three back.
+        assert_eq!(asked(&mut state, 1, 0, 2, false), 0);
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 10, 0, 1, true), 3);
+        state.on = false;
+        state.restarts = 0;
+        assert_eq!(asked(&mut state, STALLED_PRESENTS * 5, 0, 1, true), 0);
+    }
+
+    #[test]
+    fn a_restart_is_one_present_with_the_resources_released() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+            static ANSWER: Cell<i32> = const { Cell::new(abi::RESULT_OK) };
+        }
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: `switch` passes filled options.
+            let options = unsafe { &*options };
+            CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
+            ANSWER.get()
+        }
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+        let present = |state: &mut State, tagged, wanted, answer| {
+            ANSWER.set(answer);
+            switch(&functions, state, tagged, wanted, [1920, 1080]);
+            CALLS.take()
+        };
+        let mut state = State { native_most: 1, most: 1, ..State::default() };
+        assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_ON, KEEP)]);
+
+        // Off at one present, on at the next, then nothing more to say.
+        state.restart = true;
+        assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_OFF, 0)]);
+        assert!(!state.on);
+        assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_ON, KEEP)]);
+        assert!(state.on);
+        assert!(present(&mut state, true, 1, abi::RESULT_OK).is_empty());
+
+        // Refused: said once, not at every present; the watch may ask again.
+        state.restart = true;
+        assert_eq!(present(&mut state, true, 1, -1), [(abi::DLSSG_OFF, 0)]);
+        assert!(state.on);
+        assert!(present(&mut state, true, 1, -1).is_empty());
+
+        // A frame without inputs releases them too, and no second off follows.
+        state.restart = true;
+        assert_eq!(present(&mut state, false, 1, abi::RESULT_OK), [(abi::DLSSG_OFF, 0)]);
+        assert!(present(&mut state, false, 1, abi::RESULT_OK).is_empty());
+        assert_eq!(present(&mut state, true, 1, abi::RESULT_OK), [(abi::DLSSG_ON, KEEP)]);
+
+        // Off by the setting keeps the resources and gives the restarts back.
+        state.restarts = MOST_RESTARTS;
+        assert_eq!(present(&mut state, false, 0, abi::RESULT_OK), [(abi::DLSSG_OFF, KEEP)]);
+        assert_eq!(state.restarts, 0);
+    }
+
+    #[test]
+    fn history_starts_anew_after_a_gap() {
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let start = std::time::Instant::now();
+        let mut state = State { previous_sizes: sizes, ..State::default() };
+        assert_eq!(state.take_previous(start), sizes);
+        assert_eq!(state.take_previous(start), None, "taken");
+        state.previous_sizes = sizes;
+        assert_eq!(state.take_previous(start + HISTORY_GAP), sizes);
+        state.previous_sizes = sizes;
+        assert_eq!(state.take_previous(start + HISTORY_GAP * 3), None);
     }
 
     #[test]

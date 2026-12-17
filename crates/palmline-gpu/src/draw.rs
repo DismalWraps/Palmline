@@ -31,8 +31,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::RECT;
+use palmline_shader::ResourceType;
 use windows::Win32::Graphics::Direct3D12::*;
 
+use crate::descriptor::View;
 use crate::object::This;
 
 macro_rules! once {
@@ -171,6 +173,9 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
+    /// The G-buffer pass the title bound last, until a draw into it
+    /// ([`State::gbuffer_drawn`]): a bind nothing is drawn to feeds no guides.
+    pending_gbuffer: Option<crate::rr::gbuffer::GbufferCandidate>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -300,6 +305,8 @@ pub(crate) struct State {
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
     scratch: Scratch,
+    /// Per-list header-verified cache of parsed `rage_desc_table_layout` entries.
+    layout_cache: crate::tablefill::LayoutCache,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
     /// What the host list's vertex buffers and its index buffer were recorded
@@ -353,12 +360,28 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    /// [`State::stage_lists`]: byte-view entries that need a host view for
+    /// this stage, half-view twins, and layout classes of half-view twins.
+    viewed: Vec<(u32, ResourceType)>,
+    twins: Vec<(u32, View, View)>,
+    kinds: Vec<Option<ResourceType>>,
+}
+
+/// Reused scratch vectors borrowed from [`State::scratch`] across
+/// [`State::stage_lists`].
+struct StageListsScratch<'a> {
+    words: &'a mut Vec<u32>,
+    starts: &'a mut Vec<Placed>,
+    selected: &'a mut Vec<u32>,
+    viewed: &'a mut Vec<(u32, ResourceType)>,
+    twins: &'a mut Vec<(u32, View, View)>,
+    kinds: &'a mut Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, twins, kinds } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -367,6 +390,9 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
+        twins.reuse();
+        kinds.reuse();
     }
 }
 
@@ -386,6 +412,7 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
+        self.layout_cache.clear();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -499,6 +526,7 @@ impl State {
         use crate::host::Reuse;
         let State {
             hud_radar_group,
+            pending_gbuffer,
             pipeline,
             heaps,
             graphics,
@@ -550,6 +578,7 @@ impl State {
             upload_blocks,
             part,
             scratch,
+            layout_cache,
             memo,
             input_vertex,
             input_index,
@@ -560,6 +589,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         *hud_radar_group = 0;
+        *pending_gbuffer = None;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -621,6 +651,7 @@ impl State {
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
+        layout_cache.clear();
         memo.clear();
         *input_vertex = None;
         *input_index = None;

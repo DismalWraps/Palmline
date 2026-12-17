@@ -481,6 +481,21 @@ pub(crate) fn host_desc_with(desc: &ResourceDesc, promote_d16: bool) -> Resource
     d
 }
 
+/// The clear value (format, then colour: [`host_texture`]) of a texture placed
+/// in the alias pool with host description `d`: the title's own (`title`)
+/// where it gave one; else zero in the texture's format where the layer's
+/// clear gives it its zeros ([`crate::barriers::zeroed_by_clear`]), so that
+/// clear is the one the host made the texture for. None for any other: D3D12
+/// refuses a clear value on a texture that is no target, and one of a
+/// typeless format.
+fn pool_clear_value(title: Option<[u32; 5]>, d: &ResourceDesc) -> Option<[u32; 5]> {
+    const TARGET: u32 = 1;
+    title.or_else(|| {
+        crate::barriers::zeroed_by_clear(d.flags & TARGET != 0, d.format, d.sample_count)
+            .then_some([d.format, 0, 0, 0, 0])
+    })
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -583,6 +598,9 @@ pub(super) fn host_texture(
     // Placed in a piece of a heap of `crate::texheap`'s (`title_piece`).
     let in_heap = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // (For the pool's placement alone: the committed fallbacks keep the
+    // title's own.)
+    let pool_clear = pool_clear_value(clear_value, &d);
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -597,7 +615,7 @@ pub(super) fn host_texture(
                     *offset,
                     &desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    pool_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
                     &mut texture,
                 )
@@ -742,5 +760,64 @@ pub(super) fn host_texture(
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_clear_value_tests {
+    use super::*;
+
+    fn desc(flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 160,
+            height: 90,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 26,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    /// The pool gives a target the layer clears to zero that clear value in
+    /// the texture's own format.
+    #[test]
+    fn a_pooled_target_with_no_clear_value_is_made_for_the_zero_clear() {
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        assert_eq!(pool_clear_value(None, &desc(TARGET)), Some([26, 0, 0, 0, 0]));
+        assert_eq!(pool_clear_value(None, &desc(TARGET | UNORDERED)), Some([26, 0, 0, 0, 0]));
+        // The texture's format, not a fixed one.
+        assert_eq!(pool_clear_value(None, &ResourceDesc { format: 10, ..desc(TARGET) }), Some([10, 0, 0, 0, 0]));
+    }
+
+    /// The title's clear value stands, whatever its format and colour.
+    #[test]
+    fn a_clear_value_of_the_titles_is_never_replaced() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        let colour = [26, 1.0f32.to_bits(), 0.5f32.to_bits(), 0, 1.0f32.to_bits()];
+        assert_eq!(pool_clear_value(Some(colour), &desc(TARGET)), Some(colour));
+        let depth = [40, 1.0f32.to_bits(), 0, 0, 0];
+        assert_eq!(pool_clear_value(Some(depth), &ResourceDesc { format: 39, ..desc(DEPTH) }), Some(depth));
+    }
+
+    /// D3D12 refuses a clear value on a texture that is no target and one of
+    /// a typeless format, and no clear of the layer's zeroes these.
+    #[test]
+    fn a_pooled_texture_the_layer_does_not_clear_gets_no_clear_value() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        let none = |what: &str, d: ResourceDesc| assert_eq!(pool_clear_value(None, &d), None, "{what}");
+        none("no target", desc(UNORDERED));
+        none("no flags", desc(0));
+        none("depth", ResourceDesc { format: 40, ..desc(DEPTH) });
+        none("typeless", ResourceDesc { format: 27, ..desc(TARGET | UNORDERED) });
+        none("several samples", ResourceDesc { sample_count: 4, ..desc(TARGET) });
     }
 }

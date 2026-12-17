@@ -195,8 +195,8 @@ fn button_about(b: Button) -> &'static str {
 
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
-        Some(mb) => format!("{mb} MiB"),
-        None => format!("512 MiB ({})", t("look.heap.driver_default")),
+        Some(mb) if mb != extra::DRIVER_HEAP_MB => format!("{mb} MiB"),
+        _ => format!("{} MiB ({})", extra::DRIVER_HEAP_MB, t("look.heap.driver_default")),
     }
 }
 
@@ -357,10 +357,11 @@ fn row_of(s: &State, item: &Item) -> Row {
             let asked = extra::asked();
             r.label = t("look.heap.label").to_owned();
             r.about = t("look.heap.about").to_owned();
-            r.values = extra::HEAPS.iter().map(|&mb| heap_name(Some(mb))).collect();
-            r.at = extra::HEAPS.iter().position(|&mb| Some(mb) == asked.or(read.flatten())).unwrap_or(0);
+            let sizes = extra::heaps();
+            r.values = sizes.iter().map(|&mb| heap_name(Some(mb))).collect();
+            r.at = sizes.iter().position(|&mb| mb == asked.unwrap_or_else(extra::heap_now)).unwrap_or(0);
             r.takes = Takes::NextStart;
-            r.pending = asked.is_some_and(|a| Some(Some(a)) != read);
+            r.pending = asked.is_some_and(|a| a != extra::heap_now());
             r.now = Some(read.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name));
             r.dim = read.is_none();
             r.notes.push(t("look.heap.admin").to_owned());
@@ -369,6 +370,11 @@ fn row_of(s: &State, item: &Item) -> Row {
             r.label = t("recommend.row.label").to_owned();
             r.about = t("recommend.row.about").to_owned();
             r.values = vec![t("recommend.row.value").to_owned()];
+        }
+        Item::CloseGame => {
+            r.label = t("look.quit.label").to_owned();
+            r.about = t("look.quit.about").to_owned();
+            r.values = vec![t("look.quit.value").to_owned()];
         }
         Item::Export | Item::Import => {
             let export = *item == Item::Export;

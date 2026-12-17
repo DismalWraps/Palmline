@@ -307,13 +307,14 @@ pub(super) struct Presenting {
     pub(super) step: Duration,
     pub(super) failures: u32,
     /// The first generated picture of the title's last frame, until the card
-    /// has made it: our fence's value behind it, and the title's present.
+    /// has made it: our fence's value behind it, the title's present, and
+    /// when it was sent ([`super::pacing::Anchor`]).
     /// The pictures that wait are shown at their steps from when it is made
     /// ([`pacer`]), not from the present: it is shown the moment it is made,
     /// a generation's time after the present, and the title's own picture,
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
-    pub(super) anchor: Option<(u64, Instant)>,
+    pub(super) anchor: Option<super::pacing::Anchor>,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     pub(super) meter: ShownMeter,

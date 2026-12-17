@@ -176,6 +176,7 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
+    let _zone = palmline_tracy::zone_fine!("release_held: another look at the queues waited for");
     let waiting = std::time::Instant::now();
     let one = lock(&RELEASING);
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -460,6 +461,77 @@ fn own_waits_of(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// A held submission ([`Held::Run`]) taken off a queue's line, with those
+/// behind it that go to the card in the same one.
+struct Batch<T> {
+    lists: Vec<T>,
+    /// The order they run in, by their place in `lists`.
+    order: Vec<usize>,
+    /// [`Held::Run`]'s fence values.
+    after: [u64; 2],
+}
+
+impl<T> Batch<T> {
+    /// Adds the submission behind this one: its lists run after these, and
+    /// the whole goes behind what either goes behind.
+    fn absorb(&mut self, behind: Batch<T>) {
+        let base = self.lists.len();
+        self.lists.extend(behind.lists);
+        self.order.extend(behind.order.into_iter().map(|i| base + i));
+        for (a, b) in self.after.iter_mut().zip(behind.after) {
+            *a = (*a).max(b);
+        }
+    }
+}
+
+/// How many waits for memory values, all met, lie at the front of `held`
+/// ahead of a submission that may join the one before them: none if
+/// anything else (a signal, a PIX operation, a fence wait) comes first, if
+/// `joins` refuses the submission's lists, or if a wait is not met. `met` is
+/// asked only for a submission `joins` takes.
+fn waits_before_joining(
+    held: &[Held],
+    joins: impl FnOnce(&[crate::list::Detached]) -> bool,
+    mut met: impl FnMut(&crate::list::ValueWait) -> bool,
+) -> Option<usize> {
+    let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+    let Some(Held::Run(lists, ..)) = held.get(waits) else {
+        return None;
+    };
+    let ready = joins(lists) && held[..waits].iter().all(|h| matches!(h, Held::Value(wait) if met(wait)));
+    ready.then_some(waits)
+}
+
+/// Whether the host lists `behind` may go to the card in one submission with
+/// those `ahead` of them, where each would have had its own.
+///
+/// A submission is prepared on the CPU before any of it runs: what its
+/// steps read of title memory is checked against the flights in the air
+/// (`crate::host`'s `late_blocked`), not against its own lists. Sent apart,
+/// the part behind waits for the part ahead to land where it reads what that
+/// part's shaders write; sent together it would read the bytes from before.
+/// The two also share an `ExecuteCommandLists` call then, whose end orders
+/// the one behind the other. So they join only where one side records no
+/// work at all, as a part between two waits of the title's often does.
+fn may_join(ahead: &[crate::list::Detached], behind: &[crate::list::Detached]) -> bool {
+    let idle = |lists: &[crate::list::Detached]| lists.iter().all(|l| l.host().untouched());
+    idle(behind) || idle(ahead)
+}
+
+/// Takes the submissions that may join `batch` off the front of `held`, with
+/// the met waits before each. A wait counts as met only when memory holds
+/// its value now: one met by a flight in the air ([`value_met`]) would put
+/// the lists ahead of it behind that flight too, and asking may wait for the
+/// card.
+fn join_ready(held: &mut Vec<Held>, batch: &mut Batch<crate::list::Detached>) {
+    while let Some(waits) = waits_before_joining(held, |behind| may_join(&batch.lists, behind), |wait| wait.met()) {
+        held.drain(..waits);
+        if let Held::Run(lists, order, after) = held.remove(0) {
+            batch.absorb(Batch { lists, order, after });
+        }
+    }
+}
+
 /// What a present on queue `presenting` forces.
 fn force_at_present(presenting: usize, own_only: bool) -> Force {
     if own_only { Force::Queue(presenting) } else { Force::All }
@@ -485,21 +557,24 @@ fn drain_held_with(force: Force, mut on_pix: impl FnMut(&Queue, PixOp)) {
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                let met = match held.first() {
-                    None => break,
-                    Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
-                    {
-                        break;
-                    }
-                    Some(Held::Value(wait)) => match value_met(wait) {
-                        None if !all => {
-                            at_value = true;
+                let met = {
+                    let _zone = palmline_tracy::zone_fine!("release_held: whether the next held thing may go");
+                    match held.first() {
+                        None => break,
+                        Some(Held::Wait(fence, value))
+                            if !all && crate::fence::value(fence.as_this()) < *value =>
+                        {
                             break;
                         }
-                        met => met,
-                    },
-                    Some(_) => None,
+                        Some(Held::Value(wait)) => match value_met(wait) {
+                            None if !all => {
+                                at_value = true;
+                                break;
+                            }
+                            met => met,
+                        },
+                        Some(_) => None,
+                    }
                 };
                 match held.remove(0) {
                     Held::Wait(fence, value) => {
@@ -565,7 +640,9 @@ fn drain_held_with(force: Force, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let mut batch = Batch { lists, order, after };
+                            join_ready(&mut held, &mut batch);
+                            host.execute_late(batch.lists, batch.order, crate::queues::for_kind(kind), batch.after);
                         } else {
                             let _ = after;
                             let ran = {
@@ -598,6 +675,7 @@ fn drain_held_with(force: Force, mut on_pix: impl FnMut(&Queue, PixOp)) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
+                        let _zone = palmline_tracy::zone_fine!("release_held: a held signal");
                         if !crate::host::late_signal(fence.as_this(), value) {
                             crate::fence::set(fence.as_this(), value);
                         }
@@ -1869,6 +1947,98 @@ mod tests {
     /// Serialises the tests that drain every waiting queue: a forced pass
     /// of one would run another's queues.
     static DRAINS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_joined_submission_runs_behind_the_first_and_behind_both_waits() {
+        // Two lists run 1, 0; then three of which the first runs twice.
+        let mut batch = Batch { lists: vec!['a', 'b'], order: vec![1, 0], after: [7, 2] };
+        batch.absorb(Batch { lists: vec!['c', 'd', 'e'], order: vec![0, 2, 1, 0], after: [3, 9] });
+        assert_eq!(batch.lists, ['a', 'b', 'c', 'd', 'e']);
+        assert_eq!(batch.order, [1, 0, 2, 4, 3, 2]);
+        assert_eq!(batch.after, [7, 9]);
+        let ran: String = batch.order.iter().map(|&i| batch.lists[i]).collect();
+        assert_eq!(ran, "bacedc");
+        // Places are counted from the lists, also where not all of them run.
+        batch.absorb(Batch { lists: vec!['f'], order: vec![0], after: [0, 0] });
+        assert_eq!(batch.order.last(), Some(&5));
+        assert_eq!(batch.after, [7, 9]);
+    }
+
+    /// A submission of no lists (none needs a host device).
+    fn run(order: Vec<usize>, after: [u64; 2]) -> Held {
+        Held::Run(Vec::new(), order, after)
+    }
+
+    /// A wait for `word` to be 1.
+    fn value(word: &AtomicU64) -> Held {
+        Held::Value(crate::list::ValueWait::for_test(word.as_ptr() as u64, 3, 1, None))
+    }
+
+    #[test]
+    fn ready_submissions_join_across_met_waits_for_values() {
+        let met = AtomicU64::new(1);
+        let mut held = vec![value(&met), value(&met), run(vec![], [0, 8]), run(vec![], [5, 0]), value(&met)];
+        let mut batch = Batch { lists: Vec::new(), order: Vec::new(), after: [3, 4] };
+        join_ready(&mut held, &mut batch);
+        assert_eq!(batch.after, [5, 8], "behind what each of the three goes behind");
+        // A wait with no submission behind it stays the queue's.
+        assert!(matches!(held[..], [Held::Value(_)]));
+    }
+
+    #[test]
+    fn nothing_joins_past_a_wait_that_is_not_met() {
+        let (met, unmet) = (AtomicU64::new(1), AtomicU64::new(0));
+        let mut held = vec![value(&met), value(&unmet), run(vec![], [0, 8])];
+        let mut batch = Batch { lists: Vec::new(), order: Vec::new(), after: [3, 4] };
+        join_ready(&mut held, &mut batch);
+        assert_eq!((held.len(), batch.after), (3, [3, 4]), "the line is left as it was, its met wait too");
+        unmet.store(1, Ordering::Relaxed);
+        join_ready(&mut held, &mut batch);
+        assert_eq!((held.len(), batch.after), (0, [3, 8]));
+    }
+
+    #[test]
+    fn two_submissions_that_both_record_work_stay_apart() {
+        use crate::list::Detached;
+        let part = |works: bool| {
+            let (host, _) = crate::host::pix_test_support::mock_host_list();
+            if works {
+                host.defer(|| ());
+            }
+            Detached::for_test(host)
+        };
+        for (ahead, behind, joins) in
+            [(false, false, true), (false, true, true), (true, false, true), (true, true, false)]
+        {
+            assert_eq!(may_join(&[part(false), part(ahead)], &[part(behind)]), joins, "work ahead {ahead}, behind {behind}");
+        }
+        // A part with work joins the empty one ahead; the next with work does not.
+        let met = AtomicU64::new(1);
+        let mut held: Vec<Held> = Vec::new();
+        for after in [[0, 8], [5, 0]] {
+            held.push(value(&met));
+            held.push(Held::Run(vec![part(true)], vec![0], after));
+        }
+        let mut batch = Batch { lists: vec![part(false)], order: vec![0], after: [0; 2] };
+        join_ready(&mut held, &mut batch);
+        assert_eq!((batch.lists.len(), batch.order, batch.after), (2, vec![0, 1], [0, 8]));
+        assert!(matches!(held[..], [Held::Value(_), Held::Run(_, _, [5, 0])]));
+    }
+
+    #[test]
+    fn a_submission_that_may_not_join_has_no_wait_asked() {
+        let met = AtomicU64::new(1);
+        let held = [value(&met), run(vec![], [0; 2])];
+        let asked = std::cell::Cell::new(0);
+        let ask = |_: &crate::list::ValueWait| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        assert_eq!(waits_before_joining(&held, |_| false, ask), None);
+        assert_eq!(asked.get(), 0);
+        assert_eq!(waits_before_joining(&held, |_| true, ask), Some(1));
+        assert_eq!(asked.get(), 1);
+    }
 
     #[test]
     fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {

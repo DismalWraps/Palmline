@@ -248,6 +248,13 @@ impl State {
         if kind == DISPATCH {
             crate::exposure_barrier::before(list, p);
         }
+        // The ray-traced far-field gathers' full barriers (`crate::gather_order`): before their
+        // execution here, after it below; by card, nothing on other programs.
+        let gather_after = if kind == DISPATCH {
+            crate::gather_order::before(list, p)
+        } else {
+            crate::gather_order::After::default()
+        };
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -297,6 +304,10 @@ impl State {
                 )
             }
         };
+        crate::gather_order::after(list, gather_after);
+        if kind == DISPATCH {
+            order_compute_output(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -307,8 +318,29 @@ impl State {
             list.draw_counts.dispatched();
         } else {
             list.draw_counts.drew();
+            // How many records the card takes from a counter is not known
+            // here, and may be none: the bind waits for a draw that is
+            // certain.
+            if counter.is_some() && self.pending_gbuffer.is_some() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::debug!(
+                        "ray reconstruction: an indirect draw into the G-buffer whose count is the card's does not \
+                         make it the latest (said once)"
+                    );
+                });
+            }
+            self.gbuffer_drawn(list, counter.is_none() && max != 0);
         }
         Prepare::Ready
+    }
+}
+
+pub(super) fn order_compute_output(list: &HostList, pipeline: &crate::pipeline::host::HostPipeline) {
+    if let Some(wait) = pipeline.stages.first().and_then(|s| crate::barriers::Wait::after_compute(&s.shader.hash)) {
+        crate::barriers::wait(list, wait);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("window visibility: ordered the culling dispatch's writes on the GPU"));
     }
 }
 

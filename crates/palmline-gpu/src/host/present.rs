@@ -13,7 +13,7 @@ use windows::core::Interface;
 use super::{FINISHED, Host, transition};
 use super::card_clock::present_ahead;
 use super::host_list::HostList;
-use super::host_window::{WM_APP_BORDERLESS, window};
+use super::host_window::{apply_startup_display_mode, window};
 use super::landing::{WHY_SYNC, late, settle_now};
 use super::meter::Meter;
 use super::pace;
@@ -135,16 +135,24 @@ pub(crate) fn asked_buffers(text: Option<&str>) -> AskedBuffers {
 /// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
 /// screen when it is made, which a screen of variable refresh follows
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
-/// window as on the whole screen. Set where the swap chain is made.
-static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-pub(super) static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// window as on the whole screen. Set where the swap chain is made, and
+/// where it is made again or resized ([`SwapChainPolicy::publish`]); each
+/// presenter keeps the flag its own swap chain was made with
+/// (`Presenter::tearing`), which its resizes and presents name.
+pub(super) static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the swap chain is larger than its window's monitor (then it is
+/// made without tearing).
+static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The window shown in was moved or the display changed (`alt_enter`): the
+/// next present compares the swap chain with its monitor again.
+pub(super) static MONITOR_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The swap chain's window (its `HWND`), 0 before the swap chain is made.
 static PRESENT_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// The swap chain's size now, `w << 32 | h`: set where it is made and at
 /// every resize.
-static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How an `output`-sized picture is shown in a `client`-sized window, if it
 /// is scaled down there along either axis: the scale of each axis (at most
@@ -201,27 +209,56 @@ pub(crate) fn oversized_generation_warning(output: (u32, u32), client: (u32, u32
     ))
 }
 
-/// The client area of window `hwnd` in its own pixels (as the swap chain's
-/// are, whatever DPI awareness the process declared), if it can be read.
-fn client_size(hwnd: isize) -> Option<(u32, u32)> {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+/// `f` run with this thread aware of each monitor's DPI, so that what it
+/// reads and sets of windows and monitors is in their own pixels (as the
+/// swap chain's are, whatever the process declared of itself: one that
+/// declared nothing is told a monitor scaled by its DPI). The thread's
+/// earlier awareness is put back after.
+pub(super) fn with_per_monitor_dpi<T>(f: impl FnOnce() -> T) -> T {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
     const PER_MONITOR: isize = -4;
-    let mut rect = RECT::default();
-    // SAFETY: plain queries; the window may be gone, which only fails them.
-    let read = unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let read = GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok();
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
+    struct Restore(isize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: the calling thread's earlier DPI awareness.
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
         }
-        read
-    };
+    }
+    // SAFETY: the documented pseudo-handle; it applies to this thread only.
+    let _restore = Restore(unsafe { SetThreadDpiAwarenessContext(PER_MONITOR) });
+    f()
+}
+
+/// The rectangle of the monitor nearest to window `hwnd`, in its own
+/// pixels, if it can be read.
+pub(super) fn monitor_rect_pixels(hwnd: HWND) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    with_per_monitor_dpi(|| {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: the system checks the handle and fills the monitor's information.
+        unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }
+            .as_bool()
+            .then_some(info.rcMonitor)
+    })
+}
+
+/// The width and height of `rect`.
+pub(super) fn pixel_size(rect: RECT) -> (u32, u32) {
+    (rect.right.abs_diff(rect.left), rect.bottom.abs_diff(rect.top))
+}
+
+/// The client area of window `hwnd` in its own pixels (as the swap chain's
+/// are, whatever DPI awareness the process declared), if it can be read.
+fn client_size(hwnd: isize) -> Option<(u32, u32)> {
+    let mut rect = RECT::default();
+    // SAFETY: a plain query; the window may be gone, which only fails it.
+    let read = with_per_monitor_dpi(|| unsafe { GetClientRect(HWND(hwnd as *mut std::ffi::c_void), &mut rect).is_ok() });
     read.then(|| {
         (
             (rect.right - rect.left).max(0) as u32,
@@ -274,15 +311,119 @@ pub(crate) fn frames_generated() {
     }
 }
 
-/// The swap chain's flags, at its making and at every resize (which must
-/// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+/// Whether an `output`-sized swap chain is larger than a `monitor`-sized
+/// monitor along either axis.
+pub(super) fn is_oversized(output: (u32, u32), monitor: (u32, u32)) -> bool {
+    output.0 > monitor.0 || output.1 > monitor.1
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+/// Whether a swap chain is larger than its monitor, and so whether it is
+/// made with tearing: a swap chain larger than its monitor never is (a
+/// 3840x2160 one on a 2560x1440 monitor at 240 Hz over DSC showed no
+/// signal at Alt+Enter with it).
+#[derive(Clone, Copy)]
+struct SwapChainPolicy {
+    oversized: bool,
+    tearing: bool,
+}
+
+impl SwapChainPolicy {
+    /// For an `output`-sized swap chain on a `monitor`-sized monitor (if it
+    /// is known), where the system and the setting allow tearing
+    /// (`allow_tearing`).
+    fn new(output: (u32, u32), monitor: Option<(u32, u32)>, allow_tearing: bool) -> Self {
+        let oversized = monitor.is_some_and(|size| is_oversized(output, size));
+        Self { oversized, tearing: allow_tearing && !oversized }
+    }
+
+    /// What becomes of a swap chain made with tearing or not
+    /// (`created_with_tearing`, which a resize cannot change) whose buffers
+    /// change or not (`buffers_changed`).
+    fn resize_action(self, created_with_tearing: bool, buffers_changed: bool) -> ResizeAction {
+        if self.tearing != created_with_tearing {
+            ResizeAction::Recreate
+        } else if buffers_changed {
+            ResizeAction::Resize
+        } else {
+            ResizeAction::Keep
+        }
+    }
+
+    /// Made known to the rest of the layer, once the swap chain it is for
+    /// was made or resized.
+    fn publish(self) {
+        OVERSIZED_SWAPCHAIN.store(self.oversized, Ordering::Relaxed);
+        TEARING.store(self.tearing, Ordering::Relaxed);
+    }
+}
+
+/// What a present does with the swap chain it has ([`SwapChainPolicy::resize_action`]).
+#[derive(Debug, PartialEq, Eq)]
+enum ResizeAction {
+    Keep,
+    Resize,
+    Recreate,
+}
+
+#[cfg(test)]
+mod swap_chain_policy_tests {
+    use super::{ResizeAction, SwapChainPolicy, is_oversized};
+
+    #[test]
+    fn creation_resize_and_present_agree_on_tearing() {
+        use super::{DXGI_PRESENT_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, present_flags, swap_chain_flags};
+        for tearing in [true, false] {
+            assert_eq!(swap_chain_flags(tearing).0, if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 } else { 0 });
+            assert_eq!(present_flags(tearing).0, if tearing { DXGI_PRESENT_ALLOW_TEARING.0 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn resolution_crossings_recreate_in_both_directions() {
+        let monitor = Some((2560, 1440));
+        let native = SwapChainPolicy::new((2560, 1440), monitor, true);
+        let larger = SwapChainPolicy::new((3840, 2160), monitor, true);
+        assert_eq!(larger.resize_action(native.tearing, true), ResizeAction::Recreate);
+        assert_eq!(native.resize_action(larger.tearing, true), ResizeAction::Recreate);
+        assert_eq!(native.resize_action(true, true), ResizeAction::Resize);
+    }
+
+    #[test]
+    fn moving_the_same_buffers_to_another_monitor_can_require_recreation() {
+        let output = (2560, 1440);
+        for smaller in [(1920, 1440), (2560, 1080)] {
+            assert!(is_oversized(output, smaller));
+            let policy = SwapChainPolicy::new(output, Some(smaller), true);
+            assert_eq!(policy.resize_action(true, false), ResizeAction::Recreate);
+        }
+        assert!(!is_oversized(output, output));
+        let native = SwapChainPolicy::new(output, Some(output), true);
+        assert_eq!(native.resize_action(false, false), ResizeAction::Recreate);
+        assert_eq!(native.resize_action(true, false), ResizeAction::Keep);
+    }
+
+    #[test]
+    fn disabled_tearing_stays_disabled_across_monitor_bounds() {
+        for (monitor, oversized) in [(Some((1920, 1080)), true), (Some((3840, 2160)), false), (None, false)] {
+            let policy = SwapChainPolicy::new((2560, 1440), monitor, false);
+            assert_eq!(policy.oversized, oversized);
+            assert!(!policy.tearing);
+            assert_eq!(policy.resize_action(false, true), ResizeAction::Resize);
+            assert_eq!(policy.resize_action(false, false), ResizeAction::Keep);
+        }
+    }
+}
+
+/// The swap chain's flags, at its making and at every resize (which must
+/// name them again): those it was made with.
+fn swap_chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+}
+
+/// The flags of a present at interval 0 to a swap chain made with tearing
+/// or not ([`TEARING`]).
+pub(super) fn present_flags(tearing: bool) -> DXGI_PRESENT {
+    if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
 pub(super) struct Presenter {
@@ -290,6 +431,11 @@ pub(super) struct Presenter {
     /// before the underlying swap-chain COM reference is released.
     fsr_proxy: Option<crate::fsrfg::Proxy>,
     swap_chain: IDXGISwapChain3,
+    /// Whether the system has tearing and the setting allows it, whatever
+    /// the monitor's size.
+    allow_tearing: bool,
+    /// Whether the swap chain was made with tearing (a resize cannot change it).
+    tearing: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -319,7 +465,7 @@ impl Presenter {
         let _zone = palmline_tracy::zone!("swap chain Present (held for the pace)");
         let called = std::time::Instant::now();
         // SAFETY: our own live swap chain, under the presenter's lock.
-        let result = unsafe { self.swap_chain.Present(0, present_flags()) };
+        let result = unsafe { self.swap_chain.Present(0, present_flags(self.tearing)) };
         presented(result);
         if held.flown != 0 {
             present_ahead(held.flown, held.air, called.elapsed());
@@ -621,14 +767,32 @@ fn took(result: windows::core::HRESULT) -> bool {
     result.0 == 0
 }
 
-/// Whether the swap chain may be made again or resized now, given whether
-/// Streamline let go of its buffers ([`crate::slfg::resizing`]). If not, the
-/// presenter stays as it is and this present shows nothing; its frame's inputs
-/// are taken here (no tags follow), so the next frame has no earlier camera.
-fn swap_chain_may_change(released: bool) -> bool {
-    swap_chain_may_change_with(released, crate::dlssfg::for_streamline)
+/// Before the swap chain is resized or made again: presents sent ahead and
+/// frame generation can both hold back its buffers. Whether it may change
+/// now: our frame generation drained in time ([`crate::dlssfg::before_resize`])
+/// and Streamline let go of its buffers ([`crate::slfg::resizing`], not asked
+/// when ours did not). If not, the presenter stays as it is for a retry and
+/// this present shows nothing.
+fn prepare_swap_chain_change() -> bool {
+    settle_now(WHY_SYNC);
+    prepare_swap_chain_change_with(
+        || crate::dlssfg::before_resize().is_some(),
+        crate::slfg::resizing,
+        crate::dlssfg::for_streamline,
+    )
 }
 
+fn prepare_swap_chain_change_with<T>(
+    native_ready: impl FnOnce() -> bool,
+    sl_ready: impl FnOnce() -> bool,
+    take_frame: impl FnOnce(bool) -> Option<T>,
+) -> bool {
+    swap_chain_may_change_with(native_ready() && sl_ready(), take_frame)
+}
+
+/// Whether the swap chain may be made again or resized now, given whether
+/// frame generation let go of its buffers. If not, this frame's inputs are
+/// taken here (no tags follow), so the next frame has no earlier camera.
 fn swap_chain_may_change_with<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
     if !released {
         let _ = take_frame(false);
@@ -636,9 +800,43 @@ fn swap_chain_may_change_with<T>(released: bool, take_frame: impl FnOnce(bool) -
     released
 }
 
+/// What a present ends with: a present that showed nothing (`None`) lets
+/// go of what was submitted for it, its frame generation inputs
+/// (`discard_inputs`) and its colour without the interface
+/// (`discard_hudless`), so that no later present takes them.
+fn finish_present_step<T>(
+    presented: Option<T>,
+    discard_inputs: impl FnOnce(),
+    discard_hudless: impl FnOnce(),
+) -> Option<T> {
+    // The presenter's lock is let go of by now; each step takes and lets go
+    // of its own locks before the next.
+    presented.or_else(|| {
+        discard_inputs();
+        discard_hudless();
+        None
+    })
+}
+
+/// Before the swap chain is made again: frame generation's presenting side
+/// lets go of the old one (after any FSR proxy is disabled while its
+/// interface resources are alive), and the window is no longer the one
+/// shown in until a swap chain is made for it again.
+fn retire_for_recreate(p: &mut Presenter) {
+    let retired = crate::dlssfg::before_swap_chain_recreate(|| {
+        // Also retire windows whose destruction we did not observe.
+        window_destroyed(p.hwnd.0);
+        if let Some(proxy) = p.fsr_proxy.as_mut() {
+            proxy.disable(p.swap_chain.as_raw());
+        }
+    });
+    debug_assert!(retired.is_some(), "frame generation is drained by prepare_swap_chain_change");
+}
+
 #[cfg(test)]
 mod swap_chain_change_tests {
-    use super::swap_chain_may_change_with;
+    use super::{finish_present_step, prepare_swap_chain_change_with, swap_chain_may_change_with};
+    use crate::hudless::{Copied, discard_submitted_for_target, submit_copy, take_presented_copy};
 
     #[test]
     fn a_held_swap_chain_takes_this_frames_inputs_once() {
@@ -649,6 +847,84 @@ mod swap_chain_change_tests {
         }));
         assert_eq!(taken, [false]);
         assert!(swap_chain_may_change_with(true, |_| -> Option<()> { panic!("a released swap chain keeps the frame") }));
+    }
+
+    #[test]
+    fn a_native_timeout_never_asks_streamline_and_takes_the_frame_once() {
+        let mut taken = Vec::new();
+        let changed = prepare_swap_chain_change_with(
+            || false,
+            || panic!("Streamline is not asked to let go after our timeout"),
+            |enabled| {
+                taken.push(enabled);
+                None::<()>
+            },
+        );
+        assert!(!changed);
+        assert_eq!(taken, [false]);
+        let mut asked = false;
+        assert!(!prepare_swap_chain_change_with(
+            || true,
+            || {
+                asked = true;
+                false
+            },
+            |_| None::<()>,
+        ));
+        assert!(asked);
+        assert!(prepare_swap_chain_change_with(|| true, || true, |_| -> Option<()> {
+            panic!("a released swap chain keeps the frame")
+        }));
+    }
+
+    #[test]
+    fn only_a_skipped_present_discards_in_order() {
+        let steps = std::cell::RefCell::new(Vec::new());
+        let shown = finish_present_step(Some(false), || panic!("a shown frame keeps its inputs"), || {
+            panic!("a shown frame keeps its colour")
+        });
+        assert_eq!(shown, Some(false));
+        let skipped: Option<bool> =
+            finish_present_step(None, || steps.borrow_mut().push("inputs"), || steps.borrow_mut().push("hudless"));
+        assert_eq!(skipped, None);
+        assert_eq!(steps.into_inner(), ["inputs", "hudless"]);
+    }
+
+    const A: usize = 1;
+    const B: usize = 2;
+
+    /// Copies of targets A and B: 20 (A) and 21 (B) submitted, 22 (A) recorded only.
+    fn frame_20() -> (Vec<Copied<u32>>, Vec<Copied<u32>>) {
+        let mut pending = vec![
+            Copied { id: 20, target: A, texture: 720 },
+            Copied { id: 21, target: B, texture: 721 },
+            Copied { id: 22, target: A, texture: 722 },
+        ];
+        let mut submitted = Vec::new();
+        submit_copy(&mut pending, &mut submitted, 20);
+        submit_copy(&mut pending, &mut submitted, 21);
+        (pending, submitted)
+    }
+
+    #[test]
+    fn a_skipped_present_of_one_target_keeps_the_other_and_later_recordings() {
+        for fresh in [true, false] {
+            let (mut pending, mut submitted) = frame_20();
+            // A's present is skipped (a failed resize or a timeout): its submitted colour goes.
+            let skipped: Option<()> = finish_present_step(None, || {}, || {
+                drop(discard_submitted_for_target(&mut submitted, A));
+            });
+            assert_eq!(skipped, None);
+            // B's colour and A's recording not submitted yet stay.
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, 22);
+            assert_eq!(take_presented_copy(&mut submitted, B).0, Some(721));
+            // A's next present never takes the skipped frame's colour.
+            if fresh {
+                submit_copy(&mut pending, &mut submitted, 22);
+            }
+            assert_eq!(take_presented_copy(&mut submitted, A).0, fresh.then_some(722));
+        }
     }
 }
 
@@ -846,8 +1122,22 @@ impl Host {
     /// on the host is the common layout (`crate::barriers`): the copy and
     /// the draws read them there, bracketed like any of the layer's own at
     /// a submission if they are not. `None` if nothing was shown; else, in
-    /// diagnostics builds, whether the frame was black.
+    /// diagnostics builds, whether the frame was black. A frame not shown
+    /// lets go of what was submitted for it ([`finish_present_step`]).
     pub(crate) fn present(
+        &self,
+        shown: &crate::resource::HostTexture,
+        over: &[std::sync::Arc<crate::resource::HostTexture>],
+        frame: u64,
+    ) -> Option<bool> {
+        finish_present_step(
+            self.present_frame(shown, over, frame),
+            crate::dlssfg::discard_skipped_present,
+            || crate::hudless::discard_skipped_present(&shown.texture),
+        )
+    }
+
+    fn present_frame(
         &self,
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
@@ -911,9 +1201,7 @@ impl Host {
             && (SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd))
         {
             // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            if !swap_chain_may_change(crate::slfg::resizing()) {
+            if !prepare_swap_chain_change() {
                 return None;
             }
             tracing::warn!(
@@ -921,15 +1209,12 @@ impl Host {
                 frame,
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
-            // Also retire windows whose destruction we did not observe.
-            window_destroyed(p.hwnd.0);
-            if let Some(p) = presenter.as_mut()
-                && let Some(proxy) = p.fsr_proxy.as_mut()
-            {
-                proxy.disable(p.swap_chain.as_raw());
+            if let Some(p) = presenter.as_mut() {
+                retire_for_recreate(p);
             }
             let idle = !crate::xefg::active() || self.graphics_idle(XEFG_IDLE);
             *presenter = None;
+            crate::rr::on_swap_chain_recreated();
             // Every proxy reference is gone with it; the card has settled.
             crate::xefg::retire("its window was destroyed", std::time::Duration::from_millis(500), idle);
             // Below, the swap chain is made again only for a window the title has. Not in
@@ -951,9 +1236,10 @@ impl Host {
             );
             settle_now(WHY_SYNC);
             let idle = self.graphics_idle(XEFG_IDLE);
-            crate::dlssfg::before_resize();
+            let _ = crate::dlssfg::before_resize();
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
+            crate::rr::on_swap_chain_recreated();
             crate::xefg::retire("an unsupported format", std::time::Duration::from_millis(500), idle);
             crate::xefg::refuse();
         }
@@ -982,16 +1268,42 @@ impl Host {
                 }
             };
         }
+        // Whether the swap chain still fits its monitor: one larger than it
+        // is made without tearing, and a resize cannot change that flag, so
+        // a change of size or of monitor across that bound makes the swap
+        // chain again. Read again periodically too: a title window the layer
+        // does not see the messages of never says it was moved.
+        let mut resize = None;
+        if let Some(p) = presenter.as_ref() {
+            let buffers_changed = (p.width, p.height, p.format) != (width, height, format);
+            if buffers_changed || MONITOR_CHANGED.load(Ordering::Relaxed) || frame.is_multiple_of(64) {
+                MONITOR_CHANGED.store(false, Ordering::Relaxed);
+                let policy = match monitor_rect_pixels(p.hwnd) {
+                    Some(rect) => SwapChainPolicy::new((width, height), Some(pixel_size(rect)), p.allow_tearing),
+                    None => SwapChainPolicy { oversized: OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed), tearing: p.tearing },
+                };
+                match policy.resize_action(p.tearing, buffers_changed) {
+                    ResizeAction::Recreate => {
+                        if !self.recreate_presenter(&mut presenter, width, height, format, frame) {
+                            // A move between monitors may have been the only notice.
+                            MONITOR_CHANGED.store(true, Ordering::Relaxed);
+                            return None;
+                        }
+                    }
+                    ResizeAction::Resize => resize = Some(policy),
+                    // A move between monitors can change only the comparison when tearing is off.
+                    ResizeAction::Keep => OVERSIZED_SWAPCHAIN.store(policy.oversized, Ordering::Relaxed),
+                }
+            }
+        }
         let p = presenter.as_mut()?;
         if !p.kept.is_empty() {
             let finished = FINISHED.load(Ordering::Acquire);
             p.kept.retain(|(flown, _)| *flown > finished);
         }
-        if (p.width, p.height, p.format) != (width, height, format) {
+        if let Some(policy) = resize {
             // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            if !swap_chain_may_change(crate::slfg::resizing()) {
+            if !prepare_swap_chain_change() {
                 return None;
             }
             if p.intel {
@@ -1012,11 +1324,12 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(count, width, height, format, swap_chain_flags())
+                    .ResizeBuffers(count, width, height, format, swap_chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    policy.publish();
                     OUTPUT_SIZE.store(
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
@@ -1254,7 +1567,7 @@ impl Host {
                     && !crate::xefg::active()
                     && crate::dlssfg::generated_each() == 0
                     && crate::dlssfg::running().is_none()
-                    && crate::reflex::presenting() == 0;
+                    && !crate::reflex::active();
                 let due = if paced {
                     p.pace.ready(now)
                 } else {
@@ -1308,7 +1621,7 @@ impl Host {
                         super::fail(format_args!("the present queue could not wait for the frame's copy ({e})"));
                     }
                 }
-                let result = p.swap_chain.Present(0, present_flags());
+                let result = p.swap_chain.Present(0, present_flags(p.tearing));
                 if intel {
                     crate::xefg::after_present(&p.swap_chain, result.is_ok());
                 }
@@ -1336,6 +1649,59 @@ impl Host {
         }
     }
 
+    /// Makes the swap chain again for the window it presents into, at
+    /// `width` x `height` in `format`: its tearing flag, which a resize
+    /// cannot change, no longer fits its size on its monitor. False if it
+    /// may not change now (the presenter is kept for a retry) or no swap
+    /// chain was made (there is no presenter; the next present makes one).
+    fn recreate_presenter(
+        &self,
+        presenter: &mut Option<Presenter>,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        frame: u64,
+    ) -> bool {
+        if presenter.is_none() || !prepare_swap_chain_change() {
+            return false;
+        }
+        // Intel's work on the queue it was given has run, or the change waits.
+        if crate::xefg::active() && !self.graphics_idle(XEFG_IDLE) {
+            tracing::warn!("XeSS frame generation: the graphics queue did not finish in time; the swap chain is made again later");
+            return false;
+        }
+        let Some(p) = presenter.as_mut() else { return false };
+        let hwnd = p.hwnd;
+        tracing::info!(
+            width,
+            height,
+            frame,
+            "swap chain: made again, its size on its monitor changes whether it may tear"
+        );
+        retire_for_recreate(p);
+        *presenter = None;
+        crate::rr::on_swap_chain_recreated();
+        // Every proxy reference is gone with it; the card has settled.
+        crate::xefg::retire("the swap chain is made again", std::time::Duration::from_millis(500), true);
+        let made = self.create_presenter_for_hwnd(hwnd, width, height, format).or_else(|e| {
+            tracing::warn!(error = %e, "swap chain: not made again for its window; a window to present into is chosen again");
+            self.presenter(width, height, format)
+        });
+        match made {
+            Ok(p) => {
+                *presenter = Some(p);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "swap chain: not made");
+                false
+            }
+        }
+    }
+
+    /// A swap chain for the title's window (or one of the layer's own where
+    /// the title has none), which then takes the display mode asked for at
+    /// the start (`PALMLINE_DISPLAY_MODE`).
     fn presenter(
         &self,
         width: u32,
@@ -1346,6 +1712,20 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        let presenter = self.create_presenter_for_hwnd(hwnd, width, height, format)?;
+        apply_startup_display_mode(presenter.hwnd);
+        Ok(presenter)
+    }
+
+    /// A swap chain for window `hwnd`; what is known of it (its window, size
+    /// and tearing) is made known only once it is made.
+    fn create_presenter_for_hwnd(
+        &self,
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> windows::core::Result<Presenter> {
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -1360,52 +1740,18 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = palmline_core::switch::on("PALMLINE_NO_TEARING");
-            // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
-            // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    tracing::info!(
-                        "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
-                        if width > mw || height > mh {
-                            " (larger than the monitor: scaled down to show)"
-                        } else {
-                            ""
-                        }
-                    );
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
-            PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
-            OUTPUT_SIZE.store(
-                u64::from(width) << 32 | u64::from(height),
-                Ordering::Relaxed,
-            );
-            TEARING.store(
-                !no_tearing && !oversized && asked.is_ok() && tearing.as_bool(),
-                Ordering::Relaxed,
-            );
+            let allow_tearing =
+                asked.is_ok() && tearing.as_bool() && !palmline_core::switch::on("PALMLINE_NO_TEARING");
+            // Never with tearing where the swap chain is larger than its monitor
+            // ([`SwapChainPolicy`]).
+            let monitor = monitor_rect_pixels(hwnd).map(pixel_size);
+            let policy = SwapChainPolicy::new((width, height), monitor, allow_tearing);
+            if let Some((mw, mh)) = monitor {
+                tracing::info!(
+                    "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
+                    if policy.oversized { " (larger than the monitor: scaled down to show)" } else { "" }
+                );
+            }
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -1417,7 +1763,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
+                Flags: swap_chain_flags(policy.tearing).0 as u32,
                 ..Default::default()
             };
             // Made before any swap chain: nothing after Intel's can fail and
@@ -1489,42 +1835,27 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
+            policy.publish();
+            PRESENT_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
+            OUTPUT_SIZE.store(
+                u64::from(width) << 32 | u64::from(height),
+                Ordering::Relaxed,
+            );
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
-            // Apply startup display mode (`PALMLINE_DISPLAY_MODE=borderless|fullscreen|windowed`)
-            // asynchronously via PostMessageW to the window thread so we never deadlock the
-            // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
-            let display_mode = std::env::var("PALMLINE_DISPLAY_MODE")
-                .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            match display_mode.as_str() {
-                "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd),
-                        WM_APP_BORDERLESS,
-                        windows::Win32::Foundation::WPARAM(0),
-                        windows::Win32::Foundation::LPARAM(0),
-                    );
-                    tracing::info!(
-                        mode = %display_mode,
-                        "display mode: borderless fullscreen queued on window thread"
-                    );
-                }
-                _ => {}
-            }
             tracing::info!(
                 width,
                 height,
                 format = format.0,
                 buffers = desc.BufferCount,
-                tearing = TEARING.load(Ordering::Relaxed),
+                tearing = policy.tearing,
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 fsr_proxy,
                 swap_chain,
+                allow_tearing,
+                tearing: policy.tearing,
                 width,
                 height,
                 format,

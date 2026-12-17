@@ -129,8 +129,9 @@ pub(crate) use hold::{Batch, batch, grouped};
 pub(crate) use leave_out::left_out;
 pub use residency::configure_graphics_pipeline_residency;
 pub(crate) use waits::{ready, take_waits_in_play, waiting};
+pub(in crate::pipeline) use waits::{GAMEPLAY, prefetch};
 pub(crate) use watchdog::feed_watchdog_at;
-pub(crate) use workers::{memory_cap, total_ram_gib};
+pub(crate) use workers::{memory_cap, total_ram_gib, wake_workers};
 pub(crate) use world_load::{render_phases_built, render_phases_hooked};
 
 // What this file uses of its parts itself.
@@ -145,6 +146,8 @@ use guard::{append_line, format_bad_entry, has_strike, is_hex, parse_bad_keys, s
 #[cfg(test)]
 use hold::{PRELOAD_FLUSH_S, flush_limit_s, flushed, group_digits, preload_asked};
 #[cfg(test)]
+use hold::preload_exit_code;
+#[cfg(test)]
 use leave_out::{AMD_MESH_ASKED, AMD_MESH_RX9000, amd_leave_out_list, amd_rx9000};
 #[cfg(test)]
 use priority::{
@@ -152,7 +155,7 @@ use priority::{
     boost_target, raise_marked, set_own_priority, worker_id,
 };
 use residency::{
-    DRAWN_COMMIT_CHECK_STRIDE, DRAWN_COMMIT_LOW, KEPT_COMPUTE, KEPT_FOR_DRAWS, KEPT_PLAYED,
+    AMD_SKIPPED_UNASKED, DRAWN_COMMIT_CHECK_STRIDE, DRAWN_COMMIT_LOW, KEPT_COMPUTE, KEPT_FOR_DRAWS, KEPT_PLAYED,
     RELEASED, keep_drawn_pipeline, keep_graphics_pipelines, keeps_quad_variant,
     kept_under_commit_guard, refresh_drawn_commit_guard,
 };
@@ -161,7 +164,7 @@ use residency::{
     DRAWN_LOW_COMMIT_HEADROOM_BYTES, SystemCommit, drawn_commit_headroom_low,
     parse_keep_drawn_pipelines,
 };
-use waits::{made_one, waits_for_all};
+use waits::{keep_compute, made_one, waits_for_all};
 #[cfg(test)]
 use waits::{
     BLOCKED_US, BudgetedWait, LONG_WAIT, budgeted_wait, long_in_play, parse_wait_budget,
@@ -224,6 +227,11 @@ pub(crate) struct Pending {
     /// `wait_for` / inline `claim()` while a worker is building the PSO, while
     /// preserving strictly-later-frame full-wait protection (#335).
     dropped_frame: AtomicU64,
+    /// An in-world wait for a worker making it ran past its limit
+    /// (`waits::world_wait_limit`, `PALMLINE_PSO_WAIT_LIMIT`): later draws and
+    /// dispatches with it take only the frame's budget and leave it to its
+    /// worker, dropped until it is made.
+    slow: AtomicBool,
     /// A title thread waited for it (`waits::waiting_for`): its creation counts
     /// towards the in-play split, whichever thread made it
     /// ([`super::blobs::in_play`]).
@@ -281,6 +289,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            slow: AtomicBool::new(false),
             waited: AtomicBool::new(false),
             base: None,
         }
@@ -305,6 +314,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            slow: AtomicBool::new(false),
             waited: AtomicBool::new(false),
             base: Some(base.clone()),
         }
@@ -427,7 +437,9 @@ impl Pending {
         // One a background worker makes while the memory lets it keep them
         // (`background::keep_next`).
         let background = background::keeps_here();
-        let keep_resident = (compute && !defer_compute)
+        // (`PALMLINE_KEEP_COMPUTE=dispatched`) Only the compute pipelines earlier
+        // runs dispatched, while dispatches wait for theirs ([`keep_compute`]).
+        let keep_resident = (compute && !defer_compute && keep_compute(&self.key))
             || keep_quad
             || keep_graphics_pipelines()
             || keep_drawn
@@ -435,13 +447,22 @@ impl Pending {
             || played
             || background;
         let warming = self.needs_blob_only(keep_resident);
+        // On AMD under Windows an unasked graphics pipeline made only for its
+        // blob is left for its first draw ([`skips_blob_only_on_amd`]).
+        let amd_skip = skips_blob_only_on_amd(
+            amd_blob_only_skip_here(),
+            compute,
+            self.base.is_some(),
+            warming,
+            preload_asked_env(),
+        );
         // Counted in play when a title thread waited for it, read once it is
         // made (`waits::waiting_for`).
         let waited = || self.waited.load(Ordering::Relaxed);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming && !amd_skip { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -450,7 +471,7 @@ impl Pending {
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
-            skip,
+            skip || amd_skip,
             || {
                 forget_described();
                 let (made, passed) = super::blobs::in_play(waited, || super::blobs::unless_on_disk(warming, host));
@@ -481,10 +502,15 @@ impl Pending {
         );
         // Passed over and released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
-        if passed_over {
+        if amd_skip {
+            // Released unmade; a draw that asked meanwhile is still made after all.
+            if warmed.is_none() {
+                AMD_SKIPPED_UNASKED.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
         }
-        if skipped {
+        if skipped && !amd_skip {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
@@ -799,6 +825,51 @@ fn release_refused(asked: u64, world: bool, commit_low: bool) -> bool {
 /// draw asked for meanwhile is made after all, and is counted as made.
 fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
     (released, released && skip)
+}
+
+/// Whether an unasked graphics pipeline made only for its blob is left for its
+/// first draw: on AMD under Windows (`amd`) its blob is a key into the driver's
+/// own cache (DxcCache), not code, and making the tens of thousands nothing
+/// draws only for their blobs can fill that cache before the few the session
+/// draws are in it, which then compile again at their draw. Compute pipelines
+/// and quad mask variants keep their warm-up, and so does a preload run, which
+/// makes every graphics pipeline.
+fn skips_blob_only_on_amd(amd: bool, compute: bool, is_quad_variant: bool, warming: bool, preload: bool) -> bool {
+    amd && warming && !compute && !is_quad_variant && !preload
+}
+
+/// Whether [`skips_blob_only_on_amd`] applies on this host: an AMD card under
+/// Windows (not under Wine, where the driver's cache is another), unless
+/// `PALMLINE_AMD_SKIP_UNASKED` is an off word (then every such pipeline is
+/// made for its blob, as before). Read once; said once where it applies.
+fn amd_blob_only_skip_here() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let windows_amd = guard::amd_host() && !crate::host::on_wine();
+        if !windows_amd {
+            return false;
+        }
+        let on = amd_skip_unasked_wanted(palmline_core::switch::asked("PALMLINE_AMD_SKIP_UNASKED"));
+        if on {
+            tracing::info!(
+                "pipelines: AMD under Windows, graphics pipelines nothing has drawn are left for their first draw \
+                 instead of made for their blob (PALMLINE_AMD_SKIP_UNASKED=0 makes them)"
+            );
+        }
+        on
+    })
+}
+
+/// `PALMLINE_AMD_SKIP_UNASKED` as read: on unless an off word.
+fn amd_skip_unasked_wanted(asked: Option<bool>) -> bool {
+    asked != Some(false)
+}
+
+/// `PALMLINE_PRELOAD` as [`hold::preload_asked`] reads it, read once: it is fixed for
+/// the process, and [`Pending::make`] asks for every pipeline.
+fn preload_asked_env() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| hold::preload_asked(std::env::var("PALMLINE_PRELOAD").ok().as_deref()))
 }
 
 /// Forgets what this thread's last description left for the warm manifest

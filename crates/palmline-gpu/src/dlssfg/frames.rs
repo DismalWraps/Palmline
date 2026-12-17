@@ -62,7 +62,8 @@ fn switch(
             p.wait();
             p.land();
             if midframe::midframe_on() {
-                p.mid.drain(&p.fence);
+                let step = p.interval / (current.max(1) + 1);
+                p.mid.drain(&p.fence, step);
             }
         }
         forget_inputs();
@@ -76,6 +77,9 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            // What the midframe pacer saw belongs to the count before.
+            midframe::disarm();
+            p.mid.forget();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -623,20 +627,24 @@ pub(crate) fn present(
     // even steps of its frame time.
     let before = p.sent;
     p.show(host, Shown::Generated(0));
+    // On the queue from here; `now`, the title's present, is a generation's
+    // preparation earlier and stays the start of the pictures' times.
+    let sent = std::time::Instant::now();
     // At 2x on one graphics queue: the title's picture at a point of the
-    // next frame's lists (`midframe::graphics_submitted`).
+    // next frame's lists (`midframe::graphics_submitted`), not while the
+    // card's queue is short.
     if midframe::midframe_on() {
         let lists = midframe::LISTS.swap(0, Relaxed);
         let target = p.mid.arm(lists, each);
-        if p.sent > before {
-            p.mid.watch(p.sent, true, false);
-            midframe::TARGET.store(target, std::sync::atomic::Ordering::Release);
+        if p.sent > before && each == 1 {
+            p.mid.watch(p.sent, sent, true, false);
+            midframe::TARGET.store(p.mid.target_for_present(target), std::sync::atomic::Ordering::Release);
         } else {
             midframe::disarm();
         }
     }
     // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some((p.sent, now));
+    p.anchor = pace_from_made().then_some(super::pacing::Anchor { value: p.sent, since: now, sent });
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -649,10 +657,47 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// On a timeout the swap chain is kept and the change is tried again at the
+/// title's next present (`None`).
+pub(crate) fn before_resize() -> Option<()> {
+    let Ok(drained) = take_for_resize() else {
+        let _ = super::for_streamline(false);
+        return None;
+    };
+    *held(&PRESENTING) = drained;
+    Some(())
+}
+
+/// The swap chain is about to be made again: the presenting side is drained,
+/// then `disable_proxy` lets the host disable a proxy while its interface
+/// resources are still alive, and the presenting side goes with its
+/// reference to the old swap chain (DXGI makes no other flip-model swap
+/// chain for the window while one is left). The next present of the title
+/// makes it again. On a timeout the presenting side and its proxy stay as
+/// they are for another attempt (`None`).
+pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option<()> {
+    let Ok(old) = take_for_resize() else {
+        let _ = super::for_streamline(false);
+        return None;
+    };
+    // Otherwise `switch`'s path for unchanged settings would not make it again.
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    disable_proxy();
+    if old.is_some() {
+        forget_inputs();
+    }
+    drop(old);
+    Some(())
+}
+
+/// The host has title presents take turns with resizes and retirement.
+/// Taking the presenting side out of its slot stops the pacer and midframe
+/// submissions while the wait runs without the lock of [`PRESENTING`]. A
+/// timeout puts it back as it was, for either caller.
+fn take_for_resize() -> Result<Option<Presenting>, ()> {
     midframe::disarm();
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(mut p) = held(&PRESENTING).take() else { return Ok(None) };
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -660,6 +705,20 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    // A wait that timed out does not make the buffers safe to let go of.
+    // (A removed device's fence: nothing more will run.)
+    if !crate::completion::fence_reached(&p.fence, p.sent)
+        && crate::completion::read(&p.fence) != crate::completion::LOST
+    {
+        *held(&PRESENTING) = Some(p);
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("frame generation: the card is still busy after 2 s; the swap chain change is tried again at the next frame (said once)");
+        });
+        return Err(());
+    }
+    p.land();
+    Ok(Some(p))
 }
 
 /// Logs a 10 s FSR frame-generation heartbeat without clearing `diagnostics` counters.

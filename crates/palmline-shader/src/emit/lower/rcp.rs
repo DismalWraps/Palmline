@@ -175,7 +175,6 @@ pub(super) const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
 pub(super) const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
 
 /// [`Lower::f16_bits_rne`] on the CPU, op for op; `ftz` flushes the `fadd`'s denormals.
-#[cfg(test)]
 pub(crate) fn f16_bits_rne_model(x: u32, ftz: bool) -> u32 {
     let flush = |v: u32| if ftz && v & 0x7F80_0000 == 0 { v & 0x8000_0000 } else { v };
     let a = x & 0x7FFF_FFFF;

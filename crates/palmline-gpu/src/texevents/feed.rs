@@ -177,7 +177,10 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| {
+                q.objects.push(ObjectUpload { host: host.clone(), buffer, copies });
+                super::drain::HAS_OBJECTS.store(true, std::sync::atomic::Ordering::Release);
+            });
             fed.push((resource, host));
         }
     });

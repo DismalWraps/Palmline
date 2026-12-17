@@ -9,14 +9,16 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
+use crate::askwhy::Ask;
 #[cfg(feature = "diagnostics")]
 use crate::hostmem::Pool;
 
 use super::{dred_on, host, transition};
+use super::ready;
 #[cfg(feature = "diagnostics")]
 use super::timing_on;
 use super::buffers::{legal_for, use_class};
-use super::deferred::Deferred;
+use super::deferred::{Deferred, Step};
 use super::failure::fail;
 use super::flights::PreludeNotes;
 use super::landing::FILL_LATE;
@@ -25,8 +27,55 @@ use super::plane::{record_plane_pass, record_twin_copy};
 use super::reuse::FastMap;
 use super::scratch::{Counted, Scratch, give_chunks};
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Sets of a list's `held_lately`, two places each: two copies whose
+/// addresses fall in one set (alternating views of two buffers) both stay
+/// there and take no lock.
+const HELD_LATELY_SETS: usize = 64;
+pub(super) type HeldLately = [HeldSet; HELD_LATELY_SETS];
+
+/// Two places of `held_lately`, the one remembered last first.
+#[derive(Default)]
+pub(super) struct HeldSet([std::sync::atomic::AtomicUsize; 2]);
+
+impl HeldSet {
+    #[inline(always)]
+    fn contains(&self, copy: usize) -> bool {
+        self.0[0].load(Ordering::Relaxed) == copy || self.0[1].load(Ordering::Relaxed) == copy
+    }
+
+    /// Called under the deferred lock, after the list holds the copy.
+    #[inline]
+    fn remember(&self, copy: usize) {
+        let [first, second] = &self.0;
+        let old = first.load(Ordering::Relaxed);
+        if old != 0 {
+            if second.load(Ordering::Relaxed) == 0 {
+                second.store(copy, Ordering::Relaxed);
+                return;
+            }
+            second.store(old, Ordering::Relaxed);
+        }
+        first.store(copy, Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        for place in &self.0 {
+            place.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The set of `held_lately` copy `copy` goes in.
+#[inline(always)]
+fn held_lately_set(copy: usize) -> usize {
+    const _: () = assert!(HELD_LATELY_SETS == 64);
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
+
+/// An empty `held_lately`.
+pub(super) fn no_held_lately() -> HeldLately {
+    std::array::from_fn(|_| HeldSet::default())
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -44,7 +93,7 @@ pub(crate) struct HostList {
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
-    pub(super) held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    pub(super) held_lately: HeldLately,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     pub(super) scratch: Mutex<Scratch>,
@@ -72,6 +121,15 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     pub(super) has_barrier: std::sync::atomic::AtomicBool,
+    /// True when `Deferred::wrote`, `Deferred::readbacks` and
+    /// `Deferred::open_uses` may be non-empty, so a submission asks most
+    /// lists, which have none, without a lock. Set with `deferred` locked,
+    /// after the entry is in; the recording's writes are visible to the
+    /// submission through the order the title itself keeps between the two,
+    /// as for `has_barrier`.
+    pub(super) has_wrote_textures: std::sync::atomic::AtomicBool,
+    pub(super) has_readback_writes: std::sync::atomic::AtomicBool,
+    pub(super) has_open_uses: std::sync::atomic::AtomicBool,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -101,12 +159,20 @@ pub(crate) struct HostList {
     /// this list ends, copying the textures read through readback buffers
     /// that it wrote, made when it is first needed.
     pub(super) behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
-    /// The leases of the allocators the list, its prelude and its list
+    /// For `crate::rr`: the list that runs ahead of this one and its prelude
+    /// with the conversion of the G-buffer left to the submission
+    /// ([`HostList::rr_prelude`]), made when one is first left to it.
+    pub(super) rr_prelude: OnceLock<Option<ID3D12GraphicsCommandList7>>,
+    /// The leases of the allocators the list, its preludes and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
-    /// [`LEASE_BEHIND`]), held until that recording is done with: the list
-    /// is opened again, given back ([`HostList::release`]) or dropped. The
-    /// list's is `None` once given back: it holds nothing to run then.
-    pub(super) leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
+    /// [`LEASE_BEHIND`], [`LEASE_RR_PRELUDE`]), held until that recording is
+    /// done with: the list is opened again, given back
+    /// ([`HostList::release`]) or dropped. The list's is `None` once given
+    /// back: it holds nothing to run then.
+    pub(super) leases: Mutex<[Option<crate::allocators::Lease>; 4]>,
+    /// The list behind's last recording, where that went into a list opened
+    /// ahead ([`ready`]) instead of `behind`: held as [`LEASE_BEHIND`] is.
+    pub(super) behind_ready: Mutex<Option<ready::Slot>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pub(super) pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
@@ -145,6 +211,10 @@ pub(crate) struct HostList {
     pub(super) repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     pub(super) hudless: std::sync::atomic::AtomicU64,
+    /// What ray reconstruction keeps of the recording (`crate::rr`): the
+    /// G-buffer passes it drew, every list's from its submission on, and the
+    /// conversion it left to that.
+    pub(crate) rr: crate::rr::OnList,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -214,6 +284,7 @@ pub(super) type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 pub(super) const LEASE_BEHIND: usize = 2;
+const LEASE_RR_PRELUDE: usize = 3;
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -257,11 +328,87 @@ pub(super) struct Named {
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     pub(super) write: bool,
+    /// The place in [`HostList::entries`] of its last barrier of the whole
+    /// texture, while no barrier of a part of it came after ([`enter_layout`]).
+    pub(super) whole_at: Option<usize>,
+    /// The layer took it to another layout and back inside the list
+    /// ([`HostList::note_bracket`]).
+    pub(super) bracket: bool,
+}
+
+/// Adds to `entries` that a barrier leaves the subresources `sub` of `copy`
+/// in `layout`. A barrier of the whole texture right behind another of the
+/// whole texture (`whole_at`, of the same copy) replaces that one's layout,
+/// which nothing can see any more; behind one of a part it is added, as the
+/// part's entry would otherwise be applied over it.
+fn enter_layout<T: Clone>(
+    entries: &mut Vec<(T, [u32; 6], u32)>,
+    whole_at: &mut Option<usize>,
+    copy: &T,
+    sub: [u32; 6],
+    layout: u32,
+) {
+    let whole = sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0;
+    if whole && let Some(entry) = whole_at.and_then(|at| entries.get_mut(at)) {
+        entry.2 = layout;
+        return;
+    }
+    *whole_at = whole.then_some(entries.len());
+    entries.push((copy.clone(), sub, layout));
+}
+
+#[cfg(test)]
+mod layout_entry_tests {
+    use super::enter_layout;
+    use crate::barriers::{WHOLE, resolve_subresource_layout};
+
+    const PART: [u32; 6] = [1, 0, 0, 0, 0, 0];
+
+    /// The layout of `subresource` of the copy `copy` (three mips, left in
+    /// layout 1 before) after `entries`.
+    fn layout(entries: &[(u8, [u32; 6], u32)], copy: u8, subresource: u32) -> Option<u32> {
+        let own = entries.iter().filter(|e| e.0 == copy).map(|e| (e.1, e.2));
+        resolve_subresource_layout([3, 1, 1], 1, own, subresource)
+    }
+
+    #[test]
+    fn whole_behind_whole_takes_its_place_even_with_another_copy_between() {
+        let (mut entries, mut a, mut b) = (Vec::new(), None, None);
+        enter_layout(&mut entries, &mut a, &0, WHOLE, 2);
+        enter_layout(&mut entries, &mut b, &1, WHOLE, 3);
+        enter_layout(&mut entries, &mut a, &0, WHOLE, 4);
+        assert_eq!(entries, [(0, WHOLE, 4), (1, WHOLE, 3)]);
+        assert_eq!((layout(&entries, 0, 2), layout(&entries, 1, 2)), (Some(4), Some(3)));
+    }
+
+    #[test]
+    fn a_part_between_two_wholes_keeps_the_order() {
+        let (mut entries, mut at) = (Vec::new(), None);
+        enter_layout(&mut entries, &mut at, &0, WHOLE, 2);
+        enter_layout(&mut entries, &mut at, &0, PART, 5);
+        assert_eq!((at, layout(&entries, 0, 0), layout(&entries, 0, 1)), (None, Some(2), Some(5)));
+        enter_layout(&mut entries, &mut at, &0, WHOLE, 6);
+        assert_eq!((at, entries.len(), layout(&entries, 0, 1)), (Some(2), 3, Some(6)));
+        // And the new whole is the one replaced from here on.
+        enter_layout(&mut entries, &mut at, &0, WHOLE, 7);
+        assert_eq!((entries.len(), layout(&entries, 0, 0), layout(&entries, 0, 1)), (3, Some(7), Some(7)));
+    }
+
+    #[test]
+    fn a_cleared_list_starts_over() {
+        let (mut entries, mut at) = (Vec::new(), None);
+        enter_layout(&mut entries, &mut at, &0, WHOLE, 2);
+        // `HostList::clear` drops the names, and their places, first.
+        entries.clear();
+        at = None;
+        enter_layout(&mut entries, &mut at, &0, WHOLE, 3);
+        assert_eq!((entries.as_slice(), at), ([(0, WHOLE, 3)].as_slice(), Some(0)));
+    }
 }
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], write: false, whole_at: None, bracket: false }
     }
 }
 
@@ -429,7 +576,7 @@ impl HostList {
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         self.clear();
-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None, None];
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -439,7 +586,7 @@ impl HostList {
         self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
     }
 
-    /// Opens `list` (this list, its prelude or its list behind: `side`, a
+    /// Opens `list` (this list, a prelude or its list behind: `side`, a
     /// place in [`HostList::leases`]) on one of this thread's allocators;
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
@@ -471,14 +618,18 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             deferred.clear();
+            self.has_wrote_textures.store(false, Ordering::Relaxed);
+            self.has_readback_writes.store(false, Ordering::Relaxed);
+            self.has_open_uses.store(false, Ordering::Relaxed);
             for held in &self.held_lately {
-                held.store(0, Ordering::Relaxed);
+                held.clear();
             }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
+        self.keep_behind(None);
         self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -493,6 +644,7 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.rr.clear();
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -532,7 +684,10 @@ impl HostList {
             self.own_use(copy, wanted);
         }
         if crate::copyback::writes(legal) {
-            self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            let mut deferred = self.deferred();
+            deferred.wrote.entry(resource as usize).or_insert_with(|| copy.clone());
+            self.has_wrote_textures.store(true, Ordering::Relaxed);
+            drop(deferred);
             // Diagnostics: a GPU writer of a texture whose lock writes go
             // into its host copy (`crate::texevents` `lock_written`).
             #[cfg(feature = "diagnostics")]
@@ -593,6 +748,121 @@ impl HostList {
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
     }
 
+    /// For `crate::rr`: whether there is a list for a conversion of the
+    /// G-buffer left to the submission ([`HostList::rr_prelude`]). Made here,
+    /// while the list records: a submission has nothing to fall back on.
+    pub(crate) fn has_rr_side(&self) -> bool {
+        let side = self.rr_prelude.get_or_init(|| host()?.prelude_list()?.cast().ok());
+        side.is_some()
+    }
+
+    /// At submission: the list that runs ahead of this one and its prelude
+    /// with the conversion of the G-buffer left to it, if it has one
+    /// (`crate::rr::OnList::prelude`), and the title textures that reads,
+    /// each once, as the scopes take them ([`scopes::Scopes`]): its barriers
+    /// sync on both sides. They go into `noted`. Asked once the layouts of
+    /// every list ahead of this one are stated ([`HostList::layouts_submitted`]),
+    /// and of none behind.
+    ///
+    /// Where no G-buffer can be read (`crate::rr::settle`), the prelude writes
+    /// neutral guide defaults through the guides' immutable clear heap (zero
+    /// descriptor-ring slots needed) and marks only this RR feature's history
+    /// token dirty (`crate::rr::prelude_skipped`). If recording into the kept
+    /// side list fails, falls back to a one-shot `CLEAR_ONLY` command list so
+    /// stale guides are never silently left behind on ordinary failures.
+    ///
+    /// `earlier`: this list is in the submission once before already. Its
+    /// conversion went ahead of that run, and the side list it was recorded
+    /// into has not run yet: it is not recorded again.
+    pub(super) fn rr_prelude(
+        &self,
+        noted: &mut PreludeNotes,
+        earlier: impl FnOnce() -> bool,
+    ) -> Option<(ID3D12CommandList, Vec<(usize, bool, bool)>)> {
+        let pass = self.rr.prelude()?;
+        if earlier() {
+            return None;
+        }
+        let source = match crate::rr::settle(self, &pass) {
+            Ok(source) => Some(source),
+            Err(why) => {
+                crate::rr::prelude_skipped(&pass.history, format_args!("{why}"));
+                None
+            }
+        };
+        let (list, used_source) = match self.rr_prelude_first(&pass, source.as_ref()) {
+            Ok(list) => (list, source),
+            Err(e) => {
+                // (With no source it is told already: one frame counts once.)
+                if source.is_some() {
+                    crate::rr::prelude_skipped(&pass.history, format_args!("{e}"));
+                }
+                match self.rr_prelude_clear_fallback(&pass) {
+                    Ok(list) => (list, None),
+                    Err(_) => return None,
+                }
+            }
+        };
+        let textures = used_source.map(|s| s.textures).unwrap_or_default();
+        for &(key, moved) in &textures {
+            if moved { &mut noted.moves } else { &mut noted.sampled }.push(key);
+        }
+        Some((list, textures.iter().map(|&(key, _)| (key, false, false)).collect()))
+    }
+
+    /// [`HostList::rr_prelude`]'s normal recording into the kept side list
+    /// using the pass's own reserved ring slot (or the guides' immutable
+    /// `clear_heap` when `source` is `None`).
+    fn rr_prelude_first(
+        &self,
+        pass: &crate::rr::Prelude,
+        source: Option<&crate::rr::Source>,
+    ) -> Result<ID3D12CommandList, String> {
+        let list7 = self.rr_prelude.get().and_then(Option::as_ref).ok_or("it has no list of its own")?;
+        // SAFETY: a list in a submission twice records this once
+        // ([`HostList::rr_prelude`]'s `earlier`), and a host list is
+        // submitted again only after its last submission has finished, so
+        // this side list and the pass's reserved ring slot have finished
+        // their prior run. It
+        // goes to the card right behind the lists ahead of this one, whose
+        // layouts `source` was worked out from, and this list is not reset
+        // before it has run.
+        let recorded = unsafe {
+            self.open_side(LEASE_RR_PRELUDE, list7).and_then(|()| {
+                crate::cardzones::layer(list7, false, crate::rr::ZONE);
+                pass.record(list7, source);
+                crate::cardzones::layer_close(list7);
+                list7.Close()
+            })
+        };
+        self.closed_side(LEASE_RR_PRELUDE);
+        recorded.and_then(|()| list7.cast()).map_err(|e| format!("its list did not record ({e})"))
+    }
+
+    /// Fallback neutral-guide (`CLEAR_ONLY`) recording onto a fresh one-shot
+    /// command list when the kept side list failed to open or record. Uses the
+    /// guides' immutable `clear_heap` and requires zero descriptor-ring slots.
+    fn rr_prelude_clear_fallback(&self, pass: &crate::rr::Prelude) -> Result<ID3D12CommandList, String> {
+        let device = &host().ok_or("there is no host device")?.device;
+        let failed = |e: windows::core::Error| format!("clear-only fallback list did not record ({e})");
+        let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, device).map_err(failed)?;
+        let list7: ID3D12GraphicsCommandList7 = list.cast().map_err(failed)?;
+        // SAFETY: newly created open command list; `pass.record(..., None)`
+        // binds only the guides' immutable `clear_heap` (zero ring slots, no
+        // title target reads). Tuple field order drops `list7` before `lease`
+        // once this host list completes and is reset.
+        let recorded = unsafe {
+            crate::cardzones::layer(&list7, false, crate::rr::ZONE);
+            pass.record(&list7, None);
+            crate::cardzones::layer_close(&list7);
+            list7.Close()
+        };
+        lease.closed();
+        let list = recorded.and_then(|()| list7.cast()).map_err(failed)?;
+        self.hold(Box::new((list7, lease)));
+        Ok(list)
+    }
+
     /// The list's number and how often the last use of a texture it names
     /// changed since: while the key is the same, the last use noted of
     /// every texture is the one noted when the key was read.
@@ -610,14 +880,24 @@ impl HostList {
         written: bool,
         terminal: bool,
     ) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
         {
-            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
-            n.write |= written;
-            n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
-            n.none[1] |= terminal;
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), barrier.sub, barrier.layout[1]));
+        n.write |= written;
+        n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
+        n.none[1] |= terminal;
+        // (`entries` under `named`: its other holders take no lock of the list's.)
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        enter_layout(&mut entries, &mut n.whole_at, copy, barrier.sub, barrier.layout[1]);
+    }
+
+    /// The layer moves `copy` to another layout and back inside the list: no
+    /// barrier of the title's says so, and the list need not write it, so the
+    /// order with another queue's lists that read it hangs on this ([`Touch`]).
+    pub(crate) fn note_bracket(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).bracket = true;
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -649,6 +929,62 @@ impl HostList {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         let own = entries.iter().filter(|(held, ..)| std::sync::Arc::ptr_eq(held, copy)).map(|(_, sub, stated)| (*sub, *stated));
         crate::barriers::layout_after(copy.shape(), crate::barriers::LAYOUT_COMMON, submitted.into_iter().chain(own), subresource)
+    }
+
+    /// Whether the list writes `copy` so far: by a command of the title's
+    /// ([`HostList::uses`]) or a barrier into or out of a layout for writes
+    /// ([`HostList::stated`]).
+    pub(crate) fn writes(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.get(&(std::sync::Arc::as_ptr(copy) as usize)).is_some_and(|n| n.write)
+    }
+
+    /// The host layout this list's own barrier entries leave flattened
+    /// subresource `subresource` of `copy` in at this point of its
+    /// recording: `None` where none covers it. Unlike
+    /// [`HostList::layout_of_now`] it never falls back on the layout the
+    /// lists submitted so far left: the title records lists side by side, and
+    /// one to be submitted ahead of this one may move the texture yet. A
+    /// barrier of the layer's inside a title's list may name only this one as
+    /// the layout before.
+    pub(crate) fn own_layout_of(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+        });
+        crate::barriers::stated_subresource_layout(copy.shape(), relevant, subresource)
+    }
+
+    /// Sorted, deduplicated keys (`Arc::as_ptr(copy) as usize`) of the host
+    /// textures this list has written (`Named::write`) or moved on
+    /// subresource 0 (`entries`) up to this point of its recording. Both keep
+    /// their `Arc<HostTexture>` until [`HostList::clear`], so the keys stay
+    /// unique through the submission.
+    ///
+    /// Taken when the G-buffer's conversion is left to the submission
+    /// (`crate::rr::Prelude`), so that `crate::rr::settle` leaves out the same
+    /// textures for a pass that takes the found one's place, and not those
+    /// used behind the evaluation.
+    pub(crate) fn rr_interfered_before_now(&self) -> Vec<usize> {
+        let mut keys: Vec<usize> = {
+            let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.iter().filter_map(|(&key, n)| n.write.then_some(key)).collect()
+        };
+        {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for (held, sub, stated) in entries.iter() {
+                if crate::barriers::stated_subresource_layout(held.shape(), [(*sub, *stated)], 0).is_some() {
+                    keys.push(std::sync::Arc::as_ptr(held) as usize);
+                }
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -1057,6 +1393,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.refresh_holds.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -1070,14 +1407,16 @@ impl HostList {
     }
 
     /// Whether nothing recorded since the list was opened does any work
-    /// (see [`HostList::untouched`]), and no buffer or global barrier or
-    /// occlusion query was recorded either: the list may be left out of its
-    /// submission. Checked in [`Host::submit`] alongside `had_deferred` from
-    /// [`HostList::run_deferred`] to avoid re-locking `self.deferred` after
-    /// `at_close.run(false)`.
+    /// (see [`HostList::untouched`]), no buffer or global barrier or occlusion
+    /// query was recorded either, and ray reconstruction has no G-buffer pass
+    /// or conversion on it (which the submission takes with it): the list may
+    /// be left out of its submission. Checked in [`Host::submit`] alongside
+    /// `had_deferred` from [`HostList::run_deferred`] to avoid re-locking
+    /// `self.deferred` after `at_close.run(false)`.
     pub(super) fn skippable_after_steps(&self) -> bool {
         !self.has_barrier.load(Ordering::Relaxed)
             && !self.queries.has_work()
+            && !self.rr.has_work()
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
@@ -1098,6 +1437,7 @@ impl HostList {
             return false;
         }
         d.open_uses.push(object.clone());
+        self.has_open_uses.store(true, Ordering::Relaxed);
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -1115,7 +1455,12 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
-        std::mem::take(&mut self.deferred().open_uses)
+        if !self.has_open_uses.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut deferred = self.deferred();
+        self.has_open_uses.store(false, Ordering::Relaxed);
+        std::mem::take(&mut deferred.open_uses)
     }
 
     /// What the list's refreshes are at: its number and how often
@@ -1128,7 +1473,7 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list asked a refresh of
     /// `len` bytes at `address` of `shadow` since `refreshed` was last
     /// emptied.
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(test, feature = "diagnostics"))]
     pub(crate) fn refresh_asked(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
         self.deferred().refreshed.contains(&(std::sync::Arc::as_ptr(shadow) as usize, address, len))
     }
@@ -1137,26 +1482,34 @@ impl HostList {
     /// `crate::shadow::Shadow::only_held`) until the list is reset, once
     /// however often it is asked: the copy holds its buffer, and the
     /// submission's plan counts it as read by the list. Whether this was
-    /// the list's first hold of it. A copy asked again while it is at its
-    /// place in `held_lately` takes no lock (a table's entries ask once per
+    /// the list's first hold of it. A copy asked again while it is in its
+    /// set of `held_lately` takes no lock (a table's entries ask once per
     /// list and view, `crate::draw`'s `Seen`; root views, vertex buffers
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let lately = &self.held_lately[held_lately_set(copy)];
+        let first = if lately.contains(copy) {
             false
         } else {
             let mut deferred = self.deferred();
-            let first = match deferred.copies_held.entry(copy) {
+            // Only recording holds may populate held_lately. A replay pointer
+            // there could outlive its Arc and mask a later allocation.
+            let replay = deferred.rebound_from.is_some();
+            if replay && deferred.copies_held.contains_key(&copy) {
+                return false;
+            }
+            let holds = if replay { &mut deferred.refresh_holds } else { &mut deferred.copies_held };
+            let first = match holds.entry(copy) {
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(shadow.clone());
                     true
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately.store(copy, Ordering::Relaxed);
+            if !replay {
+                lately.remember(copy);
+            }
             first
         };
         #[cfg(feature = "diagnostics")]
@@ -1170,7 +1523,9 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let deferred = self.deferred();
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        deferred.copies_held.contains_key(&key) || deferred.refresh_holds.contains_key(&key)
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -1222,6 +1577,50 @@ impl HostList {
         self.deferred().kept_ids.insert(id)
     }
 
+    /// Record the heap generation even on lists that skip the frame sweep.
+    pub(crate) fn hold_buffers(&self, read: crate::descriptor::host::BufferRead) {
+        self.deferred().buffer_reads.push(read);
+    }
+
+    /// The GPU-owned copies visible to cross-queue planning in this execution.
+    #[cfg(test)]
+    pub(crate) fn held_copies_for_test(&self) -> super::reuse::FastSet<usize> {
+        super::flights::Touch::of(&[self], None, &PreludeNotes::default(), 0).held
+    }
+
+    /// Enqueue before planning: the plan keys steps by address and must
+    /// already see these reads for cross-queue ordering and write watches.
+    pub(super) fn refresh_rebound(&self, fresh: &mut crate::descriptor::host::Refreshes) {
+        {
+            let mut deferred = self.deferred();
+            // The closed list may run again without a reset. Replace only
+            // the previous submission's appended refreshes, never the
+            // recording's steps. Synchronous execute waits under submitted.
+            // Late submissions own their detached lists through landing, so
+            // even lazy FlightTouch sees the holds for the right execution.
+            let Deferred { copies, refreshed, buffer_reads, rebound_from, refresh_holds, .. } = &mut *deferred;
+            if let Some(from) = rebound_from.take() {
+                refresh_holds.clear();
+                for step in copies.drain(from..) {
+                    if let Step::Refresh(shadow, address, len, _) = step {
+                        refreshed.remove(&(std::sync::Arc::as_ptr(&shadow) as usize, address, len));
+                    }
+                }
+            }
+            for read in buffer_reads {
+                read.refreshes(fresh);
+            }
+            if !fresh.is_empty() {
+                *rebound_from = Some(copies.len());
+            }
+        }
+        // Shadow::refresh takes deferred again and deduplicates identical
+        // reads, including a swap also reported by this submission.
+        for (shadow, address, len) in fresh.drain(..) {
+            shadow.refresh(self, address, len, Ask::sized(crate::askwhy::Who::HeapViews, len));
+        }
+    }
+
     /// Keeps `thing` until the list is reset (after it has run, or without
     /// running).
     pub(crate) fn hold(&self, thing: Box<dyn std::any::Any + Send>) {
@@ -1248,5 +1647,35 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+}
+
+#[cfg(test)]
+mod held_lately_tests {
+    use super::{HeldSet, held_lately_set, no_held_lately};
+
+    #[test]
+    fn two_copies_of_one_set_both_stay_and_a_third_replaces_the_older() {
+        let set = HeldSet::default();
+        assert!(!set.contains(0x1000));
+        set.remember(0x1000);
+        set.remember(0x2000);
+        assert!(set.contains(0x1000) && set.contains(0x2000));
+        set.remember(0x3000);
+        assert!(set.contains(0x3000) && set.contains(0x1000), "the newest and the one before it");
+        assert!(!set.contains(0x2000));
+        set.clear();
+        assert!(!set.contains(0x3000) && !set.contains(0x1000));
+    }
+
+    #[test]
+    fn copies_spread_over_every_set() {
+        let lately = no_held_lately();
+        let mut seen = [false; 64];
+        for i in 0..4096usize {
+            seen[held_lately_set(0x7ff0_0000_0000 + i * 64)] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+        assert_eq!(lately.len(), 64);
     }
 }

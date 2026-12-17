@@ -81,6 +81,73 @@ fn open_shader_replacements() -> Result<()> {
     palmline_gpu::shader_replace::open().map_err(anyhow::Error::msg)
 }
 
+// Verified against bundled libmimalloc-sys-0.1.49 v3 (`mimalloc/v3/include/mimalloc.h`);
+// requires mimalloc v3 (not `v2`, where `_mi_option_last == 38`).
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: std::ffi::c_int = 40;
+const PURGE_DELAY_MS: std::ffi::c_long = 200;
+
+unsafe extern "C" {
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    #[cfg(test)]
+    fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+}
+
+static MIMALLOC_TUNED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn ensure_mimalloc_tuned() {
+    if MIMALLOC_TUNED.load(std::sync::atomic::Ordering::Acquire) == 2 {
+        return;
+    }
+    init_mimalloc_tuning();
+}
+
+#[cold]
+fn init_mimalloc_tuning() {
+    use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+    if MIMALLOC_TUNED.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
+        // SAFETY: `mi_option_set_default` does not allocate and preserves explicit `MIMALLOC_*` env overrides.
+        unsafe {
+            mi_option_set_default(MI_OPTION_PURGE_DELAY, PURGE_DELAY_MS);
+            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        }
+        MIMALLOC_TUNED.store(2, Release);
+    } else {
+        while MIMALLOC_TUNED.load(Acquire) != 2 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+struct TunedMiMalloc;
+
+// SAFETY: `ensure_mimalloc_tuned` completes before delegating to `mimalloc::MiMalloc`, whose `GlobalAlloc` contract is preserved.
+unsafe impl std::alloc::GlobalAlloc for TunedMiMalloc {
+    #[inline]
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.alloc(layout) }
+    }
+
+    #[inline]
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.alloc_zeroed(layout) }
+    }
+
+    #[inline]
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { mimalloc::MiMalloc.dealloc(ptr, layout) }
+    }
+
+    #[inline]
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        ensure_mimalloc_tuned();
+        unsafe { mimalloc::MiMalloc.realloc(ptr, layout, new_size) }
+    }
+}
+
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the
@@ -93,13 +160,12 @@ fn open_shader_replacements() -> Result<()> {
 /// no fixed address, only a hint from 2 TiB up that falls back to an
 /// address the OS picks when that range is taken, so its blocks normally
 /// lie above 2^40 as the system heap's do: the same exposure, not a
-/// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// guarantee. `TunedMiMalloc` sets defaults `MI_OPTION_PURGE_DELAY = 200` ms
+/// and `MI_OPTION_PAGE_COMMIT_ON_DEMAND = 1` before the first allocation
+/// (while preserving explicit `MIMALLOC_*` environment overrides).
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: TunedMiMalloc = TunedMiMalloc;
 
 /// In diagnostics builds every block of ours is counted on its way to
 /// mimalloc (`palmline_gpu` `copystat`'s memory lines). Only this binary's own
@@ -108,7 +174,7 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: palmline_gpu::Counting<mimalloc::MiMalloc> = palmline_gpu::Counting(mimalloc::MiMalloc);
+static HEAP: palmline_gpu::Counting<TunedMiMalloc> = palmline_gpu::Counting(TunedMiMalloc);
 
 #[derive(Parser)]
 #[command(
@@ -322,7 +388,9 @@ enum Command {
     /// disk-cache size cap (`0x00AC8497`).
     #[cfg(windows)]
     NvProfile {
-        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator). Not
+        /// advised: on RTX 40 cards 2048 MiB lost the device; `--remove` brings
+        /// back the driver's default.
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
         /// Isolate NVIDIA's DXCache (`0x00199FFF`) into `<cache_dir>/nv-dxcache` (requires Administrator).
@@ -405,17 +473,83 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelaunchState {
+    Ready,
+    Unconfirmed { disabled_zone_trace: bool },
+}
+
+fn prepare_relaunch(
+    is_run: bool,
+    wait_previous: impl FnOnce() -> bool,
+    disable_zone_trace: impl FnOnce() -> bool,
+) -> RelaunchState {
+    if !is_run || wait_previous() {
+        return RelaunchState::Ready;
+    }
+    let disabled_zone_trace = disable_zone_trace();
+    RelaunchState::Unconfirmed {
+        disabled_zone_trace,
+    }
+}
+
 fn main() -> Result<()> {
     // (Every command but `run` answers in the console it was started from.)
     console::place_output(!std::env::args().skip(1).any(|a| a == "run"));
     // Before anything else runs: a processor without what this build uses
     // is named here instead of faulting somewhere later.
     cpu_check::require();
+    // A title that relaunched itself: the old process must be gone before the
+    // log or a trace starts, so the new one cannot race on a shared
+    // `PALMLINE_ZONE_TRACE` file; if its end is not confirmed, the trace is dropped.
+    let is_run = Cli::try_parse().is_ok_and(|cli| matches!(cli.command, Command::Run { .. }));
+    let relaunch_state = prepare_relaunch(
+        is_run,
+        palmline_hle::modules::lifecycle::wait_for_previous,
+        || {
+            let had_trace = std::env::var_os("PALMLINE_ZONE_TRACE").is_some();
+            // SAFETY: single-threaded startup before logging, Tracy, or title threads read the env.
+            unsafe { std::env::remove_var("PALMLINE_ZONE_TRACE") };
+            had_trace
+        },
+    );
     agility::choose();
     palmline_core::logging::init();
+    // The log's last lines are written before `main` returns.
+    struct LogFlush;
+    impl Drop for LogFlush {
+        fn drop(&mut self) {
+            palmline_core::logging::flush();
+        }
+    }
+    let _log_flush = LogFlush;
+    if let RelaunchState::Unconfirmed { disabled_zone_trace } = relaunch_state {
+        if disabled_zone_trace {
+            tracing::warn!(
+                "relaunch: predecessor exit was not confirmed; disabling shared PALMLINE_ZONE_TRACE output for this run"
+            );
+        } else {
+            tracing::warn!(
+                "relaunch: predecessor exit was not confirmed; continuing launch without waiting longer"
+            );
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    let _trace = {
+        struct Flush;
+        impl Drop for Flush {
+            fn drop(&mut self) {
+                palmline_tracy::flush();
+            }
+        }
+        Flush
+    };
     palmline_tracy::thread_name("palmline-main");
     palmline_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        palmline_core::logging::flush();
+        error.exit()
+    });
     palmline_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -507,7 +641,12 @@ fn main() -> Result<()> {
                     safe_requested,
                     strict_requested,
                     &cache_dir,
-                    safe_mode::Given { console, stream_budget, card_budget },
+                    safe_mode::Given {
+                        console,
+                        stream_budget,
+                        card_budget,
+                        dred_set: std::env::var_os("PALMLINE_D3D12_DRED").is_some(),
+                    },
                 );
                 if previous_crash {
                     plan = plan.from_previous_crash(safe_asked);
@@ -525,28 +664,17 @@ fn main() -> Result<()> {
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_path();
-            #[cfg(windows)]
-            let own_exe = own
-                .as_ref()
-                .ok()
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::current_exe().ok());
-            #[cfg(not(windows))]
-            let own_exe: Option<std::path::PathBuf> = None;
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
             #[cfg(not(windows))]
             let read: Option<(Option<u32>, bool)> = None;
-            palmline_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
+            palmline_hle::settings::shader_heap_is(read);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(
-                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
-                    own_exe.as_deref(),
-                );
+                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
                 mods::load_all(host);
             }
             // Armed only for an executing run; `run` returning (Ok or Err)
@@ -559,6 +687,8 @@ fn main() -> Result<()> {
             if let Some(marker) = &marker {
                 marker.arm_for_run();
             }
+            #[cfg(feature = "diagnostics")]
+            palmline_hle::modules::lifecycle::on_orderly_shutdown(Box::new(palmline_tracy::flush));
             let result = run::run(
                 &exe,
                 unimplemented,
@@ -642,10 +772,59 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::{
-        Cli, Command, ConfigKey, config_get_path, describe_game_dir, parse_budget_mb,
-        resolved_pipelines, title_profile_paths,
+        Cli, Command, ConfigKey, RelaunchState, config_get_path, describe_game_dir,
+        parse_budget_mb, prepare_relaunch, resolved_pipelines, title_profile_paths,
     };
     use clap::Parser;
+
+    #[test]
+    fn relaunch_wait_disables_zone_trace_only_when_run_predecessor_is_unconfirmed() {
+        let mut waited = false;
+        let mut disabled = false;
+        assert_eq!(
+            prepare_relaunch(
+                false,
+                || {
+                    waited = true;
+                    false
+                },
+                || {
+                    disabled = true;
+                    true
+                },
+            ),
+            RelaunchState::Ready
+        );
+        assert!(!waited);
+        assert!(!disabled);
+
+        let mut disabled = false;
+        assert_eq!(
+            prepare_relaunch(
+                true,
+                || true,
+                || {
+                    disabled = true;
+                    true
+                },
+            ),
+            RelaunchState::Ready
+        );
+        assert!(!disabled);
+
+        assert_eq!(
+            prepare_relaunch(true, || false, || true),
+            RelaunchState::Unconfirmed {
+                disabled_zone_trace: true
+            }
+        );
+        assert_eq!(
+            prepare_relaunch(true, || false, || false),
+            RelaunchState::Unconfirmed {
+                disabled_zone_trace: false
+            }
+        );
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
@@ -1201,6 +1380,42 @@ mod view_limit_tests {
     fn view_limit_ignores_missing_or_invalid_values() {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(view_limit_from_env(value), None, "{value:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod mimalloc_tuning_tests {
+    use std::alloc::{GlobalAlloc, Layout};
+
+    use super::{
+        MI_OPTION_PAGE_COMMIT_ON_DEMAND, MI_OPTION_PURGE_DELAY, MIMALLOC_TUNED, PURGE_DELAY_MS, TunedMiMalloc,
+        ensure_mimalloc_tuned, mi_option_get,
+    };
+
+    #[test]
+    fn mimalloc_defaults_are_tuned_when_env_unset() {
+        ensure_mimalloc_tuned();
+        assert_eq!(MIMALLOC_TUNED.load(std::sync::atomic::Ordering::Acquire), 2);
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PURGE_DELAY) }, PURGE_DELAY_MS);
+        }
+        if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
+            assert_eq!(unsafe { mi_option_get(MI_OPTION_PAGE_COMMIT_ON_DEMAND) }, 1);
+        }
+    }
+
+    #[test]
+    fn tuned_mimalloc_alloc_realloc_dealloc_roundtrip() {
+        let initial = Layout::from_size_align(64, 16).unwrap();
+        let grown = Layout::from_size_align(256, 16).unwrap();
+        unsafe {
+            let p = TunedMiMalloc.alloc_zeroed(initial);
+            assert!(!p.is_null());
+            assert!(std::slice::from_raw_parts(p, initial.size()).iter().all(|&b| b == 0));
+            let p2 = TunedMiMalloc.realloc(p, initial, grown.size());
+            assert!(!p2.is_null());
+            TunedMiMalloc.dealloc(p2, grown);
         }
     }
 }

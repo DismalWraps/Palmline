@@ -14,7 +14,7 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use crate::askwhy::Ask;
 use crate::hostmem::Pool;
 
-use super::{Host, MADE, PREPARING};
+use super::{Host, MADE, PREPARING, Step};
 use super::host;
 use super::failure::fail;
 use super::flights::Flight;
@@ -282,6 +282,131 @@ impl Batch {
         if ahead {
             crate::watch::ask_ahead_done();
         }
+    }
+}
+
+/// Does `run`, fills of upload memory recorded one right behind another, on
+/// the CPU and in their order. The bytes of them all.
+pub(super) fn fill_run(run: &[Step]) -> usize {
+    let fills = run.iter().filter_map(|step| match *step {
+        Step::Fill(dst, src, len, made) => Some((dst, src, len, made)),
+        _ => None,
+    });
+    #[cfg(feature = "diagnostics")]
+    for (dst, src, len, made) in fills.clone() {
+        use crate::copystat::{C, add};
+        add(C::Copies, 1);
+        add(C::CopyBytes, len as u64);
+        // Each on its own, for the count of how its source was read.
+        let read = crate::safecopy::step();
+        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        crate::safecopy::count_step(made, read.how(), len);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let plain = fills.clone().map(|(dst, src, len, _)| (dst, src, len));
+        let done = fill_in_place(plain.clone());
+        // (The hold on the sources' mapping is gone by here: the slower read
+        // takes one of its own, and they do not nest.)
+        for (dst, src, len) in plain.skip(done) {
+            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        }
+    }
+    fills.map(|(_, _, len, _)| len).sum()
+}
+
+/// Copies the sources of `fills` (destination, source, bytes) in place,
+/// with what makes them readable so (`crate::fillclose` asks the same at a
+/// list's close) asked once for the span they lie in. How many were done,
+/// from the first: none if the span is not known readable, and those before
+/// the first that failed.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn fill_in_place(fills: impl Iterator<Item = (usize, usize, usize)> + Clone) -> usize {
+    let Some((at, span)) = source_span(fills.clone()) else {
+        return fills.count();
+    };
+    if crate::regions::touches_taken(at, span) {
+        return 0;
+    }
+    let copy = || {
+        done_before_failure(fills, |dst, src, len| {
+            crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len)
+        })
+    };
+    if crate::regions::in_committed_heap(at, span) {
+        return copy();
+    }
+    // Held until the copies are done: the mapping does not change under them.
+    let Some(_reading) = crate::watch::title_memory_reading_now(at, span) else {
+        return 0;
+    };
+    if crate::titleviews::shown(at, span) { copy() } else { 0 }
+}
+
+/// The span the sources of `fills` lie in, as its start and length; `None`
+/// when all of them are empty.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn source_span(fills: impl Iterator<Item = (usize, usize, usize)>) -> Option<(usize, usize)> {
+    fills
+        .filter(|&(_, _, len)| len > 0)
+        .map(|(_, src, len)| (src, src.saturating_add(len)))
+        .reduce(|(a, b), (from, to)| (a.min(from), b.max(to)))
+        .map(|(a, b)| (a, b - a))
+}
+
+/// Gives `copy` each of `fills` that is not empty, until one fails: how many
+/// it is done with. The failed one and those behind it are left for another
+/// way, still in their order.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+fn done_before_failure(
+    fills: impl Iterator<Item = (usize, usize, usize)>,
+    mut copy: impl FnMut(usize, usize, usize) -> bool,
+) -> usize {
+    fills.take_while(|&(dst, src, len)| len == 0 || copy(dst, src, len)).count()
+}
+
+#[cfg(test)]
+mod fill_run_tests {
+    use super::{Step, done_before_failure, fill_run, source_span};
+    use crate::host::StepFrom;
+
+    #[test]
+    fn the_span_covers_the_sources_that_have_bytes() {
+        assert_eq!(source_span([(1, 0x5000, 0)].into_iter()), None);
+        let fills = [(1, 0x9000, 0x80), (2, 0x100, 0), (3, 0x5000, 0x100)];
+        assert_eq!(source_span(fills.into_iter()), Some((0x5000, 0x4080)));
+        // An end past the address space does not wrap round to a small span.
+        let wide = [(1, 0x1000, 1), (2, usize::MAX - 1, 8)];
+        assert_eq!(source_span(wide.into_iter()), Some((0x1000, usize::MAX - 0x1000)));
+    }
+
+    #[test]
+    fn the_copies_stop_at_the_first_that_fails() {
+        let fills = [(1, 10, 4), (2, 20, 0), (3, 30, 4), (4, 40, 4)];
+        let mut asked = Vec::new();
+        let done = done_before_failure(fills.into_iter(), |dst, _, _| {
+            asked.push(dst);
+            dst != 3
+        });
+        // The empty one is done with no copy; the fourth is not tried.
+        assert_eq!((done, asked), (2, vec![1, 3]));
+    }
+
+    /// Fills whose destinations overlap leave what the last one wrote.
+    #[test]
+    fn a_run_is_filled_in_its_order() {
+        let source: Vec<u8> = (0..64).collect();
+        let mut upload = vec![0u8; 32];
+        let (from, to) = (source.as_ptr() as usize, upload.as_mut_ptr() as usize);
+        let run = [
+            Step::Fill(to, from, 16, StepFrom::FillTable),
+            Step::Fill(to + 24, from, 0, StepFrom::FillTable),
+            Step::Fill(to + 8, from + 32, 16, StepFrom::FillTable),
+        ];
+        assert_eq!(fill_run(&run), 32);
+        let want: Vec<u8> = (0..8).chain(32..48).chain([0; 8]).collect();
+        assert_eq!(upload, want);
+        assert_eq!(fill_run(&[]), 0);
     }
 }
 
@@ -787,6 +912,10 @@ impl Host {
             note_buffer("read-back", &buffer, size);
             return Some(buffer);
         }
+        // (No committed one where the placed one found the device removed.)
+        if super::lost() {
+            return None;
+        }
         crate::made::at("read-back buffer", size);
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
@@ -823,6 +952,7 @@ impl Host {
                 crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
                 note_buffer("read-back", b, size);
             }),
+            Err(e) if super::creation_lost(&e, "a read-back buffer's creation") => None,
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
                 None
@@ -830,10 +960,21 @@ impl Host {
         }
     }
 
+    /// The grey stand-in a waiting plain 2D texture view samples
+    /// (`super::neutral`), made with the device; none when it is off or
+    /// could not be made.
+    pub(crate) fn neutral_texture(&self) -> Option<&ID3D12Resource> {
+        self.neutral.get()
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // (A removed device is not asked again: each caller that tries again comes back here.)
+        if super::lost() {
+            return None;
+        }
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
@@ -852,6 +993,10 @@ impl Host {
                 note_buffer("upload", &buffer, size);
                 return Some((buffer, data.cast()));
             }
+        }
+        // (No committed one where the placed one found the device removed.)
+        if super::lost() {
+            return None;
         }
         crate::made::at("upload buffer", size);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -898,6 +1043,7 @@ impl Host {
                 })?,
                 data.cast(),
             )),
+            Err(e) if super::creation_lost(&e, "an upload buffer's creation") => None,
             Err(e) => {
                 tracing::warn!(error = %e, size, "host buffers: no upload buffer");
                 None

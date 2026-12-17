@@ -133,6 +133,12 @@ fn hash_settings(hash: &mut blake3::Hasher) {
     if palmline_shader::emit::host_nvidia() {
         hash.update(b"USER_ZERO\0");
     }
+    // And a card without inline ray queries (below ray-tracing tier 1.1,
+    // `crate::rt::inline_rt`): its programs keep their walks, every node test a miss.
+    // Only there, so the keys of cards with the tier stay as they were.
+    if !palmline_shader::emit::host_inline_rt() {
+        hash.update(b"no_host_inline_rt\0");
+    }
     // And the programs whose heap indices are marked non-uniform: their default list
     // depends on the host (RDNA 2), not only on PALMLINE_HEAP_NONUNIFORM. Nothing
     // where the list is empty, so other hosts keep their key.
@@ -178,6 +184,12 @@ fn hash_settings(hash: &mut blake3::Hasher) {
     }
     // And which clean-up passes ran over the translated code.
     hash.update(&palmline_shader::emit::shader_opt().to_le_bytes());
+    // And whether 16-bit floats are lowered to native halves (`PALMLINE_SHADER_OPT` bit
+    // 1024 on a host whose start-up probe found the console's rounding): only while
+    // on, so the keys without it stay as they were.
+    if palmline_shader::emit::native_f16() {
+        hash.update(b"native_f16\0");
+    }
 }
 
 /// The key's bytes of the translator switches that default by the host's

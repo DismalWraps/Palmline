@@ -20,6 +20,12 @@ fn rects_scratch_len(rects: u64, factor: u64, stride: u64) -> Option<u64> {
     rects.checked_mul(factor)?.checked_mul(stride)
 }
 
+/// Number of leading vertex-buffer slots to bind for active input-slot bitmask
+/// `slots` (`0..=32`): `0` when no slots are active, else `highest_bit + 1`.
+pub(super) fn vertex_slot_count(slots: u32) -> usize {
+    (32 - slots.leading_zeros()) as usize
+}
+
 /// Whether the vertex range `[first, first + count)` fits a buffer of `size`
 /// bytes at `stride` bytes per vertex. The sum is taken in u64: added in u32,
 /// `first + count` wraps, and a wrapped range would hand the GPU a tiny
@@ -107,6 +113,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             list.draw_counts.drew();
+            self.gbuffer_drawn(list, count != 0 && instances != 0);
         }
         self.queried(list, ran);
         if !ran {
@@ -315,6 +322,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.gbuffer_drawn(list, indices != 0 && instances != 0);
         }
         self.queried(list, ran);
         if !ran {
@@ -332,6 +340,85 @@ mod tests {
     use crate::draw::roots::index_view_size;
     use crate::draw::roots::root_at;
     use crate::draw::roots::root_source;
+
+    #[test]
+    fn vertex_slot_count_bounds_loop_to_highest_set_bit() {
+        use super::vertex_slot_count;
+
+        assert_eq!(vertex_slot_count(0), 0);
+        assert_eq!(vertex_slot_count(1), 1);
+        assert_eq!(vertex_slot_count(0b10), 2);
+        assert_eq!(vertex_slot_count(0b1010), 4);
+        assert_eq!(vertex_slot_count(1 << 15), 16);
+        assert_eq!(vertex_slot_count(1 << 31), 32);
+        assert_eq!(vertex_slot_count(u32::MAX), 32);
+    }
+
+    #[test]
+    fn scratch_clear_resets_stage_lists_vectors_and_preserves_capacity() {
+        use crate::descriptor::View;
+        use crate::draw::State;
+        use palmline_shader::ResourceType;
+
+        let mut state = Box::<State>::default();
+        state.scratch.viewed.push((3, ResourceType::Srv));
+        state.scratch.twins.push((1, View::Constant(0x1000, 64), View::Constant(0x1000, 64)));
+        state.scratch.kinds.push(Some(ResourceType::Uav));
+        let viewed_cap = state.scratch.viewed.capacity();
+        let twins_cap = state.scratch.twins.capacity();
+        let kinds_cap = state.scratch.kinds.capacity();
+        assert!(viewed_cap > 0 && twins_cap > 0 && kinds_cap > 0);
+
+        state.clear();
+        assert!(state.scratch.viewed.is_empty());
+        assert!(state.scratch.twins.is_empty());
+        assert!(state.scratch.kinds.is_empty());
+        assert_eq!(state.scratch.viewed.capacity(), viewed_cap);
+        assert_eq!(state.scratch.twins.capacity(), twins_cap);
+        assert_eq!(state.scratch.kinds.capacity(), kinds_cap);
+    }
+
+    #[test]
+    fn state_clear_and_tables_done_invalidate_layout_cache() {
+        use crate::draw::State;
+
+        #[repr(C)]
+        struct FakeLayout {
+            prefix: [u8; 8],
+            header: [u32; 4],
+            words: [u32; 2],
+        }
+        let layout = FakeLayout {
+            prefix: [0; 8],
+            header: [4 | (1 << 24), 1 << 24, 0x10, 0x20],
+            words: [1 << 16, 2 << 16],
+        };
+        let ptr = std::ptr::from_ref(&layout) as u64;
+
+        let mut state = Box::<State>::default();
+        let mut out = Vec::new();
+        // SAFETY: `layout` is a valid local layout for this test.
+        let (c1, hit1) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit1);
+        assert_eq!(c1, 4);
+
+        out.clear();
+        // SAFETY: as above.
+        let (_, hit2) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
+        assert!(hit2);
+
+        state.tables_done();
+        out.clear();
+        // SAFETY: as above.
+        let (_, hit3) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit3, "tables_done() must invalidate cached layouts");
+
+        state.clear();
+        out.clear();
+        // SAFETY: as above.
+        let (_, hit4) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
+        assert!(!hit4, "State::clear() must invalidate cached layouts");
+    }
     /// The range guard's `first + count` is added in u32: a near-max `first`
     /// plus a small `count` wraps to a small range, so the guard passes and
     /// the GPU is handed a tiny vertex span for a draw whose vertices are at

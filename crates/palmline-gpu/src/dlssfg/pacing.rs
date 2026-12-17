@@ -56,9 +56,31 @@ fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
     }
 }
 
+/// [`Presenting::anchor`]: the first generated picture the pacer waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Anchor {
+    /// Our fence's value behind the picture.
+    pub(crate) value: u64,
+    /// The title's present: the times of the pictures that wait count from
+    /// here.
+    pub(crate) since: Instant,
+    /// When the picture went onto the card's queue, a generation's
+    /// preparation after `since`. How deep the queue is, which is how long
+    /// the card took to make it, counts from here: counted from the
+    /// present, a slow preparation ahead of an idle card reads as a deep
+    /// queue.
+    pub(crate) sent: Instant,
+}
+
+/// How long the card took to make the anchor's picture, of the `took` since
+/// the title's present: what is left after the time it was prepared in.
+fn queue_time(took: Duration, anchor: &Anchor) -> Duration {
+    took.saturating_sub(anchor.sent.saturating_duration_since(anchor.since))
+}
+
 /// [`Presenting::let_go_of_anchor`] on its parts: the picture an `anchor`
 /// waits for is counted once, as shown `now`; none without an anchor.
-pub(crate) fn let_go_of(anchor: &mut Option<(u64, Instant)>, meter: &mut ShownMeter, now: Instant) {
+pub(crate) fn let_go_of(anchor: &mut Option<Anchor>, meter: &mut ShownMeter, now: Instant) {
     if anchor.take().is_some() {
         meter.shown(Shown::Generated(0), 0, now);
     }
@@ -141,6 +163,47 @@ pub(crate) fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
 /// cannot improve pacing and only leaves the GPU idle until the stall clears.
 fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
     since + took + step
+}
+
+/// With the midframe point armed, where the pictures that wait go once the
+/// first generated one is made, `took` after the title's present and
+/// `queued` after it went onto the queue ([`queue_time`]). True: a short
+/// queue, and the caller disarms the point.
+fn armed_deadlines(
+    waiting: &mut std::collections::VecDeque<(Instant, Shown)>,
+    since: Instant,
+    took: Duration,
+    queued: Duration,
+    step: Duration,
+) -> bool {
+    if queued < step / 2 {
+        // A short card queue (bound by the CPU, capped, a menu): the timer
+        // steps pace it.
+        for (at, _) in waiting.iter_mut() {
+            *at += took;
+        }
+        true
+    } else {
+        // Bound by the card: the title's picture goes at the midframe
+        // point; the timer, a step behind the generated picture made, only
+        // in case the next frame's lists stop before it.
+        let safety = midframe_safety_deadline(since, took, step);
+        for (at, _) in waiting.iter_mut() {
+            *at = safety;
+        }
+        false
+    }
+}
+
+/// How long the pacer waits for the first generated picture: `most`, the
+/// cap; armed, at least four title frames and 250 ms, so a deep card queue
+/// is seen through, and then the safety time of [`armed_deadlines`].
+fn anchor_wait_limit(interval: Duration, most: Duration, mid_armed: bool) -> Duration {
+    if mid_armed {
+        interval.saturating_mul(4).max(most).max(Duration::from_millis(250))
+    } else {
+        most
+    }
 }
 
 /// What frame generation showed ([`Presenting::show`]), for a line every 5 s (release builds
@@ -362,7 +425,7 @@ fn a_picture_let_go_of_is_counted_once() {
     let t = Instant::now();
     let mut meter = ShownMeter::new();
     meter.shown(Shown::Kept, 0, t);
-    let mut anchor = Some((1, t));
+    let mut anchor = Some(Anchor { value: 1, since: t, sent: t });
     let_go_of(&mut anchor, &mut meter, t + Duration::from_millis(5));
     assert_eq!((anchor, meter.into_generated.len()), (None, 1));
     // No anchor: nothing to count.
@@ -494,7 +557,8 @@ pub(super) fn pacer() {
         if let Some(p) = presenting.as_mut() {
             p.land();
             if midframe_on() {
-                p.mid.drain(&p.fence);
+                let step = p.interval / (generated_each().max(1) + 1);
+                p.mid.drain(&p.fence, step);
             }
         }
         // The first generated picture not yet made: once the card has made
@@ -508,45 +572,46 @@ pub(super) fn pacer() {
         // From 4x up, `anchor_deadlines` keeps `Kept` at its own time
         // and fits the generated pictures before it.
         if let Some(p) = presenting.as_mut()
-            && let Some((value, since)) = p.anchor
+            && let Some(anchor) = p.anchor
         {
+            let Anchor { value, since, .. } = anchor;
             let completed = crate::completion::read(&p.fence);
             let made = crate::completion::reached(completed, value);
             // A removed device's fence: not made, and nothing to wait for.
             let lost = completed == crate::completion::LOST;
             let took = since.elapsed();
+            // The queue's depth counts from when the picture was sent;
+            // `took`, from the title's present, moves the pictures' times.
+            let queued = queue_time(took, &anchor);
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
-            // Armed (`PALMLINE_FG_MIDFRAME`), the anchor waits until the
-            // picture is made: the cap does not end it.
+            // Armed (`PALMLINE_FG_MIDFRAME`), the anchor waits longer than
+            // the cap for the picture to be made ([`anchor_wait_limit`]).
             let mid_armed = midframe_on() && MIDFRAME_TARGET.load(std::sync::atomic::Ordering::Acquire) != 0;
-            if made || lost || (!mid_armed && took >= most) {
+            let limit = anchor_wait_limit(p.interval, most, mid_armed);
+            if made || lost || took >= limit {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
+                let step = p.interval / (each + 1);
+                if midframe_on() && each == 1 {
+                    p.mid.note_queue_depth(queued, step);
+                }
                 if mid_armed {
-                    let step = p.interval / (each + 1);
-                    if took < step / 2 {
-                        // A short card queue (bound by the CPU, capped, a
-                        // menu): the timer steps pace it.
+                    if !made && !lost {
+                        tracing::warn!(
+                            fence = value,
+                            waited = ?took,
+                            "frame generation: timed out waiting for the first generated picture"
+                        );
+                    }
+                    if armed_deadlines(&mut p.waiting, since, took, queued, step) {
                         disarm();
-                        for (at, _) in p.waiting.iter_mut() {
-                            *at += took;
-                        }
-                    } else {
-                        // Bound by the card: the title's picture goes at
-                        // the midframe point; the timer only in case the
-                        // frame stops (a pause, a stall).
-                        let safety = since + p.interval.mul_f32(1.5);
-                        for (at, _) in p.waiting.iter_mut() {
-                            *at = safety;
-                        }
                     }
                 } else {
                     anchor_deadlines(&mut p.waiting, since, took.min(most));
                 }
             } else if let (Some(fe), Some(we)) = (fence_event, wake_event) {
-                // Past the cap only while armed: in steps of a millisecond.
-                let remaining = most.saturating_sub(took).max(Duration::from_millis(1));
+                let remaining = limit.saturating_sub(took).max(Duration::from_millis(1));
                 let fence = p.fence.clone();
                 if let Some(wait_ms) = pacer_wait_ms(remaining) {
                     // SAFETY: live fence and event handles; reset any stale signal and drop lock before blocking.
@@ -570,8 +635,8 @@ pub(super) fn pacer() {
                     continue;
                 }
                 // Sub-millisecond remainder (< 1 ms): avoid forcing a >= 1 ms blocking wait
-                // past `most`; poll with a zero-timeout wake check + bounded cooperative yield.
-                let deadline = since + most;
+                // past `limit`; poll with a zero-timeout wake check + bounded cooperative yield.
+                let deadline = since + limit;
                 drop(presenting);
                 while Instant::now() < deadline {
                     // SAFETY: our fence and live wake event handle; 0 ms timeout never blocks.
@@ -588,7 +653,7 @@ pub(super) fn pacer() {
                 continue;
             } else {
                 presenting = WAITING
-                    .wait_timeout(presenting, most.saturating_sub(took).clamp(Duration::from_micros(100), Duration::from_micros(500)))
+                    .wait_timeout(presenting, limit.saturating_sub(took).clamp(Duration::from_micros(100), Duration::from_micros(500)))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
@@ -618,8 +683,10 @@ pub(super) fn pacer() {
                         p.show(host, shown);
                         if midframe_on() {
                             disarm();
-                            if p.sent > before {
-                                p.mid.watch(p.sent, false, false);
+                            // Only the title's picture at 2x pairs with the
+                            // generated one the pacer's split is made of.
+                            if p.sent > before && generated_each() == 1 && matches!(shown, Shown::Kept) {
+                                p.mid.watch(p.sent, Instant::now(), false, false);
                             }
                         }
                     }
@@ -683,5 +750,83 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+}
+
+#[cfg(test)]
+mod armed_tests {
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    use super::{Anchor, Shown, anchor_deadlines, anchor_wait_cap, anchor_wait_limit, armed_deadlines, queue_time};
+    use crate::dlssfg::midframe::Midframe;
+
+    #[test]
+    fn the_armed_wait_is_bounded_and_the_plain_one_keeps_its_cap() {
+        let interval = Duration::from_millis(33);
+        let most = anchor_wait_cap(interval, 1);
+        assert_eq!(anchor_wait_limit(interval, most, false), most);
+        let limit = anchor_wait_limit(interval, most, true);
+        assert_eq!(limit, Duration::from_millis(250));
+        assert!(limit > most);
+        assert_eq!(
+            anchor_wait_limit(Duration::from_millis(100), Duration::from_millis(45), true),
+            Duration::from_millis(400)
+        );
+        assert_eq!(anchor_wait_limit(interval, Duration::from_millis(500), true), Duration::from_millis(500));
+    }
+
+    /// A 32 ms title frame at 2x (16 ms steps) whose generated picture took
+    /// 6.5 ms to prepare: sent 6.5 ms after the title's present, made by an
+    /// idle card 1 ms later. The queue is short, and the title's picture
+    /// follows the generated one by a step.
+    #[test]
+    fn preparation_time_is_not_queue_time() {
+        let us = Duration::from_micros;
+        let step = us(16_000);
+        let present = Instant::now();
+        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500) };
+        let made_at = us(7_500);
+        let kept = |waiting: &VecDeque<(Instant, Shown)>| waiting.back().unwrap().0.duration_since(present);
+        let waits = || VecDeque::from([(present + step, Shown::Kept)]);
+        // Unarmed, the pacer looks at 9.5 ms.
+        let mut waiting = waits();
+        anchor_deadlines(&mut waiting, present, us(9_500).min(anchor_wait_cap(step * 2, 1)));
+        assert!(kept(&waiting) >= made_at + step);
+        // Armed, at 7.5 ms: 1 ms on the queue, short, and the timer shows it.
+        let mut waiting = waits();
+        let queued = queue_time(made_at, &anchor);
+        assert_eq!(queued, us(1_000));
+        assert!(armed_deadlines(&mut waiting, present, made_at, queued, step), "short: disarmed");
+        assert_eq!(kept(&waiting), us(23_500));
+        let mut mid = Midframe::new();
+        mid.note_queue_depth(queued, step);
+        assert_eq!(mid.target_for_present(100), 0, "and the next frame starts disarmed");
+    }
+
+    /// The same preparation ahead of a busy card: made 10 ms after it was
+    /// sent. Deep: armed still, the safety a step behind the picture made.
+    #[test]
+    fn a_deep_queue_stays_deep_behind_a_preparation() {
+        let us = Duration::from_micros;
+        let step = us(16_000);
+        let present = Instant::now();
+        let anchor = Anchor { value: 7, since: present, sent: present + us(6_500) };
+        let took = us(16_500);
+        let queued = queue_time(took, &anchor);
+        assert_eq!(queued, us(10_000));
+        let mut waiting = VecDeque::from([(present + step, Shown::Kept)]);
+        assert!(!armed_deadlines(&mut waiting, present, took, queued, step), "deep: armed still");
+        assert_eq!(waiting.back().unwrap().0.duration_since(present), took + step);
+        let mut mid = Midframe::new();
+        mid.note_queue_depth(queued, step);
+        assert_eq!(mid.target_for_present(100), 100);
+        // Sent with no preparation: both times are the same.
+        let at_once = Anchor { value: 8, since: present, sent: present };
+        assert_eq!(queue_time(us(3_000), &at_once), us(3_000));
+        // A clock read out of order never underflows.
+        let odd = Anchor { value: 9, since: present + us(5), sent: present };
+        assert_eq!(queue_time(us(3_000), &odd), us(3_000));
+        assert_eq!(queue_time(us(1_000), &anchor), Duration::ZERO);
     }
 }

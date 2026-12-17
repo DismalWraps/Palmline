@@ -95,11 +95,12 @@ pub(crate) use card::{
 pub(crate) use copy_back::{back_line, find_all};
 pub(crate) use flights::{RACE, preparing, race, relay_fetched};
 pub(crate) use lookup::{find, found, in_null_page, zeros};
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) use lookup::extent;
 pub(crate) use loose::{near, view_extent};
 #[cfg(feature = "diagnostics")]
 pub(crate) use loose::{padded_report, window_cover};
+pub(crate) use loose::window_watch;
 pub(crate) use memory::{let_go_idle, memory_line, owned_copies};
 #[cfg(feature = "diagnostics")]
 pub(crate) use memory::{memory, owned_in, taken_copies, uploaded_copies, window_use, windows};
@@ -110,6 +111,8 @@ pub(crate) use register::{
     Registered, copies, let_go_object, let_go_taken, meets_registered, object_written, readback_written,
     register, register_object, taken_written, unregister,
 };
+#[cfg(test)]
+pub(crate) use register::register_taken_for_test;
 pub(crate) use snapshots::take_snapshots;
 #[cfg(feature = "diagnostics")]
 pub(crate) use snapshots::snap_stats;
@@ -230,6 +233,14 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+}
+
+/// Whether making a buffer view can succeed later on the same copy.
+pub(crate) enum BufferFailure {
+    /// The requested view is incompatible with this copy.
+    Refused,
+    /// The host could not create a required resource this time.
+    Retry,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -355,6 +366,11 @@ fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
     whole_at.fetch_max(stamp, Ordering::Relaxed) < stamp
 }
 
+/// Offset in a logical buffer, excluding any padding of its allocation.
+pub(crate) fn logical_offset((start, len): (u64, u64), address: u64) -> Option<u64> {
+    address.checked_sub(start).filter(|&at| at < len)
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -377,7 +393,7 @@ impl Shadow {
 
     /// The offset of a title address in the copy, if it lies in it.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        logical_offset(self.span(), address)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -445,7 +461,6 @@ impl Shadow {
     }
 
     /// Whether the copy is a window of memory in no known buffer.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn window(&self) -> bool {
         self.window
     }

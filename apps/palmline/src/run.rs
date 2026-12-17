@@ -20,8 +20,6 @@ pub fn run(
     use palmline_hle::{HleResolver, HostPolicy};
     use palmline_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    // A title that relaunched itself: the old process must be gone first.
-    palmline_hle::modules::lifecycle::wait_for_previous();
     let cfg = palmline_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = palmline_loader::prepare(&original)?;
@@ -315,6 +313,7 @@ pub fn run(
     // a save load or mode change, a ground check whose contacts are gone.
     crate::hooks::world_unload(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::ground_check(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::child_guard(&hash, image.base(), image.info().size_of_image as usize);
     // A close through the console names itself in the log and crashes.log.
     palmline_hle::outside_close::watch();
     palmline_hle::modules::kernel::report_host_aborts();
@@ -349,6 +348,10 @@ pub fn run(
     // (`PALMLINE_FWPOOL_GUARD=0` leaves those as they are).
     crate::hooks::pool_bounds(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::fw_pool_worker(&hash, image.base(), image.info().size_of_image as usize);
+    // The title's three worker-object pools at twice the size their configuration asks
+    // (`PALMLINE_POOL_ROOM=0` keeps the asked sizes), and their line.
+    crate::hooks::worker_pools(&hash, image.base(), image.info().size_of_image as usize);
+    crate::hooks::frame_batch_take(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -408,6 +411,7 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
+    crate::hooks::rt_ultra(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::depth_of_field(&hash, image.base());
     crate::hooks::population(&hash, image.base());
@@ -429,6 +433,10 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { palmline_hle::mapmouse::install(image.base()) };
+    // The water disturbers' order against their rotation (PALMLINE_WATER_DISTURBER_ORDER,
+    // build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { palmline_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -801,6 +809,9 @@ fn dlss(hash: &str, image: &palmline_loader::LoadedImage) -> Result<()> {
         for line in palmline_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+        // How Ray Reconstruction stands as the run starts: asked for or
+        // not, and what it lacks (`palmline_gpu::rr`).
+        println!("dlss           {}", palmline_gpu::rr::status());
     }
     Ok(())
 }

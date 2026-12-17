@@ -136,6 +136,8 @@ mod shapes;
 mod uploads;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 mod at;
+#[cfg(test)]
+mod landing_tests;
 #[cfg(feature = "diagnostics")]
 pub mod mips;
 
@@ -147,9 +149,14 @@ pub(crate) use feed::object_told;
 #[cfg(feature = "diagnostics")]
 pub(crate) use feed::serves;
 pub(crate) use holds::{
-    Hold, due, flips_took, hold, not_held, not_shown, record_as_made, slot_made, tried, unshown,
+    Hold, Making, any_held, due, flips_took, held_copied, hold, not_held, not_shown, record_as_made, slot_made,
+    tried, unshown,
 };
-pub(crate) use hosted::{Hosted, Maker, handle_released, handle_sent, handle_shows};
+#[cfg(test)]
+pub(crate) use holds::{HOLDS_TEST_LOCK, test_forget, test_freed, test_hold, test_holding};
+pub(crate) use hosted::{Hosted, Maker, handle_released, handle_sent_batch, handle_shows};
+#[cfg(test)]
+pub(crate) use hosted::{handle_sent, view_age};
 pub(crate) use lookup::{Miss, lookup};
 #[cfg(feature = "diagnostics")]
 pub(crate) use lookup::{drawn_object, peek_ready, picked};
@@ -163,7 +170,7 @@ pub(crate) use placed::{left, placed, slot_writing, slot_written};
 pub use releases::unmapped;
 pub(crate) use releases::{
     freed_held, linger, linger_over, lingered, ours, released, slot_freed, slot_returning,
-    slots_showing_batch,
+    slots_showing_batch, take_freed_hold,
 };
 pub(crate) use report::nulled;
 #[cfg(feature = "diagnostics")]
@@ -233,6 +240,11 @@ struct Entry {
 #[derive(Default)]
 struct Registry {
     entries: BTreeMap<u64, Entry>,
+    /// Largest span among live entries; bounds the earlier-entry lookup.
+    max_span: u64,
+    /// Number of entries with `max_span`; only the last owner's removal
+    /// requires a scan to find the next maximum.
+    max_span_owners: usize,
     /// Title slots whose host slot shows a texture of the registry: by
     /// handle the view it was made from, and by address the handles and
     /// textures.
@@ -289,10 +301,52 @@ impl Registry {
         crate::descriptor::stage::left(address, address + 1);
     }
 
+    fn add_span(&mut self, span: u64) {
+        if span > self.max_span {
+            self.max_span = span;
+            self.max_span_owners = 1;
+        } else if span == self.max_span {
+            self.max_span_owners += 1;
+        }
+    }
+
+    /// Removes one owner. Returns true if the last maximum was removed and
+    /// `entries` was rescanned (which already accounts for a replacement).
+    fn remove_span(&mut self, span: u64) -> bool {
+        if span != self.max_span {
+            return false;
+        }
+        debug_assert!(self.max_span_owners > 0);
+        if self.max_span_owners > 1 {
+            self.max_span_owners -= 1;
+            return false;
+        }
+
+        self.max_span = 0;
+        self.max_span_owners = 0;
+        for entry in self.entries.values() {
+            let span = entry.shape.span();
+            if span > self.max_span {
+                self.max_span = span;
+                self.max_span_owners = 1;
+            } else if span == self.max_span {
+                self.max_span_owners += 1;
+            }
+        }
+        true
+    }
+
+    fn replace_span(&mut self, old: u64, new: u64) {
+        if old != new && !self.remove_span(old) {
+            self.add_span(new);
+        }
+    }
+
     /// The entry at `address` leaves the registry, and those waiting
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
         if let Some(e) = self.entries.remove(&address) {
+            self.remove_span(e.shape.span());
             e.hosted.leave();
         }
         if !self.waiting.is_empty()
@@ -304,11 +358,59 @@ impl Registry {
         }
     }
 
+    fn insert_entry(&mut self, address: u64, entry: Entry) -> Option<Entry> {
+        let span = entry.shape.span();
+        let replaced = self.entries.insert(address, entry);
+        if let Some(old) = &replaced {
+            self.replace_span(old.shape.span(), span);
+        } else {
+            self.add_span(span);
+        }
+        replaced
+    }
+
+    fn replace_existing_entry(&mut self, address: u64, entry: Entry) -> Option<Entry> {
+        let span = entry.shape.span();
+        let (old_span, old) = {
+            let Some(shown) = self.entries.get_mut(&address) else {
+                entry.hosted.leave();
+                return None;
+            };
+            let old_span = shown.shape.span();
+            let old = std::mem::replace(shown, entry);
+            (old_span, old)
+        };
+        self.replace_span(old_span, span);
+        Some(old)
+    }
+
+    /// Entries starting before the write can overlap even when a closer
+    /// entry ends before it. Test all starts that can reach the write.
+    fn meeting_before(&self, start: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
+        let earliest = start.saturating_sub(self.max_span);
+        self.entries.range(earliest..start).filter(move |(a, e)| e.shape.meets(**a, start, end)).map(|(&a, _)| a)
+    }
+
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+        if start >= end {
+            return Vec::new();
+        }
+        if !every_overlap() {
+            let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
+            return before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect();
+        }
+        self.meeting_before(start, end).chain(self.entries.range(start..end).map(|(&a, _)| a)).collect()
     }
+}
+
+/// Whether a write meets every texture starting before it that reaches
+/// it, not only the nearest one (`PALMLINE_EVERY_OVERLAP`, on unless `0`
+/// or `off`): a texture whose range spans a smaller one placed inside it
+/// was left stale after a write past the smaller one.
+fn every_overlap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "PALMLINE_EVERY_OVERLAP", "a write refreshes every texture it overlaps")
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
@@ -329,4 +431,120 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = (i, n, &FRAME);
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use super::hosted::NEW;
+    use palmline_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use std::sync::OnceLock;
+
+    fn entry(len: u64, runs: Vec<(u64, u64)>) -> Entry {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 4,
+            height: 4,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        }).unwrap();
+        Entry {
+            key: [0; 14],
+            first: 0,
+            serial: 0,
+            kind: NEW,
+            shape: Arc::new(Shape {
+                layout,
+                base: 0,
+                held: 0,
+                levels: 1,
+                size: len as usize,
+                runs,
+                len,
+                desc: [0; 14],
+                footprints: OnceLock::new(),
+            }),
+            hosted: Hosted::never_made(),
+            hash: None,
+            frame: 0,
+            #[cfg(feature = "diagnostics")]
+            chain: Default::default(),
+        }
+    }
+
+    #[test]
+    fn meeting_finds_earlier_textures_even_if_the_nearest_entry_misses() {
+        let mut registry = Registry::default();
+        registry.insert_entry(0x1000, entry(0x3000, Vec::new()));
+        registry.insert_entry(0x2000, entry(0x100, Vec::new()));
+        assert_eq!(registry.meeting(0x2800, 0x2900), [0x1000]);
+
+        registry.insert_entry(0x2400, entry(0x500, Vec::new()));
+        registry.insert_entry(0x2840, entry(0x80, Vec::new()));
+        assert_eq!(registry.meeting(0x2800, 0x2900), [0x1000, 0x2400, 0x2840]);
+        registry.insert_entry(0x1000, entry(0x200, Vec::new()));
+        registry.remove_entry(0x2400);
+        assert_eq!(registry.meeting(0x2800, 0x2900), [0x2840]);
+        assert!(registry.meeting(0x28c0, 0x2900).is_empty());
+        assert!(registry.meeting(0x2800, 0x2800).is_empty());
+    }
+
+    #[test]
+    fn max_span_shrinks_when_last_owner_is_removed() {
+        let mut registry = Registry::default();
+        registry.insert_entry(0x1000, entry(0x3000, Vec::new()));
+        registry.insert_entry(0x2000, entry(0x100, Vec::new()));
+
+        registry.remove_entry(0x1000);
+
+        assert_eq!(registry.max_span, 0x100);
+    }
+
+    #[test]
+    fn max_span_tracks_equal_owners_replacements_and_removals() {
+        let mut registry = Registry::default();
+        registry.insert_entry(0x1000, entry(0x3000, Vec::new()));
+        registry.insert_entry(0x2000, entry(0x3000, Vec::new()));
+        registry.insert_entry(0x4000, entry(0x100, Vec::new()));
+        assert_eq!(registry.max_span, 0x3000);
+
+        let old = registry
+            .insert_entry(0x1000, entry(0x2000, Vec::new()))
+            .expect("entry inserted above");
+        old.hosted.leave();
+        assert_eq!(registry.max_span, 0x3000);
+        registry.remove_entry(0x2000);
+        assert_eq!(registry.max_span, 0x2000);
+
+        let old = registry
+            .insert_entry(0x1000, entry(0x80, Vec::new()))
+            .expect("entry inserted above");
+        old.hosted.leave();
+        assert_eq!(registry.max_span, 0x100);
+        let old = registry
+            .replace_existing_entry(0x4000, entry(0x40, Vec::new()))
+            .expect("entry inserted above");
+        old.hosted.leave();
+        assert_eq!(registry.max_span, 0x80);
+        registry.insert_entry(0x5000, entry(0x200, Vec::new()));
+        assert_eq!(registry.max_span, 0x200);
+        registry.remove_entry(0x5000);
+        assert_eq!(registry.max_span, 0x80);
+        registry.remove_entry(0x1000);
+        assert_eq!(registry.max_span, 0x40);
+    }
+
+    #[test]
+    fn meeting_before_respects_gaps_and_finds_the_last_run() {
+        let mut registry = Registry::default();
+        registry.insert_entry(0x1000, entry(0x200, vec![(0, 0x100), (0x3000, 0x100)]));
+        registry.insert_entry(0x1800, entry(0x100, Vec::new()));
+        assert!(registry.meeting(0x1a00, 0x1b00).is_empty());
+        assert_eq!(registry.meeting(0x4000, 0x4100), [0x1000]);
+        assert!(registry.meeting(0x4100, 0x4200).is_empty());
+    }
 }

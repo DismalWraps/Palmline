@@ -33,13 +33,15 @@ const TAB_START: usize = 1;
 const TAB_CONTROLS: usize = 2;
 const TAB_UNTESTED: usize = 3;
 
-/// The start page's rows after its switches: the restart and the quit.
+/// The start page's rows after its switches: the restart, the save and
+/// quit, and the plain close (the same end, named for what it is).
 const RESTART_ROW: usize = usize::MAX;
 const QUIT_ROW: usize = usize::MAX - 1;
+const CLOSE_ROW: usize = usize::MAX - 2;
 
 /// The start page's rows: each switch by its index in `switches::SWITCHES`,
 /// by their groups, then the restart (only when it is safe,
-/// `extra::restart_refused`) and the quit.
+/// `extra::restart_refused`), the quit and the close.
 fn start_rows(s: &State) -> Vec<usize> {
     // (The switches the upscaler row stands for have no row of their own, `scaler`.)
     let mut rows: Vec<usize> =
@@ -49,7 +51,19 @@ fn start_rows(s: &State) -> Vec<usize> {
         rows.push(RESTART_ROW);
     }
     rows.push(QUIT_ROW);
+    rows.push(CLOSE_ROW);
     rows
+}
+
+/// The start page's rows that end or restart the game, each with the note
+/// that asks for its second press.
+fn again_note(r: usize) -> Option<&'static str> {
+    match r {
+        RESTART_ROW => Some("look.button.restart.again"),
+        QUIT_ROW => Some("look.button.quit.again"),
+        CLOSE_ROW => Some("look.quit.again"),
+        _ => None,
+    }
 }
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
@@ -65,10 +79,14 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW]);
+        list.extend([DISPLAY_ROW, STYLE_ROW, EXPORT_ROW, IMPORT_ROW, RECOMMEND_ROW]);
     }
     list
 }
+
+/// The window mode (`extra::STARTS`' `display_mode`) as a row of the
+/// classic panel, as the painted look has it.
+const DISPLAY_ROW: usize = usize::MAX - 4;
 
 /// The menu's style as a row of the classic panel (not one of the options).
 const STYLE_ROW: usize = usize::MAX;
@@ -80,7 +98,7 @@ const RECOMMEND_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= RECOMMEND_ROW
+    o >= DISPLAY_ROW
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -125,6 +143,17 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         crate::settings::recommend::open(s, false);
         return;
     }
+    // The window mode: Enter or right steps it on, left back, at once (as
+    // Alt+Enter); fixed by the environment, it says so.
+    if o == DISPLAY_ROW && act & (CONFIRM | LEFT | RIGHT) != 0 {
+        if let Some(i) = extra::start("display_mode")
+            && !extra::step(s, i, act & LEFT != 0)
+        {
+            s.menu.note = Some(palmline_core::i18n::text("look.start.fixed").to_owned());
+        }
+        keep_cursor_in_view(s);
+        return;
+    }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
@@ -167,6 +196,8 @@ fn act_on_start(s: &mut State, act: u32) {
     let rows = start_rows(s);
     let at = s.menu.cursor[TAB_START].min(rows.len() - 1);
     let r = rows[at];
+    // A row that ends or restarts the game asks for a second press in a row.
+    let armed = again_note(r).is_some_and(|k| s.menu.note.as_deref() == Some(palmline_core::i18n::text(k)));
     s.menu.note = None;
     if let Some(e) = s.menu.edit.filter(|_| r < switches::SWITCHES.len()) {
         let (values, _) = switches::values(s, r);
@@ -194,8 +225,12 @@ fn act_on_start(s: &mut State, act: u32) {
         s.menu.page = (TAB_START + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match r {
+            RESTART_ROW | QUIT_ROW | CLOSE_ROW if !armed => {
+                s.menu.note = again_note(r).map(|k| palmline_core::i18n::text(k).to_owned());
+            }
             RESTART_ROW => extra::restart(s),
             QUIT_ROW => extra::save_and_quit(),
+            CLOSE_ROW => extra::close_game(),
             _ => match switches::unavailable(s, r) {
                 Some(why) => s.menu.note = Some(why),
                 None => s.menu.edit = Some(switches::values(s, r).1),
@@ -559,11 +594,11 @@ fn show_start(s: &State) {
         let selected = top + slot == at;
         let band = if selected { Band::Selected } else { Band::Plain };
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        if r >= QUIT_ROW {
-            let (label, value) = if r == RESTART_ROW {
-                ("look.button.restart", "look.button.restart.value")
-            } else {
-                ("look.button.quit", "look.button.quit.value")
+        if r >= CLOSE_ROW {
+            let (label, value) = match r {
+                RESTART_ROW => ("look.button.restart", "look.button.restart.value"),
+                QUIT_ROW => ("look.button.quit", "look.button.quit.value"),
+                _ => ("look.quit.label", "look.quit.value"),
             };
             rows.push(row(band, vec![span(LABEL_AT, text(label), label_tone), span(VALUE_AT, text(value), Tone::Value)]));
             continue;
@@ -599,6 +634,7 @@ fn show_start(s: &State) {
     let (about, effect, effect_tone) = match r {
         RESTART_ROW => (text("look.button.restart.about").to_owned(), String::new(), Tone::Now),
         QUIT_ROW => (text("look.button.quit.about").to_owned(), String::new(), Tone::Now),
+        CLOSE_ROW => (text("look.quit.about").to_owned(), String::new(), Tone::Now),
         _ => {
             let (_, about) = switches::texts(r);
             let mut effect = match switches::unavailable(s, r) {
@@ -665,6 +701,28 @@ pub(super) fn show(s: &State) {
             continue;
         };
         let selected = top + slot == at;
+        if o == DISPLAY_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let start = extra::start("display_mode");
+            let fixed = start.is_some_and(extra::fixed);
+            let value = start.map_or_else(String::new, |i| {
+                extra::name(extra::STARTS[i].values[extra::current(s, i)].1).to_owned()
+            });
+            let (when, when_tone) = if fixed {
+                (palmline_core::i18n::text("menu.when.env"), Tone::Fixed)
+            } else {
+                (palmline_core::i18n::text("menu.when.now"), Tone::Now)
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, palmline_core::i18n::text("look.start.display_mode.label"), tone),
+                    span(VALUE_AT, value, Tone::Value),
+                    span(WHEN_AT, when, when_tone),
+                ],
+            ));
+            continue;
+        }
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
@@ -728,6 +786,7 @@ pub(super) fn show(s: &State) {
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
+        (None, Some(DISPLAY_ROW)) => wrap(palmline_core::i18n::text("look.start.display_mode.about"), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(palmline_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&palmline_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
         (None, Some(RECOMMEND_ROW)) => wrap(palmline_core::i18n::text("recommend.row.about"), (COLUMNS - 2) as usize),
@@ -738,8 +797,15 @@ pub(super) fn show(s: &State) {
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
+    let (effect, effect_tone, state_line) = match (selected, special_row) {
+        (None, Some(DISPLAY_ROW)) => match extra::start("display_mode") {
+            Some(i) if extra::fixed(i) => {
+                let option = &extra::STARTS[i];
+                display_mode_effect(true, option.first.unwrap_or("PALMLINE_DISPLAY_MODE"), option.values[extra::current(s, i)].0)
+            }
+            _ => display_mode_effect(false, "", ""),
+        },
+        (Some(o), _) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
                 palmline_core::i18n::format("menu.effect.env", &[&var, text]),
                 Tone::Fixed,
@@ -760,7 +826,7 @@ pub(super) fn show(s: &State) {
                 (file::when_localized(when), tone, running)
             }
         },
-        None => (String::new(), Tone::Dim, String::new()),
+        (None, _) => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
@@ -788,6 +854,53 @@ pub(super) fn show(s: &State) {
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     show_rows(rows, s);
+}
+
+/// What the window-mode row's foot says: fixed by `var`=`value` where the
+/// environment decides, else that a change is taken at once.
+fn display_mode_effect(fixed: bool, var: &str, value: &str) -> (String, Tone, String) {
+    if fixed {
+        (palmline_core::i18n::format("menu.effect.env", &[&var, &value]), Tone::Fixed, String::new())
+    } else {
+        (palmline_core::i18n::text("menu.effect.now").to_owned(), Tone::Now, String::new())
+    }
+}
+
+#[cfg(test)]
+mod close_and_display_tests {
+    use super::*;
+
+    #[test]
+    fn the_start_page_ends_with_the_quit_and_the_close() {
+        let rows = [QUIT_ROW, CLOSE_ROW];
+        assert!(rows.iter().all(|&r| again_note(r).is_some()));
+        assert!(again_note(RESTART_ROW).is_some());
+        assert!(again_note(0).is_none());
+        // Each asks for its second press with a message the locales have.
+        for r in [RESTART_ROW, QUIT_ROW, CLOSE_ROW] {
+            let key = again_note(r).unwrap();
+            assert_ne!(palmline_core::i18n::text(key), key, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_display_row_is_special_and_no_option() {
+        assert!(special(DISPLAY_ROW));
+        assert!(special(RECOMMEND_ROW));
+        assert!(!special(0));
+        const { assert!(DISPLAY_ROW < RECOMMEND_ROW) };
+    }
+
+    #[test]
+    fn a_fixed_display_mode_foot_names_the_environment() {
+        let (effect, tone, state_line) = display_mode_effect(true, "PALMLINE_DISPLAY_MODE", "borderless");
+        assert!(matches!(tone, Tone::Fixed));
+        assert!(effect.contains("PALMLINE_DISPLAY_MODE"));
+        assert!(effect.contains("borderless"));
+        assert!(state_line.is_empty());
+        let (_, tone, _) = display_mode_effect(false, "", "");
+        assert!(matches!(tone, Tone::Now));
+    }
 }
 
 #[cfg(test)]

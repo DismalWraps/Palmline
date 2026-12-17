@@ -11,7 +11,7 @@ use windows::core::Interface;
 use crate::hostmem::Pool;
 
 use super::{FINISHED, Host, host, last_notes};
-use super::landing::settle_late_signal;
+use super::landing::{in_flight_changed, settle_late_signal};
 use super::card::{
     CARD_WORK, CardPlan, INFLIGHT_NONE, INFLIGHT_SLOT, inflight_fetch, inflight_gets_slot,
     inflight_piece_from,
@@ -28,7 +28,7 @@ use super::landing::{
     read_backs, release,
 };
 use super::mapped::{say_flights, wait_card};
-use super::retiring::bury;
+use super::retiring::{REAPER_RELAY_BYTE_LIMIT, bury_within};
 
 /// With [`late`]: waits until `done` says so of the line, looked at each
 /// time flights have landed. Counted as a settle for `why`, and its time
@@ -227,12 +227,14 @@ impl Host {
     /// event of the layer's own (one such read at a time), and waits for it:
     /// the buffer's bytes. The layer's fences and submission numbers are
     /// not touched; the card's clock hears of the list as of any of ours.
-    /// For `crate::mips::level_image`, on the thread that asks.
+    /// For `crate::mips::level_image`, on the thread that asks. Copy the
+    /// image directly from the mapping while the read-back buffer is live.
     pub(crate) fn read_now(
         &self,
         texture: &ID3D12Resource,
         parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
         total: u64,
+        copy: impl FnOnce(&[std::mem::MaybeUninit<u8>]) -> Vec<u8>,
     ) -> Option<Vec<u8>> {
         struct Own {
             list: Prelude,
@@ -283,7 +285,7 @@ impl Host {
                     graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                     graphics.Signal(fence, sent)
                 })?;
-                self.card_sent(crate::queues::GRAPHICS);
+                self.card_sent_own(crate::queues::GRAPHICS, fence, sent);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = palmline_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
@@ -300,15 +302,26 @@ impl Host {
             return None;
         }
         let mut data = std::ptr::null_mut();
+        // Balances a successful Map even if the row-packing closure unwinds.
+        #[must_use = "the mapping must stay live until the copy has finished"]
+        struct ReadbackMapping<'a>(&'a ID3D12Resource);
+        impl Drop for ReadbackMapping<'_> {
+            fn drop(&mut self) {
+                let written = D3D12_RANGE::default();
+                // SAFETY: this guard is created only after Map succeeds and
+                // drops before the borrowed resource, balancing that Map.
+                unsafe { self.0.Unmap(0, Some(&raw const written)); }
+            }
+        }
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
-        let written = D3D12_RANGE::default();
-        // SAFETY: a read-back buffer of `total` bytes the card has written
-        // and finished with; mapped for reading, copied, unmapped with
-        // nothing written.
+        // SAFETY: the card has finished with these `total` bytes. Only
+        // the texel rows are initialized. Keep padding as MaybeUninit and
+        // borrow the mapping only until the copy returns and the guard drops.
         unsafe {
             buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
-            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
-            buffer.Unmap(0, Some(&raw const written));
+            let mapping = ReadbackMapping(&buffer);
+            let bytes = copy(std::slice::from_raw_parts(data.cast(), total as usize));
+            drop(mapping);
             Some(bytes)
         }
     }
@@ -445,7 +458,7 @@ impl Host {
                 }
                 let after = *order;
                 drop(order);
-                self.card_sent(crate::queues::GRAPHICS);
+                self.card_sent_own(crate::queues::GRAPHICS, &fence, sent);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = palmline_tracy::zone!("wait: the card (card copies fetched)");
                 wait_card(event, "the relay's fetch");
@@ -749,6 +762,7 @@ impl Host {
         }
         if last > 0 {
             FINISHED.store(last, Ordering::SeqCst);
+            crate::descriptor::wake_slot_upkeep_after_landing();
             presents_landed(last);
         }
         self.log_messages();
@@ -794,6 +808,7 @@ impl Host {
                     }
                 }
             }
+            in_flight_changed(*lists);
             join_ranges(written, ranges);
             join_copy_ranges(by_copy, copy_ranges);
             in_air_changed(written, by_copy);
@@ -812,7 +827,7 @@ impl Host {
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
         if last > 0 {
-            bury(last);
+            bury_within(last, REAPER_RELAY_BYTE_LIMIT);
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }

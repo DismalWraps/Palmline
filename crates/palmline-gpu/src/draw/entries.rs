@@ -25,25 +25,43 @@ const SINGLES_AT_ONCE: u32 = 16;
 /// the list's scratch memory now, and the view reads them there. A piece's
 /// system copy is final while the piece lives (a placed buffer's from its
 /// place to its release; a vertex copy is not filled again after a bind).
-/// None where a program was declared to write it (the card's bytes are not
-/// the system copy's) or with no scratch memory: the copy on the card is
-/// kept.
+/// Keep the copy on the card unless the same unwritten piece supplies
+/// the whole view and the list has scratch memory for it.
 fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
-    let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
-        crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
-        return None;
-    };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let (buffer, offset) = copy_piece_constants(address, size, || {
+        let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+        // SAFETY: the list owns these fresh scratch bytes until reset.
+        let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
+        Some(((buffer, offset), into))
+    })?;
+    Some(Constants::At(buffer.to_owned(), offset))
+}
+
+fn copy_piece_constants<'a, T>(
+    address: u64,
+    size: u32,
+    scratch: impl FnOnce() -> Option<(T, &'a mut [u8])>,
+) -> Option<T> {
+    let (from, piece) = crate::pieces::readable_piece(address, u64::from(size), crate::pieces::Reader::Constants);
+    let piece = piece?;
+    // Scratch allocation can call D3D12. Recheck the owner after it returns.
+    let Some((view, into)) = scratch() else {
         crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    // SAFETY: `size` bytes of the list's scratch memory, which it holds
-    // until its reset.
-    let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
-    if !crate::host::read_title(from as *const u8, into) {
-        return None;
-    }
-    Some(Constants::At(buffer.to_owned(), offset))
+    let from = usize::try_from(from).ok()?;
+    let len = size as usize;
+    let into = into.get_mut(..len)?;
+    // Hold the mapping before STATE, as for rectangle reads. A remap in
+    // progress or a fault leaves the copy to the card.
+    let mapped = crate::watch::title_memory_reading_now(from, len)?;
+    piece.with_source(from, len, || {
+        crate::safecopy::copy_known(from as *const u8, into.as_mut_ptr(), len).then_some(())
+    })?;
+    drop(mapped);
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(from, len);
+    Some(view)
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -168,21 +186,42 @@ fn table_constants(
     {
         return Some(at);
     }
-    if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+    let len = u64::from(size);
+    let card = if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, len))
+        && let Some(shadow) = memo.find(address, len, Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
     {
-        return Some(at);
+        on_card(&shadow, 3)
+    } else {
+        None
+    };
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillTable, card, || {
+        if crate::regions::touches_owned(address as usize, size as usize) {
+            crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
+        }
+        let (buffer, offset, _, to) = list.scratch_view(len)?;
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::CONSTANTS_FILLED, 1);
+        Some((Constants::At(buffer.to_owned(), offset), to))
+    })
+}
+
+/// A deferred fill remembers only the system pointer. Never queue one for
+/// a piece, even if the shadow lookup or the copy on the card failed.
+pub(super) fn constants_or_fill<T>(
+    list: &HostList,
+    address: u64,
+    len: u64,
+    from: crate::host::StepFrom,
+    card: Option<T>,
+    scratch: impl FnOnce() -> Option<(T, *mut u8)>,
+) -> Option<T> {
+    if card.is_some() || crate::pieces::holds(address, len) {
+        return card;
     }
-    if crate::regions::touches_owned(address as usize, size as usize) {
-        crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
-    }
-    let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
-    list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-    #[cfg(feature = "diagnostics")]
-    drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::At(buffer.to_owned(), offset))
+    let (view, to) = scratch()?;
+    list.defer_fill(to, address as *const u8, len as usize, from);
+    Some(view)
 }
 
 impl State {
@@ -217,15 +256,15 @@ impl State {
     pub(super) fn list_entry(
         &mut self,
         list: &HostList,
-        title: Option<u32>,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
-        handle: u64,
+        slot: Option<crate::descriptor::SlotKind>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        use crate::descriptor::SlotKind;
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -249,15 +288,14 @@ impl State {
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         };
-        if title.is_none() {
+        let Some(slot) = slot else {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
-        }
-        let record = crate::descriptor::staged_record(handle);
+        };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
-            && let Some(r) = &record
+            && let SlotKind::Staged(ref r) = slot
             && let Some(q) = stage::quick(r)
             && let Some(n) = stage::numbered(q.index)
             && self.seen.named.test(n)
@@ -289,8 +327,8 @@ impl State {
                 crate::nullviews::note(crate::nullviews::buffer_why(crate::nullviews::last()), 0, 0, _view);
             }
         };
-        let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+        let view = match slot {
+            SlotKind::Staged(r) if staged_here => match stage::take(&r, &self.live) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -354,13 +392,15 @@ impl State {
                 }
                 Got::Gone => None,
             },
-            _ => {
-                let view = crate::descriptor::view(handle);
-                if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
+            SlotKind::Staged(r) => {
+                let view = crate::descriptor::record_view(r);
+                if view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
                 view
             }
+            SlotKind::Constant(address, size) => Some(View::Constant(address, size)),
+            SlotKind::Other => None,
         };
         let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
         // A constant view's place, kept: its bytes were asked for when it was
@@ -534,8 +574,8 @@ pub(super) fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
-/// The word of the table entry at `handle` if its record carries bytes of
-/// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
+/// The word of the table entry whose already-read record is `record` if it
+/// carries bytes of the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
 /// the heap view (`palmline_shader::emit::BYTES_IN_HEAP`), and the list's
 /// read of them noted, as for a table's constants ([`table_constants`]):
 /// they are complete before the list is closed, and its submission goes
@@ -543,9 +583,12 @@ pub(super) fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
-pub(super) fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
-    let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+pub(super) fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    record: &crate::descriptor::Record,
+) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(record)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -560,4 +603,177 @@ pub(super) fn walked(entry: u32, found: &Entry) -> u32 {
         | (found.own as u32) << OWN_SHIFT
         | if found.owed { OWED } else { 0 }
         | (found.lasts as u32) << LASTS_SHIFT
+}
+
+#[cfg(test)]
+mod piece_tests {
+    use super::*;
+
+    fn check_piece_fill(from: crate::host::StepFrom) {
+        use crate::host::pix_test_support::{mock_host_list, submit_deferred};
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let piece = [0x33u8; 32];
+        let mut ordinary = [0x44u8; 16];
+        let mut rejected = [0xaau8; 16];
+        let mut filled = [0xbbu8; 16];
+        let range = PieceRange::new();
+        range.place(&piece);
+        let (list, _log) = mock_host_list();
+        let view = constants_or_fill(&list, ADDRESS + 16, 16, from, None, || {
+            Some((1, rejected.as_mut_ptr()))
+        });
+        assert_eq!(view, None, "no card copy for a piece");
+        assert_eq!(constants_or_fill(&list, ADDRESS + 16, 16, from, Some(2), || panic!("already on card")), Some(2));
+        let view = constants_or_fill(&list, ordinary.as_ptr() as u64, 16, from, None, || {
+            Some((3, filled.as_mut_ptr()))
+        });
+        assert_eq!(view, Some(3));
+        ordinary.fill(0x55);
+        submit_deferred(&list);
+        assert_eq!(filled, [0x55; 16], "{from:?} reads ordinary memory at submission");
+        assert_eq!(rejected, [0xaa; 16], "{from:?} must never read a piece at submission");
+    }
+
+    #[test]
+    fn table_constants_without_card_copy_never_defer_a_piece() {
+        check_piece_fill(crate::host::StepFrom::FillTable);
+    }
+
+    #[test]
+    fn root_view_without_card_copy_never_defers_a_piece() {
+        check_piece_fill(crate::host::StepFrom::FillRoot);
+    }
+
+    /// cargo test --release -p palmline-gpu --lib piece_constants_contention -- --ignored --nocapture
+    /// Only the other piece churns: even the single-lookup baseline can
+    /// safely copy. Both paths take the same mapping lease and copy bytes.
+    #[test]
+    #[ignore = "CPU benchmark with concurrent piece release and placement"]
+    fn piece_constants_contention() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        const READERS: usize = 8;
+        const COPIES: usize = 50_000;
+        const LEN: usize = 256;
+        const AT: u64 = ADDRESS + 16;
+        const OTHER: u64 = ADDRESS + 4096;
+
+        let measure = |checked: bool| {
+            let src = [0x37u8; LEN + 16];
+            let other = [0xabu8; LEN];
+            let range = PieceRange::new();
+            range.place(&src);
+            range.place_at(OTHER, &other);
+            let start = Barrier::new(READERS + 1);
+            std::thread::scope(|scope| {
+                let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(|| {
+                    let mut dst = [0u8; LEN];
+                    start.wait();
+                    for _ in 0..COPIES {
+                        if checked {
+                            copy_piece_constants(AT, LEN as u32, || Some(((), &mut dst))).unwrap();
+                        } else {
+                            let (from, piece) = crate::pieces::readable_piece(AT, LEN as u64, crate::pieces::Reader::Constants);
+                            assert!(piece.is_some());
+                            let _mapped = crate::watch::title_memory_reading_now(from as usize, LEN).unwrap();
+                            assert!(crate::safecopy::copy_known(from as *const u8, dst.as_mut_ptr(), LEN));
+                        }
+                        std::hint::black_box(&dst);
+                    }
+                    assert_eq!(dst, [0x37; LEN]);
+                })).collect();
+                let mut churn = 0;
+                let begin = Instant::now();
+                start.wait();
+                while readers.iter().any(|r| !r.is_finished()) {
+                    crate::pieces::released(other.as_ptr() as usize, other.len());
+                    range.place_at(OTHER, &other);
+                    churn += 1;
+                }
+                (begin.elapsed(), churn)
+            })
+        };
+        // Alternate order to distribute warm-up and clock changes.
+        let mut elapsed = [Duration::ZERO; 2];
+        let mut churn = [0usize; 2];
+        for checked in [false, true, true, false, false, true, true, false] {
+            // Timing out inside the scope would still join stuck readers.
+            // Bound the entire sample, including the writer's lock waits.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(measure(checked));
+            });
+            let (time, releases) = rx.recv_timeout(Duration::from_secs(30))
+                .expect("piece reader/writer sample stalled or failed");
+            worker.join().expect("sample finished");
+            elapsed[checked as usize] += time;
+            churn[checked as usize] += releases;
+        }
+        let ops = READERS * COPIES * 4;
+        for (i, label) in ["single", "checked"].iter().enumerate() {
+            let seconds = elapsed[i].as_secs_f64();
+            eprintln!("{label} readers={READERS} bytes={LEN} copies={ops} ns/op={:.2} copies/s={:.2} churn/s={:.2}",
+                seconds * 1e9 / ops as f64, ops as f64 / seconds, churn[i] as f64 / seconds);
+        }
+    }
+
+    #[test]
+    fn piece_constants_reject_reuse_during_scratch_allocation() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let mut src = [0x11; 32];
+        let mut dst = [0xaa; 16];
+        let range = PieceRange::new();
+        range.place(&src);
+        let result = copy_piece_constants(ADDRESS + 16, 16, || {
+            crate::pieces::released(src.as_ptr() as usize, src.len());
+            src.fill(0x55);
+            range.place(&src);
+            Some(((), &mut dst))
+        });
+        assert_eq!(result, None, "both addresses now belong to another generation");
+        assert_eq!(dst, [0xaa; 16]);
+        assert_eq!(copy_piece_constants(ADDRESS + 16, 16, || Some(((), &mut dst))), Some(()));
+        assert_eq!(dst, [0x55; 16]);
+        crate::pieces::released(src.as_ptr() as usize, src.len());
+        assert_eq!(copy_piece_constants::<()>(ADDRESS + 16, 16, || panic!("no live piece")), None);
+    }
+
+    #[test]
+    fn piece_constants_reject_a_view_ending_in_alignment_padding() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let mut src = [0x11; 48];
+        src[16..32].fill(0x33);
+        let mut dst = [0xaa; 16];
+        let range = PieceRange::new();
+        range.place(&src[..32]);
+        assert_eq!(copy_piece_constants(ADDRESS + 17, 16, || Some(((), &mut dst))), None);
+        assert_eq!(dst, [0xaa; 16]);
+        assert_eq!(copy_piece_constants(ADDRESS + 16, 16, || Some(((), &mut dst))), Some(()));
+        assert_eq!(dst, [0x33; 16]);
+    }
+
+    #[test]
+    fn piece_constants_recheck_gpu_writes_after_scratch_allocation() {
+        use crate::pieces::test_support::{ADDRESS, PieceRange};
+
+        let src = [0x11; 32];
+        let mut dst = [0xaa; 16];
+        let range = PieceRange::new();
+        range.place(&src);
+        assert_eq!(copy_piece_constants(ADDRESS + 16, 16, || Some(((), &mut dst))), Some(()));
+        assert_eq!(dst, [0x11; 16]);
+        dst.fill(0xaa);
+        let result = copy_piece_constants(ADDRESS + 16, 16, || {
+            crate::pieces::gpu_written(ADDRESS, 32);
+            Some(((), &mut dst))
+        });
+        assert_eq!(result, None);
+        assert_eq!(dst, [0xaa; 16]);
+        assert_eq!(copy_piece_constants::<()>(ADDRESS + 16, 16, || panic!("already written")), None);
+    }
 }

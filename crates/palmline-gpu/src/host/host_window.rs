@@ -8,7 +8,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-use super::present::{OVERSIZED_SWAPCHAIN, SHOWN_IN, is_title_window, presentation_hwnd, window_destroyed};
+use super::present::{
+    MONITOR_CHANGED, OUTPUT_SIZE, SHOWN_IN, is_oversized, monitor_rect_pixels, pixel_size, window_destroyed,
+    with_per_monitor_dpi,
+};
 use super::mapped::on_wine;
 use std::sync::OnceLock;
 
@@ -212,7 +215,37 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
+/// The display mode asked for at the start
+/// (`PALMLINE_DISPLAY_MODE=borderless|fullscreen|windowed`), for the window a
+/// swap chain was just made for by choosing one. Posted to the window's own
+/// thread, which owns the mode, so the render thread never waits on its
+/// message loop. A swap chain made again for the same window keeps the
+/// window's mode as it is.
+pub(super) fn apply_startup_display_mode(hwnd: HWND) {
+    let display_mode = std::env::var("PALMLINE_DISPLAY_MODE")
+        .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match display_mode.as_str() {
+        "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
+            // SAFETY: posts a mode request to the swap chain's window thread.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_BORDERLESS, WPARAM(0), LPARAM(0)) };
+            tracing::info!(
+                mode = %display_mode,
+                "display mode: borderless fullscreen queued on window thread"
+            );
+        }
+        _ => {}
+    }
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if matches!(message, WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE | WM_DPICHANGED)
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+    {
+        MONITOR_CHANGED.store(true, Ordering::Relaxed);
+    }
     if hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
         && let Some(switch) = mode_switch(message, || {
             WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -355,7 +388,6 @@ fn restored_style(saved: isize, current: isize) -> isize {
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
     // SAFETY: our caller's window, on its own thread; plain calls on it.
@@ -376,19 +408,15 @@ fn switch_borderless(hwnd: HWND) {
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(hwnd, &mut placement).is_err()
-            || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
-        {
+        let Some(m) = monitor_rect_pixels(hwnd).filter(|_| GetWindowPlacement(hwnd, &mut placement).is_ok()) else {
             tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
             return;
-        }
+        };
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
         SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
         // dimensions (or opted in via PALMLINE_NO_TEARING=1 / PALMLINE_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
@@ -396,7 +424,10 @@ fn switch_borderless(hwnd: HWND) {
         // Never under Wine, where the trim stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         // The same switch words as the swap chain's `PALMLINE_NO_TEARING`.
-        let composed = OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed)
+        // The swap chain's size now against this monitor's: the comparison
+        // kept at the swap chain's making may be of another monitor.
+        let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+        let composed = is_oversized(((size >> 32) as u32, size as u32), pixel_size(m))
             || palmline_core::switch::on("PALMLINE_NO_TEARING")
             || palmline_core::switch::on("PALMLINE_BORDERLESS_COMPOSED");
         let short = Borderless {
@@ -414,15 +445,18 @@ fn switch_borderless(hwnd: HWND) {
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
-        let _ = SetWindowPos(
-            hwnd,
-            Some(z_after),
-            m.left,
-            m.top,
-            m.right - m.left,
-            borderless_h,
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-        );
+        // Its place and size in the same pixels as the monitor's above.
+        let _ = with_per_monitor_dpi(|| {
+            SetWindowPos(
+                hwnd,
+                Some(z_after),
+                m.left,
+                m.top,
+                m.right - m.left,
+                borderless_h,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            )
+        });
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,
@@ -542,9 +576,10 @@ mod presenter_window_proc_tests {
         SC_KEYMENU, SC_RESTORE, SHOWN_IN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_LBUTTONDOWN,
         WM_MOUSEMOVE, WM_SETCURSOR, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WS_CHILD,
         WS_OVERLAPPED, WS_POPUP, WindowMessageHandler, dispatch_presenter_message,
-        handle_presenter_window_proc, is_title_window, on_presenter_message, presentation_hwnd,
+        handle_presenter_window_proc, on_presenter_message,
         window_destroyed, window_proc,
     };
+    use super::super::present::{is_title_window, presentation_hwnd};
     use windows::core::w;
 
     static PRESENTER_TEST_LOCK: Mutex<()> = Mutex::new(());

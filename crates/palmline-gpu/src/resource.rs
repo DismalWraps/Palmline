@@ -59,7 +59,7 @@ pub(crate) use creation::copyback_tests;
 #[cfg(feature = "diagnostics")]
 pub(crate) use host_texture::HOST_TEXTURES;
 pub(crate) use hosted::{
-    Creation, addressed, creation, evented, follow_locks, host_copy, host_copy_made,
+    Creation, HeldTexture, addressed, held_texture, creation, evented, follow_locks, host_copy, host_copy_made,
     host_copy_stated, host_resource, host_side, host_waits, host_wrote, lock_excluded,
     note_host_written, placed_textures, shape, title_fills,
 };

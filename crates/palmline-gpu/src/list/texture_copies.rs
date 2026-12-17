@@ -246,7 +246,7 @@ fn owned_footprint_source(
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
-    let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
+    let Some(through) = transient_copy_buffer(host, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
@@ -262,6 +262,40 @@ fn owned_footprint_source(
     }
     list.keep(&through);
     Some((through, 0))
+}
+
+/// A buffer on the card a copy goes through (`copy_owned`,
+/// `owned_footprint_source`): placed in one of `crate::heaps`' card heaps,
+/// which are kept and reused, where it fits; else committed, as before
+/// (always with `PALMLINE_PLACED_COPY_BUFFERS=0`). Its bytes are not
+/// zeroed: both callers write the whole range they copy before it is read,
+/// and keep it in the list (`HostList::keep`) until the list's submission
+/// has finished.
+pub(super) fn transient_copy_buffer(
+    host: &crate::host::Host,
+    size: u64,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON};
+    placed_copy_buffers()
+        .then(|| {
+            crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                crate::hostmem::Pool::Bind,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+        })
+        .flatten()
+        .or_else(|| host.uav_buffer(crate::hostmem::Pool::Bind, size))
+}
+
+/// Whether [`transient_copy_buffer`] places its buffers: on unless
+/// `PALMLINE_PLACED_COPY_BUFFERS` is an off word. Read once.
+fn placed_copy_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::asked("PALMLINE_PLACED_COPY_BUFFERS") != Some(false))
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]

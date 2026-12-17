@@ -3,7 +3,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use super::{dred_any, host};
+use super::{dred_any, host, host_if_initialized};
 use super::notes::log_removal_context;
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -231,5 +231,104 @@ mod frame_thread_tests {
         .unwrap();
         let wanted = if super::frame_threads_raised() { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
         assert_eq!(priority, wanted);
+    }
+}
+
+/// Set once a creation found the host device removed ([`creation_lost`]): from then on the
+/// creations that look at it ([`lost`]) make no call to the device. Before it, a removal seen
+/// only by creations went on for a second: a placed buffer refused with 0x887A0005 fell back to
+/// a committed one, a 32 MB upload buffer was tried 54 times and pipelines and root signatures
+/// kept being made from the queue for about 0.9 s, until the driver itself crashed on two
+/// threads, and the run never said "host GPU failure" (AMD).
+static LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a creation found the host device removed ([`creation_lost`]).
+pub(crate) fn lost() -> bool {
+    LOST.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Whether `e`, a creation's failure, means the device is gone, by the pipelines' rule
+/// (`crate::pipeline::creation_failure`): a loss code, or any other code while the device's
+/// removal reason (`removed`, asked only then) is one. Out of memory on a healthy device is not.
+fn loss_of(e: &windows::core::Error, removed: impl FnOnce() -> windows::core::Result<()>) -> bool {
+    crate::pipeline::device_lost(crate::pipeline::creation_failure(e.clone(), removed).code())
+}
+
+/// Whether the creation of `what` failed with `e` because the host device is gone. The first
+/// thread to find it ends the run ([`fail`]: "host GPU failure: <what> on a removed device");
+/// the others, and every creation after it, are only told so, and return without a further
+/// call to the device. The report is made on a thread of its own: the caller may hold a lock
+/// of its own (a heap of views being made, a list's upload), and it lets go of it on the way
+/// back with nothing made; everything gated on [`lost`] makes nothing more meanwhile. Should no
+/// thread be had, the report is made in place: with `LOST` set and no report, nothing would
+/// ever end the run.
+pub(crate) fn creation_lost(e: &windows::core::Error, what: &str) -> bool {
+    if lost() {
+        return true;
+    }
+    // SAFETY: a plain query of the live device.
+    let removed = || host_if_initialized().map_or(Ok(()), |host| unsafe { host.device.GetDeviceRemovedReason() });
+    if !loss_of(e, removed) {
+        return false;
+    }
+    if !LOST.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let text = format!("host GPU failure: {what} on a removed device: {e}");
+        let inline = text.clone();
+        if std::thread::Builder::new().name("palmline-device-lost".into()).spawn(move || fail(format_args!("{text}"))).is_err() {
+            fail(format_args!("{inline}"));
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn a_creation_on_a_removed_device_is_a_loss_and_out_of_memory_on_a_healthy_one_is_not() {
+    use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    // A healthy device: the creation's own error, out of memory included, is no loss.
+    for code in [E_INVALIDARG, E_OUTOFMEMORY, E_FAIL] {
+        assert!(!loss_of(&code.into(), || Ok(())), "{code:?}");
+    }
+    // A plain failure (out of memory, as the allocator answers) on a hung or removed device is one.
+    assert!(loss_of(&E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into())));
+    assert!(loss_of(&E_OUTOFMEMORY.into(), || Err(DXGI_ERROR_DEVICE_REMOVED.into())));
+    // A loss reported by the creation itself is not asked about again.
+    for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DRIVER_INTERNAL_ERROR] {
+        assert!(loss_of(&code.into(), || panic!("not asked")), "{code:?}");
+    }
+}
+
+/// `PALMLINE_TEST_REMOVE_DEVICE=<seconds>`, a test of the end of a run on a removed device,
+/// off unless set and never for play: the host device is removed
+/// (`ID3D12Device5::RemoveDevice`) that many seconds after it was made. Nothing else is changed.
+pub(super) fn remove_device_for_test() {
+    if cfg!(test) {
+        return;
+    }
+    let Some(seconds) = std::env::var("PALMLINE_TEST_REMOVE_DEVICE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    else {
+        return;
+    };
+    tracing::warn!("PALMLINE_TEST_REMOVE_DEVICE: a test, the host device is removed {seconds} s from now");
+    let spawned = std::thread::Builder::new().name("palmline-test-device-removal".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        let Some(host) = host() else { return };
+        match windows::core::Interface::cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device5>(&host.device) {
+            Ok(device) => {
+                tracing::warn!("PALMLINE_TEST_REMOVE_DEVICE: the host device is removed now");
+                // SAFETY: a plain call on the live device; what it does is the test.
+                unsafe { device.RemoveDevice() };
+            }
+            Err(e) => tracing::warn!(error = %e, "PALMLINE_TEST_REMOVE_DEVICE: no ID3D12Device5, the device is not removed"),
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "PALMLINE_TEST_REMOVE_DEVICE: no thread for it, the device is not removed");
     }
 }

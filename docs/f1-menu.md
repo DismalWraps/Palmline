@@ -116,8 +116,9 @@ pages.
 | Buttons (launcher look) | `↓` past the last row, `↑` past the first; `←` `→` along them | the same with the D-pad |
 | Close (save for next start) | `F1`, `Esc` | `B`, or `View` + `Menu` |
 
-**Save & restart now** and **Save & close game** act on the second press. In the game look `↑` and
-`↓` go round the list (it has no buttons), and the foot shows these keys.
+**Save & restart now** and **Save & close game** act on the second press, in the classic panel's
+rows too. In the game look `↑` and `↓` go round the list (it has no buttons), and the foot shows
+these keys.
 
 ### Mouse
 
@@ -144,11 +145,11 @@ scale. The classic text panel takes only the right click (back).
 | Category | What is in it |
 |---|---|
 | Picture | output size, frame rate, the upscaler and its render scale (one row each, below), image and blur options |
-| Upscaling & Frame Generation | upscaler sharpening, DLSS preset, frame generation and its generator, Reflex, the DLSS folder |
+| Upscaling & Frame Generation | upscaler sharpening, DLSS Ray Reconstruction, DLSS preset, frame generation and its generator, Reflex, the DLSS folder |
 | Start | console, ray tracing, stand-in light, graphics card, safe mode, skip intro, skip prologue |
 | Display | largest window, panels (performance panel), language, menu (its look, its pause), content |
 | Controls | profile, mouse, camera, keys and controller, written to the controls file |
-| Memory | the shader heap |
+| Memory | the shader heap: shown, and only the way back to the driver's default 512 MiB (`nv-profile --remove` as Administrator) when a profile set another size; never raised |
 | Advanced | the untested options |
 | Mods | Palmline's own features that work like mods (car radio, achievements, GPS route, trainer, mod menu by Raxu), each with its switch; then every mod found, turned on or off for the next start; a quarantined mod let load again |
 | Mod hotkeys | the nine hotkey slots: the action each runs and its key (`hotkeys.toml`) |
@@ -211,6 +212,13 @@ by variable) turns one on.
 
 Frame generation needs an upscaler: without DLSS, FSR or DittoSR chosen its rows are greyed out
 ("only with an upscaler").
+
+**Ray Reconstruction** (Upscaling > Upscaler, below the sharpening; `ray_reconstruction` in
+`settings.ini`, off by default, no variable) lets DLSS denoise the ray-traced light while it
+upscales. It applies at once and needs an NVIDIA RTX card, DLSS as the upscaler and
+`nvngx_dlssd.dll` in the `dlss` folder; the row's status line says which of these is missing, or
+that it waits for a frame it can use. Without them, or after repeated failures (turn it off and
+on to try again), DLSS upscales as it does without it.
 
 ### One upscaler row, one render scale row
 
@@ -323,6 +331,13 @@ The Controls category writes the controls file: `controls.ini` in the Palmline f
 - **Save & close game** ends the game as its window's close button does (the game suspends and
   saves what it keeps on suspending, the pipeline cache is kept). Progress the game has not saved
   is lost.
+- **Close game** (a row of Display → Menu, and the last row of the classic panel's start page)
+  ends the game the same way, on a second `Enter` (`A`) on the row. It saves nothing more and
+  nothing less than **Save & close game**: the menu writes each change as it is made, so the two
+  differ only in their name.
+- The classic panel's first page has a **Window mode** row as the painted look has (window or
+  borderless full screen, at once, as `Alt+Enter`); `Enter` or `→` steps it on, `←` back. Where
+  the start switch for the display mode is set it is fixed and says so.
 - **Save & restart now** ends the game the same way and starts Palmline again with the same
   command line and the switches changed in the menu; the new run waits until the old one has
   ended. It is offered only where that is safe: not when the launcher started the game (it watches

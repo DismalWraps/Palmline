@@ -205,8 +205,18 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
-        Host::new().map_err(anyhow::Error::msg)?;
+    let asked = palmline_gpu::native16_env_override();
+    let checked = if pipelines {
+        let host = Host::new().map_err(anyhow::Error::msg)?;
+        Some(palmline_gpu::probe_device_native16(&host.device, None, asked))
+    } else {
+        None
+    };
+    if !palmline_gpu::apply_host_native16(checked, asked)
+        && asked == Some(true)
+        && palmline_shader::emit::native_f16_asked()
+    {
+        eprintln!("PALMLINE_HOST_NATIVE16=1 ignored: the host device did not pass the check");
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -229,7 +239,7 @@ pub fn run(
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
                     s.spawn(|| {
-                        if palmline_tracy::ON {
+                        if cfg!(feature = "tracy") || palmline_tracy::connected() {
                             let n = named.fetch_add(1, Ordering::Relaxed);
                             palmline_tracy::thread_name(&format!("palmline-translate-{n}"));
                         }

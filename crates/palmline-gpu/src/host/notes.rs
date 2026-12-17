@@ -415,8 +415,15 @@ pub fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
-    crate::tdr::note_removal();
-    crate::tdr::note_removal();
+    // SAFETY: a query without arguments of the device the static host holds
+    // for the run; it only reads the device's state.
+    let reason = host_if_initialized()
+        .and_then(|host| unsafe { host.device.GetDeviceRemovedReason() }.err())
+        .map(|e| e.code().0 as u32);
+    // The heap read at the start is NVIDIA's Windows driver's: said only when the
+    // device is on NVIDIA's adapter under native Windows.
+    crate::nvheap::note_removal(super::host_vendor(), super::on_wine());
+    crate::tdr::note_removal(reason);
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),

@@ -46,6 +46,17 @@ fn toggles() -> u32 {
 /// by its parts, the pipelines) under its compact rows.
 static DETAILS: AtomicBool = AtomicBool::new(false);
 
+/// Whether the foreground window is one of ours.
+pub(crate) fn in_front() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let mut pid = 0u32;
+    // SAFETY: plain queries of the foreground window.
+    unsafe {
+        let window = GetForegroundWindow();
+        !window.is_invalid() && GetWindowThreadProcessId(window, Some(&mut pid)) != 0 && pid == std::process::id()
+    }
+}
+
 /// F3: shows the panel if it is hidden, hides it if it shows.
 pub fn toggle() {
     toggles();
@@ -610,6 +621,7 @@ mod sampler {
             Pool::Bind => [80, 214, 214],
             Pool::FrameGen => [244, 124, 206],
             Pool::Sharpen => [140, 232, 176],
+            Pool::RayReconstruction => [255, 200, 255],
             Pool::Upload => [168, 196, 92],
             Pool::ReadBack => [204, 164, 126],
             Pool::Diagnostics => [164, 164, 196],

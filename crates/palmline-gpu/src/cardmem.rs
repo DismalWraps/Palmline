@@ -100,6 +100,7 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
+        | Pool::RayReconstruction
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -221,10 +222,20 @@ impl Figures {
         self.spill_cap(self.used).is_some()
     }
 
-    /// The card is under pressure: its use past the target, or both memories
-    /// tight ([`Figures::spill_pressure`]).
+    /// The card is under pressure: its use past the target
+    /// ([`Figures::over_target`]), or both memories tight
+    /// ([`Figures::spill_pressure`]).
     pub(crate) fn under_pressure(&self) -> bool {
-        self.used > self.target() || self.spill_pressure()
+        self.over_target() || self.spill_pressure()
+    }
+
+    /// The use is past the target. A budget of zero (a driver or a
+    /// translation layer that reports none) says nothing about pressure: its
+    /// target is zero and every byte in use would read as over it, thinning
+    /// the textures for nothing. Placement keeps its own caps
+    /// ([`Figures::placement_cap`]) and refusals still press ([`Pressure`]).
+    pub(crate) fn over_target(&self) -> bool {
+        self.budget != 0 && self.used > self.target()
     }
 
     /// The most the use may reach with a copy of title memory placed on the
@@ -482,10 +493,20 @@ struct Look {
     /// against one look's use and counted against the next's, nor be lost
     /// to a look made between its reading and its taking.
     placed: u64,
+    /// The count [`publish_room`] gave this look's room ([`figures_with_room_look`]).
+    room_look: u64,
 }
 
 static LOOK: Mutex<Look> =
-    Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, budgets: BudgetMean::new(), placed: 0 });
+    Mutex::new(Look {
+        frame: 0,
+        at: None,
+        figures: None,
+        heaps: 0,
+        budgets: BudgetMean::new(),
+        placed: 0,
+        room_look: 0,
+    });
 
 impl Look {
     /// Takes `bytes` for a placement against these figures (four fifths of
@@ -519,12 +540,16 @@ const NO_FIGURES: u32 = u32::MAX;
 
 /// A look that gave `room` (`None`: no figures), published in `word` in one
 /// store with the next count of looks (wrapping at 32 bits; a count is only
-/// compared with another for change).
-fn publish_room(word: &AtomicU64, room: Option<u64>) {
+/// compared with another for change). Returns the count just published.
+fn publish_room(word: &AtomicU64, room: Option<u64>) -> u64 {
     let units = room.map_or(NO_FIGURES, |r| (r / ROOM_UNIT).min(u64::from(NO_FIGURES - 1)) as u32);
+    let mut count = 0;
+    // Release pairs with read_room's Acquire load of the count and room.
     let _ = word.fetch_update(std::sync::atomic::Ordering::Release, Relaxed, |w| {
-        Some(((w >> 32).wrapping_add(1) & 0xFFFF_FFFF) << 32 | u64::from(units))
+        count = (w >> 32).wrapping_add(1) & 0xFFFF_FFFF;
+        Some(count << 32 | u64::from(units))
     });
+    count
 }
 
 /// The count of looks and the room (`None`: no figures) in `word`, both of
@@ -588,12 +613,12 @@ fn locked_look() -> Option<std::sync::MutexGuard<'static, Look>> {
         let shared = Shared::of(shared_budget, shared_used, architecture);
         Figures { budget, system, used, commit_room, small, shared }
     });
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    l.room_look = publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if l.figures.is_some_and(|f| f.over_target()) {
         add(LOOKS_OVER, 1);
     }
     // The empty heaps kept, told after this lock: the allocator's lock is
@@ -636,6 +661,25 @@ pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// The card's free memory under the target this frame, in bytes: what an
+/// optional feature may still take. `None` where that is not known (the
+/// system reports no figures, or a budget of 0): no sign of a full card,
+/// which is `Some(0)`. Takes the frame's look, so not under a lock of the
+/// title's, where [`room`] is the one to read.
+pub(crate) fn headroom() -> Option<u64> {
+    headroom_of(figures())
+}
+
+fn headroom_of(figures: Option<Figures>) -> Option<u64> {
+    figures.filter(|f| f.budget != 0).map(|f| f.target().saturating_sub(f.used))
+}
+
+/// The figures and the count published by the same look in [`room`], even
+/// when the system stopped reporting a budget.
+pub(crate) fn figures_with_room_look() -> (Option<Figures>, u64) {
+    locked_look().map_or((None, 0), |l| (l.figures, l.room_look))
 }
 
 /// Last available sample for logging. Calling look here could refresh the
@@ -1323,6 +1367,23 @@ mod tests {
 
     const GB: u64 = 1 << 30;
 
+    /// Figures that are not there, or with no budget, are no full card.
+    #[test]
+    fn headroom_tells_an_unknown_budget_from_a_full_card() {
+        let at = |budget, used| {
+            Some(Figures { budget, system: budget, used, commit_room: u64::MAX, small: false, shared: Shared::NONE })
+        };
+        assert_eq!(headroom_of(None), None, "no figures");
+        assert_eq!(headroom_of(at(0, 0)), None, "no budget reported");
+        assert_eq!(headroom_of(at(0, 5 * GB)), None, "no budget reported, with a use");
+        // What is left under the target, whatever margin a budget keeps.
+        let target = at(10 * GB, 0).expect("figures").target();
+        assert!(target < 10 * GB && target > 6 * GB, "{target}");
+        assert_eq!(headroom_of(at(10 * GB, 6 * GB)), Some(target - 6 * GB));
+        assert_eq!(headroom_of(at(10 * GB, target)), Some(0), "at the target");
+        assert_eq!(headroom_of(at(10 * GB, 12 * GB)), Some(0), "past the budget");
+    }
+
     // tupacfan04, TrustNo1/Darner L8 (1a42281)
     #[test]
     fn wine_default_leaves_three_gib_of_the_card() {
@@ -1388,6 +1449,20 @@ mod tests {
         assert_eq!(spare_bytes(Some(roomy), 0), spare_bytes(Some(with_shared(8 * GB, 6 * GB, 0, 0, None)), 0));
     }
 
+    #[test]
+    fn a_zero_card_budget_is_no_pressure_but_refusals_still_press() {
+        // A reading with no budget: 4 GiB in use reads as over a target of 0.
+        let none = with_shared(0, 4 * GB, GB, GB / 2, Some(false));
+        assert!(!none.over_target() && !none.under_pressure());
+        let mut p = Pressure::default();
+        let calm = Sample { card_over: none.under_pressure(), ..CALM };
+        assert!(run(&mut p, calm, RAISE_FRAMES * 2).is_empty());
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
+        // A real budget with the use past its target still presses.
+        let over = with_shared(4 * GB, 4 * GB, GB, GB / 2, Some(false));
+        assert!(over.over_target() && over.under_pressure());
+    }
+
     fn a_look(budget: u64, used: u64) -> Look {
         Look {
             frame: 0,
@@ -1396,6 +1471,7 @@ mod tests {
             heaps: 0,
             budgets: BudgetMean::new(),
             placed: 0,
+            room_look: 0,
         }
     }
 

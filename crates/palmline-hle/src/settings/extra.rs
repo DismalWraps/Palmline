@@ -4,8 +4,8 @@
 //! command line going first), the mouse and camera lines of `controls.ini`
 //! (kept live by `crate::modules::gameinput::mouse`, which writes them to the
 //! file it reads: the one `PALMLINE_CONTROLS_INI` names when set), and NVIDIA's
-//! shader heap (read at the start, set by `palmline nv-profile` as
-//! Administrator). Also the menu's restart and its save-and-quit, both by the
+//! shader heap (read at the start, brought back to the driver's default by
+//! `palmline nv-profile --remove` as Administrator). Also the menu's restart and its save-and-quit, both by the
 //! title's own way out (`crate::modules::lifecycle::end_title`).
 
 use std::sync::Mutex;
@@ -383,6 +383,26 @@ pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
     value.and_then(|v| v.to_str()).is_some_and(|v| !v.trim().is_empty())
 }
 
+/// Steps start option `i` one value forward or back (round); false, and
+/// nothing changed, where the environment or the command line fixes it.
+pub(super) fn step(s: &mut State, i: usize, back: bool) -> bool {
+    step_with_fixed(s, i, back, fixed(i))
+}
+
+fn step_index(now: usize, n: usize, back: bool) -> usize {
+    if back { (now + n - 1) % n } else { (now + 1) % n }
+}
+
+fn step_with_fixed(s: &mut State, i: usize, back: bool, is_fixed: bool) -> bool {
+    if is_fixed {
+        return false;
+    }
+    let n = STARTS[i].values.len();
+    let now = current(s, i);
+    set(s, i, step_index(now, n, back));
+    true
+}
+
 /// The variables `palmline run` set from the menu's file (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
@@ -641,6 +661,15 @@ pub(super) fn save_and_quit() {
     crate::modules::lifecycle::end_title("the settings menu's quit", Box::new(|| {}));
 }
 
+/// The menu's plain "Close game" row: the same end as [`save_and_quit`] (the
+/// window's close button), named for what it is. Nothing more is saved by
+/// either: the menu writes each change as it is made, and what the game has
+/// not saved itself is lost.
+pub(super) fn close_game() {
+    println!("settings       menu: closing the game");
+    crate::modules::lifecycle::end_title("the settings menu's close", Box::new(|| {}));
+}
+
 // ------------------------------------------------------------ shader heap
 
 /// NVIDIA's shader heap for palmline.exe as read at the start: none if it
@@ -649,13 +678,32 @@ pub(super) fn save_and_quit() {
 static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 
 /// The shader heap as `palmline run` read it at the start; said in the log, as
-/// device-removed reports need it (the driver's 512 MiB default is a known
-/// cause of 0x887A0005, #2925).
-pub fn shader_heap_is(read: Option<Option<u32>>) {
-    if let Some(line) = heap_line(read) {
+/// device-removed reports need it.
+///
+/// `read` is the heap in MiB (`None` inside: the driver's default) and
+/// whether the profile the driver applies is the one found by palmline's own
+/// name.
+pub fn shader_heap_is(read: Option<(Option<u32>, bool)>) {
+    let mb = read.map(|(mb, _)| mb);
+    if let Some(line) = heap_line(mb) {
         println!("nvidia         {line}");
     }
-    *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+    // The device-removal report names a heap set away from the driver's default.
+    if let Some((mb, same_profile)) = read {
+        palmline_gpu::nvheap::shader_heap_is(mb, removal_target(same_profile));
+    }
+    *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = mb;
+}
+
+/// The target as the device-removal report keeps it: `nv-profile --remove`
+/// brings the driver's default back only where the profile found by the
+/// executable's name is the one that applies.
+fn removal_target(same_profile: bool) -> palmline_gpu::nvheap::Target {
+    if same_profile {
+        palmline_gpu::nvheap::Target::Ours
+    } else {
+        palmline_gpu::nvheap::Target::ByPath
+    }
 }
 
 /// The log's line for the heap read at the start (`None`: no NVIDIA driver,
@@ -671,10 +719,34 @@ pub(super) fn heap() -> Option<Option<u32>> {
     *HEAP.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The sizes `palmline nv-profile` sets.
-pub(super) const HEAPS: [u32; 2] = [1024, 2048];
+/// The driver's own shader heap, MiB: an unset profile's, and the one the
+/// row goes back to. Raising it is not offered: on our testers' RTX 40 cards
+/// 2048 MiB lost the device in 3 of 3 runs, the driver's default did not.
+pub(super) const DRIVER_HEAP_MB: u32 = 512;
 
-/// The heap's size asked of `palmline nv-profile` in this run, if any.
+/// The row's sizes: the driver's default first, then a size the profile sets
+/// away from it (an older launcher's, or set by hand), which the row can only
+/// go back from.
+pub(super) fn heaps() -> Vec<u32> {
+    heaps_for(heap())
+}
+
+fn heaps_for(read: Option<Option<u32>>) -> Vec<u32> {
+    let mut sizes = vec![DRIVER_HEAP_MB];
+    if let Some(mb) = read.flatten().filter(|&mb| mb != DRIVER_HEAP_MB) {
+        sizes.push(mb);
+    }
+    sizes
+}
+
+/// The heap in effect now, MiB (the driver's default when the profile sets
+/// none or nothing could be read).
+pub(super) fn heap_now() -> u32 {
+    heap().flatten().unwrap_or(DRIVER_HEAP_MB)
+}
+
+/// The heap's size asked of `palmline nv-profile` in this run, if any (only
+/// ever the driver's default).
 static ASKED: Mutex<Option<u32>> = Mutex::new(None);
 
 pub(super) fn asked() -> Option<u32> {
@@ -693,26 +765,23 @@ unsafe extern "system" {
     ) -> isize;
 }
 
-/// Runs `palmline nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for palmline.exe and the title's executable. True if it was started.
-pub(super) fn set_heap(mb: u32) -> bool {
+/// Runs `palmline nv-profile --remove` as Administrator (Windows asks first):
+/// palmline's NVIDIA profile goes, and with it the heap it set; the driver's
+/// default applies from the next start. True if it was started.
+pub(super) fn reset_heap() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    let mut params = format!("nv-profile --mb {mb}");
-    // `palmline run <title exe> ...`: the title's executable by its name.
-    if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
-        && title.to_ascii_lowercase().ends_with(".exe")
-    {
-        params.push_str(&format!(" --exe \"{title}\""));
-    }
     let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide("nv-profile --remove"));
     // SAFETY: zero-ended strings that live through the call; no window.
     let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
     let started = r > 32;
     if started {
-        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(DRIVER_HEAP_MB);
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
+    println!(
+        "settings       menu: shader heap back to the driver's default {}",
+        if started { "asked as Administrator" } else { "not asked (refused)" }
+    );
     started
 }
 
@@ -759,6 +828,26 @@ mod tests {
             assert!(value.to_str().is_none(), "{wide:?} is not text");
             assert!(!env_chooses(Some(&value)), "{wide:?}");
         }
+    }
+
+    /// The device-removal report offers `nv-profile --remove` only where the
+    /// profile found by palmline's name applies.
+    #[test]
+    fn the_removal_report_keeps_the_heap_target() {
+        use palmline_gpu::nvheap::Target;
+        assert_eq!(removal_target(true), Target::Ours);
+        assert_eq!(removal_target(false), Target::ByPath);
+    }
+
+    /// The row offers the driver's default, and a size set away from it only
+    /// to go back from; never a larger heap of its own.
+    #[test]
+    fn the_heap_row_offers_only_the_way_back_to_the_default() {
+        assert_eq!(heaps_for(None), [DRIVER_HEAP_MB]);
+        assert_eq!(heaps_for(Some(None)), [DRIVER_HEAP_MB]);
+        assert_eq!(heaps_for(Some(Some(512))), [DRIVER_HEAP_MB]);
+        assert_eq!(heaps_for(Some(Some(2048))), [DRIVER_HEAP_MB, 2048]);
+        assert_eq!(heaps_for(Some(Some(1024))), [DRIVER_HEAP_MB, 1024]);
     }
 
     /// The heap's size reaches the log at the start (#2925), and nothing is
@@ -824,6 +913,39 @@ mod tests {
         assert_eq!(after_again.as_deref(), Some("borderless"));
         assert_eq!(after_off, None);
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
+    }
+
+    /// The classic panel's window-mode row steps round both ways where the
+    /// environment leaves it to the menu, and not at all where it fixes it.
+    #[test]
+    fn display_mode_steps_round_both_ways_unless_fixed() {
+        let i = start("display_mode").expect("display_mode");
+        let n = STARTS[i].values.len();
+        assert_eq!(step_index(0, n, true), n - 1);
+        assert_eq!(step_index(n - 1, n, false), 0);
+        assert_eq!(step_index(0, n, false), 1 % n);
+        let dir = std::env::temp_dir().join(format!("palmline-extra-step-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+            start: Default::default(),
+        };
+        let initial = current(&s, i);
+        assert!(!step_with_fixed(&mut s, i, false, true));
+        assert_eq!(current(&s, i), initial, "a fixed option is not stepped");
+        if !fixed(i) {
+            assert!(step(&mut s, i, true));
+            assert_eq!(current(&s, i), (initial + n - 1) % n);
+            assert!(step(&mut s, i, false));
+            assert_eq!(current(&s, i), initial);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

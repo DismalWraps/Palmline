@@ -743,11 +743,69 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    // Only with `PALMLINE_CLAMP_DRAIN=1`; the layout is checked first, so a
+    // clamp refused for its layout records no wait before it either.
+    if clamp_drain() && validate_layout(spec, src.1, count.map(|(_, off)| off)).is_some() {
+        crate::barriers::wait(list, crate::barriers::Wait::ClampBefore);
+    }
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
     }
     recorded
+}
+
+/// `PALMLINE_CLAMP_DRAIN=1` (off by default; diagnostic, for GPU hang
+/// reports): a global barrier that waits for everything earlier in the list
+/// before each clamp ([`crate::barriers::Wait::ClampBefore`]). A hang at the
+/// wait after the clamp that moves to this one is earlier work's (a title
+/// program that never ends); one that stays is the clamp's.
+pub(crate) fn clamp_drain() -> bool {
+    clamp_switches().0
+}
+
+/// `PALMLINE_CLAMP_LEGACY=1` (off by default; diagnostic, for GPU hang
+/// reports): the clamp's waits are recorded as a legacy UAV barrier of no
+/// resource instead of an enhanced global barrier (`crate::barriers`
+/// `Wait::legacy_uav`), to rule out the driver's handling of the global
+/// barrier to execute-indirect.
+pub(crate) fn clamp_legacy() -> bool {
+    clamp_switches().1
+}
+
+/// The two clamp switches, read once (at the device's making,
+/// `crate::host`), with an info line when either is on.
+pub(crate) fn clamp_switches() -> (bool, bool) {
+    static ON: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = (palmline_core::switch::on("PALMLINE_CLAMP_DRAIN"), palmline_core::switch::on("PALMLINE_CLAMP_LEGACY"));
+        if let Some(line) = clamp_switches_line(on) {
+            tracing::info!("{line}");
+        }
+        on
+    })
+}
+
+/// The start line for the clamp switches `(drain, legacy)`, if either is on.
+fn clamp_switches_line((drain, legacy): (bool, bool)) -> Option<String> {
+    let mut on = Vec::new();
+    if drain {
+        on.push("PALMLINE_CLAMP_DRAIN: a wait for all earlier work before each indirect clamp");
+    }
+    if legacy {
+        on.push("PALMLINE_CLAMP_LEGACY: the clamp's waits as legacy UAV barriers of no resource");
+    }
+    (!on.is_empty()).then(|| format!("indirect clamp diagnostics on ({})", on.join("; ")))
+}
+
+#[cfg(test)]
+#[test]
+fn the_clamp_switches_line_names_only_what_is_on() {
+    assert_eq!(clamp_switches_line((false, false)), None);
+    let both = clamp_switches_line((true, true)).unwrap();
+    assert!(both.contains("PALMLINE_CLAMP_DRAIN") && both.contains("PALMLINE_CLAMP_LEGACY"));
+    let drain = clamp_switches_line((true, false)).unwrap();
+    assert!(drain.contains("PALMLINE_CLAMP_DRAIN") && !drain.contains("PALMLINE_CLAMP_LEGACY"));
 }
 
 /// Records the clamp, the records written from `dst_at` bytes into `dst`,

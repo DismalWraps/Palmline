@@ -132,15 +132,7 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
 pub(crate) fn buffer_copy_watched(
     view: &View,
 ) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
-    let (address, len) = buffer_range(view)?;
-    if len == 0 {
-        return None;
-    }
-    let extent = buffer_extent(view);
-    let end = address.saturating_add(len);
-    let watch = extent.map_or((address, end), |(base, width)| {
-        (base.min(address), base.saturating_add(width.max(1)).max(end))
-    });
+    let BufferWatch { read: (address, len), extent, watch } = buffer_watch(view)?;
     if let Some((base, width)) = extent
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
@@ -151,6 +143,39 @@ pub(crate) fn buffer_copy_watched(
     }
     let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
     Some((found, watch))
+}
+
+/// The read, lookup extent and exact watch of a buffer view. Computing
+/// these never looks up a second shadow after a descriptor was installed.
+#[derive(Clone, Copy)]
+pub(crate) struct BufferWatch {
+    pub(crate) read: (u64, u64),
+    pub(super) extent: Option<(u64, u64)>,
+    pub(crate) watch: (u64, u64),
+}
+
+impl BufferWatch {
+    /// Descriptor validation uses the padded host allocation. Refreshes
+    /// address the logical copy, which can end inside that allocation.
+    pub(crate) fn checked_read(&self, offset_in: impl FnOnce(u64) -> Option<u64>) -> Option<(u64, u64)> {
+        let (address, len) = self.read;
+        offset_in(address)?;
+        address.checked_add(len)?;
+        Some((address, len))
+    }
+}
+
+pub(super) fn buffer_watch(view: &View) -> Option<BufferWatch> {
+    let (address, len) = buffer_range(view)?;
+    if len == 0 {
+        return None;
+    }
+    let extent = buffer_extent(view);
+    let end = address.saturating_add(len);
+    let watch = extent.map_or((address, end), |(base, width)| {
+        (base.min(address), base.saturating_add(width.max(1)).max(end))
+    });
+    Some(BufferWatch { read: (address, len), extent, watch })
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -645,6 +670,53 @@ mod tests {
         // Only dropping the final handle releases the backing buffer.
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn padded_descriptor_at_byte_32_does_not_refresh_a_16_byte_buffer() {
+        let base = 0x5772_0000_0000u64;
+        let width = 16;
+        let allocation = 64 * 1024;
+        // The registry and change log are process-wide.
+        const CHILD: &str = "PALMLINE_TEST_PADDED_BUFFER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", "descriptor::host::buffer_views::tests::padded_descriptor_at_byte_32_does_not_refresh_a_16_byte_buffer"])
+                .env(CHILD, "1")
+                .output()
+                .expect("the test binary started again");
+            let report = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && report.contains("test result: ok. 1 passed;"),
+                "{report}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        crate::shadow::register(1, base, width);
+        let span = crate::shadow::extent(base).expect("registered buffer");
+        assert_eq!(span, (base, 16));
+        // A raw SRV at dword eight passes the host allocation check.
+        assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 8, 1, 0, true, allocation, false));
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        resource[4] = width as u32;
+        let mut desc = [0; 16];
+        desc[0] = DXGI_FORMAT_R32_TYPELESS.0 as u32;
+        desc[1] = 1;
+        desc[6] = 1;
+        desc[8] = 1;
+        desc[10] = base as u32;
+        desc[11] = (base >> 32) as u32;
+        let read = |first| {
+            let mut words = desc;
+            words[4] = first;
+            buffer_watch(&View::Placed(false, resource, words)).unwrap()
+        };
+        let offset = |address| crate::shadow::logical_offset(span, address);
+        let outside = read(8);
+        assert_eq!(outside.read, (base + 32, 4));
+        assert_eq!(outside.checked_read(offset), None);
+        assert_eq!(outside.watch, (base, base + 36));
+        assert_eq!(read(0).checked_read(offset), Some((base, 4)));
+        crate::shadow::unregister(1, base);
     }
 
 }

@@ -15,10 +15,9 @@ use super::at_address::{ADDRESSED, object_changed};
 use super::desc1::{ResourceDesc1, desc1_words};
 use super::formats::footprint;
 use super::host_texture::{HostTexture, host_desc};
-use super::hosted::{Creation, Hosted, evented_from_creation, fills, textures};
+use super::hosted::{Creation, Hosted, evented_from_creation, list_texture, unlist};
 use super::memory::Memory;
 use super::methods::RESOURCE_FUNCTIONS;
-use super::placed::TARGETS_AT;
 
 /// A texture's console memory and description; `None` for buffers and for
 /// an object at a loaded handle, which has no memory.
@@ -62,25 +61,20 @@ pub(super) fn hand_out_resource(
     out: *mut This,
 ) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
-    // The host copy waits for the texture's first use ([`Hosted`]).
-    if desc.dimension != BUFFER {
-        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        textures().insert(at);
-        if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
-            object_changed(resource.data() as u64);
-        }
-    }
     // A buffer at a piece's address (`crate::pieces`) is no title buffer:
     // binds there are the piece's buffer's.
     if desc.dimension == BUFFER && !crate::pieces::holds(resource.data() as u64, desc.width) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
-    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+    let made = object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out);
+    // The host copy waits for the texture's first use ([`Hosted`]).
+    if made == S_OK && desc.dimension != BUFFER {
+        // SAFETY: on success the out pointer holds the resource, which the
+        // title has no word of before this call returns.
+        list_texture(unsafe { out.read() });
+    }
+    made
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -110,6 +104,7 @@ fn new_resource(
             evented: std::sync::atomic::AtomicBool::new(false),
             host_written: std::sync::atomic::AtomicBool::new(false),
             locked: std::sync::atomic::AtomicBool::new(false),
+            unlisted: std::sync::atomic::AtomicBool::new(false),
             casts: casts.into(),
         },
     })
@@ -117,35 +112,13 @@ fn new_resource(
 
 impl Drop for Resource {
     fn drop(&mut self) {
-        // Out of the table of textures first: whoever looks at the ones in
-        // it does so under its lock.
-        if self.desc.dimension != BUFFER {
-            textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
-            crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
-            if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
-                    object_changed(at);
-                }
-            }
-            // One the title created at an address ([`ADDRESSED`]; those
-            // `texture_at` makes are marked placed).
-            if let Backing::Address(at) = self.backing
-                && self.desc.dimension != BUFFER
-                && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(objects) = addressed.get_mut(&(at as u64)) {
-                    let this = std::ptr::from_ref::<Resource>(self) as usize;
-                    objects.retain(|&o| o != this);
-                    if objects.is_empty() {
-                        addressed.remove(&(at as u64));
-                        object_changed(at as u64);
-                    }
-                }
-            }
+        #[cfg(test)]
+        super::hosted::held_texture_tests::note_drop(std::ptr::from_ref::<Resource>(self) as usize);
+        // Its last release took it out of the tables ([`resource_release`]),
+        // as it must before it is owned here. One dropped another way was
+        // never handed out or is a test's; it leaves them now.
+        if !*self.host.unlisted.get_mut() {
+            unlist(std::ptr::from_ref::<Resource>(self).cast());
         }
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
@@ -180,15 +153,30 @@ impl Drop for Resource {
             }
         }
         // A running submission may still read the host copy (and a depth
-        // texture's colour twin).
+        // texture's colour twin); off NVIDIA's cards it stands a while
+        // longer (`crate::host::retire_title_texture`). A target, depth or
+        // unordered texture of 1 MiB or more is said.
         if let Some((host, twin)) = made {
             #[cfg(test)]
             if let Some(probe) = copyback_tests::BEFORE_TEXTURE_RETIRE.take() {
                 probe();
             }
-            crate::host::retire(host);
+            let (desc, bytes) = (&self.desc, host.bytes);
+            let say = || {
+                (desc.flags & 7 != 0 && bytes >= 1 << 20).then(|| {
+                    format!(
+                        "{}x{} f{} flags {:#x}, {} KiB",
+                        desc.width,
+                        desc.height,
+                        desc.format,
+                        desc.flags,
+                        bytes >> 10
+                    )
+                })
+            };
+            crate::host::retire_title_texture(host, say);
             if let Some(twin) = twin {
-                crate::host::retire(twin);
+                crate::host::retire_title_texture(twin, || None);
             }
         }
         if let Backing::Address(at) = self.backing {
@@ -226,7 +214,7 @@ pub(crate) extern "system" fn create_committed(
 /// [`create_committed`] with the title's castable formats (`casts`), a
 /// texture in `layout` (a `D3D12_BARRIER_LAYOUT`).
 #[allow(clippy::too_many_arguments)] // the method's own arguments
-fn committed(
+pub(super) fn committed(
     heap: *const HeapProperties,
     heap_flags: u32,
     desc: *const ResourceDesc,

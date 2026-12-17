@@ -61,6 +61,8 @@ use windows::core::{Error, HRESULT};
 /// readers.
 use palmline_core::config::parse_saturating_u128;
 
+#[path = "blobs/backlog.rs"]
+mod backlog;
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -834,6 +836,12 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
+    /// Entries not written as the writers' backlog was at its cap, or as
+    /// the blob alone was larger than it ([`backlog::Backlog::admit`]).
+    write_skipped_full: AtomicU64,
+    write_skipped_oversized: AtomicU64,
+    /// The pipeline workers' waits for the writers ([`note_pace_wait`]).
+    backpressure_waits: Timed,
     /// Entries read from their own file and queued for a pack
     /// ([`read`]); appends to a pack that failed.
     packed_from_files: AtomicU64,
@@ -864,6 +872,9 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
+    write_skipped_full: AtomicU64::new(0),
+    write_skipped_oversized: AtomicU64::new(0),
+    backpressure_waits: Timed::new(),
     packed_from_files: AtomicU64::new(0),
     pack_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
@@ -947,7 +958,7 @@ pub(crate) fn pipeline(
 /// Errors after which no creation on the same device can succeed: trying
 /// again (without the blob, or without the geometry stage) only adds
 /// failed compiles behind the first error and hides it in the log.
-pub(super) fn device_lost(code: HRESULT) -> bool {
+pub(crate) fn device_lost(code: HRESULT) -> bool {
     matches!(
         code,
         DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
@@ -958,7 +969,8 @@ pub(super) fn device_lost(code: HRESULT) -> bool {
 /// can answer a creation with a generic error after it has removed its
 /// device, so the removal reason (`removed_reason`) is asked then. A device
 /// that reports a reason it does not name as a loss is reported removed.
-fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
+/// (Also `crate::host::creation_lost`'s rule, for the layer's other creations.)
+pub(crate) fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
     if device_lost(error.code()) {
         return error;
     }
@@ -1124,6 +1136,9 @@ enum Job {
 
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
+/// Never blocks: past the writers' cap ([`backlog::Backlog::admit`]) the blob
+/// is not written (counted), an entry of its name still queued stays, and
+/// the pipeline is usable all the same.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
@@ -1131,18 +1146,65 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let len = blob.len() as u64;
+    // Under `pending`: a writer forgets an entry only once it is recorded.
+    match BACKLOG.admit(len, backlog::PENDING_WRITE_BYTES_CAP) {
+        backlog::Admitted::Queued => {}
+        backlog::Admitted::Full => {
+            COUNTS.write_skipped_full.fetch_add(1, Relaxed);
+            return;
+        }
+        backlog::Admitted::Oversized => {
+            COUNTS.write_skipped_oversized.fetch_add(1, Relaxed);
+            return;
+        }
+    }
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
+    let sent = send(Job::Entry {
         dir: dir.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
         replace,
-    }) {
+    });
+    if !sent {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
+        drop(pending);
+        BACKLOG.finish_with(len, super::make::wake_workers);
     }
+}
+
+/// The bytes of the blobs given to the writers and not written yet
+/// ([`backlog`]).
+static BACKLOG: backlog::Backlog = backlog::Backlog::new();
+
+pub(crate) use backlog::WriterPace;
+
+/// What queued pipelines may do for the writers now (`super::make`'s
+/// workers, with their queue's lock held): never logs, and takes no lock
+/// under the pacing mark.
+pub(crate) fn writer_pace() -> WriterPace {
+    BACKLOG.pace()
+}
+
+/// Says the writers' once-only warnings recorded since (a full queue, a
+/// blob over the cap, a stall): from the progress thread and the end only,
+/// never from a compile or the host's submission.
+pub(crate) fn report_writer_warnings() {
+    BACKLOG.emit_pending_warnings();
+}
+
+/// A pipeline worker waited `waited` for the writers (`super::make`).
+pub(crate) fn note_pace_wait(waited: Duration) {
+    COUNTS.backpressure_waits.add(waited);
+}
+
+/// Entries not written as the writers' backlog was at its cap or the blob
+/// larger than it.
+pub(crate) fn skipped_full() -> u64 {
+    COUNTS.write_skipped_full.load(Relaxed) + COUNTS.write_skipped_oversized.load(Relaxed)
 }
 
 /// The entries given to the writer and not written yet.
@@ -1194,8 +1256,22 @@ fn send(job: Job) -> bool {
                     let Ok(job) = job else { return };
                     match job {
                         Job::Entry { dir, pending, name, blob, replace } => {
-                            write(&dir, &name, &blob, replace, i, &mut out);
+                            // A write that panics is counted done all the same:
+                            // its bytes and its queued entry are let go.
+                            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                write(&dir, &name, &blob, replace, i, &mut out);
+                            }));
                             forget(&pending, &name, &blob);
+                            BACKLOG.finish_with(blob.len() as u64, super::make::wake_workers);
+                            if written.is_err() {
+                                static SAID: std::sync::atomic::AtomicBool =
+                                    std::sync::atomic::AtomicBool::new(false);
+                                if !SAID.swap(true, Relaxed) {
+                                    tracing::error!("pipeline blobs: a write panicked, the writers go on (said once)");
+                                }
+                                // Its pack may be half written: the next entry opens another.
+                                out = None;
+                            }
                         }
                         Job::Created => {
                             save_created();
@@ -1298,13 +1374,16 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
+/// At the end (`end_title`): no pipeline worker waits for the writers any
+/// more ([`backlog::Backlog::release_with`]); waits up to 2 s for the
+/// writer's queue to be written, says the writers' warnings, then the counts.
 pub(crate) fn end() {
+    BACKLOG.release_with(super::make::wake_workers);
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    report_writer_warnings();
     say("the end");
 }
 
@@ -1328,6 +1407,8 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
+    let (backlog_now, backlog_peak, pacing) = BACKLOG.now();
+    let mb = |bytes: u64| format!("{:.1}", bytes as f64 / 1e6);
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
@@ -1340,9 +1421,15 @@ fn say(at: &str) {
         packed_from_files = COUNTS.packed_from_files.load(Relaxed),
         pack_failed = COUNTS.pack_failed.load(Relaxed),
         write_failed = COUNTS.write_failed.load(Relaxed),
+        write_skipped_full = COUNTS.write_skipped_full.load(Relaxed),
+        write_skipped_oversized = COUNTS.write_skipped_oversized.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_mb_now = %mb(backlog_now),
+        queue_mb_peak = %mb(backlog_peak),
+        writers_pacing_now = pacing,
+        worker_waits = %COUNTS.backpressure_waits.text(),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
@@ -1351,8 +1438,10 @@ fn say(at: &str) {
         blob_mb = %blob_mb,
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
+         threads and their MB, entries not written as their queue was full, their queue now and at most (entries \
+         and MB), whether pipeline workers wait for room now and their waits, and the times: writes, \
+         GetCachedBlob, reads, creation with a blob and without by kind, and the MB of the blobs created with by \
+         kind"
     );
 }
 

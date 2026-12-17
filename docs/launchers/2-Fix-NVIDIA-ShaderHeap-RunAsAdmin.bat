@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Palmline - Step 2: Fix NVIDIA Shader Heap (Run as Administrator)
+title Palmline - Step 2: NVIDIA Shader Heap back to default (Run as Administrator)
 set "PALMLINE_ROOT=%~dp0"
 if "%PALMLINE_ROOT:~-1%"=="\" set "PALMLINE_ROOT=%PALMLINE_ROOT:~0,-1%"
 
@@ -16,23 +16,15 @@ if errorlevel 1 (
 )
 
 echo ====================================================================
-echo  STEP 2: Set NVIDIA Driver Shader Heap for palmline.exe (prevents 0x887A0005)
+echo  STEP 2: NVIDIA shader heap back to the driver default for palmline.exe
 echo ====================================================================
 echo.
-echo  Choose your GPU VRAM size:
-echo    [1] 2048 MiB - 12 GB+ VRAM (RTX 3060 12GB, 4070/4080/4090, 5070/5080/5090)
-echo    [2] 1024 MiB -  8-10 GB VRAM (RTX 3070, 3080 10GB, 4060/4060 Ti 8GB)
+echo  Older copies of this file raised the heap to 1024 or 2048 MiB. On RTX 40
+echo  cards a heap raised to 2048 MiB lost the device in every test run; the
+echo  driver's default of 512 MiB is the size to keep. This removes palmline's
+echo  NVIDIA profile, which brings the default back.
 echo.
-choice /c 12 /n /m "Press 1 or 2: "
-if errorlevel 2 (
-    set "HEAP_MB=1024"
-) else (
-    set "HEAP_MB=2048"
-)
-
-echo.
-echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%PALMLINE_ROOT%\bin\palmline.exe"...
-"%PALMLINE_ROOT%\bin\palmline.exe" nv-profile --mb %HEAP_MB%
+"%PALMLINE_ROOT%\bin\palmline.exe" nv-profile --remove
 echo.
 echo Verifying current status:
 "%PALMLINE_ROOT%\bin\palmline.exe" nv-profile

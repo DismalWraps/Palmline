@@ -566,6 +566,22 @@ pub(super) fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
 }
 
 pub(super) static LINE: Mutex<Line> = Mutex::new(Line::new());
+
+/// [`Line::lists`] as it last stood, for a reader that takes no lock
+/// ([`in_flight_lists`]). Stored with the line locked, at every change of it.
+static IN_FLIGHT_LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `lists` is what [`Line::lists`] is from now on. With the line locked.
+pub(super) fn in_flight_changed(lists: usize) {
+    // Relaxed: a hint on its own; nothing is read on the strength of it.
+    IN_FLIGHT_LISTS.store(lists, Ordering::Relaxed);
+}
+
+/// How many host lists the flights hold, a moment ago: whether the card has
+/// work waiting for it ([`sendprep`]).
+pub(super) fn in_flight_lists() -> usize {
+    IN_FLIGHT_LISTS.load(Ordering::Relaxed)
+}
 /// Told when a flight joins [`LINE`] or it is poked.
 pub(super) static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -581,10 +597,11 @@ pub(super) const WHY_STALE: usize = 5;
 pub(super) const WHY_READ: usize = 6;
 pub(super) const WHY_RUN: usize = 7;
 pub(super) const WHY_MOST: usize = 8;
+pub(super) const WHY_REBIND: usize = 9;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -1067,7 +1084,8 @@ pub(super) static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::
 /// The lander ([`late`]): resets the host lists of landed flights and keeps
 /// them for reuse, as a queue does for the lists it ran
 /// (`crate::list::recycle`: descriptor slots, scratch chunks, allocator
-/// leases, each behind a lock of its own). A thread of its own, so that a
+/// leases, each behind a lock of its own); and opens the layer's own lists
+/// for the sends to come ([`ready`]). A thread of its own, so that a
 /// wait elsewhere (the helper's for the card or for a queue's release)
 /// never leaves landed lists piling up with what they hold. It waits only
 /// on the line's lock and [`LINE_LANDED`], and takes the whole list at
@@ -1087,9 +1105,19 @@ fn lander() {
             std::mem::take(&mut line.landed)
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
+        // First the lists the next submission's sends record into; and once
+        // more behind the recycling, which gives some of them back
+        // ([`HostList::record_behind`]) and takes a while.
+        let host = host_if_initialized();
+        if let Some(host) = host {
+            host.sender_lists_land();
+        }
         for (at, lists, order) in landed {
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if let Some(host) = host {
+            host.sender_lists_land();
         }
     }
 }
@@ -1145,7 +1173,7 @@ pub(super) fn late_line(frames: f64) {
          settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
-         a blocking fence wait {:.1}, view slots of a replaced alias pool {:.1}; \
+         a blocking fence wait {:.1}, view slots of a replaced alias pool {:.1}, pending buffer rebinds {:.1}; \
          {:.1} waits for memory values met by a flight's bottom-of-pipe write, {:.1} fence signals set behind flights",
         s[0],
         s[1],
@@ -1161,6 +1189,7 @@ pub(super) fn late_line(frames: f64) {
         s[WHY_MOST],
         s[WHY_FENCE],
         s[WHY_POOL],
+        s[WHY_REBIND],
         s[13],
         s[14],
     );
@@ -1185,7 +1214,7 @@ pub(super) fn late_line(frames: f64) {
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
              title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}, \
-             view slots of a replaced alias pool {:.1}",
+             view slots of a replaced alias pool {:.1} ms, pending buffer rebinds {:.1} ms",
             w[WHY_SYNC],
             w[WHY_VALUE],
             w[WHY_STALE],
@@ -1194,6 +1223,7 @@ pub(super) fn late_line(frames: f64) {
             w[WHY_MOST],
             w[WHY_FENCE],
             w[WHY_POOL],
+            w[WHY_REBIND],
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -1248,7 +1278,7 @@ pub(super) fn late_line(frames: f64) {
              the view's room; root views of memory the GPU owns not on 256 bytes, copied {:.1}; of the tables' \
              views not on 256 bytes of their host buffer, {:.1} at a title address on 256 bytes, {:.1} inside a \
              piece: {:.1} filled on the CPU from its system copy (no copy), and copied on the card {:.1} of a \
-             piece a program was declared to write, {:.1} with no scratch memory (a copy on the card is three \
+             piece a program was declared to write, {:.1} with no scratch memory (a copy on the card is two \
              legacy barrier calls and ends an open render pass)",
             c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11],
         );

@@ -19,6 +19,7 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
 use super::{CAST_USE, Prepare, Root, STORES, State};
+use super::draws::vertex_slot_count;
 use super::fixed::RECTANGLES;
 use super::memo::Asker;
 use super::readable::CastUse;
@@ -124,51 +125,54 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if slots & 1 << slot == 0 {
-                    continue;
+            let count = vertex_slot_count(slots);
+            if count > 0 {
+                let mut views = [std::mem::MaybeUninit::<D3D12_VERTEX_BUFFER_VIEW>::uninit(); 32];
+                for (slot, (dst, &v)) in views[..count].iter_mut().zip(&self.vertex[..count]).enumerate() {
+                    let mut view = D3D12_VERTEX_BUFFER_VIEW::default();
+                    if slots & (1 << slot) != 0 && v.address != 0 && v.size != 0 {
+                        if let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) {
+                            let size = backed_view_size(v.size, shadow.left(v.address));
+                            if size == 0 {
+                                // No bytes of the copy at the address: left unbound, asked again by the next
+                                // draw.
+                                once!(
+                                    "vertex buffer view: left unbound, its host copy has no bytes at the view's address"
+                                );
+                                whole = false;
+                            } else {
+                                if size < v.size {
+                                    once!("vertex buffer view: cut to the bytes its host copy has");
+                                }
+                                shadow.refresh(
+                                    list,
+                                    v.address,
+                                    u64::from(size),
+                                    Ask::sized(Who::Vertex, u64::from(size)),
+                                );
+                                view = D3D12_VERTEX_BUFFER_VIEW {
+                                    BufferLocation: shadow.gpu(v.address),
+                                    SizeInBytes: size,
+                                    StrideInBytes: v.stride,
+                                };
+                                self.input_copies
+                                    .push((false, shadow, v.address, u64::from(size)));
+                            }
+                        } else {
+                            whole = false;
+                        }
+                    }
+                    dst.write(view);
                 }
-                count = slot + 1;
-                if v.address == 0 || v.size == 0 {
-                    continue;
-                }
-                let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Vertex) else {
-                    whole = false;
-                    continue;
-                };
-                let size = backed_view_size(v.size, shadow.left(v.address));
-                if size == 0 {
-                    // No bytes of the copy at the address: left unbound, asked again by the next
-                    // draw.
-                    once!(
-                        "vertex buffer view: left unbound, its host copy has no bytes at the view's address"
+                // SAFETY: the loop above initialized every element in `views[..count]`
+                // (no early exit or `continue` before `dst.write`), `MaybeUninit<T>`
+                // has the same layout as `T`, and `l` is an open list with live host buffers.
+                unsafe {
+                    let bound = std::slice::from_raw_parts(
+                        views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(),
+                        count,
                     );
-                    whole = false;
-                    continue;
-                }
-                if size < v.size {
-                    once!("vertex buffer view: cut to the bytes its host copy has");
-                }
-                shadow.refresh(
-                    list,
-                    v.address,
-                    u64::from(size),
-                    Ask::sized(Who::Vertex, u64::from(size)),
-                );
-                *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: size,
-                    StrideInBytes: v.stride,
-                };
-                self.input_copies
-                    .push((false, shadow, v.address, u64::from(size)));
-            }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                    l.IASetVertexBuffers(0, Some(bound));
                 }
             }
             if whole {
@@ -308,6 +312,11 @@ impl State {
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
             if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+                return false;
+            }
+            // Below ray-tracing tier 1.1 every ray misses: a shadow trace would write "lit"
+            // over the shadow maps' result, so it is dropped (`crate::rt::shadow_trace_dropped`).
+            if crate::rt::shadow_trace_dropped(&stage.shader.hash) {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks

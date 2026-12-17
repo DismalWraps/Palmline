@@ -117,6 +117,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
             Made::Title => crate::host::host().and_then(|h| match h.new_list() {
                 Ok(mut list) => {
                     list.mark_title();
+                    list.rr.records_for(kind);
                     Some(list)
                 }
                 Err(e) => {
@@ -192,7 +193,7 @@ pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This)
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let kind = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -205,11 +206,13 @@ pub(super) extern "system" fn reset(this: This, allocator: This, pipeline: This)
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-    }
+        list.kind
+    };
     // No cut before the reset: the host list is closed here (`with_state_uncut`).
     with_state_uncut(this, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
+        host.rr.records_for(kind);
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });

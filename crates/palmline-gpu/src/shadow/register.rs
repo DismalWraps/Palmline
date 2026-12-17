@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use std::sync::Arc;
 
 use super::Shadow;
+use super::memory::retire_copy;
 use super::loose::{LOOSE, WINDOW};
 use super::table::{Entry, buffers, buffers_mut};
 use super::uploads::{Upload, owned_upload};
@@ -49,6 +50,13 @@ pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
 pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     let (start, end) = (start as u64, (start + len.max(1)) as u64);
     buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
+}
+
+/// Exercise the same take and registration as a creation without title hooks.
+#[cfg(test)]
+pub(crate) fn register_taken_for_test(resource: usize, start: u64, len: u64) {
+    assert!(crate::regions::take(start as usize, len as usize));
+    insert(resource, start, len, Registered::Taken(false));
 }
 
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
@@ -111,10 +119,15 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
-        crate::descriptor::stage::changed(start, told);
+        // Only a take changes clamp_outside_taken for adjacent views.
+        if taken {
+            crate::descriptor::stage::taken_changed(start, told);
+        } else {
+            crate::descriptor::stage::changed(start, told);
+        }
     }
     for shadow in stale {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
     if take.is_some() {
         let windows = {
@@ -149,7 +162,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect()
     };
     for shadow in gone {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
 }
 
@@ -243,11 +256,11 @@ pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
                 gone.extend(entry.shadow);
             }
         }
-        crate::descriptor::stage::changed(start, end);
+        crate::descriptor::stage::taken_changed(start, end);
         gone
     };
     for shadow in gone {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
 }
 
@@ -293,7 +306,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         resource,
         start,
         crate::descriptor::stage::changed,
-        crate::host::retire,
+        retire_copy,
     );
 }
 

@@ -74,6 +74,7 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    palmline_hle::modules::d3d12x::begin_render_phases();
     let result = original();
     palmline_hle::modules::d3d12x::wait_until_all_made();
     result
@@ -294,7 +295,8 @@ pub(crate) fn ingame_tick_hooked() -> bool {
 /// 2 update just before the tick reads the pad (`palmline_gpu::antilag`), then
 /// the driver's sleep with the start of a frame's simulation and that
 /// simulation's end (`palmline_gpu::reflex`), then the mod host's calls
-/// (`mod_tick`, only with its developer switch).
+/// (`mod_tick`, only with its developer switch). After the sleep, a fresh
+/// reading of the host's input for the tick (`PALMLINE_INPUT_POLL_AT_TICK`).
 ///
 /// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
 /// before the input is read. The two are never on together on one card (a
@@ -306,6 +308,7 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(windows)]
     palmline_hle::antilag::tick_start();
     palmline_hle::reflex::tick_begin();
+    palmline_hle::modules::gameinput::before_tick();
     let result = original(state);
     palmline_hle::reflex::tick_end();
     super::mod_tick::after_tick();

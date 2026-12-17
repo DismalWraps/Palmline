@@ -1,7 +1,8 @@
 //! A draw or dispatch whose pipeline is not made: [`ready`], the frame's
 //! wait budget, the waits and their episodes in the log.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -9,11 +10,16 @@ use crate::pipeline::host::HostPipeline;
 
 use super::{NO_DROPPED_FRAME, Pending};
 use super::creation::FrameSpent;
-use super::claims::{BUSY, HERE_NOW, MADE_HERE, WORKERS, claim, make_here, until_made, wait_lasting};
+use super::claims::{
+    BUSY, HERE_NOW, MADE_HERE, WORKERS, bump, claim, claim_unbounded, make_here, make_here_or_bump, until_made,
+    wait_lasting,
+};
 use super::hold::warming_up;
 use super::priority::boost_maker;
 use super::watchdog::{HEARTBEAT, feeder};
-use super::workers::{REQUESTED, start};
+use super::workers::{
+    Claimed, CompilePermit, LEFT_TO_WORKERS, NOT_QUEUED, QUEUED, REQUESTED, start, title_compile_limit, workers,
+};
 
 /// Signalled whenever a worker has made a pipeline.
 pub(super) static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -62,6 +68,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             crate::pipeline::created::note_drawn(&p.key);
+        } else {
+            // The next start keeps it resident under `PALMLINE_KEEP_COMPUTE=dispatched` ([`keep_compute`]).
+            crate::pipeline::created::note_dispatched(&p.key);
         }
     }
     if p.made.get().is_none() {
@@ -100,11 +109,18 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // `dropped_frame` if `p.made` is still empty.
                 }
                 BudgetedWait::DefaultPath => {
-                    if waits_for_all() || cull {
+                    // One whose in-world wait ran past its limit takes the frame's budget
+                    // only and is left to its worker ([`world_wait_limit`]).
+                    let slow = !cull && p.slow.load(Ordering::Relaxed);
+                    if !slow && (waits_for_all() || cull) {
                         wait_for(p, frame);
                     } else {
                         wait(p, frame);
-                        if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                        if !slow
+                            && p.made.get().is_none()
+                            && p.lasting()
+                            && p.asked.load(Ordering::Relaxed) == frame
+                        {
                             wait_lasting(p, frame);
                         }
                     }
@@ -276,6 +292,225 @@ fn pipeline_wait_budget() -> Option<Duration> {
     })
 }
 
+/// How compute pipelines are retained after being made (`PALMLINE_KEEP_COMPUTE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeepCompute {
+    /// Keep every compute pipeline resident once made (the default).
+    All,
+    /// Keep only compute pipelines dispatched in earlier runs (`created::dispatched`).
+    Dispatched,
+}
+
+/// The words `PALMLINE_KEEP_COMPUTE` takes.
+const KEEP_COMPUTE_WORDS: [&str; 2] = ["all", "dispatched"];
+
+/// Parses `PALMLINE_KEEP_COMPUTE`: `dispatched` selects selective retention;
+/// unset, empty, `all`, or any unknown value (with a warning via
+/// `palmline_core::switch::word_in`) keeps every compute pipeline.
+fn parse_keep_compute(value: Option<&std::ffi::OsStr>) -> KeepCompute {
+    match palmline_core::switch::word_in("PALMLINE_KEEP_COMPUTE", value, &KEEP_COMPUTE_WORDS) {
+        Some("dispatched") => KeepCompute::Dispatched,
+        _ => KeepCompute::All,
+    }
+}
+
+/// Whether a compute pipeline with `key` is kept resident once made, given the
+/// parsed `PALMLINE_KEEP_COMPUTE` mode, whether dispatches wait in full
+/// ([`waits_for_all`]), and the keys of compute pipelines dispatched in earlier
+/// runs (`listed`).
+///
+/// Falls back to keeping every compute pipeline when `mode` is `All`, when
+/// full waits are disabled, or when `listed` is empty (first run, or missing,
+/// unreadable, or corrupt history).
+fn keep_compute_for(mode: KeepCompute, waits_for_all: bool, listed: &HashSet<String>, key: &str) -> bool {
+    match mode {
+        KeepCompute::All => true,
+        KeepCompute::Dispatched => !waits_for_all || listed.is_empty() || listed.contains(key),
+    }
+}
+
+/// Whether a compute pipeline is kept from its making on. Every one, unless
+/// `PALMLINE_KEEP_COMPUTE=dispatched`: then only the ones dispatches of earlier
+/// runs asked for (`created::dispatched`), every one while none is listed, and
+/// only while a dispatch waits for a pipeline being made ([`waits_for_all`]).
+/// The rest are made for their blob and released, or passed over where the blob
+/// is on disk; a dispatch that asks for one waits while it is made again from
+/// its blob (dispatches are [`Pending::lasting`]) and lists it for the next
+/// start.
+pub(super) fn keep_compute(key: &str) -> bool {
+    static MODE: OnceLock<KeepCompute> = OnceLock::new();
+    static LISTED: OnceLock<HashSet<String>> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let mode = parse_keep_compute(std::env::var_os("PALMLINE_KEEP_COMPUTE").as_deref());
+        if mode == KeepCompute::Dispatched {
+            tracing::info!(
+                waits = waits_for_all(),
+                "pipelines: only compute pipelines dispatched in earlier runs are kept once made, while dispatches wait \
+                 for theirs (PALMLINE_KEEP_COMPUTE=dispatched)"
+            );
+        }
+        mode
+    });
+    if mode == KeepCompute::All || !waits_for_all() {
+        return true;
+    }
+    let listed = LISTED.get_or_init(|| {
+        let listed = crate::pipeline::created::dispatched();
+        tracing::info!(
+            count = listed.len(),
+            "pipelines: compute pipelines dispatched in earlier runs (PALMLINE_KEEP_COMPUTE)"
+        );
+        listed
+    });
+    keep_compute_for(mode, true, listed, key)
+}
+
+/// Whether the world is being played (`PALMLINE_ASYNC_PIPELINES`): 120
+/// title frames in a row of 500 draws or more since the render phases
+/// were last built; a rebuild of the phases or a frame of fewer draws
+/// starts the count again. Apart from `PHASES_DONE`, which is set once.
+/// The count and the loading mark share one atomic, so a frame cannot
+/// overwrite a reset that came meanwhile (all accesses `SeqCst`: one order
+/// across the phase-building and present threads).
+pub(in crate::pipeline) struct Gameplay(AtomicU8);
+pub(in crate::pipeline) static GAMEPLAY: Gameplay = Gameplay::new();
+
+impl Gameplay {
+    const LOADING: u8 = u8::MAX;
+    const READY: u8 = 120;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(Self::LOADING))
+    }
+
+    pub(in crate::pipeline) fn begin_load(&self) {
+        self.0.store(Self::LOADING, Ordering::SeqCst);
+    }
+
+    pub(super) fn finish_load(&self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+
+    fn next_state(n: u8, draws: u64) -> Option<u8> {
+        match n {
+            Self::LOADING => None,
+            _ if draws < 500 => (n != 0).then_some(0),
+            Self::READY => None,
+            _ => Some(n + 1),
+        }
+    }
+
+    pub(in crate::pipeline) fn note_frame(&self, draws: u64) {
+        self.note_frame_from(self.0.load(Ordering::SeqCst), draws);
+    }
+
+    /// From a value read before: an exchange that finds a reset made
+    /// meanwhile leaves it.
+    #[inline]
+    fn note_frame_from(&self, mut current: u8, draws: u64) {
+        loop {
+            let Some(next) = Self::next_state(current, draws) else {
+                return;
+            };
+            match self.0.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn loaded(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::READY
+    }
+}
+
+/// With `PALMLINE_ASYNC_PIPELINES` on and the world being played
+/// ([`Gameplay`]): a pipeline not made yet is queued for the workers at
+/// its first bind, before a draw asks for it. A bind may come to no draw:
+/// what was asked, the draw history and keeping it stay `ready`'s, which
+/// also raises a queued pipeline's priority when a draw asks.
+pub(in crate::pipeline) fn prefetch(p: &Arc<Pending>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = || {
+        let on = palmline_core::switch::asked("PALMLINE_ASYNC_PIPELINES").unwrap_or(false);
+        if on {
+            tracing::info!("pipelines: in the world, a pipeline not made yet is queued at its first bind (PALMLINE_ASYNC_PIPELINES=1)");
+        }
+        on
+    };
+    if GAMEPLAY.loaded() && *ON.get_or_init(on) {
+        prefetch_with(p, workers, start);
+    }
+}
+
+pub(super) fn prefetch_with(p: &Arc<Pending>, running: impl FnOnce() -> bool, enqueue: impl FnOnce(&Arc<Pending>, u8)) {
+    if p.made.get().is_none()
+        && p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+        && p.base.is_none()
+        && !p.shaders.is_empty()
+        && !p.lasting()
+        && crate::pipeline::skipped_shader(&p.shaders).is_none()
+        // Never made on this thread (`start` without workers) for a bind.
+        && running()
+    {
+        enqueue(p, QUEUED);
+    }
+}
+
+#[cfg(test)]
+mod gameplay_tests {
+    use super::Gameplay;
+
+    #[test]
+    fn world_loaded_resets_across_menu_and_world_reload() {
+        let play = Gameplay::new();
+        for _ in 0..2 {
+            for _ in 0..150 {
+                play.note_frame(600);
+            }
+            assert!(!play.loaded());
+            play.finish_load();
+            for _ in 0..119 {
+                play.note_frame(500);
+            }
+            assert!(!play.loaded());
+            play.note_frame(500);
+            assert!(play.loaded());
+            play.note_frame(499);
+            assert!(!play.loaded());
+            for _ in 0..120 {
+                play.note_frame(500);
+            }
+            assert!(play.loaded());
+            play.begin_load();
+            assert!(!play.loaded());
+        }
+    }
+
+    #[test]
+    fn stale_frame_sample_cannot_overwrite_a_phase_reset() {
+        let play = Gameplay::new();
+        play.finish_load();
+        let sampled = play.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sampled, 0);
+
+        // Force the dangerous interleaving: the frame samples 0, the phase
+        // reset stores LOADING, and only then does the frame attempt its CAS.
+        play.begin_load();
+        play.note_frame_from(sampled, 500);
+
+        assert_eq!(
+            play.0.load(std::sync::atomic::Ordering::SeqCst),
+            Gameplay::LOADING
+        );
+    }
+}
+
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
 /// however long that takes: nothing is dropped for a pipeline that is
 /// being made. On where the title's watchdog can be fed
@@ -290,6 +525,11 @@ fn pipeline_wait_budget() -> Option<Duration> {
 /// pipeline is rare (18 first drops in all of it) and costs one load or
 /// compile (a tenth of a second mostly; graphics ones are made on the
 /// waiting thread), so it is waited for too.
+///
+/// Read once: the runner tells the heartbeat ([`feed_watchdog_at`]) after
+/// loading the title's image and before the title runs, so no draw or
+/// dispatch reads it before. Told after a first read, the waits would stay
+/// those of a build whose watchdog is not fed.
 pub(super) fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -530,18 +770,14 @@ pub(super) fn blocked_ms() -> f64 {
 }
 
 /// Waits for `p` until it is made: on this thread if no worker has taken
-/// it, else until the worker is done. The watchdog is fed meanwhile
-/// ([`feeder`]).
+/// it and [`claim`] gives this thread a compile permit, else until a worker
+/// has made it. The watchdog is fed meanwhile ([`feeder`]).
 ///
-/// A compute pipeline is made here too, not put at the front of the queue
-/// for a worker: in one cold run a thread that waited hid the title's next
-/// dispatch, so one pipeline was made at a time (240 compute
-/// pipelines, one or two in flight, 7 of the 8 workers idle). With every
-/// pipeline queued at creation ([`created`]) the workers are all busy, and
-/// a pipeline put at the front waited for one of them to come free; made
-/// here, the title's next need is a compiler of its own beside the
-/// workers. (The budgeted waits leave compute to the workers: a compile
-/// can take many seconds, and those waits can end.)
+/// A compute pipeline goes to the workers while there are any, at the
+/// front of the queue ([`bump`]): one can take a driver many seconds, and
+/// only a worker's compile runs under the compiler guard ([`guard_start`]).
+/// The permits kept for asked-for work ([`URGENT_RESERVE`]) let a worker
+/// start it while queued work fills its share.
 fn wait_for(p: &Arc<Pending>, frame: u64) {
     let _zone = palmline_tracy::zone!("pipeline: wait until made");
     waiting_for(p);
@@ -566,34 +802,61 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
+    // Made here unless it is compute and a worker can make it; with no
+    // worker left (none started, or the last one lost) it is made here.
+    // With a single worker (`PALMLINE_PRELOAD_THREADS=1`) no permit is kept
+    // for asked-for work: a compute wait queues behind that worker's compile
+    // (the one compile at a time asked for).
+    let limited = title_compile_limit();
+    let inline = || !limited || !p.computes() || WORKERS.load(Ordering::Relaxed) == 0;
+    let mut here = false;
+    let mut permit = None;
+    if inline() {
+        if !limited {
+            here = claim_unbounded(p);
+        } else {
+            match claim(p) {
+                Claimed::Here(taken) => {
+                    here = true;
+                    permit = Some(taken);
+                }
+                Claimed::NoPermit => {
+                    LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+                }
+                Claimed::NotQueued => {}
+            }
+        }
+    } else if matches!(p.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED) {
+        // Not taken by a worker yet: made on this thread before.
+        LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+    }
+    if !here {
+        let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        let maker = p.maker.load(Ordering::Acquire);
+        // Still asked for and not taken: next for a worker with a permit.
+        bump(p);
+        let limit = world_wait_limit(p, in_world(), bounded_world_wait());
+        // A permit given back meanwhile, and still not taken by a worker:
+        // this thread's after all. `queue_state` first, so that a wake for
+        // another pipeline does not take `QUEUE` once a worker has this one.
+        let claim_late = || {
+            if limited
+                && inline()
+                && matches!(p.queue_state.load(Ordering::Relaxed), QUEUED | REQUESTED)
+                && let Claimed::Here(taken) = claim(p)
+            {
+                return Some(taken);
+            }
+            None
+        };
+        permit = wait_for_worker(p, frame, started, limit, claim_late);
+        here = permit.is_some();
+        super::contention::title_waited(started.elapsed(), maker);
+    }
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         let _ = crate::pipeline::spent::take();
-        make_here(p);
-    } else {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let maker = p.maker.load(Ordering::Acquire);
-        // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
-        // its maker under the same lock): it runs below normal, this thread
-        // does not, so it is raised for as long as it makes it.
-        boost_maker(p);
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
-            }
-        }
-        super::contention::title_waited(started.elapsed(), maker);
+        make_here(p, permit);
     }
     let waited = started.elapsed();
     // Where this thread's time went if it made the pipeline (`crate::pipeline::spent`).
@@ -650,6 +913,109 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the title is in its world: past the menu's hold and its render phases built
+/// (`super::world_load::render_phases_built`). Before, every wait stays unbounded.
+fn in_world() -> bool {
+    !warming_up() && super::world_load::render_phases_built()
+}
+
+/// `PALMLINE_PSO_WAIT_LIMIT`: whether in-world waits for a worker making a pipeline are
+/// bounded ([`world_wait_limit`]); on unless `0`/`off`.
+fn parse_wait_limit(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
+/// [`parse_wait_limit`] of the variable, read once and said.
+fn bounded_world_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_wait_limit(std::env::var("PALMLINE_PSO_WAIT_LIMIT").ok().as_deref());
+        tracing::info!(
+            on,
+            "pipelines: in-world waits for a worker making a pipeline end after 4 s (10 s for compute and bakes); \
+             culling and the start wait however long (PALMLINE_PSO_WAIT_LIMIT=0: every wait unbounded)"
+        );
+        on
+    })
+}
+
+/// How long a title thread in the world waits for a worker making `p` ([`wait_for`]): 4 s,
+/// 10 s for one whose loss lasts ([`Pending::lasting`]: compute and the decoration bake);
+/// unbounded at the start (`world` false), for the title's culling chain (a cull missed
+/// leaves indirect draws reading another frame's counts) and with the switch off. A wait
+/// for a pipeline the driver compiles without its cache froze the world 4 to 12 s.
+fn world_wait_limit(p: &Pending, world: bool, bounded: bool) -> Option<Duration> {
+    if !world || !bounded || p.culls() {
+        return None;
+    }
+    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+}
+
+/// Waits for the worker making `p` until it is made or `limit` has passed since `started`
+/// (none: however long, said every doubling of a minute). Past the limit `p` is marked
+/// [`Pending::slow`], said once, and the draw or dispatch is dropped. At each wake the
+/// worker making it is raised ([`boost_maker`], outside `DONE`'s lock), and `claim_late`
+/// may give this thread a compile permit given back meanwhile: then `p` is this thread's
+/// to make, with that permit (returned).
+fn wait_for_worker<'a>(
+    p: &Pending,
+    frame: u64,
+    started: Instant,
+    limit: Option<Duration>,
+    mut claim_late: impl FnMut() -> Option<CompilePermit<'a>>,
+) -> Option<CompilePermit<'a>> {
+    let (lock, done) = &DONE;
+    let mut said = Duration::from_secs(60);
+    loop {
+        // A worker that took it ([`Queue::pop_with`] sets its maker under the
+        // queue's lock) runs below normal, this thread does not, so it is
+        // raised for as long as it makes it.
+        boost_maker(p);
+        {
+            let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if p.made.get().is_some() {
+                return None;
+            }
+            let elapsed = started.elapsed();
+            if let Some(max) = limit
+                && elapsed >= max
+            {
+                drop(held);
+                if !p.slow.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        s = elapsed.as_secs(),
+                        frame,
+                        lasting = p.lasting(),
+                        pso = %p.key(),
+                        shaders = ?p.shaders,
+                        "pipeline: world wait expired (PALMLINE_PSO_WAIT_LIMIT); its draws are dropped until a worker \
+                         has made it"
+                    );
+                }
+                return None;
+            }
+            let step =
+                limit.map_or(Duration::from_secs(1), |max| max.saturating_sub(elapsed).min(Duration::from_secs(1)));
+            let _ = done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner());
+        }
+        if p.made.get().is_some() {
+            return None;
+        }
+        if started.elapsed() >= said {
+            said *= 2;
+            tracing::warn!(
+                s = started.elapsed().as_secs(),
+                being_made = waiting(),
+                shaders = ?p.shaders,
+                "pipeline: a draw or dispatch is still waiting for it"
+            );
+        }
+        if let Some(permit) = claim_late() {
+            return Some(permit);
+        }
     }
 }
 
@@ -788,7 +1154,7 @@ pub(super) fn run_with_frame_budget(
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, whole.as_micros() as u64);
 }
 
-pub(super) fn wait(p: &Pending, frame: u64) {
+pub(super) fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = palmline_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -796,10 +1162,9 @@ pub(super) fn wait(p: &Pending, frame: u64) {
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         waiting_for(p);
         // (A graphics pipeline takes a driver well under the budget mostly;
-        // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
-            make_here(p);
-        } else {
+        // one made here can take longer, and the frame's budget is spent then.
+        // One whose world wait expired stays with its worker.)
+        if p.slow.load(Ordering::Relaxed) || !make_here_or_bump(p) {
             until_made(p, left);
         }
     });
@@ -898,6 +1263,143 @@ pub(crate) mod testing {
     /// `PALMLINE_PIPELINE_WAIT_MS`) for a pipeline nothing makes: it ends when
     /// the budget is spent.
     pub(crate) fn budgeted_wait_for_one_never_made(budget: Duration) {
-        wait_budgeted(&Pending::new(Vec::new(), None), u64::MAX - 1, budget);
+        let frames = budget_frames();
+        wait_budgeted(&Pending::new(Vec::new(), None), frames.nth(0), budget);
+    }
+
+    /// The frames a test passes to [`wait_budgeted`], held for as long as it
+    /// calls it ([`budget_frames`]).
+    pub(crate) struct BudgetFrames {
+        first: u64,
+        _held: std::sync::MutexGuard<'static, u64>,
+    }
+
+    impl BudgetFrames {
+        /// How many frames each holder is given.
+        const EACH: u64 = 16;
+
+        /// The holder's frame `n`: a higher `n` is a newer frame.
+        pub(crate) fn nth(&self, n: u64) -> u64 {
+            assert!(n < Self::EACH, "frame {n} of the {} a test is given", Self::EACH);
+            self.first + n
+        }
+    }
+
+    /// Frames for one test's calls of [`wait_budgeted`], newer than any given
+    /// out before, and the lock on that wait until the result is dropped.
+    ///
+    /// `wait_budgeted` keeps one budget for the whole process, the newest
+    /// frame's: a frame older than one it has seen gets nothing and does not
+    /// wait ([`run_with_frame_budget`]). With a fixed frame number in each
+    /// test, the one that ran after a test with higher numbers found no
+    /// budget and failed its check that the pipeline was waited for (three CI
+    /// runs). The lock keeps another test's waits from falling between this
+    /// one's, which would take the same budget away.
+    pub(crate) fn budget_frames() -> BudgetFrames {
+        // Far above the frames a device test's draws are in
+        // (`crate::frame::current`), and below `NO_DROPPED_FRAME`.
+        static NEXT: Mutex<u64> = Mutex::new(1 << 62);
+        // A test that failed holding it leaves the count as it should be.
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let first = *next;
+        assert!(first < NO_DROPPED_FRAME - BudgetFrames::EACH, "out of frames below NO_DROPPED_FRAME");
+        *next = first + BudgetFrames::EACH;
+        BudgetFrames { first, _held: next }
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    fn named(stage: &'static str, container: &[u8]) -> Arc<crate::pipeline::Shader> {
+        crate::pipeline::standalone(stage, container)
+    }
+
+    #[test]
+    fn the_limit_is_on_unless_switched_off() {
+        assert!(parse_wait_limit(None));
+        assert!(parse_wait_limit(Some("1")));
+        assert!(!parse_wait_limit(Some("0")));
+        assert!(!parse_wait_limit(Some(" off ")));
+    }
+
+    #[test]
+    fn world_waits_are_bounded_and_culls_and_the_start_are_not() {
+        let graphics = Pending::new(
+            vec![named("vertex", b"VS_Quad_0123abcd_Wrapped"), named("pixel", b"PS_Tonemap_0123abcd_Wrapped")],
+            None,
+        );
+        let compute = Pending::new(vec![named("compute", b"g:CS_Tonemap_0123abcd_Wrapped")], None);
+        let cull = Pending::new(vec![named("compute", b"g:CS_Tree_BatchCull_0123abcd_Wrapped")], None);
+        assert_eq!(world_wait_limit(&graphics, true, true), Some(Duration::from_secs(4)));
+        assert_eq!(world_wait_limit(&compute, true, true), Some(Duration::from_secs(10)));
+        assert_eq!(world_wait_limit(&cull, true, true), None);
+        assert_eq!(world_wait_limit(&graphics, false, true), None, "the start waits however long");
+        assert_eq!(world_wait_limit(&compute, true, false), None, "switched off");
+    }
+
+    #[test]
+    fn an_expired_wait_marks_the_pipeline_slow() {
+        let p = Pending::new(Vec::new(), None);
+        let started = Instant::now();
+        let _ = wait_for_worker(&p, 7, started, Some(Duration::from_millis(50)), || None);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(p.slow.load(Ordering::Relaxed));
+        assert!(p.made.get().is_none());
+    }
+
+    #[test]
+    fn an_unbounded_wait_lasts_until_made() {
+        let p = Pending::new(Vec::new(), None);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait_for_worker(&p, 7, Instant::now(), None, || None).is_none());
+            std::thread::sleep(Duration::from_millis(50));
+            made_one();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!waiter.is_finished(), "a wake without the pipeline made ends no wait");
+            assert!(p.made.set(None).is_ok());
+            made_one();
+            waiter.join().unwrap();
+        });
+        assert!(!p.slow.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod keep_compute_tests {
+    use super::{HashSet, KeepCompute, keep_compute_for, parse_keep_compute};
+
+    #[test]
+    fn keep_compute_switch_parsing_defaults_to_all_and_accepts_dispatched() {
+        use std::ffi::OsStr;
+        let parse = |v: Option<&str>| parse_keep_compute(v.map(OsStr::new));
+
+        for all in [None, Some(""), Some("  "), Some("all"), Some(" ALL "), Some("0"), Some("1"), Some("bogus")] {
+            assert_eq!(parse(all), KeepCompute::All, "{all:?} must keep all compute pipelines");
+        }
+        for dispatched in ["dispatched", "DISPATCHED", " dispatched ", "Dispatched\r"] {
+            assert_eq!(parse(Some(dispatched)), KeepCompute::Dispatched, "{dispatched:?} must enable selective compute retention");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let non_utf16 = std::ffi::OsString::from_wide(&[0x64, 0xD800]);
+            assert_eq!(parse_keep_compute(Some(&non_utf16)), KeepCompute::All);
+        }
+    }
+
+    #[test]
+    fn keep_compute_falls_back_to_all_when_history_empty_or_full_wait_disabled() {
+        let empty = HashSet::new();
+        let populated = HashSet::from(["aa11".to_owned()]);
+        assert!(keep_compute_for(KeepCompute::All, true, &populated, "aa11"));
+        assert!(keep_compute_for(KeepCompute::All, true, &populated, "unseen"));
+        assert!(keep_compute_for(KeepCompute::All, false, &populated, "unseen"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &empty, "unseen"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "aa11"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, false, &populated, "unseen"));
+        assert!(keep_compute_for(KeepCompute::Dispatched, true, &populated, "aa11"));
+        assert!(!keep_compute_for(KeepCompute::Dispatched, true, &populated, "unseen"));
     }
 }

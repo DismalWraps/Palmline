@@ -22,7 +22,11 @@ use super::buffer_views::{Kept, format_support, srv_desc};
 /// seven unordered access views of two 128x512 textures).
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    in_texture_desc(&unsafe { texture.GetDesc() }, words, at, unordered)
+}
+
+/// [`in_texture`] of a texture of description `d`.
+fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
@@ -84,10 +88,14 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-pub(super) fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
-    use crate::resource::{DEPTH_FORMATS, family};
+pub(super) fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    fits_desc(&unsafe { texture.GetDesc() }, format, unordered, casts)
+}
+
+/// [`fits`] for a texture of description `d`.
+fn fits_desc(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+    use crate::resource::{DEPTH_FORMATS, family};
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -269,7 +277,6 @@ pub(super) fn make_event_found(
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
     judged: bool,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    let host = host()?;
     let (hosted, words) = match found {
         Ok(found) => found,
         Err(_miss) => {
@@ -290,8 +297,24 @@ pub(super) fn make_event_found(
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
-    let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    let kept = make_event_texture(at, &hosted, texture, &words, judged)?;
+    Some((kept, hosted))
+}
+
+/// Makes the host SRV at `at` for an already-created registry texture `texture`.
+/// Separated from [`make_event_found`] so the off-lock `By::Ahead` path can run
+/// `GetDesc` and `CreateShaderResourceView` with neither `SHADER_HEAPS` nor
+/// `made_locks` held.
+pub(super) fn make_event_texture(
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    hosted: &crate::texevents::Hosted,
+    texture: &ID3D12Resource,
+    words: &[u32; 10],
+    judged: bool,
+) -> Option<Kept> {
+    let host = host()?;
+    let mut desc = srv_desc(words);
+    if !event_view_fits(texture, &mut desc) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -310,12 +333,12 @@ pub(super) fn make_event_found(
         let (started, finished) = (crate::host::started(), crate::host::finished());
         // (A view made after a note that none would be, which the same
         // checks above rule out, is noted as made now and counted young.)
-        let stamp = match hosted.view_note(&words) {
+        let stamp = match hosted.view_note(words) {
             Some(crate::texevents::ViewNote::Made(stamp)) => Some(stamp),
             Some(crate::texevents::ViewNote::NoView) | None => None,
         };
         if stamp.is_none() {
-            hosted.view_noted(&words, crate::texevents::ViewNote::Made(started));
+            hosted.view_noted(words, crate::texevents::ViewNote::Made(started));
         }
         if judged {
             let age = if finished >= started {
@@ -331,7 +354,16 @@ pub(super) fn make_event_found(
         }
     }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
-    Some((Some(texture.clone()), hosted))
+    Some(Some(texture.clone()))
+}
+
+/// Whether the host can make the shader view `desc` of a registry texture
+/// ([`fits`], which may change its format, then [`in_texture`]): both judged
+/// from one description of `texture`, asked of the runtime once.
+pub(super) fn event_view_fits(texture: &ID3D12Resource, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    fits_desc(&d, Some(&mut desc.Format), false, &[]) && in_texture_desc(&d, &view_words(desc), 4, false)
 }
 
 /// The host view a slot's record of `hosted` with the view `words` is made
@@ -360,7 +392,7 @@ pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: 
         return;
     };
     let mut desc = srv_desc(words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    if !event_view_fits(texture, &mut desc) {
         hosted.view_noted(words, ViewNote::NoView);
         return;
     }

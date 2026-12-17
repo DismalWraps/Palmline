@@ -4,7 +4,13 @@
 
 use palmline_shader::ResourceType;
 
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RTV_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2DARRAY, ID3D12Resource,
+};
+use windows::core::Interface;
+
 use crate::host::HostList;
+use crate::object::This;
 use crate::tablefill::Described;
 
 /// A table slot index. `tablefill::INDEX` is the complete index field in
@@ -689,4 +695,42 @@ impl Built {
 /// at every read.
 pub(super) fn lasts_of(steady: Option<Steady>) -> Lasts {
     steady.map_or(Lasts::Counts, Steady::lasts)
+}
+
+/// One target of a bind that may be the title's G-buffer pass: its title
+/// texture, the host texture that stands for it now, and the format it is
+/// drawn through.
+pub(super) fn gbuffer_target(
+    title: This,
+    host: Option<&ID3D12Resource>,
+    view: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+) -> crate::rr::gbuffer::Target {
+    // SAFETY: a live host texture.
+    let size = host.map(|t| unsafe { t.GetDesc() }).map_or([0; 2], |d| [u32::try_from(d.Width).unwrap_or(0), d.Height]);
+    crate::rr::gbuffer::Target {
+        title: title as usize,
+        host: host.map_or(0, |t| t.as_raw() as usize),
+        format: first_level_format(view),
+        size,
+    }
+}
+
+/// The format of a view of a 2D texture's first subresource, alone; 0, which
+/// is no format of the pass, for a view of any other or of more than it, of a
+/// texture of another dimension, and where there is no description.
+pub(super) fn first_level_format(view: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> u32 {
+    view.filter(|d| match d.ViewDimension {
+        D3D12_RTV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the member the dimension names.
+            let v = unsafe { d.Anonymous.Texture2D };
+            (v.MipSlice, v.PlaneSlice) == (0, 0)
+        }
+        D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: the member the dimension names.
+            let v = unsafe { d.Anonymous.Texture2DArray };
+            (v.MipSlice, v.FirstArraySlice, v.ArraySize, v.PlaneSlice) == (0, 0, 1, 0)
+        }
+        _ => false,
+    })
+    .map_or(0, |d| d.Format.0 as u32)
 }

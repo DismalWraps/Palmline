@@ -25,10 +25,23 @@ use super::uploads::{Bytes, Late, Pending, read_late, with_queue};
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
-/// back).
+/// back). With none waiting, as for most submissions, the queue's lock is
+/// not taken.
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    if !HAS_OBJECTS.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    with_queue(|q| {
+        HAS_OBJECTS.store(false, std::sync::atomic::Ordering::Relaxed);
+        std::mem::take(&mut q.objects)
+    })
 }
+
+/// Whether an upload into a texture object's host copy waits in the queue:
+/// written under the queue's lock, read without it by [`take_objects`]. A
+/// list that finds the host copy fed was told after the upload was queued,
+/// so its submission finds this set.
+pub(super) static HAS_OBJECTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// An upload a drain records.
 pub(crate) struct Upload {

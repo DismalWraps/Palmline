@@ -68,6 +68,15 @@ impl Shape {
             start < to && start + self.len.max(1) > from
         }
     }
+
+    /// Bounds the end of every covered run, relative to the entry's start.
+    pub(super) fn span(&self) -> u64 {
+        if self.runs.len() > 1 {
+            self.runs.iter().map(|&(at, len)| at.saturating_add(len)).max().unwrap_or(0)
+        } else {
+            self.len.max(1)
+        }
+    }
 }
 
 /// The footprints of the subresources from `first` on of a texture with

@@ -26,6 +26,7 @@ const NOT_DESCRIBING: &[(&str, &str)] = &[
     ("barriers", "resource state transitions recorded on lists"),
     ("bufobj", "where buffers are placed in memory, not how a pipeline is described"),
     ("capture", "frame captures and their markers"),
+    ("commit_pressure", "runtime Windows system-commit headroom sampler for mip and texture-heap trimming"),
     ("cardmem", "card memory budgets"),
     ("cardzones", "counters of card memory zones"),
     ("constcheck", "diagnostics: checks of constant buffers' contents"),
@@ -33,12 +34,15 @@ const NOT_DESCRIBING: &[(&str, &str)] = &[
     ("copystat", "copy and allocation counters"),
     ("cullfirst", "which pipelines a draw waits for and never skips, by their programs' names"),
     ("dlss", "the upscaler's runtime state"),
+    ("drivercache", "the driver's own shader cache: its views trimmed from the working set, mapped at the loading screen"),
     ("exposure_barrier", "a barrier between the exposure passes, recorded on lists"),
     ("fence", "fences between queues"),
     ("finals", "the final targets of a frame and their checks"),
     ("frame", "frame counters and pacing"),
+    ("gather_order", "full barriers around the ray-traced gathers' indirect dispatches, recorded on lists"),
     ("gps_line", "the route painted on the road, passes of our own beside the title's"),
     ("heapfeed", "copies into the descriptor heaps at run time"),
+    ("heappass", "makes the heap pass's buffer views ahead of it on helper threads, the views the pass makes anyway"),
     ("heaps", "descriptor heap pools; the limits a translation reads are in the shared translation settings"),
     ("host", "the device and its queues; what of it a description or a translation reads (the adapter, driver, capabilities, wave size, view limits) is in the manifest's identity by itself (`Parts`)"),
     ("hostmem", "upload memory"),
@@ -66,6 +70,7 @@ const NOT_DESCRIBING: &[(&str, &str)] = &[
     ("queue", "command queue submissions"),
     ("regions", "memory regions and their aliases"),
     ("residency", "what is resident on the card"),
+    ("rr", "ray reconstruction: where the title's G-buffer pass is found and its targets made into the upscaler's guides, not the title's pipelines"),
     ("safecopy", "diagnostics: checked buffer copies"),
     ("shader_index", "the index of the cached translations, read to find them, not to make them"),
     ("shadow", "the shadow tables of title addresses"),
@@ -83,6 +88,7 @@ const NOT_DESCRIBING: &[(&str, &str)] = &[
     ("texture", "textures made and their views"),
     ("vmcalls", "calls of the console's runtime"),
     ("watch", "diagnostics: watches of resources"),
+    ("wcheap", "write-combined heap ownership and release notifications, not pipeline descriptions"),
 ];
 
 /// Parts of a listed module left out of the list, each with the reason (a folder ends in
@@ -673,6 +679,8 @@ fn every_translator_setting_is_in_the_shared_settings() {
         ("set_single_return", &["single_return"]),
         ("set_emulate_barycentrics", &["barycentrics_emulated"]),
         ("set_ps_keep_waterfall_default", &["ps_keep_waterfall_enabled"]),
+        ("set_host_native16", &["native_f16"]),
+        ("set_host_inline_rt", &["host_inline_rt"]),
     ]);
     let cache = code_only(&std::fs::read_to_string(src.join("shader_cache.rs")).unwrap());
     let body = |name: &str| {

@@ -12,7 +12,9 @@ use super::card_clock::{
     COPY_BACK, SUBMISSION_US, busy_text, card_clock_line, card_memory_line, presents_ahead_line,
 };
 use super::host_if_initialized;
-use super::copies::copy_line;
+use super::copies::{PRE_SENDS, copy_line};
+use super::{ready, sendprep};
+use super::retiring::reaper_line;
 use super::failure::ON_EVERY_REPORT;
 #[cfg(feature = "diagnostics")]
 use super::failure::ON_REPORT;
@@ -25,6 +27,7 @@ use super::scratch::SCRATCH_ON_CARD;
 /// Each is read at every present and the difference plotted; a counter
 /// taken by a line counts from 0 again.
 struct Plots {
+    connected: bool,
     at: Option<std::time::Instant>,
     last: [u64; PLOTTED],
 }
@@ -37,7 +40,15 @@ const TAKEN_BY_LINES: [usize; 7] = [10, 11, 12, 13, 14, 15, 16];
 
 impl Plots {
     fn new() -> Plots {
-        Plots { at: None, last: Plots::read() }
+        Self::with_initial(palmline_tracy::ON && palmline_tracy::connected(), Plots::read)
+    }
+
+    fn with_initial(connected: bool, read: impl FnOnce() -> [u64; PLOTTED]) -> Plots {
+        Plots {
+            connected,
+            at: None,
+            last: if connected { read() } else { [0; PLOTTED] },
+        }
     }
 
     fn read() -> [u64; PLOTTED] {
@@ -69,17 +80,48 @@ impl Plots {
         v
     }
 
+    fn advance(
+        &mut self,
+        connected: bool,
+        at: impl FnOnce() -> std::time::Instant,
+        read: impl FnOnce() -> [u64; PLOTTED],
+    ) -> Option<(Option<f64>, [f64; PLOTTED])> {
+        if !connected {
+            self.connected = false;
+            self.at = None;
+            return None;
+        }
+        let at = at();
+        let now = read();
+        if !self.connected {
+            // Re-seed baselines on connect/reconnect so unmonitored activity never
+            // produces an accumulated delta or frame-time spike.
+            self.connected = true;
+            self.last = now;
+            self.at = Some(at);
+            return None;
+        }
+        let d: [f64; PLOTTED] = std::array::from_fn(|i| now[i].saturating_sub(self.last[i]) as f64);
+        self.last = now;
+        let frame_ms = self
+            .at
+            .replace(at)
+            .map(|before| at.saturating_duration_since(before).as_secs_f64() * 1e3);
+        Some((frame_ms, d))
+    }
+
     /// A frame was presented: its plots.
     fn frame(&mut self) {
         if !palmline_tracy::ON {
             return;
         }
-        let now = Plots::read();
-        let d: [f64; PLOTTED] = std::array::from_fn(|i| now[i].saturating_sub(self.last[i]) as f64);
-        self.last = now;
-        let at = std::time::Instant::now();
-        if let Some(before) = self.at.replace(at) {
-            palmline_tracy::plot!("frame ms", (at - before).as_secs_f64() * 1e3);
+        let connected = palmline_tracy::connected();
+        let Some((frame_ms, d)) = self.advance(connected, std::time::Instant::now, Plots::read)
+        else {
+            return;
+        };
+        if let Some(frame_ms) = frame_ms {
+            palmline_tracy::plot!("frame ms", frame_ms);
         }
         palmline_tracy::plot!("draws", d[0]);
         palmline_tracy::plot!("dispatches", d[1]);
@@ -109,6 +151,92 @@ impl Plots {
         for &i in which {
             self.last[i] = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod plots_tests {
+    use super::{PLOTTED, Plots};
+    use std::time::{Duration, Instant};
+
+    fn counters(base: u64) -> [u64; PLOTTED] {
+        std::array::from_fn(|i| base + i as u64)
+    }
+
+    #[test]
+    fn connected_from_start_emits_frame_1_deltas_and_frame_2_frame_ms() {
+        let t0 = Instant::now();
+        let mut plots = Plots::with_initial(true, || counters(100));
+
+        let f1 = plots
+            .advance(true, || t0 + Duration::from_millis(10), || counters(110))
+            .expect("frame 1 emits deltas");
+        assert_eq!(f1.0, None);
+        assert_eq!(f1.1, [10.0; PLOTTED]);
+
+        let f2 = plots
+            .advance(true, || t0 + Duration::from_millis(26), || counters(125))
+            .expect("frame 2 emits deltas and frame ms");
+        assert!((f2.0.unwrap() - 16.0).abs() < 1e-9);
+        assert_eq!(f2.1, [15.0; PLOTTED]);
+    }
+
+    #[test]
+    fn late_first_connect_seeds_baseline_without_spike() {
+        let t0 = Instant::now();
+        let mut plots = Plots::with_initial(false, || panic!("disconnected init must not read"));
+        assert!(
+            plots
+                .advance(
+                    false,
+                    || panic!("disconnected frame must not read clock"),
+                    || panic!("disconnected frame must not read"),
+                )
+                .is_none()
+        );
+
+        // Profiler connects after 1,000,000 prior draws: frame seeds baseline only.
+        assert!(
+            plots
+                .advance(true, || t0 + Duration::from_secs(5), || counters(1_000_000))
+                .is_none()
+        );
+
+        let next = plots
+            .advance(true, || t0 + Duration::from_secs(5) + Duration::from_millis(12), || {
+                counters(1_000_042)
+            })
+            .expect("next connected frame emits exact 1-frame deltas");
+        assert!((next.0.unwrap() - 12.0).abs() < 1e-9);
+        assert_eq!(next.1, [42.0; PLOTTED]);
+    }
+
+    #[test]
+    fn disconnect_and_reconnect_seeds_baseline_without_spike_or_frame_ms_jump() {
+        let t0 = Instant::now();
+        let mut plots = Plots::with_initial(true, || counters(50));
+        assert!(plots.advance(true, || t0 + Duration::from_millis(16), || counters(60)).is_some());
+
+        // Disconnect clears `at` and skips clock/counter reads.
+        assert!(
+            plots
+                .advance(
+                    false,
+                    || panic!("disconnected frame must not read clock"),
+                    || panic!("must not read"),
+                )
+                .is_none()
+        );
+
+        // Reconnect 10 s and 500,000 draws later: re-seeds cleanly with zero spike.
+        let reconnect = t0 + Duration::from_secs(10);
+        assert!(plots.advance(true, || reconnect, || counters(500_060)).is_none());
+
+        let next = plots
+            .advance(true, || reconnect + Duration::from_millis(8), || counters(500_067))
+            .expect("frame after reconnect emits exact deltas");
+        assert!((next.0.unwrap() - 8.0).abs() < 1e-9);
+        assert_eq!(next.1, [7.0; PLOTTED]);
     }
 }
 
@@ -158,6 +286,88 @@ impl Headline {
     }
 }
 
+/// The times between presents of one logged line, in microseconds
+/// ([`Meter::intervals_line`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Intervals {
+    count: usize,
+    shortest: u32,
+    median: u32,
+    p95: u32,
+    p99: u32,
+    longest: u32,
+    total: u64,
+    /// The change from one time to the next: none with one time alone.
+    change: Option<IntervalChange>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IntervalChange {
+    median: u32,
+    p95: u32,
+    largest: u32,
+}
+
+impl Intervals {
+    /// The figures of `times`, which are sorted here; `None` without any. One
+    /// time alone has figures too: a present that took as long as the line's
+    /// whole stretch is the only one in it.
+    fn of(times: &mut [u32]) -> Option<Intervals> {
+        let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
+        times.sort_unstable();
+        steps.sort_unstable();
+        let times: &[u32] = times;
+        let at = |sorted: &[u32], share: f64| sorted[((sorted.len() - 1) as f64 * share).round() as usize];
+        let (&shortest, &longest) = (times.first()?, times.last()?);
+        Some(Intervals {
+            count: times.len(),
+            shortest,
+            median: at(times, 0.5),
+            p95: at(times, 0.95),
+            p99: at(times, 0.99),
+            longest,
+            total: times.iter().map(|&us| u64::from(us)).sum(),
+            change: steps.last().map(|&largest| IntervalChange {
+                median: at(&steps, 0.5),
+                p95: at(&steps, 0.95),
+                largest,
+            }),
+        })
+    }
+
+    /// The logged line.
+    #[cfg(test)]
+    fn text(&self) -> String {
+        self.text_with("")
+    }
+
+    /// The logged line, with `extra` (if any) said before the total.
+    fn text_with(&self, extra: &str) -> String {
+        let ms = |us: u32| f64::from(us) / 1e3;
+        let change = match &self.change {
+            Some(c) => format!(
+                "change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                ms(c.median),
+                ms(c.p95),
+                ms(c.largest)
+            ),
+            None => "one time alone, so no change to a next".to_owned(),
+        };
+        format!(
+            "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
+             {:.1}, longest {:.1}; {change}; {extra}{}total interval {} us",
+            self.count,
+            ms(self.shortest),
+            ms(self.median),
+            ms(self.p95),
+            ms(self.p99),
+            ms(self.longest),
+            if extra.is_empty() { "" } else { "; " },
+            self.total,
+        )
+    }
+}
+
 /// The frame rate, logged
 /// every few seconds.
 pub(super) struct Meter {
@@ -170,6 +380,7 @@ pub(super) struct Meter {
     /// The logged line's figures since it was last logged.
     headline: Headline,
     drawn: u64,
+    last_frame_drawn: u64,
     logged: std::time::Instant,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
@@ -187,12 +398,14 @@ pub(super) struct Meter {
 impl Meter {
     pub(super) fn new() -> Self {
         let now = std::time::Instant::now();
+        let drawn = crate::draw::drawn();
         Meter {
             since: now,
             frames: 0,
             line_frames: 0,
             headline: Headline::default(),
-            drawn: crate::draw::drawn(),
+            drawn,
+            last_frame_drawn: drawn,
             logged: now,
             presented: None,
             intervals: Vec::new(),
@@ -211,33 +424,18 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
-        if times.len() >= 2 {
-            let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
-            times.sort_unstable();
-            steps.sort_unstable();
-            let at = |sorted: &[u32], share: f64| {
-                f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
-            };
+        if let Some(intervals) = Intervals::of(&mut times) {
             let (waits, waited_ms) = crate::pipeline::take_waits_in_play();
             // Pipelines made while the title waited for them, since the start:
             // with the waits beside them, the line says whether a long frame
             // had a pipeline made in play behind it.
             let (made_from_blob, made_compiled) = crate::pipeline::made_in_play();
             tracing::info!(
-                "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 waits for pipelines in play {waits}, {waited_ms} ms; pipelines made in play since the start \
-                 {made_from_blob} from their blob, {made_compiled} compiled; total interval {} us",
-                times.len(),
-                at(&times, 0.0),
-                at(&times, 0.5),
-                at(&times, 0.95),
-                at(&times, 0.99),
-                at(&times, 1.0),
-                at(&steps, 0.5),
-                at(&steps, 0.95),
-                at(&steps, 1.0),
-                times.iter().map(|&us| u64::from(us)).sum::<u64>(),
+                "{}",
+                intervals.text_with(&format!(
+                    "waits for pipelines in play {waits}, {waited_ms} ms; pipelines made in play since the start \
+                     {made_from_blob} from their blob, {made_compiled} compiled"
+                ))
             );
         }
         times.clear();
@@ -246,6 +444,10 @@ impl Meter {
 
     /// Counts a presented frame.
     pub(crate) fn frame(&mut self, hwnd: HWND, proxy_chain: Option<&IDXGISwapChain3>) {
+        // One sample per title frame, independent of generated presents.
+        let drawn = crate::draw::drawn();
+        crate::pipeline::note_title_frame(drawn.saturating_sub(self.last_frame_drawn));
+        self.last_frame_drawn = drawn;
         self.frame_at_with(hwnd, std::time::Instant::now(), proxy_chain);
     }
 
@@ -387,9 +589,9 @@ impl Meter {
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::placedrt::second();
+        crate::heaps::second(now);
         crate::heapfeed::line(frames);
         copy_line(frames);
-        presents_ahead_line();
         crate::shadow::back_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -454,6 +656,8 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            presents_ahead_line();
+            reaper_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -506,6 +710,14 @@ impl Meter {
             }
             crate::made::log(line_frames);
             crate::allocators::log(line_frames);
+            let [joined, alone] = PRE_SENDS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / line_frames);
+            let [ready, opened] = ready::take_asked().map(|n| n as f64 / line_frames);
+            let whole = sendprep::take_sent_whole() as f64 / line_frames;
+            tracing::debug!(
+                "sends ahead of submissions a frame: {joined:.1} with the submission's lists, {alone:.1} in a call of \
+                 their own; lists for the layer's sends: {ready:.1} opened ahead, {opened:.1} as they were needed; \
+                 submissions not split as the card had enough to run {whole:.1}"
+            );
             {
                 let why = [0, 1, 2, 3, 4].map(|i| {
                     crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / line_frames
@@ -552,7 +764,8 @@ impl Meter {
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
                  {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
                  one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
-                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}",
+                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}; \
+                 plane pass overflow so far: {ov_heaps} heaps, {ov_views} views",
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
@@ -560,6 +773,8 @@ impl Meter {
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+                ov_heaps = super::plane::PLANE_OVERFLOW[0].load(Ordering::Relaxed),
+                ov_views = super::plane::PLANE_OVERFLOW[1].load(Ordering::Relaxed),
             );
             // Of every second since the last line, not the last one alone.
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
@@ -1659,5 +1874,54 @@ mod meter_tests {
         let lines = texts(&lines.lock().unwrap());
         let allocators = line(&lines, "command allocators a frame:");
         assert!(allocators.contains("held nothing 10.0"), "{allocators}");
+    }
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use super::{IntervalChange, Intervals};
+
+    #[test]
+    fn no_present_gives_no_interval_figures() {
+        assert_eq!(Intervals::of(&mut []), None);
+    }
+
+    /// A freeze longer than the line's stretch is the only time in it.
+    #[test]
+    fn a_stall_alone_in_its_stretch_is_reported_without_a_change() {
+        let stall = 5_264_000;
+        let alone = Intervals::of(&mut [stall]).expect("one time has figures");
+        assert_eq!(
+            alone,
+            Intervals {
+                count: 1,
+                shortest: stall,
+                median: stall,
+                p95: stall,
+                p99: stall,
+                longest: stall,
+                total: 5_264_000,
+                change: None,
+            }
+        );
+        let text = alone.text();
+        assert!(text.starts_with("times between presents over 1 frames: "), "{text}");
+        assert!(text.contains("longest 5264.0;"), "{text}");
+        // The log's readers take a change's figures from behind these words.
+        assert!(!text.contains("; change from one to the next:"), "{text}");
+        assert!(text.ends_with("; total interval 5264000 us"), "{text}");
+    }
+
+    /// The changes are between neighbours as presented, not as sorted.
+    #[test]
+    fn several_presents_have_figures_and_changes() {
+        let pair = Intervals::of(&mut [40_000, 10_000]).expect("two times have figures");
+        assert_eq!((pair.shortest, pair.longest, pair.total), (10_000, 40_000, 50_000));
+        assert_eq!(pair.change, Some(IntervalChange { median: 30_000, p95: 30_000, largest: 30_000 }));
+
+        let uneven = Intervals::of(&mut [10_000, 30_000, 20_000]).expect("three times have figures");
+        assert_eq!((uneven.count, uneven.median, uneven.longest), (3, 20_000, 30_000));
+        assert_eq!(uneven.change.as_ref().map(|c| c.largest), Some(20_000));
+        assert!(uneven.text().contains("; change from one to the next: median "), "{}", uneven.text());
     }
 }

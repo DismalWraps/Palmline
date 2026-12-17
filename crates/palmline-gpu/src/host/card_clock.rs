@@ -29,11 +29,14 @@ pub(super) static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// neither standing at a wait for the other (the card could run both); and
 /// per queue how long it stood at a wait for the other ([`card_clock_held`]).
 ///
-/// Every send of lists to a queue is followed by a signal on a fence of the
-/// clock's own for that queue ([`Host::card_sent`]). A thread of the clock
-/// per queue waits for the newest signal on it and notes the moment the
-/// card reached it with nothing newer sent; the next send to that queue
-/// ends that queue's idle stretch.
+/// Every send of lists to a queue is followed by a signal, on the host's own
+/// fence for that queue ([`Host::signal`]) or, for the few sends made
+/// without the submission lock, on a fence of the send's own
+/// ([`Host::card_sent_own`]): the clock is told of each and adds none. A
+/// thread of the clock per queue waits for the newest of them and notes the
+/// moment the card reached it with nothing newer sent; the next send to that
+/// queue ends that queue's idle stretch. Lists sent with their signal still
+/// to come count from that signal, which follows within the submission.
 pub(super) static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Of the thread that holds the submission lock: the microseconds it has
@@ -67,13 +70,11 @@ pub(super) fn stood(since: std::time::Instant) {
 
 /// What [`CARD_CLOCK_US`] is measured with.
 pub(super) struct CardClock {
-    /// A fence per host queue.
-    pub(super) fences: [ID3D12Fence; 2],
-    /// The host's own fence per host queue ([`Host::fences`]), which a
-    /// queue's wait for the other names.
+    /// The host's own fence per host queue ([`Host::fences`]): what its
+    /// sends are followed by, and what a queue's wait for the other names.
     pub(super) host: [ID3D12Fence; 2],
     pub(super) state: Mutex<ClockState>,
-    /// Per queue: a signal was sent.
+    /// Per queue: something was sent to it while it was idle.
     pub(super) sent: [std::sync::Condvar; 2],
     /// Per queue: a wait for the other queue was put on it.
     pub(super) waits: [std::sync::Condvar; 2],
@@ -81,16 +82,24 @@ pub(super) struct CardClock {
 
 /// [`CardClock`]'s state.
 pub(super) struct ClockState {
-    /// Signals sent so far on each queue's fence.
+    /// The highest value of each queue's host fence the clock was told of.
     pub(super) sent: [u64; 2],
+    /// Per queue, the fences of their own that sends were followed by, with
+    /// their values, until the watching thread takes them.
+    pub(super) own: [Vec<(ID3D12Fence, u64)>; 2],
+    /// Per queue, true if its watching thread or event could not be created,
+    /// so `own[queue]` is never drained and must not accumulate fences.
+    pub(super) unwatched: [bool; 2],
+    /// Sends told of so far, of either sort, per queue.
+    pub(super) sends: [u64; 2],
     /// Per queue, since when the card has reached its last signal (`None`
     /// while something sent to it is not run).
     pub(super) idle: [Option<std::time::Instant>; 2],
     /// While both are idle: since when, and what [`worked`] said then.
     pub(super) none: Option<(std::time::Instant, u64)>,
     /// Per queue, the waits for the other queue put on it and not yet
-    /// watched, oldest first: the signals sent on its fence before the
-    /// wait, and the value of the other queue's host fence it waits for.
+    /// watched, oldest first: the value of its own host fence sent before
+    /// the wait, and the value of the other queue's it waits for.
     pub(super) waits: [std::collections::VecDeque<(u64, u64)>; 2],
     /// Per queue, while it stands at a wait for the other queue (what was
     /// sent to it before the wait has run, the other has not reached the
@@ -99,16 +108,160 @@ pub(super) struct ClockState {
     /// While both have something sent and not run and neither stands at a
     /// wait for the other: since when.
     pub(super) both: Option<std::time::Instant>,
+    /// Where the time goes: [`CARD_CLOCK_US`].
+    pub(super) us: &'static [std::sync::atomic::AtomicU64; 6],
 }
 
-/// After a change of a queue's idle or held time: starts or ends the
-/// stretch in which both queues run something ([`ClockState::both`]).
-pub(super) fn clock_both(state: &mut ClockState) {
-    let on = (0..2).all(|q| state.idle[q].is_none() && state.held[q].is_none());
-    if on {
-        state.both.get_or_insert_with(std::time::Instant::now);
-    } else if let Some(since) = state.both.take() {
-        CARD_CLOCK_US[3].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+impl ClockState {
+    /// Both queues idle since now, with nothing sent.
+    pub(super) fn new(us: &'static [std::sync::atomic::AtomicU64; 6]) -> Self {
+        Self {
+            sent: [0; 2],
+            own: Default::default(),
+            unwatched: [false; 2],
+            sends: [0; 2],
+            idle: [Some(std::time::Instant::now()); 2],
+            none: None,
+            waits: Default::default(),
+            held: [None; 2],
+            both: None,
+            us,
+        }
+    }
+
+    /// After a change of a queue's idle or held time: starts or ends the
+    /// stretch in which both queues run something ([`ClockState::both`]).
+    pub(super) fn note_both(&mut self) {
+        let on = (0..2).all(|q| self.idle[q].is_none() && self.held[q].is_none());
+        if on {
+            self.both.get_or_insert_with(std::time::Instant::now);
+        } else if let Some(since) = self.both.take() {
+            self.us[3].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Lists went to `queue` with `value` signalled on its host fence behind
+    /// them. As [`ClockState::sent_more`]; a value below one told of already
+    /// (two threads that signalled one after the other tell of it in either
+    /// order) says nothing new.
+    pub(super) fn sent_at(&mut self, queue: usize, value: u64) -> bool {
+        if value <= self.sent[queue] {
+            return false;
+        }
+        self.sent[queue] = value;
+        self.sent_more(queue)
+    }
+
+    /// Something went to `queue`: its idle stretch, if one was under way,
+    /// ends, with the card's if the other queue was idle too. Whether one
+    /// was: only then can the queue's watching thread be asleep
+    /// ([`ClockState::reached`]), and has to be woken.
+    pub(super) fn sent_more(&mut self, queue: usize) -> bool {
+        self.sends[queue] += 1;
+        if self.idle[queue].take().is_none() {
+            return false;
+        }
+        if let Some((since, worked_then)) = self.none.take() {
+            self.us[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            self.us[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+        }
+        self.note_both();
+        true
+    }
+
+    /// Marks `queue` unwatched (watcher thread or event creation failed) and
+    /// drops any already-queued own fences so they cannot pile up.
+    pub(super) fn mark_unwatched(&mut self, queue: usize) {
+        self.unwatched[queue] = true;
+        self.own[queue].clear();
+    }
+
+    /// The card has run the first `seen` sends to `queue`: with no later one
+    /// the queue is idle from now on, which the watching thread thus always
+    /// notes before it sleeps.
+    pub(super) fn reached(&mut self, queue: usize, seen: u64) {
+        if self.sends[queue] != seen || self.idle[queue].is_some() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        self.idle[queue] = Some(now);
+        self.note_both();
+        if self.idle[crate::queues::other(queue)].is_some() {
+            self.none = Some((now, worked()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod clock_state_tests {
+    use super::ClockState;
+    use crate::queues::{COMPUTE, GRAPHICS};
+    use std::sync::atomic::AtomicU64;
+
+    fn state() -> ClockState {
+        static US: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        ClockState::new(&US)
+    }
+
+    #[test]
+    fn only_a_send_to_an_idle_queue_wakes_its_watcher() {
+        let mut s = state();
+        assert!(s.sent_at(GRAPHICS, 1), "idle from the start");
+        assert!(!s.sent_at(GRAPHICS, 2), "still running the first");
+        assert!(s.sent_at(COMPUTE, 1), "each queue on its own");
+        // A send with a fence of its own is one like any other.
+        assert!(!s.sent_more(GRAPHICS));
+        assert_eq!((s.sent, s.sends), ([2, 1], [3, 1]));
+    }
+
+    #[test]
+    fn a_queue_is_idle_only_once_its_newest_send_has_run() {
+        let mut s = state();
+        s.sent_at(GRAPHICS, 1);
+        let seen = s.sends[GRAPHICS];
+        s.sent_at(GRAPHICS, 2);
+        s.reached(GRAPHICS, seen);
+        assert!(s.idle[GRAPHICS].is_none(), "the second is still to run");
+        s.reached(GRAPHICS, s.sends[GRAPHICS]);
+        // Asleep now: the next send has to say so, and ends the stretch.
+        assert!(s.idle[GRAPHICS].is_some());
+        assert!(s.sent_at(GRAPHICS, 3));
+        assert!(s.idle[GRAPHICS].is_none());
+    }
+
+    #[test]
+    fn a_value_told_of_late_changes_nothing() {
+        let mut s = state();
+        assert!(s.sent_at(GRAPHICS, 5));
+        assert!(!s.sent_at(GRAPHICS, 4));
+        assert_eq!((s.sent[GRAPHICS], s.sends[GRAPHICS]), (5, 1));
+        // Nor does it end an idle stretch: its work ran before the newer.
+        s.reached(GRAPHICS, 1);
+        assert!(!s.sent_at(GRAPHICS, 4));
+        assert!(s.idle[GRAPHICS].is_some());
+    }
+
+    #[test]
+    fn the_card_is_idle_while_both_queues_are_and_both_run_while_neither_is() {
+        let mut s = state();
+        s.sent_at(GRAPHICS, 1);
+        assert!(s.both.is_none() && s.none.is_none());
+        s.sent_at(COMPUTE, 1);
+        assert!(s.both.is_some());
+        s.reached(GRAPHICS, 1);
+        assert!(s.both.is_none() && s.none.is_none(), "compute still runs");
+        s.reached(COMPUTE, 1);
+        assert!(s.none.is_some());
+        assert!(s.sent_at(COMPUTE, 2));
+        assert!(s.none.is_none() && s.both.is_none(), "graphics still idle");
+    }
+
+    #[test]
+    fn an_unwatched_queue_stops_accepting_own_fences() {
+        let mut s = state();
+        s.mark_unwatched(GRAPHICS);
+        assert!(s.unwatched[GRAPHICS]);
+        assert!(!s.unwatched[COMPUTE]);
     }
 }
 
@@ -141,21 +294,21 @@ pub(super) fn card_clock_held(clock: &'static CardClock, queue: usize) {
                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        reached(&clock.fences[queue], before);
+        reached(&clock.host[queue], before);
         if crate::completion::fence_reached(&clock.host[other], value) {
             continue;
         }
         {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             state.held[queue] = Some(std::time::Instant::now());
-            clock_both(&mut state);
+            state.note_both();
         }
         reached(&clock.host[other], value);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(since) = state.held[queue].take() {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        clock_both(&mut state);
+        state.note_both();
     }
 }
 
@@ -171,36 +324,32 @@ pub(super) fn card_clock_watch(clock: &'static CardClock, queue: usize) {
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         tracing::warn!("card's clock: no event to wait on; its idle times stay 0");
+        clock.state.lock().unwrap_or_else(|e| e.into_inner()).mark_unwatched(queue);
         return;
     };
     CARD_CLOCK_WATCHED[queue].store(true, Ordering::Relaxed);
-    let other = crate::queues::other(queue);
     let mut seen = 0;
     loop {
-        let target = {
+        let (target, own) = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            while state.sent[queue] == seen {
+            while state.sends[queue] == seen {
                 state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.sent[queue]
+            seen = state.sends[queue];
+            (state.sent[queue], std::mem::take(&mut state.own[queue]))
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+        // (The order does not matter: all of them are waited for.)
+        for (fence, value) in own.iter().map(|(f, v)| (f, *v)).chain([(&clock.host[queue], target)]) {
+            // SAFETY: live fences, each at a value signalled on the queue,
+            // and this thread's event.
+            unsafe {
+                if fence.SetEventOnCompletion(value, event).is_ok() {
+                    WaitForSingleObject(event, INFINITE);
+                }
             }
         }
-        seen = target;
-        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sent[queue] == target && state.idle[queue].is_none() {
-            let now = std::time::Instant::now();
-            state.idle[queue] = Some(now);
-            clock_both(&mut state);
-            if state.idle[other].is_some() {
-                state.none = Some((now, worked()));
-            }
-        }
+        clock.state.lock().unwrap_or_else(|e| e.into_inner()).reached(queue, seen);
     }
 }
 
@@ -256,7 +405,7 @@ pub(super) fn presents_landed(last: u64) {
     }
 }
 
-/// For the frame-rate line: [`PresentsAhead`].
+/// For the logged frame-rate line: [`PresentsAhead`].
 pub(super) fn presents_ahead_line() {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
@@ -277,18 +426,13 @@ pub(super) fn presents_ahead_line() {
         p.land.2 as f64 / 1000.0,
         p.land.0,
     );
-    // With `PALMLINE_CARD_TIMES` at info, beside the card's clock line: the
-    // time the swap chain's Present holds the thread that presents is time
-    // the title sends nothing, which the clock line counts as the card's
-    // idle time while the title had not submitted. A release build drops
-    // debug lines, so without this the two could not be read side by side.
+    // At info, beside the card's clock line: the time the swap chain's
+    // Present holds the thread that presents is time the title sends
+    // nothing, which the clock line counts as the card's idle time while the
+    // title had not submitted. A release build drops debug lines.
     // (Palmline presents outside the submission lock, so no send waits
     // behind a Present here; only the call's own time is counted.)
-    if crate::cardzones::times() {
-        tracing::info!("{text}");
-    } else {
-        tracing::debug!("{text}");
-    }
+    tracing::info!("{text}");
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 

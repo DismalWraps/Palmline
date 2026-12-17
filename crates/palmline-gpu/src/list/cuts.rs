@@ -76,6 +76,7 @@ pub(super) fn cut_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        host.rr.records_for(list.kind);
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -135,6 +136,7 @@ fn cut_long_with(this: This, forward_pix: bool, make_fresh: impl FnOnce() -> Opt
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        host.rr.records_for(list.kind);
         list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
@@ -254,6 +256,7 @@ pub(super) fn end_at_write_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
+        host.rr.records_for(list.kind);
         list.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -403,49 +406,121 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
-    for &this in lists {
-        if this.is_null() {
-            continue;
-        }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
-            continue;
-        }
+    take_in_order(lists, |this, taken| {
         let Some(fresh) = spare_list() else {
-            continue;
+            return;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
-            continue;
+            return;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
-        for part in earlier {
-            places.push(taken.len());
-            taken.push(Detached {
-                host: part.host,
-                _uploads: Vec::new(),
-                _state: None,
-            });
-        }
-        places.push(taken.len());
+        taken.extend(earlier.into_iter().map(|part| Detached {
+            host: part.host,
+            _uploads: Vec::new(),
+            _state: None,
+        }));
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+    })
+}
+
+/// What `take` adds for each of `lists`, and the order it runs in: `take`
+/// is asked once per list, however often the list is named, and adds the
+/// list's parts one after another; each naming runs all of them. Null lists
+/// are left out, and one `take` added nothing for is asked again where it is
+/// named again.
+fn take_in_order<T>(lists: &[This], mut take: impl FnMut(This, &mut Vec<T>)) -> (Vec<T>, Vec<usize>) {
+    let mut taken: Vec<T> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
+    // The lists taken: where in `taken` their parts begin, and how many.
+    let mut seen: Vec<(This, usize, usize)> = Vec::with_capacity(lists.len());
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        if let Some(&(_, start, len)) = seen.iter().find(|(t, ..)| *t == this) {
+            order.extend(start..start + len);
+            continue;
+        }
+        let start = taken.len();
+        take(this, &mut taken);
+        let len = taken.len() - start;
+        if len > 0 {
+            order.extend(start..start + len);
+            seen.push((this, start, len));
+        }
     }
     (taken, order)
+}
+
+#[cfg(test)]
+mod take_in_order_tests {
+    use super::{This, take_in_order};
+
+    /// A title list's address (never read).
+    fn list(n: usize) -> This {
+        (n * 0x1000) as This
+    }
+
+    /// The parts of list `n` as `n * 10 + part`, `parts[n]` of them.
+    fn run(named: &[usize], parts: &[usize]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+        let lists: Vec<This> = named.iter().map(|&n| list(n)).collect();
+        let mut asked = Vec::new();
+        let (taken, order) = take_in_order(&lists, |this, taken: &mut Vec<usize>| {
+            let n = this as usize / 0x1000;
+            asked.push(n);
+            taken.extend((0..parts[n]).map(|part| n * 10 + part));
+        });
+        (taken, order, asked)
+    }
+
+    #[test]
+    fn a_list_named_twice_is_taken_once_and_runs_twice() {
+        let (taken, order, asked) = run(&[1, 2, 1], &[0, 1, 1]);
+        assert_eq!(asked, [1, 2]);
+        assert_eq!(taken, [10, 20]);
+        assert_eq!(order, [0, 1, 0]);
+    }
+
+    #[test]
+    fn a_cut_list_named_twice_runs_all_its_parts_in_order_each_time() {
+        // List 2 is three parts, between and behind lists of one and two.
+        let (taken, order, asked) = run(&[1, 2, 3, 2, 3], &[0, 1, 3, 2]);
+        assert_eq!(asked, [1, 2, 3]);
+        assert_eq!(taken, [10, 20, 21, 22, 30, 31]);
+        assert_eq!(order, [0, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn null_lists_are_left_out() {
+        let (taken, order, asked) = run(&[0, 2, 0, 1], &[9, 1, 1]);
+        assert_eq!(asked, [2, 1], "a null list is never asked for");
+        assert_eq!(taken, [20, 10]);
+        assert_eq!(order, [0, 1]);
+        assert_eq!(run(&[0, 0], &[9]), (vec![], vec![], vec![]));
+        assert_eq!(run(&[], &[]), (vec![], vec![], vec![]));
+    }
+
+    #[test]
+    fn a_list_with_no_spare_for_it_is_left_out_and_asked_again() {
+        // No spare host list at the first ask of list 1; there is one later.
+        let mut spares = [false, true, true].into_iter();
+        let (taken, order) = take_in_order(&[list(1), list(2), list(1), list(1)], |this, taken: &mut Vec<usize>| {
+            if spares.next().expect("asked once more than there are lists to take") {
+                taken.push(this as usize / 0x1000);
+            }
+        });
+        assert_eq!(taken, [2, 1]);
+        assert_eq!(order, [0, 1, 1]);
+    }
 }

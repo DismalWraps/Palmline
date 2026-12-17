@@ -23,26 +23,225 @@ use super::{
 use super::blocks::{BlockRange, placed};
 #[cfg(feature = "diagnostics")]
 use super::hits::{MADE, Made, Source, TOPS, with};
-use super::inputs::{COPIES, job, size_job};
+use super::inputs::{COPIES, Header, decode_header, header_with, job_with_header, size_job};
 #[cfg(feature = "diagnostics")]
 use super::leaves::leaf_flags;
 use super::live::keep_span;
 use super::passes::{MOST_GROUPS, decoded_indices, pre_copy_uav_targets, structure_copy_wait, uav_barrier_for};
 use super::pool::{POS, Range, X_COPIED, allocate};
 use super::record::{ALLOW_UPDATE, AsClone, BuildPlan, BuildSource, keeps_whole, plan_build, record};
-use super::structures::{Kept, Structure, gone, map, map_read, put_on};
+use super::structures::{Kept, Refusal, Structure, gone, map, map_read, put_on};
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
-pub(super) fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
+/// # Safety
+/// Implementors must be plain old data with no invalid bit patterns and no
+/// padding gaps relied upon as initialized bytes.
+pub(super) unsafe trait PlainBytes: Copy {}
+unsafe impl PlainBytes for u32 {}
+unsafe impl PlainBytes for u64 {}
+unsafe impl<const N: usize> PlainBytes for [u8; N] {}
+unsafe impl<const N: usize> PlainBytes for [u32; N] {}
+unsafe impl PlainBytes for RawInputsHeader {}
+unsafe impl PlainBytes for RawGeometryDesc {}
+unsafe impl PlainBytes for RawBuildDescPrefix {}
+unsafe impl PlainBytes for RawBuildDesc {}
+unsafe impl PlainBytes for RawPostBuildDesc {}
+unsafe impl PlainBytes for RawRehydrateDesc {}
+
+#[inline]
+pub(super) fn read_title_bytes(at: u64, dst: &mut [u8]) -> bool {
+    crate::host::read_into(at as *const u8, dst)
+}
+
+pub(super) fn read_with<T: PlainBytes + Default>(
+    at: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Option<T> {
+    if at == 0 || at.checked_add(size_of::<T>() as u64).is_none() {
         return None;
     }
     let mut v = T::default();
-    // SAFETY: `v` is plain data of that many bytes.
+    // SAFETY: `T: PlainBytes` accepts any initialized bit pattern across `size_of::<T>()` bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    read_bytes(at, bytes).then_some(v)
+}
+
+pub(super) fn read_slice_with<T: PlainBytes>(
+    at: u64,
+    dst: &mut [T],
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> bool {
+    if at == 0 || dst.is_empty() {
+        return false;
+    }
+    let byte_len = std::mem::size_of_val(dst);
+    if u64::try_from(byte_len).ok().and_then(|n| at.checked_add(n)).is_none() {
+        return false;
+    }
+    // SAFETY: `T: PlainBytes` accepts any byte pattern and `dst` spans `byte_len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), byte_len) };
+    read_bytes(at, bytes)
+}
+
+/// Reads a `T` of title memory.
+pub(super) fn read<T: PlainBytes + Default>(at: u64) -> Option<T> {
+    read_with(at, &mut read_title_bytes)
+}
+
+/// Wire layout of the 24-byte `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS` header.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct RawInputsHeader {
+    pub(super) kind: u32,
+    pub(super) flags: u32,
+    pub(super) count: u32,
+    pub(super) layout: u32,
+    pub(super) descs: u64,
+}
+const _: () = assert!(size_of::<RawInputsHeader>() == 24);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, kind) == 0);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, flags) == 4);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, count) == 8);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, layout) == 12);
+const _: () = assert!(std::mem::offset_of!(RawInputsHeader, descs) == 16);
+
+/// Wire layout of the 56-byte `D3D12_RAYTRACING_GEOMETRY_DESC` (triangles arm).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct RawGeometryDesc {
+    pub(super) kind: u32,
+    pub(super) flags: u32,
+    pub(super) transform: u64,
+    pub(super) index_format: u32,
+    pub(super) vertex_format: u32,
+    pub(super) indices: u32,
+    pub(super) vertices: u32,
+    pub(super) ib: u64,
+    pub(super) vb: u64,
+    pub(super) stride_word: u64,
+}
+const _: () = assert!(size_of::<RawGeometryDesc>() == 56);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, kind) == 0);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, flags) == 4);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, transform) == 8);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, index_format) == 16);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, vertex_format) == 20);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, indices) == 24);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, vertices) == 28);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, ib) == 32);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, vb) == 40);
+const _: () = assert!(std::mem::offset_of!(RawGeometryDesc, stride_word) == 48);
+
+/// Accessed 64-byte prefix (`+0x00..+0x40`) of an 80-byte batched build description.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct RawBuildDescPrefix {
+    pub(super) dest: u64,
+    pub(super) inputs: RawInputsHeader,
+    pub(super) source: u64,
+    pub(super) scratch: u64,
+    pub(super) post_count: u32,
+    pub(super) _pad_34: u32,
+    pub(super) post_at: u64,
+}
+const _: () = assert!(size_of::<RawBuildDescPrefix>() == 64);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, dest) == 0x00);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, inputs) == 0x08);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, source) == 0x20);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, scratch) == 0x28);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, post_count) == 0x30);
+const _: () = assert!(std::mem::offset_of!(RawBuildDescPrefix, post_at) == 0x38);
+
+/// Full 80-byte (`0x50`) batched build description in `BuildRaytracingAccelerationStructureBatched2X`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct RawBuildDesc {
+    pub(super) prefix: RawBuildDescPrefix,
+    pub(super) _tail: [u64; 2],
+}
+const _: () = assert!(size_of::<RawBuildDesc>() == 80);
+const _: () = assert!(std::mem::offset_of!(RawBuildDesc, prefix) == 0);
+
+/// 16-byte `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC` (12 active bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct RawPostBuildDesc {
+    pub(super) dest: u64,
+    pub(super) kind: u32,
+    pub(super) _pad: u32,
+}
+pub(super) const POST_BUILD_ACTIVE_BYTES: usize = 12;
+const _: () = assert!(size_of::<RawPostBuildDesc>() == 16);
+const _: () = assert!(std::mem::offset_of!(RawPostBuildDesc, dest) == 0);
+const _: () = assert!(std::mem::offset_of!(RawPostBuildDesc, kind) == 8);
+
+/// 48-byte (`0x30`) batched rehydrate description in `RehydrateRaytracingAccelerationStructureBatched2X`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct RawRehydrateDesc {
+    pub(super) dest: u64,
+    pub(super) inputs: RawInputsHeader,
+    pub(super) _tail: [u64; 2],
+}
+const _: () = assert!(size_of::<RawRehydrateDesc>() == 48);
+const _: () = assert!(std::mem::offset_of!(RawRehydrateDesc, dest) == 0x00);
+const _: () = assert!(std::mem::offset_of!(RawRehydrateDesc, inputs) == 0x08);
+
+/// Decodes a 12-byte post-build descriptor entry `(dest, kind)`; `None` on a short slice.
+pub(super) fn decode_post_build_entry(bytes: &[u8]) -> Option<(u64, u32)> {
+    let b: &[u8; POST_BUILD_ACTIVE_BYTES] = bytes.get(..POST_BUILD_ACTIVE_BYTES)?.try_into().ok()?;
+    let dest = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    let kind = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    Some((dest, kind))
+}
+
+#[cfg(test)]
+pub(super) fn decode_build_prefix_bytes(bytes: &[u8]) -> Option<RawBuildDescPrefix> {
+    let b: &[u8; 64] = bytes.get(..64)?.try_into().ok()?;
+    let u32_at = |off: usize| u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+    let u64_at = |off: usize| {
+        u64::from_le_bytes([
+            b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+        ])
+    };
+    Some(RawBuildDescPrefix {
+        dest: u64_at(0x00),
+        inputs: RawInputsHeader {
+            kind: u32_at(0x08),
+            flags: u32_at(0x0C),
+            count: u32_at(0x10),
+            layout: u32_at(0x14),
+            descs: u64_at(0x18),
+        },
+        source: u64_at(0x20),
+        scratch: u64_at(0x28),
+        post_count: u32_at(0x30),
+        _pad_34: u32_at(0x34),
+        post_at: u64_at(0x38),
+    })
+}
+
+#[cfg(test)]
+pub(super) fn decode_rehydrate_bytes(bytes: &[u8]) -> Option<RawRehydrateDesc> {
+    let b: &[u8; 32] = bytes.get(..32)?.try_into().ok()?;
+    let u32_at = |off: usize| u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+    let u64_at = |off: usize| {
+        u64::from_le_bytes([
+            b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+        ])
+    };
+    Some(RawRehydrateDesc {
+        dest: u64_at(0x00),
+        inputs: RawInputsHeader {
+            kind: u32_at(0x08),
+            flags: u32_at(0x0C),
+            count: u32_at(0x10),
+            layout: u32_at(0x14),
+            descs: u64_at(0x18),
+        },
+        _tail: [0; 2],
+    })
 }
 
 /// One structure of a call, as the host builds it.
@@ -190,19 +389,83 @@ pub(super) fn recording_jobs(jobs: &mut [Job], mut clear: impl FnMut(u64)) -> im
 /// it lies in, when its host size fits the range the title gave it ([`placed`], decided here,
 /// where no lock of the layer is held: the arena's entries take a lock of the title's), with
 /// the scratch the title gave it ([`title_scratch`]).
+pub(super) fn read_build_batch_with(
+    base: u64,
+    count: usize,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> (Vec<u64>, Vec<(usize, u64, Result<Header, Refusal>, Vec<u64>)>) {
+    if count == 0 || base == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    // Batch-read all 80-byte build descriptions in one call when contiguous and readable;
+    // fall back to per-entry reads if the batch spans an unreadable boundary.
+    let batch: Option<Vec<RawBuildDesc>> = count
+        .checked_mul(size_of::<RawBuildDesc>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .and_then(|bytes| base.checked_add(bytes))
+        .and_then(|_| {
+            let mut raw = vec![RawBuildDesc::default(); count];
+            read_slice_with(base, &mut raw, read_bytes).then_some(raw)
+        });
+    let scratches: Vec<u64> = match &batch {
+        Some(raw) => raw.iter().map(|r| r.prefix.scratch).collect(),
+        None => (0..count as u64)
+            .map(|i| {
+                i.checked_mul(80)
+                    .and_then(|off| base.checked_add(off))
+                    .and_then(|d| d.checked_add(0x28))
+                    .and_then(|a| read_with::<u64>(a, read_bytes))
+                    .unwrap_or(0)
+            })
+            .collect(),
+    };
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let entry = if let Some(raw) = &batch {
+            let p = raw[i].prefix;
+            if p.dest == 0 {
+                continue;
+            }
+            (p.dest, decode_header(p.inputs), post_asks_from_with(p.post_count, p.post_at, read_bytes))
+        } else {
+            let Some(d) = (i as u64).checked_mul(80).and_then(|off| base.checked_add(off)) else {
+                continue;
+            };
+            if let Some(p) = read_with::<RawBuildDescPrefix>(d, read_bytes) {
+                if p.dest == 0 {
+                    continue;
+                }
+                (p.dest, decode_header(p.inputs), post_asks_from_with(p.post_count, p.post_at, read_bytes))
+            } else {
+                let Some(dest) = read_with::<u64>(d, read_bytes).filter(|&a| a != 0) else { continue };
+                let posts = match (
+                    d.checked_add(0x30).and_then(|a| read_with::<u32>(a, read_bytes)),
+                    d.checked_add(0x38).and_then(|a| read_with::<u64>(a, read_bytes)),
+                ) {
+                    (Some(n), Some(at)) => post_asks_from_with(n, at, read_bytes),
+                    _ => Vec::new(),
+                };
+                let hdr = d
+                    .checked_add(8)
+                    .map_or(Err(Refusal::Unreadable), |a| header_with(a, read_bytes));
+                (dest, hdr, posts)
+            }
+        };
+        entries.push((i, entry.0, entry.1, entry.2));
+    }
+    (scratches, entries)
+}
+
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    let count = u64::from(count.min(4096));
+    let count = count.min(4096) as usize;
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let (scratches, entries) = read_build_batch_with(descs as u64, count, &mut read_title_bytes);
     let mut jobs: Vec<Job> = Vec::new();
-    for i in 0..count {
-        let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+    for (i, dest, hdr, posts) in entries {
+        if let Some(mut job) = job_with_header(dest, hdr) {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -224,7 +487,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 refuse_build(&mut jobs, dest, clear_destination);
                 continue;
             };
-            let Some(scratch) = title_scratch(scratches[i as usize], &scratches) else {
+            let Some(scratch) = title_scratch(scratches[i], &scratches) else {
                 refuse_build(&mut jobs, dest, clear_destination);
                 continue;
             };
@@ -281,15 +544,32 @@ fn title_scratch(at: u64, all: &[u64]) -> Option<(u64, u64)> {
     Some((gpu, range))
 }
 
-/// The compacted-size asks of the 80-byte build description at `d`: its post-build
-/// descriptions (count at +0x30, pointer at +0x38; each D3D12's 16 bytes, the destination
-/// then the info type). Asks of another type are counted and not answered (the first of each
-/// type said once).
-fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+pub(super) fn post_asks_from_with(
+    n: u32,
+    at: u64,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Vec<u64> {
+    let entries = n.min(16) as usize;
+    if entries == 0 || at == 0 {
+        return Vec::new();
+    }
+    // Read all `entries` descriptors in one stack-buffered call (up to 16 * 16 = 256 bytes,
+    // stopping after the last entry's 12 active bytes so trailing padding never touches an
+    // adjacent page); fall back to one 12-byte read per entry if the batch read fails.
+    let mut buf = [0u8; 16 * size_of::<RawPostBuildDesc>()];
+    let span = (entries - 1) * size_of::<RawPostBuildDesc>() + POST_BUILD_ACTIVE_BYTES;
+    let batch_ok = at.checked_add(span as u64).is_some() && read_bytes(at, &mut buf[..span]);
     let mut asks = Vec::new();
-    for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+    for p in 0..entries {
+        let entry = if batch_ok {
+            let off = p * size_of::<RawPostBuildDesc>();
+            decode_post_build_entry(&buf[off..off + POST_BUILD_ACTIVE_BYTES])
+        } else {
+            at.checked_add((p as u64) * 16)
+                .and_then(|addr| read_with::<[u8; POST_BUILD_ACTIVE_BYTES]>(addr, read_bytes))
+                .and_then(|raw| decode_post_build_entry(&raw))
+        };
+        let Some((dest, kind)) = entry else { continue };
         if dest == 0 {
             continue;
         }
@@ -314,6 +594,57 @@ fn post_asks(d: u64) -> Vec<u64> {
     asks
 }
 
+/// The compacted-size asks of a build description's post-build descriptions (`n` entries at
+/// `at`, each D3D12's 16 bytes: destination then info type). Asks of another type are counted
+/// and not answered (the first of each type said once).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn post_asks_from(n: u32, at: u64) -> Vec<u64> {
+    post_asks_from_with(n, at, &mut read_title_bytes)
+}
+
+pub(super) fn read_rehydrate_batch_with(
+    base: u64,
+    count: usize,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> bool,
+) -> Vec<(u64, u64, u64, Result<Header, Refusal>)> {
+    if count == 0 || base == 0 {
+        return Vec::new();
+    }
+    let batch: Option<Vec<RawRehydrateDesc>> = count
+        .checked_mul(size_of::<RawRehydrateDesc>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .and_then(|bytes| base.checked_add(bytes))
+        .and_then(|_| {
+            let mut raw = vec![RawRehydrateDesc::default(); count];
+            read_slice_with(base, &mut raw, read_bytes).then_some(raw)
+        });
+    match &batch {
+        Some(raw) => raw
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.dest != 0)
+            .filter_map(|(i, r)| {
+                let d = (i as u64).checked_mul(48).and_then(|off| base.checked_add(off))?;
+                Some((i as u64, d, r.dest, decode_header(r.inputs)))
+            })
+            .collect(),
+        None => (0..count as u64)
+            .filter_map(|i| {
+                let d = i.checked_mul(48).and_then(|off| base.checked_add(off))?;
+                if let Some(r) = read_with::<RawRehydrateDesc>(d, read_bytes) {
+                    (r.dest != 0).then(|| (i, d, r.dest, decode_header(r.inputs)))
+                } else {
+                    let dest = read_with::<u64>(d, read_bytes).filter(|&a| a != 0)?;
+                    let hdr = d
+                        .checked_add(8)
+                        .map_or(Err(Refusal::Unreadable), |a| header_with(a, read_bytes));
+                    Some((i, d, dest, hdr))
+                }
+            })
+            .collect(),
+    }
+}
+
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
@@ -322,22 +653,18 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
+    let count = count.min(4096) as usize;
     let mut jobs = Vec::new();
-    // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
-        .filter_map(|i| {
-            let d = descs as u64 + i * 48;
-            read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
-        })
-        .collect();
+    // (the description's index, its address, its destination, its pre-decoded inputs header)
+    let dests = read_rehydrate_batch_with(descs as u64, count, &mut read_title_bytes);
     // A rehydrate where a structure stands: the title rehydrates a blob again while its
     // resource is loaded (or names one where its memory was not seen taken back).
     let over = map_read().as_ref().map_or(0, |m| dests.iter().filter(|e| m.contains_key(&e.2)).count());
     C[C_REHYDRATE_OVER].fetch_add(over as u64, Ordering::Relaxed);
-    for (i, d, dest) in dests {
+    for (i, d, dest, hdr) in dests {
         #[cfg(not(feature = "diagnostics"))]
-        let _ = i;
-        if let Some(mut job) = job(dest, d + 8) {
+        let _ = (i, d);
+        if let Some(mut job) = job_with_header(dest, hdr) {
             job.flags &= !0x20;
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]

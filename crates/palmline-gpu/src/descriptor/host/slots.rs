@@ -14,7 +14,7 @@ use super::HostHeap;
 use super::drawstat;
 use super::make::{make, sampler_in_views};
 use super::buffer_slots::view_stride_word;
-use super::null_views::{null_buffer_view, null_for, null_stride_word};
+use super::null_views::{neutral_for, null_buffer_view, null_for, null_stride_word};
 
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
@@ -74,7 +74,7 @@ impl HostHeap {
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
         for old in old {
-            crate::host::retire(old);
+            crate::host::retire_reference(old);
         }
     }
 
@@ -102,7 +102,9 @@ impl HostHeap {
             make(view, self.cpu(index))
         };
         if kept.is_none() {
-            null_for(view, self.cpu(index));
+            // A plain 2D texture view samples the host's grey stand-in, not
+            // zeros; the host keeps it for the whole run, so no list holds it.
+            let _ = neutral_for(view, self.cpu(index));
         }
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         self.set_stride(index, if kept.is_some() { view_stride_word(view) } else { null_stride_word(view) });
@@ -135,7 +137,7 @@ impl HostHeap {
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_reference(old);
             }
         }
     }
@@ -145,7 +147,7 @@ impl HostHeap {
     /// (the fed heap's), and a reference taken and the old one
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
-    fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
+    pub(super) fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -158,7 +160,7 @@ impl HostHeap {
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
-                crate::host::retire(old);
+                crate::host::retire_reference(old);
             }
         }
     }

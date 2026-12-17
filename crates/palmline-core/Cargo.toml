@@ -14,8 +14,17 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# The ntdll lookup that tells Wine (`wine::on_wine`).
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+# The ntdll lookup that tells Wine (`wine::on_wine`), the log thread's id
+# (`logging::worker_thread_id`), the system's commit figures
+# (`commit::system_commit`) and the free space of a page file's drive
+# (`commit::drive_free`).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [features]
 # Lets `PALMLINE_LOG` enable debug and trace output.

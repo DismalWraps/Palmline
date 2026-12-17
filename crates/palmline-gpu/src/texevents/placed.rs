@@ -159,7 +159,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
-            let replaced = r.entries.insert(
+            let replaced = r.insert_entry(
                 address,
                 Entry {
                     key,

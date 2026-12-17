@@ -930,6 +930,10 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// A hand-out since the last look was refused at the host's commit limit
+    /// ([`Refusal::CommitLimit`]); taken by the map that asked
+    /// ([`alloc_map_locked`]).
+    commit_limit: bool,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -968,6 +972,7 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            commit_limit: false,
         }
     }
 
@@ -1028,32 +1033,33 @@ impl State {
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// free ones (none of them committed); the refusal's kind if the host
+    /// refused ([`commit_refused`]).
+    fn commit(&self, page: u32, pages: u32) -> Result<(), Refusal> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = palmline_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
         let Some(len) = (pages as usize).checked_mul(PAGE).filter(|&n| n != 0) else {
-            return false;
+            return Err(Refusal::Room);
         };
         let Some(at) = (page as usize).checked_mul(PAGE).and_then(|off| self.base.checked_add(off)) else {
-            return false;
+            return Err(Refusal::Room);
         };
+        #[cfg(test)]
+        if let Some(error) = tests::forced_commit_error() {
+            return Err(commit_refused(at, len, &error));
+        }
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+        // Read before anything else can set the thread's last error.
+        let error = done.is_null().then(std::io::Error::last_os_error);
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        if done.is_null() {
-            tracing::error!(
-                at = format_args!("{at:#x}"),
-                len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
-                "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
-            );
-            return false;
+        if let Some(error) = error {
+            return Err(commit_refused(at, len, &error));
         }
         add(COMMITS, 1);
         COMMITTED.fetch_add(len as u64, Relaxed);
-        true
+        Ok(())
     }
 
     /// The `pages` committed pages from `page`, of a block that goes back
@@ -1095,31 +1101,32 @@ impl State {
     /// (a multiple of 64 KiB).
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         if bytes == 0 {
-            refuse(REFUSED_ROOM, 0);
+            refuse(Refusal::Room, 0);
             return None;
         }
         let order = order_for(bytes);
         if order > MAX_ORDER {
-            refuse(REFUSED_ROOM, round64k(bytes));
+            refuse(Refusal::Room, round64k(bytes));
             return None;
         }
         let Some(rounded) = round64k_checked(bytes) else {
-            refuse(REFUSED_ROOM, round64k(bytes));
+            refuse(Refusal::Room, round64k(bytes));
             return None;
         };
         self.settle();
         let Some(page) = self.buddy.take(order) else {
-            refuse(REFUSED_ROOM, rounded);
+            refuse(Refusal::Room, rounded);
             return None;
         };
         let Some(committed) = u32::try_from(rounded / PAGE as u64).ok() else {
             self.buddy.give(page, order);
-            refuse(REFUSED_ROOM, rounded);
+            refuse(Refusal::Room, rounded);
             return None;
         };
-        if !self.commit(page, committed) {
+        if let Err(why) = self.commit(page, committed) {
             self.buddy.give(page, order);
-            refuse(REFUSED_ROOM, rounded);
+            self.commit_limit |= why == Refusal::CommitLimit;
+            refuse(why, rounded);
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
@@ -1203,17 +1210,18 @@ impl State {
                 || (lowered && t.lend(charge))
         });
         if !fits {
-            refuse(REFUSED_BUDGET, asked);
+            refuse(Refusal::Budget, asked);
             return None;
         }
         self.settle();
         let Some(page) = self.buddy.take(0) else {
-            refuse(REFUSED_ROOM, asked);
+            refuse(Refusal::Room, asked);
             return None;
         };
-        if !self.commit(page, 1) {
+        if let Err(why) = self.commit(page, 1) {
             self.buddy.give(page, 0);
-            refuse(REFUSED_ROOM, asked);
+            self.commit_limit |= why == Refusal::CommitLimit;
+            refuse(why, asked);
             return None;
         }
         t.set_used(t.used().saturating_add(PAGE as u64));
@@ -1753,7 +1761,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
     let before = t.loans();
     if t.used().checked_add(total).is_none_or(|need| need > t.budget()) && !t.lend(total) {
         t.starve();
-        refuse(REFUSED_BUDGET, total);
+        refuse(Refusal::Budget, total);
         return Handed::RefusedBudget;
     }
     let mut g = state();
@@ -1763,6 +1771,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         return Handed::NoArena;
     };
     let mut done = 0;
+    st.commit_limit = false;
     for i in 0..count {
         #[cfg(test)]
         tests::at_chunk(i);
@@ -1805,6 +1814,15 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         // out of it (`settle` keeps a loan through the pause).
         t.unlend(before);
         add(REFUSED_MAPS, 1);
+        // The host is at its commit limit: outside the title's streaming pause,
+        // tell the title its pool is starved so its streaming evicts what it
+        // holds and the returned blocks decommit back to the system. Inside the
+        // streaming pause the pool cannot evict, and starving it for three
+        // looks walks the title into its streaming deadlock break; wait out a
+        // transient limit instead. The arena's room alone does not starve it.
+        if std::mem::take(&mut st.commit_limit) && !t.streaming_pause() {
+            t.starve();
+        }
         // The wake and the backoff wait for the caller, which first gives the
         // title its lock back ([`alloc_map`]).
         return Handed::RefusedChunks { kind: refusal_kind, freed_budget, freed_slots };
@@ -1824,6 +1842,56 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
     Handed::Done
+}
+
+/// Why a hand-out was refused, for its count ([`refuse`]) and for what the
+/// map's refusal tells the title ([`alloc_map_locked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The title's budget has no room for it.
+    Budget,
+    /// The arena has no free range for it, or the host refused its commit
+    /// for a reason other than the commit limit.
+    Room,
+    /// The host refused its commit at the system's commit limit
+    /// (`palmline_core::commit`).
+    CommitLimit,
+}
+
+/// Whether the first commit refused at the limit was said ([`commit_refused`]).
+static COMMIT_LIMIT_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A commit of the arena's `[at, at + len)` the host refused with `error`:
+/// said, and recorded for the crash report at the commit limit. The first
+/// refusal at the limit is said in full; the rest are counted in the
+/// refusals line ([`refusals_line`]).
+fn commit_refused(at: usize, len: usize, error: &std::io::Error) -> Refusal {
+    use palmline_core::commit;
+    if !commit::is_commitment_limit(error) {
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            error = error.to_string(),
+            "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
+        );
+        return Refusal::Room;
+    }
+    commit::record_failure(commit::Subsystem::Pager, at, len, commit::ERROR_COMMITMENT_LIMIT);
+    if !COMMIT_LIMIT_SAID.swap(true, Relaxed) {
+        let figures = commit::system_commit_mib();
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len = format_args!("{len:#x}"),
+            error = error.to_string(),
+            committed_mib = figures.map(|f| f.committed_mib),
+            limit_mib = figures.map(|f| f.limit_mib),
+            "streamed memory: Windows refused to commit pages of the arena at its commit limit; the hand-out is \
+             refused and the title told to evict streamed data. Close other applications, free disk space on the \
+             page file drive, or increase the Windows paging file size (said once; further refusals are counted \
+             in the refusals line)"
+        );
+    }
+    Refusal::CommitLimit
 }
 
 /// The slots of a small chunk of `size` bytes; a chunk of no bytes takes
@@ -2000,7 +2068,11 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+/// Hand-outs refused at the host's commit limit ([`Refusal::CommitLimit`]),
+/// and the bytes they asked for.
+const REFUSED_COMMIT: usize = 29;
+const REFUSED_COMMIT_BYTES: usize = 30;
+const COUNTS: usize = 31;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -2011,12 +2083,16 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
-/// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
-/// [`REFUSED_ROOM`]): counted, and its bytes summed.
-fn refuse(i: usize, bytes: u64) {
-    add(i, 1);
+/// A hand-out of `bytes` refused for `why`: counted, and its bytes summed.
+fn refuse(why: Refusal, bytes: u64) {
+    let (count, summed) = match why {
+        Refusal::Budget => (REFUSED_BUDGET, REFUSED_BUDGET_BYTES),
+        Refusal::Room => (REFUSED_ROOM, REFUSED_ROOM_BYTES),
+        Refusal::CommitLimit => (REFUSED_COMMIT, REFUSED_COMMIT_BYTES),
+    };
+    add(count, 1);
     REFUSED_TOTAL.fetch_add(1, Relaxed);
-    add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+    add(summed, bytes);
 }
 
 /// Hand-outs refused since the start, for any reason: never reset, so a
@@ -2045,6 +2121,8 @@ struct Refused {
     budget_bytes: u64,
     room: u64,
     room_bytes: u64,
+    commit: u64,
+    commit_bytes: u64,
 }
 
 /// Hand-outs refused since the last INFO line about them, so a pool held at
@@ -2060,7 +2138,7 @@ impl Refusals {
     const fn new() -> Self {
         Self {
             said: None,
-            sum: Refused { budget: 0, budget_bytes: 0, room: 0, room_bytes: 0 },
+            sum: Refused { budget: 0, budget_bytes: 0, room: 0, room_bytes: 0, commit: 0, commit_bytes: 0 },
         }
     }
 
@@ -2078,7 +2156,9 @@ impl Refusals {
         sum.budget_bytes = sum.budget_bytes.saturating_add(r.budget_bytes);
         sum.room = sum.room.saturating_add(r.room);
         sum.room_bytes = sum.room_bytes.saturating_add(r.room_bytes);
-        if sum.budget == 0 && sum.room == 0 {
+        sum.commit = sum.commit.saturating_add(r.commit);
+        sum.commit_bytes = sum.commit_bytes.saturating_add(r.commit_bytes);
+        if sum.budget == 0 && sum.room == 0 && sum.commit == 0 {
             return None;
         }
         let since = self.said.map(|s| now.saturating_duration_since(s));
@@ -2117,9 +2197,15 @@ fn refusals_line(
         |d| format!("in the last {} s", d.as_secs()),
     );
     let refusals = if r.budget == 1 { "refusal" } else { "refusals" };
+    // Said only when there were any: the host's commit limit is rare.
+    let commit = if r.commit == 0 {
+        String::new()
+    } else {
+        format!(" and {} of {:.1} MB at Windows' commit limit (os error 1455)", r.commit, mb(r.commit_bytes))
+    };
     format!(
         "streamed memory: {} {refusals} of {:.1} MB in all for the title's budget and {} of {:.1} MB \
-         for room in the arena {since} (in use {:.1} MB of a {:.1} MB budget, {from}); while \
+         for room in the arena{commit} {since} (in use {:.1} MB of a {:.1} MB budget, {from}); while \
          refused, the title may show lower-detail or missing streamed models and textures",
         r.budget,
         mb(r.budget_bytes),
@@ -2318,6 +2404,8 @@ pub(crate) fn line(frames: f64) {
         budget_bytes: n[REFUSED_BUDGET_BYTES],
         room: n[REFUSED_ROOM],
         room_bytes: n[REFUSED_ROOM_BYTES],
+        commit: n[REFUSED_COMMIT],
+        commit_bytes: n[REFUSED_COMMIT_BYTES],
     };
     let said = if must_note(refused, REFUSALS_HELD.load(Relaxed)) {
         let mut r = REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2361,7 +2449,8 @@ pub(crate) fn line(frames: f64) {
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \
          {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made small \
-         pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
+         pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena, {:.2} at the host's \
+         commit limit; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
          frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
@@ -2383,6 +2472,7 @@ pub(crate) fn line(frames: f64) {
         c[REFUSED_BUDGET],
         c[REFUSED_MAPS],
         c[REFUSED_ROOM],
+        c[REFUSED_COMMIT],
         c[RESTED],
         resting,
         mb(counted),
@@ -2509,7 +2599,7 @@ mod tests {
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
-        Refused { budget, budget_bytes, room, room_bytes }
+        Refused { budget, budget_bytes, room, room_bytes, commit: 0, commit_bytes: 0 }
     }
 
     #[test]
@@ -3620,6 +3710,100 @@ mod tests {
     /// any.
     fn unarm_chunk() -> bool {
         AT_CHUNK.with(|a| a.borrow_mut().take()).is_some()
+    }
+
+    thread_local! {
+        /// The OS error the next commit of the arena on this thread fails
+        /// with, before the host is asked ([`State::commit`]), once.
+        static COMMIT_ERROR: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+
+    /// The error a test set for this commit ([`fail_next_commit`]), taken.
+    pub(super) fn forced_commit_error() -> Option<std::io::Error> {
+        COMMIT_ERROR.with(Cell::take).map(std::io::Error::from_raw_os_error)
+    }
+
+    /// The next commit of the arena on this thread fails with the OS error
+    /// `code`.
+    fn fail_next_commit(code: i32) {
+        COMMIT_ERROR.with(|c| c.set(Some(code)));
+    }
+
+    /// A map whose commit the host refuses at its commit limit is refused
+    /// with nothing handed out, counted apart from the arena's room, and
+    /// the title's pool is marked starved, so its streaming evicts and the
+    /// blocks it gives back return their commit to the system. A commit
+    /// refused for another reason starves nothing, and with no refusal the
+    /// same map is handed out.
+    #[test]
+    fn a_commit_refused_at_the_limit_starves_the_title_and_is_counted() {
+        use palmline_core::commit::{ERROR_COMMITMENT_LIMIT, Subsystem, last_failure};
+        // ERROR_INVALID_ADDRESS (winerror.h): a refusal not for the limit.
+        const OTHER_ERROR: i32 = 487;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _arena = TestArena::open(4, (4 * PAGE) as u64);
+        // Only this thread's forced refusals reach this count.
+        let at_limit = || FRAME[REFUSED_COMMIT].load(Relaxed);
+        let before = at_limit();
+        let nothing_handed_out = || state().as_ref().is_some_and(|s| s.blocks.is_empty() && s.small.is_empty());
+
+        // A block's commit refused at the limit.
+        let mut block = single_virtual_map((2 * PAGE) as u64);
+        fail_next_commit(ERROR_COMMITMENT_LIMIT);
+        // SAFETY: a valid 1-virtual-chunk resource map for the call.
+        assert!(!unsafe { alloc_map(block.as_mut_ptr()) });
+        assert!(forced_commit_error().is_none(), "the block's commit took the refusal");
+        assert_eq!(TEST_STARVED.load(Relaxed), 1, "the title is told to evict");
+        assert_eq!(at_limit() - before, 1);
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+        assert!(nothing_handed_out());
+        assert!(last_failure().is_some_and(|f| f.subsystem == Subsystem::Pager && f.os_error == ERROR_COMMITMENT_LIMIT));
+
+        // A new small page's commit refused at the limit.
+        TEST_STARVED.store(0, Relaxed);
+        let mut small = single_virtual_map(SLOT as u64);
+        fail_next_commit(ERROR_COMMITMENT_LIMIT);
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(small.as_mut_ptr()) });
+        assert!(forced_commit_error().is_none(), "the small page's commit took the refusal");
+        assert_eq!(TEST_STARVED.load(Relaxed), 1);
+        assert_eq!(at_limit() - before, 2);
+        assert_eq!(TEST_USED.load(Relaxed), 0, "the small page went back uncharged");
+        assert!(nothing_handed_out());
+
+        // Control: inside the title's streaming pause, a commit-limit refusal
+        // is still counted at the limit but must not starve the pool (starving
+        // while paused walks the title into its streaming deadlock break).
+        TEST_STARVED.store(0, Relaxed);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        fail_next_commit(ERROR_COMMITMENT_LIMIT);
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(block.as_mut_ptr()) });
+        assert!(forced_commit_error().is_none(), "the paused block's commit took the refusal");
+        assert_eq!(TEST_STARVED.load(Relaxed), 0, "must not starve during streaming pause");
+        assert_eq!(at_limit() - before, 3);
+        assert!(nothing_handed_out());
+        T_PAUSE.store(0, Relaxed);
+
+        // Control: another refusal of the host starves nothing and is not
+        // counted at the limit.
+        TEST_STARVED.store(0, Relaxed);
+        fail_next_commit(OTHER_ERROR);
+        // SAFETY: as above.
+        assert!(!unsafe { alloc_map(block.as_mut_ptr()) });
+        assert!(forced_commit_error().is_none(), "the block's commit took the refusal");
+        assert_eq!(TEST_STARVED.load(Relaxed), 0);
+        assert_eq!(at_limit() - before, 3);
+        assert!(nothing_handed_out());
+
+        // Control: nothing refused, the same map is handed out.
+        // SAFETY: as above.
+        assert!(unsafe { alloc_map(block.as_mut_ptr()) });
+        assert_eq!(TEST_STARVED.load(Relaxed), 0);
+        assert_eq!(TEST_USED.load(Relaxed), 2 * PAGE as u64);
+        // SAFETY: `block` is live.
+        unsafe { free_map(block.as_mut_ptr()) };
+        assert_eq!(TEST_USED.load(Relaxed), 0);
     }
 
     /// Installs the title of statics (once), holds the tests that use it

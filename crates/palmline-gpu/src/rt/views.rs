@@ -341,7 +341,9 @@ pub(crate) fn walks_bound(hash: &str) {
 /// the drop loses nothing it could have found. This holds whether ray tracing is on or off,
 /// so the drop does not depend on it.
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
-    let run = !drop_unbuilt();
+    // On a card without inline ray queries a walk's node tests miss without reading
+    // (`super::setup::inline_rt`): it ends at its first node, so it runs.
+    let run = !palmline_shader::emit::host_inline_rt() || !drop_unbuilt();
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
     } else {
@@ -349,10 +351,16 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {
             said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
+            if palmline_shader::emit::host_inline_rt() {
+                tracing::warn!(
+                    hash,
+                    "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+                );
+            } else {
+                // (as every program that traces on a card without inline ray queries: its
+                // node tests miss without reading, `super::setup::inline_rt`)
+                tracing::debug!(hash, "host ray tracing: below tier 1.1, a program runs with its walks, every ray a miss");
+            }
         }
     }
     #[cfg(feature = "diagnostics")]

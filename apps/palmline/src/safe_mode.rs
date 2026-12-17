@@ -39,6 +39,9 @@ pub struct Given {
     pub console: Option<Console>,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
+    /// `PALMLINE_D3D12_DRED` is set in the environment (to any value): Safe
+    /// Mode leaves it as it is.
+    pub dred_set: bool,
 }
 
 /// What a Safe Mode start does, decided without reading or writing the
@@ -406,6 +409,17 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
         },
     ];
+    // A lost card in the run before (a hang, 0x887A0006) leaves nothing to go on
+    // without the runtime's breadcrumbs; the Safe Mode start after it records them,
+    // so a second loss names the command each list stopped at. A value the player
+    // set (`0`, `hw`) stays.
+    if !given.dred_set {
+        overrides.push(Override {
+            var: "PALMLINE_D3D12_DRED",
+            value: "1".to_owned(),
+            why: "device-removed data on: a lost card names the command each list stopped at",
+        });
+    }
     if strict {
         overrides.extend([
             Override {
@@ -582,6 +596,7 @@ mod tests {
             console: Some(Console::SeriesX),
             stream_budget: Some(3000),
             card_budget: Some(5000),
+            dred_set: false,
         };
         let plan = plan(false, false, &cache(), given);
         assert!(!plan.safe);
@@ -609,6 +624,18 @@ mod tests {
         assert_eq!(value(&plan, "PALMLINE_UPSCALER"), None);
         assert_eq!(value(&plan, "PALMLINE_SHADER_REPLACE"), None);
         assert!(plan.left_alone.is_empty());
+    }
+
+    #[test]
+    fn safe_records_device_removed_data_unless_it_is_set() {
+        assert_eq!(value(&safe_plan(), "PALMLINE_D3D12_DRED"), Some("1"));
+        let set = Given {
+            dred_set: true,
+            ..Given::default()
+        };
+        assert_eq!(value(&plan(true, false, &cache(), set), "PALMLINE_D3D12_DRED"), None);
+        // Not in Safe Mode: nothing.
+        assert_eq!(value(&plan(false, false, &cache(), Given::default()), "PALMLINE_D3D12_DRED"), None);
     }
 
     #[test]
@@ -654,6 +681,7 @@ mod tests {
             console: Some(Console::SeriesX),
             stream_budget: Some(3000),
             card_budget: Some(5000),
+            dred_set: false,
         };
         let plan = plan(true, false, &cache(), given);
         assert_eq!(plan.stream_budget, Some(3000));
@@ -708,6 +736,7 @@ mod tests {
             console: Some(Console::SeriesX),
             stream_budget: Some(3000),
             card_budget: Some(5000),
+            dred_set: false,
         };
         let text = banner(&plan(true, false, &cache(), given));
         assert!(text.contains("3000 MB (the command line's)"), "{text}");
@@ -985,6 +1014,7 @@ mod tests {
             console: None,
             stream_budget: Some(3000),
             card_budget: Some(6000),
+            dred_set: false,
         };
         let kept = plan(true, false, &cache(), given).from_previous_crash(false);
         assert_eq!(kept.stream_budget, Some(3000));

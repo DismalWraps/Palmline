@@ -242,6 +242,19 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
     (start, end.next_multiple_of(grid) - start)
 }
 
+/// The unclamped window containing a view. Taking or releasing bytes anywhere
+/// in it can change the gap selected by `clamp_outside_taken`, even when the
+/// view's own bytes do not overlap the changed range.
+pub(crate) fn window_watch((start, end): (u64, u64)) -> (u64, u64) {
+    // A watch may include an invalid extent even when just the view
+    // resolved. Its upper bound is for overlap tests, never allocation.
+    if end > u64::MAX - (WINDOW - 1) {
+        return (start & !(WINDOW - 1), u64::MAX);
+    }
+    let (base, len) = window_of(start, end, WINDOW);
+    (base, base + len)
+}
+
 /// For the memory line: the bytes of title memory the windows alive lie
 /// over (each byte once), beside the windows' own bytes in
 /// [`memory`]: the difference is memory that is in more than one window,

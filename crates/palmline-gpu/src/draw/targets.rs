@@ -11,6 +11,7 @@ use crate::host::HostList;
 use crate::object::This;
 
 use super::State;
+use super::built::gbuffer_target;
 #[cfg(feature = "diagnostics")]
 use super::CELLS_READ;
 
@@ -45,12 +46,42 @@ impl State {
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
-        self.targets_viewed(list);
+        self.targets_viewed(list, true);
+    }
+
+    /// The title bound targets in `list`: `bind`, where they may be its
+    /// G-buffer pass. Any bind of the title's takes the place of the pass
+    /// bound before it.
+    pub(super) fn gbuffer_bound(&mut self, list: &HostList, bind: Option<&crate::rr::gbuffer::Bind>) {
+        self.pending_gbuffer = bind.and_then(|bind| crate::rr::gbuffer::note_bind(list, bind));
+    }
+
+    /// A draw was recorded into `list` that draws something or not, as far as
+    /// the recording tells (`draws`): the first that does into a bound
+    /// G-buffer pass makes the pass the list's latest for ray reconstruction.
+    /// Every other draw pays for one check.
+    #[inline]
+    pub(super) fn gbuffer_drawn(&mut self, list: &HostList, draws: bool) {
+        if self.pending_gbuffer.is_some() {
+            self.record_gbuffer(list, draws);
+        }
+    }
+
+    #[cold]
+    fn record_gbuffer(&mut self, list: &HostList, draws: bool) {
+        if !draws {
+            return;
+        }
+        if let Some(pass) = self.pending_gbuffer.take() {
+            list.rr.note_gbuffer(pass, crate::frame::current(), list.id());
+        }
     }
 
     /// The targets the title set last, set on `list`: host views of the
-    /// views its handles named then.
-    pub(super) fn targets_viewed(&mut self, list: &HostList) {
+    /// views its handles named then. `title_bind`: the title sets them now;
+    /// not where they are set again behind work of the layer's, which is no
+    /// bind of the title's and leaves the G-buffer pass it bound as it is.
+    pub(super) fn targets_viewed(&mut self, list: &HostList, title_bind: bool) {
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -60,8 +91,16 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        // One atomic load while ray reconstruction is off; else only a bind
+        // of the G-buffer pass's shape gathers its targets, on the stack.
+        let mut gbuffer = (title_bind && crate::rr::gbuffer::wants(self.target_views.len(), self.depth_view.is_some()))
+            .then(crate::rr::gbuffer::Bind::default);
         for record in &self.target_views {
-            let Some(copy) = crate::resource::host_copy(record.resource) else {
+            let host_copy = crate::resource::host_copy(record.resource);
+            if let Some(bind) = gbuffer.as_mut() {
+                bind.push(gbuffer_target(record.resource, host_copy.as_ref().map(|c| &c.texture), record.desc().as_ref()));
+            }
+            let Some(copy) = host_copy else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -93,6 +132,9 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(handle)
         });
+        if title_bind {
+            self.gbuffer_bound(list, gbuffer.as_ref());
+        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {

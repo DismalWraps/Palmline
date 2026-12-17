@@ -2,14 +2,17 @@
 //! the waits on past the frame's budget for what a draw would write.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Pending;
 use super::hold::finished;
 use super::priority::boost_maker;
 use super::waits::{BLOCKED_US, DONE, waiting_for, waits};
-use super::workers::{MAKING, QUEUE, QUEUED, REQUESTED};
+use super::workers::{
+    AVAILABLE, Claimed, CompilePermit, Holder, LEFT_TO_WORKERS, MAKING, QUEUE, QUEUED, Queue, REQUESTED,
+    title_compile_limit,
+};
 
 /// The waits past the frame's budget ([`wait_lasting`]) go only to work
 /// the title asks for once (as first made they did not):
@@ -31,7 +34,7 @@ use super::workers::{MAKING, QUEUE, QUEUED, REQUESTED};
 const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
-fn bump(p: &Arc<Pending>) {
+pub(super) fn bump(p: &Arc<Pending>) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
         // The entry further back is passed over once a worker has taken it.
@@ -44,7 +47,8 @@ fn bump(p: &Arc<Pending>) {
 ///
 /// - A graphics pipeline no worker has taken yet is made by the title's
 ///   thread that waits for it, within the frame's wait ([`wait`]), not
-///   behind the queued ones. In one run the workers were
+///   behind the queued ones, while a compile permit is free for it. In one
+///   run the workers were
 ///   at the compute programs a change had made new (1,757 queued), and the
 ///   decoration bake's first draw (`PS_BakeDecorations`) waited
 ///   its 500 ms for one of them to come free and was dropped: its pipeline
@@ -55,11 +59,44 @@ fn bump(p: &Arc<Pending>) {
 /// - A draw or dispatch whose loss lasts ([`Pending::lasting`]) waits on
 ///   past the frame's wait ([`wait_lasting`]).
 ///
-/// Takes `p` from the queue for the calling thread to make, if it is queued
-/// and no worker has taken it ([`Queue::pop`] passes it over then); whether
-/// it did.
-pub(super) fn claim(p: &Pending) -> bool {
-    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+/// Takes `p` from the queue for the calling thread to make, if it is queued,
+/// no worker has taken it (`Queue::pop_with` passes it over then) and a title
+/// thread's compile permit is free (`PermitLimits::inline`): each compile
+/// beside the workers' holds driver memory of its own and slows the others.
+/// Without a permit it stays queued, asked for, for a worker.
+pub(super) fn claim(p: &Pending) -> Claimed<'static> {
+    claim_in(&QUEUE, &AVAILABLE, p)
+}
+
+/// [`claim`] on `queue`; the permit wakes `available`'s waiters when given back.
+pub(super) fn claim_in<'a>(queue: &'a Mutex<Queue>, available: &'a Condvar, p: &Pending) -> Claimed<'a> {
+    {
+        let mut held = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let state = p.queue_state.load(Ordering::Relaxed);
+        if state != QUEUED && state != REQUESTED {
+            return Claimed::NotQueued;
+        }
+        if !held.permits.admits_inline() {
+            return Claimed::NoPermit;
+        }
+        held.permits.take_inline();
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+    }
+    Claimed::Here(CompilePermit {
+        queue,
+        available,
+        holder: Holder::TitleThread,
+    })
+}
+
+/// Takes `p` from the queue without a compile permit when
+/// `PALMLINE_TITLE_COMPILE_LIMIT=0`, restoring unbounded inline compilation.
+pub(super) fn claim_unbounded(p: &Pending) -> bool {
+    claim_unbounded_in(&QUEUE, p)
+}
+
+pub(super) fn claim_unbounded_in(queue: &Mutex<Queue>, p: &Pending) -> bool {
+    let _held = queue.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
         return false;
@@ -68,7 +105,8 @@ pub(super) fn claim(p: &Pending) -> bool {
     true
 }
 
-/// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
+/// Makes `p` on this thread (under `permit` when `PALMLINE_TITLE_COMPILE_LIMIT` is
+/// on, given back once made): counted as a worker counts it,
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
@@ -76,14 +114,43 @@ pub(super) fn claim(p: &Pending) -> bool {
 /// Its creation counts towards the in-play split as a worker's does: the
 /// wait that called it marked it waited for first (`waiting_for`,
 /// [`crate::pipeline::blobs::in_play`]).
-pub(super) fn make_here(p: &Pending) {
+pub(super) fn make_here(p: &Pending, permit: Option<CompilePermit<'_>>) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let began = super::contention::title_begins();
     crate::pipeline::spent::cpu_timed(|| p.make(None));
+    drop(permit);
     super::contention::title_ends(p, began);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
+}
+
+/// Makes graphics pipeline `p` on this thread if [`claim`] gives it to it (or
+/// without a permit when `PALMLINE_TITLE_COMPILE_LIMIT=0`); else, or for a
+/// compute pipeline, puts it at the front of the queue, for the next worker
+/// with a permit. Whether it made it.
+pub(super) fn make_here_or_bump(p: &Arc<Pending>) -> bool {
+    if !p.computes() {
+        if !title_compile_limit() {
+            if claim_unbounded(p) {
+                make_here(p, None);
+                return true;
+            }
+        } else {
+            match claim(p) {
+                Claimed::Here(permit) => {
+                    make_here(p, Some(permit));
+                    return true;
+                }
+                Claimed::NoPermit => {
+                    LEFT_TO_WORKERS.fetch_add(1, Ordering::Relaxed);
+                }
+                Claimed::NotQueued => {}
+            }
+        }
+    }
+    bump(p);
+    false
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -148,10 +215,7 @@ pub(super) fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     waiting_for(p);
     let started = Instant::now();
     waits().begin();
-    if !p.computes() && claim(p) {
-        make_here(p);
-    } else {
-        bump(p);
+    if !make_here_or_bump(p) {
         until_made(p, left);
     }
     let whole = started.elapsed();

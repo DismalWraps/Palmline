@@ -54,6 +54,7 @@ mod console_insn;
 mod crash;
 mod detour;
 mod parachute_guard;
+pub mod frame_batch_take;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
@@ -79,7 +80,7 @@ pub use after::call_after;
 #[cfg(windows)]
 pub use console_insn::replace_before_start as replace_console_instructions;
 pub use parachute_guard::enable_parachute_guard;
-pub use detour::{DetourError, MAX_JUMP_STUB, call_site, call_stub, detour, jump_stub, near_data, patch, replace};
+pub use detour::{DetourError, MAX_JUMP_STUB, call_site, call_stub, detour, jmp_site, jump_stub, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
@@ -88,7 +89,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::title_tls_index;
+pub use tls::{title_tls_block, title_tls_index};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{

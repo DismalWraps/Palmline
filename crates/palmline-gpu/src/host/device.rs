@@ -135,17 +135,33 @@ pub(crate) fn native_16bit_ops() -> Option<bool> {
     NATIVE_16BIT.get().copied().flatten()
 }
 
-/// Reads the host device's native 16-bit shader operations once and says
-/// when they are missing. Only shader replacements compiled with 16-bit
-/// types need them (the translation never emits such code), so this is no
-/// startup gate: each such replacement is refused at its program's first use
-/// and the translation runs in its place (`crate::shader_replace::apply`).
-pub(super) fn note_native_16bit(device: &ID3D12Device) {
-    let supported = native_16bit_supported(device);
+/// Reads the host device's native 16-bit shader operations once: records
+/// [`NATIVE_16BIT`], warns when the replacements that need them cannot run, and
+/// tells the translator whether it may use them ([`probe_device_native16`]).
+/// No startup gate: without them a replacement is refused at its program's
+/// first use, and translations keep their integer code. Called before anything
+/// else is sent to the queues of `host`.
+pub(super) fn note_native_16bit(host: &Host) -> Result<(), String> {
+    let supported = native_16bit_supported(&host.device);
     let _ = NATIVE_16BIT.set(supported);
     if supported == Some(false) {
         tracing::warn!("{}", native_16bit_missing(on_wine()));
     }
+    let asked = native16_env_override();
+    let queue = &host.queues[crate::queues::COMPUTE];
+    let passed = probe_device_native16(&host.device, Some(queue), asked);
+    if !passed && palmline_shader::emit::native_f16_asked() {
+        // SAFETY: `host.device` is a live D3D12 device created by `create()`.
+        if let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() } {
+            return Err(setup_refusal(
+                "the native 16-bit shader check",
+                &reason.to_string(),
+                reason.code().0,
+            ));
+        }
+    }
+    apply_host_native16(Some(passed), asked);
+    Ok(())
 }
 
 /// The warning a run on a device without native 16-bit shader operations
@@ -322,7 +338,7 @@ fn fatal_sink() -> FatalSink {
 
 /// Writes the refusal to the log, or directly to stderr when PALMLINE_LOG
 /// filters error-level events, so startup never fails silently.
-fn write_fatal(text: &str) {
+pub(super) fn write_fatal(text: &str) {
     match fatal_sink() {
         FatalSink::Log => tracing::error!("{text}"),
         FatalSink::Stderr => eprintln!("{text}"),
@@ -337,6 +353,7 @@ pub(super) fn refuse_unsupported_gpu(refusal: &str) {
         return;
     }
     write_fatal(refusal);
+    palmline_core::logging::flush();
     std::process::exit(EXIT_UNSUPPORTED_GPU);
 }
 
@@ -583,7 +600,7 @@ pub(super) fn require_ray_queries(device: &ID3D12Device) -> Result<(), String> {
 /// The process' exit code for a GPU the runtime cannot run on: no ray
 /// tracing, missing shader capabilities, or no usable D3D12 device at all
 /// (not 3: that is `abort()`'s on Windows and under Wine).
-const EXIT_UNSUPPORTED_GPU: i32 = 78;
+pub(super) const EXIT_UNSUPPORTED_GPU: i32 = 78;
 
 /// Stops the run when [`create`] failed with `error`: before, the run went on
 /// with no host, and the game crashed later at an unrelated address
@@ -600,6 +617,7 @@ pub(super) fn stop_without_device(error: &windows::core::Error) {
     // the run)
     write_fatal(&text);
     if !cfg!(test) {
+        palmline_core::logging::flush();
         std::process::exit(EXIT_UNSUPPORTED_GPU);
     }
 }
@@ -858,6 +876,78 @@ fn headless_adapters_are_named_by_their_description() {
     assert_ne!(identity.adapter, other_identity.adapter);
 }
 
+/// What `PALMLINE_HOST_NATIVE16` asks for: `None` when it is unset or not a word
+/// the switches know.
+pub fn native16_env_override() -> Option<bool> {
+    palmline_core::switch::asked("PALMLINE_HOST_NATIVE16")
+}
+
+/// Whether translated programs may use native 16-bit operations. `checked` is
+/// what [`probe_device_native16`] found, `None` where there is no device (the
+/// offline translator), and only there does asking for them turn them on: a
+/// device that rounds otherwise than the console would draw wrong.
+pub(super) fn resolve_host_native16(checked: Option<bool>, asked: Option<bool>) -> bool {
+    match (checked, asked) {
+        (_, Some(false)) => false,
+        (Some(passed), _) => passed,
+        (None, asked) => asked == Some(true),
+    }
+}
+
+/// Whether the startup native 16-bit device probe should run for these switches.
+pub(super) fn should_probe_native16(asked: Option<bool>, opt_asked: bool) -> bool {
+    opt_asked && asked != Some(false)
+}
+
+/// Gives the translator the answer of [`resolve_host_native16`] and returns it.
+pub fn apply_host_native16(checked: Option<bool>, asked: Option<bool>) -> bool {
+    let on = resolve_host_native16(checked, asked);
+    if asked == Some(true) && !on && palmline_shader::emit::native_f16_asked() {
+        tracing::warn!(
+            "native 16-bit translation: PALMLINE_HOST_NATIVE16=1 ignored, the host device did not pass the check"
+        );
+    }
+    palmline_shader::emit::set_host_native16(on);
+    on
+}
+
+/// Whether `device` has native 16-bit shader operations and they give the
+/// console's results. The capability bit alone promises neither a rounding nor
+/// a fused multiply-add, so a small compute dispatch checks both
+/// (`palmline_shader::emit::fp16_probe`), on `queue` if there is an idle one. Not
+/// run where `PALMLINE_HOST_NATIVE16` is off or `PALMLINE_SHADER_OPT` lacks bit 1024.
+pub fn probe_device_native16(
+    device: &ID3D12Device,
+    queue: Option<&ID3D12CommandQueue>,
+    asked: Option<bool>,
+) -> bool {
+    if asked == Some(false) {
+        tracing::info!("native 16-bit translation: off (PALMLINE_HOST_NATIVE16), check not run");
+        return false;
+    }
+    if !should_probe_native16(asked, palmline_shader::emit::native_f16_asked()) {
+        tracing::info!("native 16-bit translation: off (PALMLINE_SHADER_OPT lacks 1024), check not run");
+        return false;
+    }
+    if native_16bit_supported(device) != Some(true) {
+        tracing::info!("native 16-bit translation: off, the host device does not report 16-bit operations");
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let checked = palmline_shader::emit::fp16_probe::check(device, queue);
+    let ms = started.elapsed().as_secs_f32() * 1000.0;
+    match checked {
+        Ok(()) => {
+            tracing::info!("native 16-bit translation: on, the host device passed the check ({ms:.1} ms)");
+            true
+        }
+        Err(why) => {
+            tracing::info!("native 16-bit translation: off, the host device failed the check ({ms:.1} ms): {why}");
+            false
+        }
+    }
+}
+
 pub(super) fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -929,6 +1019,8 @@ pub(super) fn create() -> windows::core::Result<Host> {
                 tracing::warn!("device-removed data asked (PALMLINE_D3D12_DRED) but this D3D12 gave no settings for it");
             }
         }
+        // The indirect clamp's diagnostic switches, read (and named) once.
+        let _ = crate::indirect::clamp_switches();
         // Streamline, only on explicit opt-in (`PALMLINE_FG_BACKEND=streamline`):
         // loaded before the device. Unset, nothing of it is loaded or run.
         if crate::slfg::backend_streamline() {
@@ -982,6 +1074,9 @@ pub(super) fn create() -> windows::core::Result<Host> {
             );
             palmline_shader::emit::set_host_max_wave(effective_wave);
         }
+        // Inline ray queries (ray-tracing tier 1.1), or the title's walks run and every ray
+        // misses (`crate::rt::inline_rt`): known before any program is translated.
+        palmline_shader::emit::set_host_inline_rt(crate::rt::inline_rt(&device));
         // No `SV_Barycentrics` (GTX 10 series, RDNA 1 under Windows): pixel programs read
         // inputs of ours in their place, which a geometry stage writes
         // (`palmline_shader::emit::barycentric_gs`). `PALMLINE_EMULATE_BARYCENTRICS=1` or `0`
@@ -1219,6 +1314,21 @@ pub(super) fn create() -> windows::core::Result<Host> {
             "host device: NVIDIA driver identity"
         );
         tracing::info!("host device: D3D12 device made");
+        // No other thread submits before this host is published: the grey
+        // stand-in is made now, so its first use never holds up a frame.
+        let neutral = OnceLock::new();
+        if super::neutral::grey_stand_in_wanted() {
+            match super::neutral::make_neutral_texture(&device, &queue) {
+                Ok(texture) => {
+                    let _ = neutral.set(texture);
+                    tracing::info!("host device: grey stand-in for waiting textures made (PALMLINE_GREY_STAND_IN=0 keeps zeros)");
+                }
+                Err(error) => tracing::warn!(
+                    %error,
+                    "host device: grey stand-in for waiting textures not made; their views read zeros"
+                ),
+            }
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -1246,6 +1356,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
             nvidia_driver,
             uma,
             cache_coherent_uma,
+            neutral,
             graphics_queues,
         })
     }
