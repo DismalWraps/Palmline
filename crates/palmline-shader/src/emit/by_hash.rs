@@ -703,12 +703,19 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
-    let h = hash(&c);
+    let program = super::translated_program(&c).ok();
+    rules_for_program(&c, hash(&c), program.as_ref())
+}
+
+/// [`rules_for`] of a container already parsed (`c`), with its hash (`h`,
+/// [`super::container_hash`]) and the program [`super::translate`] builds from it
+/// ([`super::translated_of`]; `None` if it has none), so that a caller that has them
+/// does not parse and unpack the container again.
+pub fn rules_for_program(c: &Container, h: u64, program: Option<&crate::native::NativeProgram>) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    let program = super::translated_program(&c).ok();
     for rule in program.iter().flat_map(|p| code_rules(&p.code)) {
         let Code { len, fnv, from, to, words, every_host } = rule;
         f.u64(1);
@@ -721,13 +728,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // [`LDS_BYTES`], by the same code (tag 13)
-    if let Some(bytes) = program.as_ref().and_then(|p| lds_rule(p.code.len(), code_key(&p.code))) {
+    if let Some(bytes) = program.and_then(|p| lds_rule(p.code.len(), code_key(&p.code))) {
         f.u64(13);
         f.u32(bytes);
         any = true;
     }
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);

@@ -816,20 +816,12 @@ fn catch_translation<T>(
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`palmline_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    use palmline_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => palmline_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
-    };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
-    };
-    Ok(translated_from_meta(host, crate::shader_cache::native_meta(&programs, None)))
+    // (Parsed and unpacked once, for the cache's key, the translation and what is known of it.)
+    let parsed = crate::shader_cache::Parsed::new(container)?;
+    let host = parsed.host_shader(quad_masked)?;
+    Ok(translated_from_meta(host, crate::shader_cache::native_meta(parsed.programs(), None)))
 }
 
 fn translated_from_meta(
@@ -1354,6 +1346,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, creation_failure, device_lost, set_windows_identity};
 pub(crate) use make::{SinceReport, card_stall_feeds_until, since_report};
+pub(crate) use make::frame_pace::second as background_pace_second;
 #[cfg(test)]
 pub(crate) use make::testing as make_testing;
 mod catalog;
@@ -1364,6 +1357,13 @@ mod make;
 mod spent;
 pub mod warm;
 mod manifest;
+
+/// Whether a start with the variable `name` changed keeps the warm manifest
+/// of the starts before it: true for a variable that reaches no title
+/// pipeline's description.
+pub fn keeps_warm_manifest(name: &str) -> bool {
+    !manifest::affects_blobs(std::ffi::OsStr::new(name))
+}
 pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations

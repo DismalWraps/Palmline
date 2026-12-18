@@ -810,6 +810,29 @@ mod tests {
         }
     }
 
+    /// `palmline run` sets each start option's variable from the menu's file,
+    /// so a variable in the warm manifest's identity throws the manifest away
+    /// at the next start whenever the option changes in the menu. Every
+    /// option's variable keeps the manifest, except the ones named here,
+    /// which a pipeline may depend on: an option added later is classified
+    /// here.
+    #[test]
+    fn every_start_variable_is_classified_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 1] = ["PALMLINE_MFG_UNLOCKER"];
+        let vars: Vec<&str> =
+            STARTS.iter().filter_map(|o| o.first).filter(|f| f.starts_with("PALMLINE_")).collect();
+        for named in ["PALMLINE_PANEL_COLOR", "PALMLINE_DISPLAY_MODE", "PALMLINE_STRETCH"].iter().chain(&IN_THE_IDENTITY) {
+            assert!(vars.contains(named), "{named} is no start option's variable: {vars:?}");
+        }
+        for var in vars {
+            assert_eq!(
+                palmline_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: a start option's variable the warm manifest's identity treats otherwise than listed here"
+            );
+        }
+    }
+
     /// The device-removal report offers `nv-profile --remove` only where the
     /// profile found by palmline's name applies.
     #[test]

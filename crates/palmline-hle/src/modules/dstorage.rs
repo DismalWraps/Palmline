@@ -1877,11 +1877,22 @@ fn pressure_retry_of(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
+/// Windows' `ERROR_NO_SYSTEM_RESOURCES` (1450): the kernel's pool or the pages it locks for
+/// one read ran short, which a large read meets first.
+const NO_SYSTEM_RESOURCES: i32 = 1450;
+
+/// The least a read is cut down to after [`NO_SYSTEM_RESOURCES`]: small enough for a kernel
+/// short of room for a large read's pages, large enough to keep the calls few.
+const MIN_READ_CHUNK: usize = 64 << 10;
+
 /// Reads all of `out` from `offset` by `read` (how many bytes came, 0 at the end). A read
 /// Windows refuses for want of memory ([`REFUSED_FOR_MEMORY`]: a PC whose memory is full, even
-/// for a read of under a KiB) is asked again at the first byte not read, after `wait`ing 5 ms
-/// more each time, up to `tries` times in a row; the first refusal of a request is said. Any
-/// other error, the end of the file, or the tries used up fail the request.
+/// for a read of under a KiB) is asked again at the first byte not read. One refused with
+/// [`NO_SYSTEM_RESOURCES`] while larger than [`MIN_READ_CHUNK`] is first asked again at once
+/// in half the size (down to that), the rest of the request read in pieces of that size;
+/// otherwise after `wait`ing 5 ms more each time, up to `tries` times in a row (none: no
+/// try and no cut). The first refusal of a request is said. Any other error, the end of the
+/// file, a read that says it gave more than asked, or the tries used up fail the request.
 fn read_all_with(
     out: &mut [u8],
     offset: u64,
@@ -1891,24 +1902,42 @@ fn read_all_with(
 ) -> Result<(), HRESULT> {
     let mut done = 0;
     let mut refused = 0;
+    let mut said = false;
+    let mut most = out.len();
     while done < out.len() {
-        match read(&mut out[done..], offset + done as u64) {
+        let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
+            return Err(END_OF_FILE);
+        };
+        let want = (out.len() - done).min(most);
+        match read(&mut out[done..done + want], at) {
             Ok(0) => return Err(END_OF_FILE),
+            Ok(n) if n > want => return Err(E_FAIL),
             Ok(n) => {
                 done += n;
                 refused = 0;
             }
             Err(error)
-                if refused < tries && error.raw_os_error().is_some_and(|e| REFUSED_FOR_MEMORY.contains(&e)) =>
+                if tries > 0 && error.raw_os_error().is_some_and(|e| REFUSED_FOR_MEMORY.contains(&e)) =>
             {
-                refused += 1;
-                if refused == 1 {
-                    tracing::warn!(%error, done, "dstorage: an archive read refused for want of memory: asked again");
+                if !said {
+                    said = true;
+                    tracing::warn!(%error, done, want, "dstorage: an archive read refused for want of memory: asked again");
                 }
+                if want > MIN_READ_CHUNK && error.raw_os_error() == Some(NO_SYSTEM_RESOURCES) {
+                    most = (want / 2).max(MIN_READ_CHUNK);
+                    continue;
+                }
+                if refused >= tries {
+                    return Err(from_win32(&error));
+                }
+                refused += 1;
                 wait(std::time::Duration::from_millis(5 * u64::from(refused)));
             }
             Err(error) => return Err(from_win32(&error)),
         }
+    }
+    if most < out.len() {
+        tracing::debug!(offset, size_bytes = out.len(), chunk_bytes = most, "dstorage: a refused archive read was read in pieces");
     }
     Ok(())
 }
@@ -2088,6 +2117,113 @@ mod file_read_tests {
         // Switched off: no try.
         let off = read_all_with(&mut out, 0, |_, _| Err(std::io::Error::from_raw_os_error(1450)), 0, |_| panic!("waited"));
         assert_eq!(off, Err(0x8007_05aa_u32 as i32));
+        // A read that says it gave more than it was asked for fails.
+        let over = read_all_with(&mut out, 0, |buf, _| Ok(buf.len() + 1), REFUSED_TRIES, |_| ());
+        assert_eq!(over, Err(E_FAIL));
+    }
+
+    fn pattern(at: u64) -> u8 {
+        (at.wrapping_mul(31) ^ (at >> 8)) as u8
+    }
+
+    /// A large read refused for want of system resources is halved down to the least piece,
+    /// with no wait, and read on at the right offsets in pieces of that size.
+    #[test]
+    fn a_large_read_short_of_system_resources_is_read_in_smaller_pieces() {
+        let mut out = vec![0u8; 512 << 10];
+        let mut calls = Vec::new();
+        let result = read_all_with(
+            &mut out,
+            0x10_0000,
+            |buf, at| {
+                calls.push((at, buf.len()));
+                if buf.len() > (128 << 10) {
+                    return Err(std::io::Error::from_raw_os_error(NO_SYSTEM_RESOURCES));
+                }
+                for (i, byte) in buf.iter_mut().enumerate() {
+                    *byte = pattern(at + i as u64);
+                }
+                Ok(buf.len())
+            },
+            REFUSED_TRIES,
+            |_| panic!("a cut read does not wait"),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            calls,
+            [
+                (0x10_0000, 512 << 10),
+                (0x10_0000, 256 << 10),
+                (0x10_0000, 128 << 10),
+                (0x12_0000, 128 << 10),
+                (0x14_0000, 128 << 10),
+                (0x16_0000, 128 << 10),
+            ]
+        );
+        assert!(out.iter().enumerate().all(|(i, &b)| b == pattern(0x10_0000 + i as u64)));
+    }
+
+    /// A short read, then refusals down to the least piece, and one wait there: every byte
+    /// read once, at its own offset.
+    #[test]
+    fn a_read_cut_to_the_least_piece_then_waits() {
+        let (total, base) = (204_837usize, 777u64);
+        let mut out = vec![0u8; total];
+        let mut calls = Vec::new();
+        let mut waits = Vec::new();
+        let result = read_all_with(
+            &mut out,
+            base,
+            |buf, at| {
+                let step = calls.len();
+                calls.push((at, buf.len()));
+                let n = match step {
+                    0 => 30_000,
+                    1..=3 => return Err(std::io::Error::from_raw_os_error(NO_SYSTEM_RESOURCES)),
+                    _ => buf.len(),
+                };
+                for (i, byte) in buf[..n].iter_mut().enumerate() {
+                    *byte = pattern(at + i as u64);
+                }
+                Ok(n)
+            },
+            REFUSED_TRIES,
+            |d| waits.push(d.as_millis()),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(waits, [5]);
+        assert_eq!(
+            calls,
+            [
+                (777, 204_837),
+                (30_777, 174_837),
+                (30_777, 87_418),
+                (30_777, MIN_READ_CHUNK),
+                (30_777, MIN_READ_CHUNK),
+                (96_313, MIN_READ_CHUNK),
+                (161_849, 43_765),
+            ]
+        );
+        assert!(out.iter().enumerate().all(|(i, &b)| b == pattern(base + i as u64)));
+    }
+
+    /// Switched off, a large read is not cut either.
+    #[test]
+    fn switched_off_a_large_read_is_not_cut() {
+        let mut out = vec![0u8; 256 << 10];
+        let mut calls = 0;
+        let off = read_all_with(
+            &mut out,
+            0,
+            |_, _| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(NO_SYSTEM_RESOURCES))
+            },
+            0,
+            |_| panic!("waited"),
+        );
+        assert_eq!(off, Err(0x8007_05aa_u32 as i32));
+        assert_eq!(calls, 1);
     }
 }
 

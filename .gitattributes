@@ -10,3 +10,5 @@ docs/linux.md text eol=lf
 # Replacement shaders are data the runtime loads, not the project source.
 # Leave them out of the language statistics so the page shows Rust.
 shaders/replace/** linguist-vendored
+# The radio wheel icon's pixels are built into the program as they are.
+apps/palmline/assets/radio/*.rgba binary

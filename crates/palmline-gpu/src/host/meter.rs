@@ -585,6 +585,7 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::overlay::perf::rate_counted(fps);
+        crate::pipeline::background_pace_second(fps, elapsed);
         crate::overlay::perf::more(cpu, gpu, draws, dropped);
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);

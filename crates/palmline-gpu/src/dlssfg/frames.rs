@@ -12,7 +12,7 @@ use std::time::Duration;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::Instant;
 
 use windows::core::Interface;
@@ -38,41 +38,54 @@ use super::give_up::{failures_in_a_row, give_up, gives_up, to_try};
 use super::inputs::{SUBMITTED, forget_inputs};
 use super::midframe;
 use super::pacing::{clamp_step, pace_from_made, pacer};
-use super::presenting::{CARD_KEPT, Made, Of, PRESENTING, Presenting, Shown, wake_pacer};
+use super::presenting::{CARD_KEPT, Made, Of, PRESENTING, Presenting, Shown, take_drained, wake_pacer};
 
 /// Takes up `wanted`, the generator and count asked for, at this present
 /// of the title's where they are not the ones in use (the module's comment
-/// says what each change does); the count in use after.
+/// says what each change does). The presenting side, locked, while
+/// frame generation is on after it; None: the frame is presented plainly.
 fn switch(
-    presenting: &mut Option<Presenting>,
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
-) -> u32 {
+) -> Option<std::sync::MutexGuard<'static, Option<Presenting>>> {
     let current = generated_each();
-    if wanted == current && (wanted == 0 || running() == Some(generator)) {
-        return current;
-    }
-    if wanted == 0 {
-        if let Some(mut p) = presenting.take() {
-            // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
-            p.catch_up(host);
-            p.wait();
+    if wanted == 0 || current == 0 {
+        // Off, the slot may still hold an earlier presenting side whose
+        // lists were not seen to finish: read again at each present, also
+        // before frame generation is turned on again. It goes only when
+        // the fence says its lists ran; the pacer is kept out meanwhile.
+        let drained = take_drained(&PRESENTING, |p| {
+            if current != 0 {
+                // The last frame's own picture before the caller presents
+                // this one; then nothing of ours runs when all of it goes.
+                p.catch_up(host);
+            }
+            p.wait()
+        });
+        if current != 0 {
+            forget_inputs();
+            GENERATED_EACH.store(0, Relaxed);
+            RUNNING.store(0, Relaxed);
+            tracing::info!("frame generation: off; the title's frames are presented as they are");
+        }
+        if let Some(mut p) = drained.ok()? {
             p.land();
             if midframe::midframe_on() {
                 let step = p.interval / (current.max(1) + 1);
                 p.mid.drain(&p.fence, step);
             }
         }
-        forget_inputs();
-        GENERATED_EACH.store(0, Relaxed);
-        RUNNING.store(0, Relaxed);
-        tracing::info!("frame generation: off; the title's frames are presented as they are");
-        return 0;
+        if wanted == 0 {
+            return None;
+        }
     }
-    match presenting {
+    let mut presenting = held(&PRESENTING);
+    if wanted == current && running() == Some(generator) {
+        return Some(presenting);
+    }
+    match presenting.as_mut() {
         Some(p) => {
             p.anew = true;
             p.earlier = None;
@@ -88,14 +101,20 @@ fn switch(
                 Ok(made) => made,
                 Err(why) => {
                     give_up(generator, format_args!("{why}"), || None);
-                    return 0;
+                    return None;
                 }
             };
-            *presenting = Some(made);
-            static PACER: Once = Once::new();
-            PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("palmline-frame-pacer".into()).spawn(pacer);
+            // Without its pacer no generated frame would be shown: the
+            // title's frames go out as they are instead.
+            static PACER: OnceLock<std::io::Result<()>> = OnceLock::new();
+            let started = PACER.get_or_init(|| {
+                std::thread::Builder::new().name("palmline-frame-pacer".into()).spawn(pacer).map(drop)
             });
+            if let Err(error) = started {
+                give_up(generator, format_args!("could not start the frame pacer: {error}"), || None);
+                return None;
+            }
+            *presenting = Some(made);
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
@@ -106,7 +125,7 @@ fn switch(
         generator.name(),
         wanted + 1
     );
-    wanted
+    Some(presenting)
 }
 
 /// The title presents `shown` (a title texture's host copy of `size`)
@@ -133,25 +152,16 @@ pub(crate) fn present(
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     let target = wanted();
-    if target.1 == 0 {
-        if let Some(proxy) = proxy.as_deref_mut() {
-            proxy.disable(swap_chain.as_raw());
-        }
-        if generated_each() == 0 {
-            // Off, and nothing of ours is left.
-            return false;
-        }
+    if target.1 == 0
+        && let Some(proxy) = proxy.as_deref_mut()
+    {
+        proxy.disable(swap_chain.as_raw());
     }
-    let mut presenting = held(&PRESENTING);
     let _zone = palmline_tracy::zone!("frame generation: present");
-    let each = switch(&mut presenting, host, swap_chain, (window, format), target);
-    if each == 0 {
-        if let Some(proxy) = proxy.as_deref_mut() {
-            proxy.disable(swap_chain.as_raw());
-        }
+    let Some(mut presenting) = switch(host, swap_chain, (window, format), target) else {
         return false;
-    }
-    let generator = target.0;
+    };
+    let (generator, each) = target;
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
@@ -307,12 +317,19 @@ pub(crate) fn present(
         );
         p.long_interval_reported = true;
     }
-    if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
+    let p = if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy)
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
-        // Drain any in-flight `PREPARE_V2` command list before replacing the generator context.
-        p.wait();
-        match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
+        // A `PREPARE_V2` list in flight may still use the context: it is
+        // replaced only after a drain that saw our lists run. `catch_up`
+        // emptied the pacer; as for a resize, the presenting side stays
+        // out of the slot until the wait and the proxy's drain are over.
+        let mut owner = presenting.take().expect("presenting side in use");
+        drop(presenting);
+        let result = proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain, owner.wait());
+        presenting = held(&PRESENTING);
+        let p = presenting.insert(owner);
+        match result {
             Ok(Some((provider, memory))) => {
                 FEATURES[generator.index()].fetch_add(1, Relaxed);
                 *held(&FSR_RUNS) = Some(provider.clone());
@@ -323,7 +340,8 @@ pub(crate) fn present(
                     card_memory_mb = memory / (1 << 20), "FSR frame generation (proxy): context made"
                 );
             }
-            Ok(None) => {}
+            // Not drained: presented plainly, tried again at the next one.
+            Ok(None) => return aside(p, failed),
             Err(why) => {
                 tracing::error!(
                     picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
@@ -335,7 +353,10 @@ pub(crate) fn present(
                 return aside(p, failed);
             }
         }
-    }
+        p
+    } else {
+        p
+    };
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
@@ -697,28 +718,22 @@ pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option
 /// timeout puts it back as it was, for either caller.
 fn take_for_resize() -> Result<Option<Presenting>, ()> {
     midframe::disarm();
-    let Some(mut p) = held(&PRESENTING).take() else { return Ok(None) };
-    p.mid.observe.clear();
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    p.let_go_of_anchor();
-    p.anew = true;
-    p.earlier = None;
-    p.wait();
-    // A wait that timed out does not make the buffers safe to let go of.
-    // (A removed device's fence: nothing more will run.)
-    if !crate::completion::fence_reached(&p.fence, p.sent)
-        && crate::completion::read(&p.fence) != crate::completion::LOST
-    {
-        *held(&PRESENTING) = Some(p);
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!("frame generation: the card is still busy after 2 s; the swap chain change is tried again at the next frame (said once)");
-        });
-        return Err(());
+    // A drain that does not see our lists run (a timeout, a failed wait or a
+    // removed device) puts the side back as it was: the buffers are not
+    // safe to let go of, and the change is tried again at the next frame.
+    let mut drained = take_drained(&PRESENTING, |p| {
+        p.mid.observe.clear();
+        DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+        p.waiting.clear();
+        p.let_go_of_anchor();
+        p.anew = true;
+        p.earlier = None;
+        p.wait()
+    })?;
+    if let Some(p) = &mut drained {
+        p.land();
     }
-    p.land();
-    Ok(Some(p))
+    Ok(drained)
 }
 
 /// Logs a 10 s FSR frame-generation heartbeat without clearing `diagnostics` counters.

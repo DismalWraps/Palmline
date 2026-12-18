@@ -8,7 +8,7 @@ use crate::ir::{EXEC, Inst, Reg, Value};
 use crate::native::StageIo;
 
 use super::{Lower, Val, Why};
-use super::lane_analysis::{LIVE_QUADS, all_lane_blocks, quad_blocks};
+use super::lane_analysis::{KILLS_GO_ON, LIVE_QUADS, all_lane_blocks, quad_blocks};
 use super::switches::LANE_PAIRS;
 use crate::emit::bitcode::Term;
 use super::MeshAllocPlan;
@@ -682,6 +682,13 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bool(true);
         let at = self.def_block.get(&v).copied();
         if !self.s.pixel || at != Some(self.cur_ir) {
+            return Ok(t);
+        }
+        if KILLS_GO_ON.get() {
+            // ([`super::with_kills_going_on`]: no lane asks its quad)
+            if self.quad_live_on.insert(v) {
+                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
+            }
             return Ok(t);
         }
         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));

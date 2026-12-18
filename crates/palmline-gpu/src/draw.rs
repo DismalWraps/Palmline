@@ -305,8 +305,6 @@ pub(crate) struct State {
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
     scratch: Scratch,
-    /// Per-list header-verified cache of parsed `rage_desc_table_layout` entries.
-    layout_cache: crate::tablefill::LayoutCache,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
     /// What the host list's vertex buffers and its index buffer were recorded
@@ -412,7 +410,6 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.mark_used();
-        self.layout_cache.clear();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -578,7 +575,6 @@ impl State {
             upload_blocks,
             part,
             scratch,
-            layout_cache,
             memo,
             input_vertex,
             input_index,
@@ -651,7 +647,6 @@ impl State {
         upload_blocks.reuse();
         *part = 0;
         scratch.clear();
-        layout_cache.clear();
         memo.clear();
         *input_vertex = None;
         *input_index = None;

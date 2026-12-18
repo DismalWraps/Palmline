@@ -325,6 +325,9 @@ pub fn run(
     // A person's object with no model info is read as one with no flags
     // (`PALMLINE_MODEL_INFO_GUARD=0` leaves it out).
     crate::hooks::model_info(&hash, image.base(), image.info().size_of_image as usize);
+    // A person or vehicle deleted while the title already takes it away is
+    // let go (`PALMLINE_LEAVING_GUARD=0` leaves it out).
+    crate::hooks::leaving(&hash, image.base(), image.info().size_of_image as usize);
     // A close through the console names itself in the log and crashes.log.
     palmline_hle::outside_close::watch();
     palmline_hle::modules::kernel::report_host_aborts();

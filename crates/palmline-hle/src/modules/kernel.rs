@@ -487,8 +487,23 @@ fn refuse(file: &str) {
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
     if !refused.contains(&file) {
-        tracing::warn!(dll = file, "host DLL: outside the host policy, refused");
+        match known_refusal(&file) {
+            Some(why) => tracing::info!(dll = file, "host DLL: outside the host policy, refused as expected: {why}"),
+            None => tracing::warn!(dll = file, "host DLL: outside the host policy, refused"),
+        }
         refused.push(file);
+    }
+}
+
+/// Why a refused DLL (lower case) is no loss, for those the title is known
+/// to ask for and do without: the refusal is then no warning.
+fn known_refusal(file: &str) -> Option<&'static str> {
+    match file {
+        // Asked at every start by the title's crash reporter (beside
+        // dbghelp.dll and the runtime, for its report's ids); the console has
+        // no such DLL and the title runs on without it.
+        "rpcrt4.dll" => Some("the title's crash reporter asks for it and goes on without it"),
+        _ => None,
     }
 }
 
@@ -853,6 +868,13 @@ mod host {
 mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::GetLastError;
+
+    #[test]
+    fn only_known_refusals_are_quiet() {
+        assert!(known_refusal("rpcrt4.dll").is_some());
+        assert!(known_refusal("wininet.dll").is_none());
+        assert!(known_refusal("urlmon.dll").is_none());
+    }
 
     #[test]
     fn title_buffer_handles_null_and_zero_size_unaligned_without_ub() {

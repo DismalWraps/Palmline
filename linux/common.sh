@@ -597,7 +597,9 @@ palmline_log_no_first_frame() {
   return 0
 }
 
-# The newest shader-fixed GE-Proton, sorted by its embedded build version.
+# The newest shader-fixed GE-Proton, sorted by its embedded build version,
+# skipping any candidate whose vkd3d-proton metadata reports an old translator
+# (palmline_proton_translator_state == old).
 # When Steam library roots are supplied, search each root's
 # compatibilitytools.d plus the system-wide folder. With no arguments, search
 # the usual Steam roots plus the system-wide folder. Renamed folders work too.
@@ -620,6 +622,9 @@ palmline_find_fixed_ge_proton() {
   roots+=("$system")
   while IFS=$'\t' read -r _ cand; do
     if [[ -f "$cand/proton" ]] && palmline_ge_proton_fixed "$cand"; then
+      if palmline_proton_old_translator "$cand"; then
+        continue
+      fi
       printf '%s\n' "$cand"
       return 0
     fi
@@ -790,6 +795,15 @@ palmline_find_nvidia_wine_dir() {
   return 1
 }
 
+palmline_pv_symlink_mount_path() {
+  local target="$1"
+  if [[ -f "$target" ]]; then
+    dirname "$target"
+  else
+    printf '%s\n' "$target"
+  fi
+}
+
 palmline_collect_pv_paths() {
   local -a raw_paths=()
   local item existing target parent
@@ -806,7 +820,7 @@ palmline_collect_pv_paths() {
         target="$(realpath -e "$item" 2>/dev/null || true)"
         if [[ -n "$target" ]]; then
           parent="$target"
-          [[ -f "$parent" ]] && parent="$(dirname "$parent")"
+          parent="$(palmline_pv_symlink_mount_path "$parent")"
           raw_paths+=("$parent")
         fi
       fi

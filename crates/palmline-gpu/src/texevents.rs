@@ -16,7 +16,7 @@
 //!   event order. After the call the texture is made by the first that
 //!   needs it ([`Hosted`]), and the levels' bytes are read from the address
 //!   the view names and detiled into upload memory, by the layer's texture
-//!   thread or by the drain that reaches the upload first ([`Late`]): the
+//!   workers or by the drain that reaches the upload first ([`Late`]): the
 //!   title keeps the memory a view names as it is until it releases it.
 //! - A submission puts the queued copies on the host queue ahead of its
 //!   lists (`Host::texture_send`, [`take`]), then makes the slots the events
@@ -168,6 +168,8 @@ pub(crate) use objects::{
 pub(crate) use objects::seen;
 pub(crate) use placed::{left, placed, slot_writing, slot_written};
 pub use releases::unmapped;
+#[cfg(test)]
+pub(crate) use releases::{test_drain_pending, test_pending_count, test_register_entry};
 pub(crate) use releases::{
     freed_held, linger, linger_over, lingered, ours, released, slot_freed, slot_returning,
     slots_showing_batch, take_freed_hold,

@@ -348,7 +348,7 @@ fn enter_layout<T: Clone>(
     sub: [u32; 6],
     layout: u32,
 ) {
-    let whole = sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0;
+    let whole = super::plane::is_all_subresources(sub);
     if whole && let Some(entry) = whole_at.and_then(|at| entries.get_mut(at)) {
         entry.2 = layout;
         return;
@@ -1058,7 +1058,7 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        if twin.through.is_some() && !super::plane::is_all_subresources(sub) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();

@@ -69,7 +69,7 @@ pub use streaming::video_planes;
 #[cfg(feature = "diagnostics")]
 pub use streaming::mip_counts;
 pub use tables::{descriptor_tables, global_tables, view_pool_free};
-pub use title_fixes::{fast_turns, full_pool, model_info};
+pub use title_fixes::{fast_turns, full_pool, leaving, model_info};
 pub use title_guards::{
     child_guard, frame_batch_take, frame_pool_wait, fw_pool_worker, ground_check, pool_bounds, stall_break, worker_pools, world_unload,
 };

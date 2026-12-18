@@ -25,14 +25,20 @@
 //! every listed pipeline again (after larpcity/larp 63302cab, #5928, and
 //! c01b04f3, #5926, ExzoTikStyle, GPL-3.0).
 //!
-//! The file, `warm-manifest-v2.bin` beside the blobs: [`MAGIC`], the
-//! identity (32 bytes), the number of parts (2 bytes), each part as the
+//! One file per identity, `warm-manifest-v2-<id>.bin` beside the blobs
+//! (`<id>`: the identity's first 8 bytes in hex), so that going back to a
+//! setting or a build of before finds its manifest still there; the
+//! [`MAX_MANIFESTS`] used last are kept, the oldest beyond them removed
+//! when one is written. `warm-manifest-v2.bin`, the one file of the builds
+//! before, is read when this identity has none yet, and never written. A
+//! file: [`MAGIC`], the identity (32 bytes), the number of parts (2 bytes), each part as the
 //! length of its name (1 byte), its name and its digest (32 bytes), then
 //! records of 32 bytes: the title pipeline's key and its blob's name, 16
 //! bytes each (both are 32 hex digits). A torn last record is ignored; of
 //! two records of one key the later wins. It is written whole, to a
 //! temporary name renamed over it, by whoever saves the list of creations
-//! (`super::blobs::save_created`), when something changed.
+//! (`super::blobs::save_created`), when something changed (after
+//! larpcity/larp a54a203a, #257).
 //!
 //! `PALMLINE_WARM_MANIFEST` (read as `palmline_core::switch::word_in` reads a word):
 //! unset, empty, `1`, `on`, `true` or `yes` on; `0`, `off`, `false` or `no`
@@ -48,7 +54,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+/// The one file of the builds before per-identity files: read when this
+/// identity has none yet, never written.
 const FILE: &str = "warm-manifest-v2.bin";
+/// A manifest's file: this, the identity's first [`NAME_BYTES`] bytes in
+/// hex, [`NAME_END`]. The file's head still holds the whole identity.
+const NAME_START: &str = "warm-manifest-v2-";
+const NAME_END: &str = ".bin";
+const NAME_BYTES: usize = 8;
+/// The most manifests kept beside the blobs, this run's among them.
+const MAX_MANIFESTS: usize = 16;
 /// The file of the builds that keyed it by the executable's hash.
 const OLD_FILE: &str = "warm-manifest-v1.bin";
 const MAGIC: &[u8; 8] = b"VICMAN02";
@@ -136,6 +151,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_STACKS_AT_KILL",
     "PALMLINE_TITLE_WATCHDOG",
     "PALMLINE_CARD_WAIT_BOUND_S",
+    // Device-removed data and the timing run (`crate::host`): what the
+    // device records about lists and how they are sent, never a
+    // pipeline's description.
+    "PALMLINE_D3D12_DRED",
+    "PALMLINE_GPU_TIMING",
     // How long a hold with none made waits before the title goes on
     // (`make::hold` `hold_stuck`): what is made does not change.
     "PALMLINE_HOLD_STUCK_S",
@@ -161,6 +181,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_PIPELINE_BACKGROUND",
     "PALMLINE_PIPELINE_BACKGROUND_KEEP",
     "PALMLINE_PIPELINE_BACKGROUND_YIELD",
+    "PALMLINE_PIPELINE_BACKGROUND_MIN_FPS",
+    // How long upload arenas are kept (`crate::staging`).
+    "PALMLINE_STAGING_HOLD",
+    // When kept mip textures leave (`crate::mips`).
+    "PALMLINE_KEPT_MIPS_RELEASE_TRIM",
     "PALMLINE_PIPELINE_COLD",
     // Whether the blobs are packed (`blobs` `pack`): where an entry is
     // kept, not its name.
@@ -188,6 +213,15 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`cardmem` `share_pool`): the memory a resource is placed in, not a
     // pipeline's description (larpcity/larp 47cffcc3, mihalij).
     "PALMLINE_ALIAS_SHARE",
+    // The streaming pressure's pace and the budget the pool shares under
+    // (`cardmem` `settle`): memory, not a pipeline's description.
+    "PALMLINE_CARD_SETTLE",
+    // The streamed categories' fit to the card (`pager` `fit_tick`):
+    // the title's budgets, not a pipeline's description.
+    "PALMLINE_STREAM_FIT",
+    // The budget by what the card really holds (`cardroom`): memory, not a
+    // pipeline's description.
+    "PALMLINE_CARD_ROOM",
     // Frame pacing, the swap chain's buffers, the upscaler's version, the
     // way small copies and the settle before a sweep are sent, the
     // shadow buffers' copies on a shared-memory card, the driver's
@@ -231,6 +265,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_DLSS_JITTER",
     "PALMLINE_DLSS_LOG",
     "PALMLINE_REFLEX_SLEEP",
+    // Start options of the settings menu that `palmline run` sets from the
+    // menu's file: the picture's stretch (`crate::planes`) and the window's
+    // display mode (the presenter; Alt+Enter keeps it for the next start).
+    // The planes make their own pipelines on the device, apart from the
+    // title's pipelines and their blobs, so neither reaches a title
+    // pipeline's description or a translation's settings. In the identity,
+    // each change of one of them in the menu threw the warm manifest away at
+    // the next start (a panel colour change alone: 67.7 s of translating
+    // instead of 2.1 s). The menu's other start options are in the lists
+    // below; the frame-generation unlocker stays in the identity.
+    "PALMLINE_STRETCH",
+    "PALMLINE_DISPLAY_MODE",
 ];
 /// Nor do these: the input mapping and button prompts, the mouse, pad,
 /// DualSense and driving knobs, and the input recordings, all read only in
@@ -331,6 +377,7 @@ const INPUT_AND_PLAY_ONLY: &[&str] = &[
     "PALMLINE_FULL_POOL_GUARD",
     "PALMLINE_FAST_TURNS",
     "PALMLINE_MODEL_INFO_GUARD",
+    "PALMLINE_LEAVING_GUARD",
     // Faults of the title's code recovered in the crash handler (`palmline_loader`).
     "PALMLINE_ENTITY_GUARD",
     "PALMLINE_SCRIPT_GUARD",
@@ -519,36 +566,139 @@ pub(crate) fn load() {
     let began = std::time::Instant::now();
     let parts = parts_now(dir).named();
     let identity = identity_of(&parts);
-    let path = dir.join(FILE);
-    let (entries, why_not) = match std::fs::read(&path) {
-        Ok(bytes) => match decode(&bytes, &identity) {
-            Some(entries) => (Some(entries), String::new()),
-            None => (None, match stored_parts(&bytes) {
-                Some(stored) => format!("changed: {}", changed(&stored, &parts).join(", ")),
-                None => "the file is not one of this format".to_owned(),
-            }),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let old = dir.join(OLD_FILE).is_file();
-            (None, if old { "the file is an older build's, keyed by its executable" } else { "none kept yet" }.to_owned())
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(), "pipeline warm manifest: not read, written anew");
-            (None, "unreadable".to_owned())
-        }
-    };
-    let reused = entries.is_some();
-    let entries = entries.unwrap_or_default();
+    let path = identity_path(dir, &identity);
+    let found = read_from(dir, &identity, &parts);
+    let reused = found.entries.is_some();
+    let entries = found.entries.unwrap_or_default();
     let count = entries.len();
-    let loaded = Loaded { mode, path, identity, parts, state: Mutex::new(State { entries, dirty: false }) };
+    // A manifest taken from the old single file is written to this
+    // identity's own at the next save; the old file is left as it is.
+    let dirty = found.from_old_file && count > 0;
+    let loaded = Loaded { mode, path, identity, parts, state: Mutex::new(State { entries, dirty }) };
     if MANIFEST.set(loaded).is_err() {
         return;
     }
     let ms = began.elapsed().as_millis() as u64;
     if reused {
-        tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: reused, pipelines with a blob on disk are passed over undescribed");
+        tracing::info!(
+            entries = count,
+            ?mode,
+            ms,
+            old_file = found.from_old_file,
+            "pipeline warm manifest: reused, pipelines with a blob on disk are passed over undescribed"
+        );
     } else {
-        tracing::info!(why = %why_not, ?mode, ms, "pipeline warm manifest: not reused, every listed pipeline is described again this start");
+        tracing::info!(
+            why = %found.why_not,
+            others_kept = found.others,
+            ?mode,
+            ms,
+            "pipeline warm manifest: not reused, every listed pipeline is described again this start"
+        );
+    }
+}
+
+/// What [`read_from`] found for an identity.
+struct Found {
+    /// The entries, if a manifest of the identity was there.
+    entries: Option<Entries>,
+    /// They came from the old single file ([`FILE`]).
+    from_old_file: bool,
+    /// Without entries: why not, as the start says it.
+    why_not: String,
+    /// The manifests of other identities beside it.
+    others: usize,
+}
+
+/// The file of the manifest of `identity` in `dir`.
+fn identity_path(dir: &Path, identity: &[u8; IDENTITY]) -> PathBuf {
+    let hex: String = identity[..NAME_BYTES].iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("{NAME_START}{hex}{NAME_END}"))
+}
+
+/// Whether `name` is the name of a manifest's file ([`identity_path`]).
+fn is_manifest_name(name: &str) -> bool {
+    name.strip_prefix(NAME_START).and_then(|rest| rest.strip_suffix(NAME_END)).is_some_and(|hex| {
+        hex.len() == NAME_BYTES * 2 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The manifests' files in `dir` other than `own`, with when each was
+/// written or used last.
+fn other_manifests(dir: &Path, own: &Path) -> Vec<(std::time::SystemTime, PathBuf)> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    read.filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_manifest_name))
+        .map(|entry| entry.path())
+        .filter(|path| path != own)
+        .filter_map(|path| {
+            let meta = std::fs::metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
+            Some((meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), path))
+        })
+        .collect()
+}
+
+/// The manifest of `identity` in `dir`: its own file (marked as used now,
+/// so it is among the last ones kept), else the old single file if that is
+/// of this identity. Without one, why not: the parts that changed against
+/// the manifest used last.
+fn read_from(dir: &Path, identity: &[u8; IDENTITY], parts: &[Part]) -> Found {
+    let own = identity_path(dir, identity);
+    let others = other_manifests(dir, &own);
+    let found = |entries, from_old_file, why_not: String| Found { entries, from_old_file, why_not, others: others.len() };
+    let why_not_of = |bytes: &[u8]| match stored_parts(bytes) {
+        Some(stored) => format!("changed: {}", changed(&stored, parts).join(", ")),
+        None => "the file is not one of this format".to_owned(),
+    };
+    match std::fs::read(&own) {
+        Ok(bytes) => {
+            return match decode(&bytes, identity) {
+                Some(entries) => {
+                    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&own) {
+                        let _ = file.set_modified(std::time::SystemTime::now());
+                    }
+                    found(Some(entries), false, String::new())
+                }
+                None => found(None, false, why_not_of(&bytes)),
+            };
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(error = %e, path = %own.display(), "pipeline warm manifest: not read, written anew");
+            return found(None, false, "unreadable".to_owned());
+        }
+    }
+    let old = dir.join(FILE);
+    let old_bytes = std::fs::read(&old).ok();
+    if let Some(entries) = old_bytes.as_deref().and_then(|bytes| decode(bytes, identity)) {
+        return found(Some(entries), true, String::new());
+    }
+    // The manifest used last: the newest of the others, or the old file.
+    let last = others
+        .iter()
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .and_then(|(_, path)| std::fs::read(path).ok())
+        .or(old_bytes);
+    let why_not = match last {
+        Some(bytes) => why_not_of(&bytes),
+        None if dir.join(OLD_FILE).is_file() => "the file is an older build's, keyed by its executable".to_owned(),
+        None => "none kept yet".to_owned(),
+    };
+    found(None, false, why_not)
+}
+
+/// Removes the manifests beside `own` that were written or used longest
+/// ago, so that at most `most` are kept, `own` among them.
+fn prune(own: &Path, most: usize) {
+    let Some(dir) = own.parent() else { return };
+    let mut others = other_manifests(dir, own);
+    let keep = most.saturating_sub(1);
+    if others.len() <= keep {
+        return;
+    }
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in others.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -638,6 +788,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
     let bytes = encode(&loaded.identity, &loaded.parts, entries);
     match write_whole(&loaded.path, &bytes) {
         Ok(()) => {
+            prune(&loaded.path, MAX_MANIFESTS);
             tracing::debug!(
                 entries = count,
                 skipped = SKIPPED.load(Ordering::Relaxed),
@@ -741,7 +892,10 @@ fn encode(identity: &[u8; IDENTITY], parts: &[Part], mut entries: Vec<([u8; 16],
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let file = path.file_name().and_then(OsStr::to_str).unwrap_or(FILE);
+    let write = WRITES.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file}.{}.{write}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -1026,7 +1180,7 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
-fn affects_blobs(key: &OsStr) -> bool {
+pub(super) fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("PALMLINE_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
@@ -1049,6 +1203,153 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder of its own for a test of the manifests' files.
+    fn manifest_dir(label: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("palmline-manifests-{label}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The parts of a run with `PALMLINE_SHADER_REPLACE` set to `value`.
+    fn parts_with(value: &str) -> Vec<Part> {
+        let mut p = parts();
+        p.env = blob_env([(OsString::from("PALMLINE_SHADER_REPLACE"), OsString::from(value))].into_iter());
+        p.named()
+    }
+
+    fn write_manifest(dir: &Path, parts: &[Part], entries: Vec<([u8; 16], [u8; 16])>) -> PathBuf {
+        let identity = identity_of(parts);
+        let path = identity_path(dir, &identity);
+        write_whole(&path, &encode(&identity, parts, entries)).unwrap();
+        prune(&path, MAX_MANIFESTS);
+        path
+    }
+
+    /// Going from one setting a pipeline depends on to another and back
+    /// finds the first one's manifest still there, and the second's too.
+    #[test]
+    fn each_identity_keeps_its_own_manifest() {
+        let dir = manifest_dir("round-trip");
+        let (a, b) = (parts_with("a"), parts_with("b"));
+        assert_ne!(identity_of(&a), identity_of(&b));
+        let path_a = write_manifest(&dir, &a, vec![(name(1), name(2))]);
+        let path_b = write_manifest(&dir, &b, vec![(name(1), name(3))]);
+        assert_ne!(path_a, path_b);
+        let found = read_from(&dir, &identity_of(&a), &a);
+        assert!(!found.from_old_file);
+        assert_eq!(found.others, 1);
+        assert_eq!(found.entries.unwrap().get(&name(1)), Some(&name(2)));
+        let found = read_from(&dir, &identity_of(&b), &b);
+        assert_eq!(found.entries.unwrap().get(&name(1)), Some(&name(3)));
+        // No temporary file is left.
+        let names: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(names.iter().all(|n| is_manifest_name(n)), "{names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a file of its own, an identity reads the old single file if
+    /// it is of that identity, and the old file is never written.
+    #[test]
+    fn the_old_single_file_is_read_until_the_identity_has_its_own() {
+        let dir = manifest_dir("old-file");
+        let a = parts_with("a");
+        let old = encode(&identity_of(&a), &a, vec![(name(4), name(5))]);
+        std::fs::write(dir.join(FILE), &old).unwrap();
+        let found = read_from(&dir, &identity_of(&a), &a);
+        assert!(found.from_old_file);
+        assert_eq!(found.entries.unwrap().get(&name(4)), Some(&name(5)));
+        // Another identity says what changed against the old file.
+        let b = parts_with("b");
+        let found = read_from(&dir, &identity_of(&b), &b);
+        assert!(found.entries.is_none());
+        assert!(found.why_not.contains("PALMLINE_SHADER_REPLACE"), "{}", found.why_not);
+        // Its own file, once written, is read before the old one, which stays.
+        write_manifest(&dir, &a, vec![(name(4), name(6))]);
+        let found = read_from(&dir, &identity_of(&a), &a);
+        assert!(!found.from_old_file);
+        assert_eq!(found.entries.unwrap().get(&name(4)), Some(&name(6)));
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), old);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An identity without a manifest says which parts changed against the
+    /// manifest used last, not against an older one.
+    #[test]
+    fn a_new_identity_is_compared_with_the_manifest_used_last() {
+        let dir = manifest_dir("used-last");
+        let (a, b, c) = (parts_with("a"), parts_with("b"), parts_with("c"));
+        let path_a = write_manifest(&dir, &a, vec![]);
+        let mut changed_driver = parts();
+        changed_driver.driver = Some(1);
+        changed_driver.env = blob_env([(OsString::from("PALMLINE_SHADER_REPLACE"), OsString::from("c"))].into_iter());
+        let d = changed_driver.named();
+        let path_d = write_manifest(&dir, &d, vec![]);
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::OpenOptions::new().write(true).open(&path_a).unwrap().set_modified(old).unwrap();
+        // `c` differs from `d` (used last) only in the driver.
+        let found = read_from(&dir, &identity_of(&c), &c);
+        assert!(found.entries.is_none());
+        assert_eq!(found.others, 2);
+        assert!(found.why_not.contains("driver") && !found.why_not.contains("PALMLINE_SHADER_REPLACE"), "{}", found.why_not);
+        // Reading `a`'s marks it as used now: `b` is then compared with it.
+        assert!(read_from(&dir, &identity_of(&a), &a).entries.is_some());
+        std::fs::OpenOptions::new().write(true).open(&path_d).unwrap().set_modified(old).unwrap();
+        let found = read_from(&dir, &identity_of(&b), &b);
+        assert!(found.why_not.contains("PALMLINE_SHADER_REPLACE") && !found.why_not.contains("driver"), "{}", found.why_not);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Past [`MAX_MANIFESTS`] the manifests used longest ago are removed;
+    /// this run's own and other files beside them stay.
+    #[test]
+    fn the_manifests_used_last_are_kept() {
+        let dir = manifest_dir("prune");
+        std::fs::write(dir.join(FILE), b"old").unwrap();
+        std::fs::write(dir.join("0123456789abcdef0123456789abcdef"), b"blob").unwrap();
+        let base = std::time::SystemTime::now() - std::time::Duration::from_secs(100_000);
+        let mut paths = Vec::new();
+        for i in 0..MAX_MANIFESTS + 3 {
+            // Written without the pruning of a save: more than are kept.
+            let p = parts_with(&i.to_string());
+            let path = identity_path(&dir, &identity_of(&p));
+            write_whole(&path, &encode(&identity_of(&p), &p, vec![])).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(base + std::time::Duration::from_secs(i as u64 * 60))
+                .unwrap();
+            paths.push(path);
+        }
+        // The oldest one is used again, then a new one is written.
+        assert!(read_from(&dir, &identity_of(&parts_with("0")), &parts_with("0")).entries.is_some());
+        let newest = write_manifest(&dir, &parts_with("new"), vec![]);
+        let kept: Vec<&PathBuf> = paths.iter().filter(|p| p.is_file()).collect();
+        assert_eq!(kept.len() + 1, MAX_MANIFESTS);
+        assert!(newest.is_file() && paths[0].is_file());
+        for gone in &paths[1..5] {
+            assert!(!gone.is_file(), "{}", gone.display());
+        }
+        assert!(dir.join(FILE).is_file());
+        assert!(dir.join("0123456789abcdef0123456789abcdef").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_names_are_the_identitys_first_bytes() {
+        let identity = [0xAB; IDENTITY];
+        let path = identity_path(Path::new("dir"), &identity);
+        assert_eq!(path.file_name().unwrap(), "warm-manifest-v2-abababababababab.bin");
+        assert!(is_manifest_name("warm-manifest-v2-0123456789abcdef.bin"));
+        for name in [FILE, OLD_FILE, "warm-manifest-v2-0123456789ABCDEF.bin", "warm-manifest-v2-0123.bin", "warm-manifest-v2-0123456789abcdef.bin.1.2.tmp"] {
+            assert!(!is_manifest_name(name), "{name}");
+        }
+    }
 
     fn parts() -> Parts {
         Parts {
@@ -1254,6 +1555,44 @@ mod tests {
         assert!(decode(&bytes, &changed.identity()).is_none());
     }
 
+    /// The settings menu's start options (the values `palmline run` sets
+    /// from the menu's file) change only the overlay, the presenter's window
+    /// and input, so changing one in the menu keeps the warm manifest at the
+    /// next start. A description input still changes the identity.
+    #[test]
+    fn settings_menu_start_options_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), &base.named(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("PALMLINE_PERF_OVERLAY", "0"),
+            ("PALMLINE_PANEL_SCALE", "150"),
+            ("PALMLINE_PANEL_CORNER", "bottom-right"),
+            ("PALMLINE_PANEL_OPACITY", "0"),
+            ("PALMLINE_PANEL_COLOR", "navy"),
+            ("PALMLINE_PANEL_SMALL_DETAIL", "0"),
+            ("PALMLINE_NO_ADVISOR", "1"),
+            ("PALMLINE_STRETCH", "1"),
+            ("PALMLINE_DISPLAY_MODE", "borderless"),
+            ("PALMLINE_DS_TRIGGERS", "0"),
+            ("PALMLINE_DS_TRIGGER_STRENGTH", "weak"),
+            ("PALMLINE_DS_LIGHTBAR", "red"),
+            ("PALMLINE_DS_HAPTICS", "0"),
+            ("PALMLINE_HAPTICS_GAIN_DB", "10"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(recording.identity(), base.identity(), "{key}={value} changed the identity");
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        let mut changed = base.clone();
+        changed.env.extend(blob_env(
+            [("PALMLINE_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        assert!(decode(&bytes, &changed.identity()).is_none());
+    }
+
     /// The stall, stack-dump and watchdog switches only change what a run
     /// reports or whether the title's watchdog may end it, so turning one on
     /// for a diagnostic run keeps the normal run's manifest, and the other
@@ -1273,6 +1612,9 @@ mod tests {
             ("PALMLINE_STACKS", "10,60"),
             ("PALMLINE_STACKS_AT_KILL", "1"),
             ("PALMLINE_TITLE_WATCHDOG", "0"),
+            ("PALMLINE_D3D12_DRED", "1"),
+            ("PALMLINE_D3D12_DRED", "hw"),
+            ("PALMLINE_GPU_TIMING", "1"),
             ("PALMLINE_CARD_WAIT_BOUND_S", "0"),
             ("PALMLINE_CARD_WAIT_BOUND_S", "60"),
             ("PALMLINE_FG_MIDFRAME", "1"),

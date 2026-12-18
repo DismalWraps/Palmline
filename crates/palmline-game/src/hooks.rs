@@ -1450,6 +1450,166 @@ pub struct RadioState {
     pub vehicle: usize,
 }
 
+/// The car radio's stations as one more station on the game's own radio
+/// wheel, heard through the game's own audio (`apps/palmline`
+/// `radio_menu`, `docs/radio.md`, `PALMLINE_RADIO_IN_MENU`). The method
+/// and these places are c4k3ss's radio mod's (MIT, the Linux fork by
+/// tyuthesavage at commit 6f5f68b, NOTICE.md), which puts a streaming app
+/// on the wheel this way; the function entries and the wave player's
+/// vtable slot were checked by us in the executable (each function begins
+/// with the bytes below; the slot holds the address of [`Self::generate`]).
+///
+/// - The radio object ([`RadioState::object`]) holds the list of station
+///   objects: the first [`Self::wheel`] of its [`Self::count`] are the
+///   wheel's. A station of ours is a copy of an idle wheel station
+///   ([`Self::template`]) in memory of ours, with the copy's runtime fields
+///   set back as a fresh station has them, and inserted at the wheel's end.
+/// - The wheel's rows (`[object + rows]`, [`Self::row_count`] of 0x18 bytes:
+///   station hash, text key, icon) name and draw each wheel station; the row
+///   of a station that is not on the wheel ([`Self::donor_row`]) is given to
+///   ours, with its text key ([`Self::donor_text`]) and the template's icon.
+/// - The game's radio plays a station by running wave players for its
+///   songs; each one's first vtable entry ([`Self::generate`]) decodes one
+///   mixer tick (256 frames) into the mixer's channel buffers. Ours gets a
+///   real song of the template's (the carrier), whose frames are written
+///   over with ours after each such call, raised by the song's headroom
+///   (which the game takes off later).
+/// - The wheel's song lines come from two helpers ([`Self::title_key`],
+///   [`Self::artist_key`]) that give a text key for the station a radio
+///   plays, and the text lookup ([`Self::text_lookup`]) that turns a key
+///   into a text object (a vtable and a pointer to the string).
+#[derive(Debug, Clone, Copy)]
+pub struct RadioMenu {
+    /// In the radio object: the station pointers, their count (u32), how
+    /// many are on the wheel (u32), and a change flag (u32) the game reads
+    /// to rebuild the wheel.
+    pub list: usize,
+    pub count: usize,
+    pub wheel: usize,
+    pub changed: usize,
+    /// In the radio object: the wheel's rows (a pointer) and their count
+    /// (the low 16 bits of a u32).
+    pub rows: usize,
+    pub row_count: usize,
+    /// A station object: its size, its asset record (a pointer; the asset's
+    /// station hash at [`Self::asset_hash`]), and the sound id the game
+    /// gives it the first time it plays (u16, 0xFFFF none yet).
+    pub station_size: usize,
+    pub station_asset: usize,
+    pub station_sound: usize,
+    /// Pointers of a station into itself: (where, to what offset).
+    pub station_links: &'static [(usize, usize)],
+    /// A fresh station's runtime fields: byte ranges that are zero, and
+    /// values (offset, value, width in bytes).
+    pub station_cleared: &'static [(usize, usize)],
+    pub station_set: &'static [(usize, u64, usize)],
+    /// The asset record: at most this many bytes, ending where its next
+    /// block's header begins (bytes at offsets from a candidate end, looked
+    /// for from [`Self::asset_end_from`] on).
+    pub asset_room: usize,
+    pub asset_end: &'static [(usize, u8)],
+    pub asset_end_from: usize,
+    pub asset_hash: usize,
+    /// Of a fresh asset record: no songs, no submix effect.
+    pub asset_cleared: &'static [(usize, usize)],
+    /// From here to its end the song list, cleared when the record is longer than [`Self::asset_songs_past`].
+    pub asset_songs: usize,
+    pub asset_songs_past: usize,
+    pub asset_set: &'static [(usize, u32)],
+    /// The station copied (an idle wheel station's hash), the row given to
+    /// ours and that row's text key.
+    pub template: u32,
+    pub donor_row: u32,
+    pub donor_text: u32,
+    /// `(vehicle, flags, 0) -> radio emitter` (flags bit 0: the player
+    /// drives), as the game finds the player's car radio; in the emitter,
+    /// the station it is tuned to and its state (u32, [`Self::playing`]
+    /// while it plays).
+    pub emitter: usize,
+    pub emitter_station: usize,
+    pub emitter_state: usize,
+    pub playing: u32,
+    /// The wave players' vtable (its first entry is [`Self::generate`]).
+    pub wave_vtable: usize,
+    pub generate: usize,
+    /// A global pointer to the mixer, whose channel buffers start at
+    /// [`Self::mix_buffers`] (256 f32 each, by slot).
+    pub mix: usize,
+    pub mix_buffers: usize,
+    /// A global pointer to the audio engine, whose mixer tick count (u32)
+    /// is at [`Self::mix_tick`].
+    pub engine: usize,
+    pub mix_tick: usize,
+    /// In a wave player: its channels' buffer slots (u16 each, 0xFFFF
+    /// none), the sound id of the station it plays for (u16), its channel
+    /// count (u16), and its song's headroom in dB (f32).
+    pub wave_slots: usize,
+    pub wave_sound: usize,
+    pub wave_channels: usize,
+    pub wave_headroom: usize,
+    /// `(16-byte radio handle*) -> text key` of the playing song's title and
+    /// artist (0 without a song), and `(context, key, flags, out) -> text
+    /// object`.
+    pub title_key: Function,
+    pub artist_key: Function,
+    pub text_lookup: Function,
+    /// Our own icon on our station's row ([`WheelIcon`]).
+    pub icon: Option<WheelIcon>,
+}
+
+/// An icon of ours on our station's wheel row (`apps/palmline`
+/// `radio_menu/icon.rs`, `PALMLINE_RADIO_WHEEL_ICON`). The method is the
+/// radio mod's ([`RadioMenu`], NOTICE.md); the functions' entries, the
+/// globals' references and the draw path's reads were checked by us in the
+/// executable. The functions are called, never detoured: each one's first
+/// bytes are compared before the first call.
+///
+/// - A row's icon key (its qword +8, 64 bits) names an icon of the asset
+///   registry: [`Self::lookup`] gives the icon's texture record, whose u16
+///   at [`Self::slot_index`] is its slot in the streamed textures' slots
+///   ([`Self::slots`], a pointer to 16-byte entries, the texture first).
+///   The game streams an icon in when a row with its key is first shown.
+/// - Our row (the donor's, whose station is not on the wheel) is given the
+///   donor's own icon key ([`Self::key`]); once that icon's slot holds a
+///   texture, a texture of ours goes in its place: made with the title's
+///   creation thunk ([`Self::create`]) over a buffer of our pixels in rows
+///   ([`Self::desc`]: R8G8B8A8, [`Self::side`] square, one level, swizzle 0,
+///   which [`Self::d3d_desc`] gives as layout word [`Self::linear`], the
+///   linear layout), as the title's mip sites call it.
+/// - Title code called from the update thread wants the thread's static TLS
+///   block made ([`Self::tls_init`] where the block's byte +8 is 0; the
+///   block is the TLS array's entry [`Self::tls_index`]).
+/// - The wheel draws a texture's view (texture +[`Self::view`]) by its
+///   descriptor record (view +[`Self::view_record`]); a made texture
+///   without them is not put up. A texture's memory field is at
+///   [`Self::memory`].
+#[derive(Debug, Clone, Copy)]
+pub struct WheelIcon {
+    pub key: u64,
+    /// `(icon key) -> texture record` (0 none).
+    pub lookup: Function,
+    pub slot_index: usize,
+    pub slots: usize,
+    /// `tex_create_thunk(owner, desc, cpu, mapping, placement, bind, gpu,
+    /// clear, packed, existing) -> texture`.
+    pub create: Function,
+    /// `tex_desc_to_d3d_desc_thunk(out, desc, bind, allow swizzle)`, the
+    /// one the resource creation itself calls (writes 64 bytes).
+    pub d3d_desc: Function,
+    /// The description's layout word (u32 index in `out`) and its value
+    /// for the linear layout.
+    pub layout_word: usize,
+    pub linear: u32,
+    pub tls_init: Function,
+    pub tls_index: usize,
+    pub desc: [u8; 16],
+    pub bind: u64,
+    pub side: usize,
+    pub view: usize,
+    pub view_record: usize,
+    pub memory: usize,
+}
+
 /// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
 /// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
 /// with the selected `IMMDevice*`.
@@ -1641,6 +1801,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub radio_state: Option<RadioState>,
+    pub radio_menu: Option<RadioMenu>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     pub depth_of_field: Option<DepthOfField>,
@@ -2468,6 +2629,92 @@ const HOOKS: &[Hooks] = &[Hooks {
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
     radio_state: Some(RadioState { object: 0xAB5_CDF8, vtable: 0x61D_A110, station: 0xF60, on: 0x1000, vehicle: 0xF90 }),
+    radio_menu: Some(RadioMenu {
+        list: 0x40,
+        count: 0x840,
+        wheel: 0x964,
+        changed: 0x978,
+        rows: 0x8,
+        row_count: 0x10,
+        station_size: 0x670,
+        station_asset: 0x360,
+        station_sound: 0x8,
+        station_links: &[(0x0, 0x0), (0x18, 0x20), (0x190, 0x198), (0x268, 0x270)],
+        station_cleared: &[(0x20, 0x120), (0x350, 0x360), (0x368, 0x3A0), (0x3E7, 0x60A)],
+        station_set: &[
+            (0x8, 0xFFFF, 2),
+            (0x14, 0, 4),
+            (0x330, 0xFFFF_FFFF, 8),
+            (0x338, 0, 4),
+            (0x340, 0x7F, 8),
+            (0x348, 0x7F, 8),
+            (0x3A0, 0xBFF0_0000_0000_0000, 8),
+            (0x61C, 0xFFFF_FFFF, 4),
+        ],
+        asset_room: 0x400,
+        asset_end: &[(0, 0x10), (2, 0xA0), (3, 0xAA), (4, 0xAA)],
+        asset_end_from: 12,
+        asset_hash: 0x8,
+        asset_cleared: &[(0x18, 0x40)],
+        asset_songs: 0x40,
+        asset_songs_past: 0x48,
+        asset_set: &[(0x14, 0xFFFF_FFFF), (0x2C, 0xFFFF_FFFF), (0x38, 0), (0x3C, 0)],
+        template: 0xA7E5_57A1,
+        donor_row: 0xFD09_4486,
+        donor_text: 0x6C6E_7C4A,
+        // sub rsp, 28h; test rcx, rcx (called, not detoured).
+        emitter: 0x64_3E10,
+        emitter_station: 0x1C0,
+        emitter_state: 0x38C,
+        playing: 2,
+        wave_vtable: 0x65F_4E20,
+        generate: 0x3_4EB0,
+        mix: 0xA92_3120,
+        mix_buffers: 0x28,
+        engine: 0xA92_4088,
+        mix_tick: 0x1548,
+        wave_slots: 0x8,
+        wave_sound: 0x34,
+        wave_channels: 0x78,
+        wave_headroom: 0xEC,
+        // push rsi; sub rsp, 50h (both helpers).
+        title_key: Function { rva: 0x4C0_BBD0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+        artist_key: Function { rva: 0x4C0_BD00, entry: &[0x56, 0x48, 0x83, 0xEC, 0x50], rip_relative: &[] },
+        // push r15; push r14; push r13.
+        text_lookup: Function { rva: 0x375_80D0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        icon: Some(WheelIcon {
+            // The donor row's own icon (read from its row before ours
+            // replaces it, and compared).
+            key: 0x718D_C4E9_1203_7335,
+            // push rsi; sub rsp, 20h; mov rax, gs:[58h].
+            lookup: Function {
+                rva: 0x4F6_6960,
+                entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00],
+                rip_relative: &[],
+            },
+            slot_index: 6,
+            slots: 0x9C3_E108,
+            // jmp to the creation (a thunk).
+            create: Function { rva: 0x520_4E60, entry: &[0xE9, 0x4B, 0x70, 0x14, 0xFB], rip_relative: &[] },
+            // sub rsp, 28h; mov eax, r8d; mov [rsp+20h], r9b.
+            d3d_desc: Function {
+                rva: 0xC4_B010,
+                entry: &[0x48, 0x83, 0xEC, 0x28, 0x44, 0x89, 0xC0, 0x44, 0x88, 0x4C, 0x24, 0x20],
+                rip_relative: &[],
+            },
+            layout_word: 11,
+            linear: 0x100,
+            // xor r8d, r8d; xor ecx, ecx; lea edx, [r8+2]; jmp.
+            tls_init: Function { rva: 0x55D_B994, entry: &[0x45, 0x33, 0xC0, 0x33, 0xC9, 0x41, 0x8D, 0x50, 0x02, 0xE9], rip_relative: &[] },
+            tls_index: 0x6E0_8B2C,
+            desc: [0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x01, 0x1C, 0x00, 0x00, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00],
+            bind: 8,
+            side: 256,
+            view: 0x28,
+            view_record: 0x18,
+            memory: 0x18,
+        }),
+    }),
     spatial_audio_init: Some(SpatialAudioInit {
         // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
         init: Function {

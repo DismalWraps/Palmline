@@ -32,6 +32,20 @@ pub(crate) fn read(fence: &ID3D12Fence) -> u64 {
     unsafe { fence.GetCompletedValue() }
 }
 
+/// How a bounded wait for a fence to reach a value ended. Only
+/// [`Drained::Reached`] lets what the work behind the fence names go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Drained {
+    Reached,
+    TimedOut,
+    /// The fence reads [`LOST`]: the device was removed, and nothing says
+    /// the work finished.
+    DeviceRemoved,
+    /// The wait could not be set up or failed.
+    Failed,
+}
+
 /// [`reached`] for `fence` now.
 pub(crate) fn fence_reached(fence: &ID3D12Fence, target: u64) -> bool {
     reached(read(fence), target)

@@ -378,47 +378,6 @@ mod tests {
         assert_eq!(state.scratch.kinds.capacity(), kinds_cap);
     }
 
-    #[test]
-    fn state_clear_and_tables_done_invalidate_layout_cache() {
-        use crate::draw::State;
-
-        #[repr(C)]
-        struct FakeLayout {
-            prefix: [u8; 8],
-            header: [u32; 4],
-            words: [u32; 2],
-        }
-        let layout = FakeLayout {
-            prefix: [0; 8],
-            header: [4 | (1 << 24), 1 << 24, 0x10, 0x20],
-            words: [1 << 16, 2 << 16],
-        };
-        let ptr = std::ptr::from_ref(&layout) as u64;
-
-        let mut state = Box::<State>::default();
-        let mut out = Vec::new();
-        // SAFETY: `layout` is a valid local layout for this test.
-        let (c1, hit1) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit1);
-        assert_eq!(c1, 4);
-
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit2) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(hit2);
-
-        state.tables_done();
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit3) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit3, "tables_done() must invalidate cached layouts");
-
-        state.clear();
-        out.clear();
-        // SAFETY: as above.
-        let (_, hit4) = unsafe { state.layout_cache.entries_at(ptr, false, &mut out) };
-        assert!(!hit4, "State::clear() must invalidate cached layouts");
-    }
     /// The range guard's `first + count` is added in u32: a near-max `first`
     /// plus a small `count` wraps to a small range, so the guard passes and
     /// the GPU is handed a tiny vertex span for a draw whose vertices are at

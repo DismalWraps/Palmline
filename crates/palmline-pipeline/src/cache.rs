@@ -370,6 +370,42 @@ impl Cache {
         Ok((value, false))
     }
 
+    /// The entry for `key` as `decode` reads it, converting nothing: a write
+    /// still pending, else the file with its integrity trailer checked and cut
+    /// off (an entry without one is read as it is). `None` if there is none,
+    /// it does not read, or its trailer does not match. For entries that
+    /// [`Cache::get_or_insert_with`] keeps.
+    pub fn read<T>(&self, key: &CacheKey, decode: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+        let path = self.path_for(key);
+        let pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner()).entries.get(&path).cloned();
+        if let Some(bytes) = pending {
+            return decode(&bytes);
+        }
+        let mut bytes = std::fs::read(&path).ok()?;
+        if verify_trailer(&mut bytes) == Integrity::Corrupt {
+            return None;
+        }
+        decode(&bytes)
+    }
+
+    /// Whether there is an entry for `key`: a write still pending, or a
+    /// non-empty file.
+    pub fn contains(&self, key: &CacheKey) -> bool {
+        let path = self.path_for(key);
+        self.inner.pending.lock().unwrap_or_else(|e| e.into_inner()).entries.contains_key(&path) || is_usable(&path)
+    }
+
+    /// Waits, without a time limit, until every write the background writer
+    /// took is on disk: for a batch that fills the cache and then ends its
+    /// process (at the end of a run, [`Cache::flush`] waits a bounded time).
+    pub fn flush_all(&self) {
+        let Some(Some(sender)) = self.inner.writer.get() else { return };
+        let (tx, rx) = sync_channel(1);
+        if sender.send(WriteJob::Flush(tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
     /// Gives `output` to the background writer. With its queue or byte budget
     /// full, or no writer thread, the calling thread writes it itself instead
     /// of losing it (a lost entry is converted again at the next start, a
@@ -1145,6 +1181,46 @@ mod tests {
         torn[0] = b'X';
         assert_eq!(verify_trailer(&mut torn), Integrity::Corrupt);
         assert_eq!(torn.len(), 3 + 40, "a corrupt entry is left whole");
+    }
+
+    #[test]
+    fn read_and_contains_see_pending_framed_and_legacy_entries_but_not_damaged_ones() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let key = CacheKey::new(&KeyHelper, b"read");
+        assert!(!cache.contains(&key));
+        assert_eq!(cache.read(&key, utf8), None);
+        // Pending (the writer may not have run yet) and then on disk, framed.
+        let calls = AtomicUsize::new(0);
+        lookup(cache, &key, "kept", &calls);
+        assert!(cache.contains(&key));
+        assert_eq!(cache.read(&key, utf8).as_deref(), Some("kept"));
+        cache.flush_all();
+        assert_eq!(cache.inner.pending.lock().unwrap().bytes, 0);
+        assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), framed(b"kept"));
+        let reopened = Cache { inner: Arc::new(CacheInner::new(dir.0.inner.root.clone())) };
+        assert!(reopened.contains(&key));
+        assert_eq!(reopened.read(&key, utf8).as_deref(), Some("kept"));
+        // A legacy entry is read as it is; a damaged framed one is not read.
+        let legacy = CacheKey::new(&KeyHelper, b"legacy");
+        let damaged = CacheKey::new(&KeyHelper, b"damaged");
+        let mut bad = framed(b"payload");
+        bad[1] ^= 1;
+        for (k, bytes) in [(&legacy, b"as it is".to_vec()), (&damaged, bad)] {
+            let path = reopened.path_for(k);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        assert_eq!(reopened.read(&legacy, utf8).as_deref(), Some("as it is"));
+        assert!(reopened.contains(&damaged));
+        assert_eq!(reopened.read(&damaged, utf8), None);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn flush_all_without_a_writer_returns() {
+        let dir = TestDir::new();
+        dir.0.flush_all();
     }
 
     #[test]

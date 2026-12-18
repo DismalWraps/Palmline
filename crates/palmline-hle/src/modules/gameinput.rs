@@ -1611,14 +1611,75 @@ impl State {
 /// unless `PALMLINE_DUALSENSE=0`, PlayStation pads over HID; the keyboard either
 /// way.
 fn host() -> Box<dyn Source> {
+    let hid = playstation::mode() != playstation::Mode::Off;
+    let choice = sdl_choice(
+        palmline_core::switch::asked(PALMLINE_SDL),
+        hid && playstation::present(),
+    );
+    if choice == SdlChoice::Skip {
+        tracing::info!(
+            "host pads: a PlayStation pad is connected, so SDL3.dll is not started: palmline's own HID reader \
+             reads it, with its adaptive triggers, light bar and haptics, and other pads come from XInput \
+             ({PALMLINE_SDL}=1 starts SDL anyway)"
+        );
+        return Box::new(host::Host::default());
+    }
+    if choice == SdlChoice::Off {
+        tracing::info!("{}", no_sdl_note(hid, &format!("SDL3.dll not started ({PALMLINE_SDL}=0)")));
+        return Box::new(host::Host::default());
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            let hid = playstation::mode() != playstation::Mode::Off;
-            tracing::warn!("{}", no_sdl_note(hid, &why));
+            // SDL3.dll is optional (a build from source has none beside it):
+            // a missing file where nobody named one is no fault.
+            if sdl::named_or_present() {
+                tracing::warn!("{}", no_sdl_note(hid, &why));
+            } else {
+                tracing::info!("{}", no_sdl_note(hid, &why));
+            }
             Box::new(host::Host::default())
         }
     }
+}
+
+/// `PALMLINE_SDL`: unset reads pads through SDL3.dll when it is there,
+/// except that a PlayStation pad connected at the start is left to
+/// palmline's own HID reader (SDL would take it, and the title's trigger
+/// effects, light bar and haptics only reach it through that reader); 1
+/// starts SDL whatever is connected, 0 never does.
+const PALMLINE_SDL: &str = "PALMLINE_SDL";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SdlChoice {
+    /// Start SDL if its DLL is there.
+    Try,
+    /// SDL is not started: a PlayStation pad is read over HID.
+    Skip,
+    /// SDL is not started: `PALMLINE_SDL=0`.
+    Off,
+}
+
+/// Whether SDL is started, by `PALMLINE_SDL` (`asked`) and whether a
+/// PlayStation pad that palmline's HID reader would read is connected.
+fn sdl_choice(asked: Option<bool>, playstation_pad: bool) -> SdlChoice {
+    match asked {
+        Some(true) => SdlChoice::Try,
+        Some(false) => SdlChoice::Off,
+        None if playstation_pad => SdlChoice::Skip,
+        None => SdlChoice::Try,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sdl_is_left_out_for_a_playstation_pad_unless_asked_for() {
+    assert_eq!(sdl_choice(None, false), SdlChoice::Try);
+    assert_eq!(sdl_choice(None, true), SdlChoice::Skip);
+    assert_eq!(sdl_choice(Some(true), true), SdlChoice::Try);
+    assert_eq!(sdl_choice(Some(true), false), SdlChoice::Try);
+    assert_eq!(sdl_choice(Some(false), false), SdlChoice::Off);
+    assert_eq!(sdl_choice(Some(false), true), SdlChoice::Off);
 }
 
 /// The log line when SDL does not start, saying which pads palmline's own backend
@@ -2060,9 +2121,10 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+/// The title's motor levels: the low and high frequency motors, and the
+/// trigger motors (left, right). XInput has no trigger motors: they reach a
+/// pad when SDL reads it and SDL drives that pad's (`sdl::set_trigger_levels`),
+/// and a PlayStation pad's adaptive triggers when palmline's HID reader reads it.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2078,7 +2140,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if playstation::enabled() {
         playstation::set_levels(left_trigger, right_trigger);
     }
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
+    sdl::set_trigger_levels(device.index, left_trigger, right_trigger);
+    let speed =|level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the

@@ -527,6 +527,14 @@ fn plane_overflow(device: &ID3D12Device, count: u32, _step: u32) -> Option<Plane
     })
 }
 
+/// Whether a barrier's `D3D12_BARRIER_SUBRESOURCE_RANGE` `sub` names every
+/// subresource (`IndexOrFirstMipLevel == u32::MAX` with `NumMipLevels == 0`).
+/// Per the D3D12 Enhanced Barriers specification, the remaining array and
+/// plane fields are ignored when `NumMipLevels == 0`.
+pub(crate) const fn is_all_subresources(sub: [u32; 6]) -> bool {
+    sub[0] == crate::barriers::WHOLE[0] && sub[1] == 0
+}
+
 /// The subresources of a depth plane of `mips` by `slices` that a twin
 /// copy of `sub` (a barrier's range, as the title gave it) names: an
 /// index, every one for `u32::MAX`, or each mip and slice of a range. A
@@ -562,7 +570,7 @@ pub(super) fn record_twin_copy(
     sub: [u32; 6],
     colour: bool,
 ) {
-    let whole = sub == crate::barriers::WHOLE;
+    let whole = is_all_subresources(sub);
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
     let (from, to) = if colour {

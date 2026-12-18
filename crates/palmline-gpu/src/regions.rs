@@ -346,6 +346,17 @@ impl OwnedIndex {
         Some(owned)
     }
 
+    /// Holds ownership still while a CPU copy reads bytes the GPU does not
+    /// own; None if a taken buffer meets the range.
+    fn guard_not_taken(&self, at: usize, len: usize) -> Option<impl Drop + '_> {
+        let end = at.checked_add(len)?;
+        let owned = self.read();
+        if meeting(&owned.map, at, end).any(|r| r.2 == Owner::Taken) {
+            return None;
+        }
+        Some(owned)
+    }
+
     #[inline]
     fn owned(&self, at: usize, len: usize) -> bool {
         let end = at.saturating_add(len.max(1));
@@ -902,10 +913,117 @@ pub(crate) fn guard_cpu_read(at: usize, len: usize) -> Option<impl Drop> {
     OWNED.guard_cpu_read(at, len)
 }
 
+/// Holds off a take or release of a buffer until the caller has read the
+/// range; None if a byte of it is GPU-owned already.
+pub(crate) fn guard_not_taken(at: usize, len: usize) -> Option<impl Drop> {
+    OWNED.guard_not_taken(at, len)
+}
+
 /// Whether all of `[at, at + len)` lies in one taken buffer.
 #[inline]
 pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     OWNED.in_taken(at, len)
+}
+
+/// The parts of taken buffers inside `[from, to)`, cut to it; empty, with
+/// nothing allocated, while no buffer is taken.
+pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if !ANY_TAKEN.load(Relaxed) || from >= to {
+        return Vec::new();
+    }
+    let owned = owned_map();
+    meeting(&owned.map, from, to).filter(|r| r.2 == Owner::Taken).map(|(s, e, _)| (s.max(from), e.min(to))).collect()
+}
+
+/// A loose window `[start, start + len)` cut to the largest gap inside it
+/// that holds the ask `[address, end)` and meets no taken buffer: aligned
+/// on 64 KiB where that still holds the ask, else on 4 KiB, else from the
+/// 4 KiB below the gap with a length rounded up to 64 KiB (where that fits
+/// in the address space; the copy's guards keep out what it then meets).
+/// None where the ask itself meets a taken buffer.
+fn clamp_in_map(
+    owned: &BTreeMap<usize, (usize, Owner)>,
+    address: usize,
+    end: usize,
+    start: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    if address >= end {
+        return None;
+    }
+    let win_end = start.saturating_add(len);
+    if meeting(owned, address, end).any(|r| r.2 == Owner::Taken) {
+        return None;
+    }
+    let mut gap_lo = start;
+    for (_, &(e, o)) in owned.range(..address) {
+        if o == Owner::Taken && e > gap_lo && e <= address {
+            gap_lo = e;
+        }
+    }
+    let mut gap_hi = win_end;
+    for (&s, &(_, o)) in owned.range(end..win_end) {
+        if o == Owner::Taken {
+            gap_hi = s;
+            break;
+        }
+    }
+    if gap_lo > address || gap_hi < end {
+        return None;
+    }
+    for align in [64usize << 10, 4usize << 10] {
+        // A gap that starts within `align` of the top of the address space
+        // has no aligned start: that alignment is passed over.
+        let Some(a_lo) = gap_lo.checked_add(align - 1).map(|a| a & !(align - 1)) else {
+            continue;
+        };
+        let a_hi = gap_hi & !(align - 1);
+        if a_lo <= address && a_hi >= end && a_hi > a_lo {
+            return Some((a_lo, a_hi - a_lo));
+        }
+    }
+    // The title's 4 KiB address alignment kept, the length a 64 KiB
+    // multiple, even for a gap that is not aligned.
+    let fallback_start = gap_lo & !((4usize << 10) - 1);
+    let fallback_len = gap_hi.saturating_sub(fallback_start);
+    let max_len = usize::MAX - fallback_start;
+    let fallback_len = fallback_len
+        .checked_add((64usize << 10) - 1)
+        .map(|len| len & !((64usize << 10) - 1))
+        .filter(|len| *len <= max_len)
+        .unwrap_or(fallback_len);
+    (fallback_len > 0).then_some((fallback_start, fallback_len))
+}
+
+/// [`clamp_in_map`] for a window that meets a taken buffer: the cut window
+/// (None for one that meets none, which stays as it is) and whether the
+/// ask itself meets one, from one read of the map.
+fn clamp_window_in_map(
+    owned: &BTreeMap<usize, (usize, Owner)>,
+    address: usize,
+    end: usize,
+    start: usize,
+    len: usize,
+) -> (Option<(usize, usize)>, bool) {
+    let win_end = start.saturating_add(len);
+    if !meeting(owned, start, win_end).any(|r| r.2 == Owner::Taken) {
+        return (None, false);
+    }
+    match clamp_in_map(owned, address, end, start, len) {
+        Some(clamped) => (Some(clamped), false),
+        None => (None, true),
+    }
+}
+
+/// A loose window `[start, start + len)` for the ask `[address, end)` cut
+/// clear of the taken buffers ([`clamp_in_map`]), and whether the ask
+/// itself meets one, from one read of the map.
+pub(crate) fn clamp_outside_taken(address: usize, end: usize, start: usize, len: usize) -> (Option<(usize, usize)>, bool) {
+    if !ANY_TAKEN.load(Relaxed) || address >= end {
+        return (None, false);
+    }
+    let owned = owned_map();
+    clamp_window_in_map(&owned.map, address, end, start, len)
 }
 
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
@@ -2591,5 +2709,92 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_excludes_neighboring_taken_and_prefers_64k_then_4k() {
+        let mut map = BTreeMap::new();
+        map.insert(0x1000_1000, (0x1002_0000, Owner::Taken));
+        map.insert(0x1010_0000, (0x1010_4000, Owner::Taken));
+        // An ask inside [0x1002_0000, 0x1010_0000) gets that 64 KiB-aligned gap.
+        assert_eq!(clamp_in_map(&map, 0x1005_0100, 0x1005_0200, 0x1000_0000, 0x40_0000), Some((0x1002_0000, 0x000e_0000)));
+
+        // A tighter gap that 64 KiB alignment cannot cover: 4 KiB.
+        let mut tight = BTreeMap::new();
+        tight.insert(0x2000_0000, (0x2000_2000, Owner::Taken));
+        tight.insert(0x2000_5000, (0x2000_6000, Owner::Taken));
+        assert_eq!(clamp_in_map(&tight, 0x2000_2200, 0x2000_2400, 0x2000_0000, 0x40_0000), Some((0x2000_2000, 0x3000)));
+    }
+
+    #[test]
+    fn clamp_returns_none_when_ask_itself_intersects_taken() {
+        let mut map = BTreeMap::new();
+        map.insert(0x3000_4000, (0x3000_8000, Owner::Taken));
+        assert_eq!(clamp_in_map(&map, 0x3000_3000, 0x3000_5000, 0x3000_0000, 0x40_0000), None);
+        assert_eq!(clamp_in_map(&map, 0x3000_5000, 0x3000_6000, 0x3000_0000, 0x40_0000), None);
+    }
+
+    #[test]
+    fn guard_not_taken_keeps_take_out_until_the_copy_finishes() {
+        let index = OwnedIndex::new();
+        {
+            let mut owned = index.write();
+            assert!(owned.insert_taken(0x1000, 0x2000));
+            index.fast.publish(&owned);
+        }
+        let guard = index.guard_not_taken(0x3000, 0x1000).unwrap();
+        assert!(index.table.try_write().is_err());
+        drop(guard);
+        assert!(index.table.try_write().is_ok());
+        assert!(index.guard_not_taken(0x1800, 0x1000).is_none());
+    }
+
+    #[test]
+    fn clamp_fallback_preserves_view_alignment_and_buffer_size() {
+        let mut map = BTreeMap::new();
+        map.insert(0x3000_0548, (0x3000_0590, Owner::Taken));
+        map.insert(0x3000_1050, (0x3000_1080, Owner::Taken));
+        let (start, len) = clamp_in_map(&map, 0x3000_0800, 0x3000_0900, 0x3000_0000, 0x4000).unwrap();
+        assert_eq!(start, 0x3000_0000);
+        assert_eq!(len, 0x1_0000);
+        assert_eq!(start & 0xFFF, 0);
+        assert_eq!(len & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn clamp_and_overlap_classification_use_the_same_map_snapshot() {
+        let mut map = BTreeMap::new();
+        map.insert(0x3000_4000, (0x3000_8000, Owner::Taken));
+        // A taken buffer elsewhere in the window is left out; the ask stays
+        // inside the gap.
+        let (clamped, over_taken) = clamp_window_in_map(&map, 0x3000_2000, 0x3000_3000, 0x3000_0000, 0x40_0000);
+        assert_eq!(clamped, Some((0x3000_0000, 0x4000)));
+        assert!(!over_taken);
+        // An ask that meets it cannot be cut clear.
+        let (clamped, over_taken) = clamp_window_in_map(&map, 0x3000_5000, 0x3000_6000, 0x3000_0000, 0x40_0000);
+        assert_eq!(clamped, None);
+        assert!(over_taken);
+        let (clamped, over_taken) = clamp_window_in_map(&BTreeMap::new(), 0x3000_2000, 0x3000_3000, 0x3000_0000, 0x40_0000);
+        assert_eq!(clamped, None);
+        assert!(!over_taken);
+    }
+
+    #[test]
+    fn clamp_near_the_top_of_the_address_space_does_not_overflow() {
+        let mut map = BTreeMap::new();
+        map.insert(0x1000, (0x2000, Owner::Taken));
+        let start = usize::MAX - 0xFFF;
+        // The window's end saturates at usize::MAX; neither alignment fits,
+        // so the whole gap is kept.
+        assert_eq!(clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000), Some((start, usize::MAX - start)));
+        // The 4 KiB fallback starts before the gap; the copy's guards keep
+        // the taken prefix out.
+        map.insert(start - 0x1000, (start + 0x10, Owner::Taken));
+        assert_eq!(clamp_in_map(&map, usize::MAX - 0x100, usize::MAX - 0x80, start, 0x40_0000), Some((start, usize::MAX - start)));
     }
 }

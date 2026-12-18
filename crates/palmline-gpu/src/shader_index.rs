@@ -68,17 +68,29 @@ pub fn ready() -> Result<(), String> {
 /// translate (a variant that does not translate is left out, as a run
 /// leaves it out).
 pub fn precompile(container: &[u8], quad: bool) -> Result<bool, String> {
-    let plain = shader_cache::entry_key(container, false);
+    // (Parsed and unpacked once for both entries; one that does not parse or unpack fails
+    // below as before, with the cache's word for it.)
+    let parsed = shader_cache::Parsed::new(container).ok();
+    let key = |quad| match &parsed {
+        Some(p) => p.entry_key(quad),
+        None => shader_cache::entry_key(container, quad),
+    };
+    let translate = |quad| match &parsed {
+        Some(p) => p.host_shader(quad),
+        None if quad => shader_cache::host_shader_quad_masked(container),
+        None => shader_cache::host_shader(container),
+    };
+    let plain = key(false);
     let mut there = shader_cache::has_entry(&plain);
     if !there {
-        shader_cache::host_shader(container)?;
+        translate(false)?;
     }
     let mut entry = Entry { plain: Some(*plain.as_bytes()), quad: None };
     if quad {
-        let key = shader_cache::entry_key(container, true);
+        let key = key(true);
         let had = shader_cache::has_entry(&key);
         there &= had;
-        if had || shader_cache::host_shader_quad_masked(container).is_ok() {
+        if had || translate(true).is_ok() {
             entry.quad = Some(*key.as_bytes());
         }
     }
@@ -91,10 +103,13 @@ pub fn precompile(container: &[u8], quad: bool) -> Result<bool, String> {
 
 /// Writes the entries noted with those of [`FILE`] kept under this
 /// translator, to a temporary name renamed over it; how many it holds.
+/// The translations it names are on disk first (the cache writes them on a
+/// thread of its own).
 pub fn save() -> io::Result<usize> {
     let Some(folder) = shader_cache::folder() else {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no shader cache"));
     };
+    shader_cache::flush_all();
     let translator = shader_cache::translator();
     let path = folder.join(FILE);
     let mut all = std::fs::read(&path).ok().and_then(|b| parse(&b, &translator)).unwrap_or_default();

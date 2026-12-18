@@ -48,9 +48,10 @@ use super::landing::{
 use super::landing::ReadSettle;
 use super::mapped::Batch;
 #[cfg(not(feature = "diagnostics"))]
-use super::mapped::card_wait_check;
+use super::mapped::{WaitSlice, card_wait_check};
 #[cfg(feature = "diagnostics")]
 use super::mapped::wait_long;
+use super::mapped::{finish_submission_wait, wait_failed};
 use super::moments::{now_ms, tick};
 use super::notes::submitting;
 use super::relay::relay_wait;
@@ -394,8 +395,9 @@ impl Host {
         if unmaps {
             for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
                 let target = self.signalled[q].load(Ordering::Acquire);
-                // SAFETY: a plain query of a fence of ours.
-                if target > 0 && unsafe { self.fences[q].GetCompletedValue() } < target {
+                // A removed device's fence reached nothing: the wait is
+                // still asked for, and its failure ends the run.
+                if target > 0 && !crate::completion::fence_reached(&self.fences[q], target) {
                     // SAFETY: our copy queue and a fence of ours, at a value
                     // already signalled on queue `q`.
                     if let Err(e) = unsafe { self.copy_queue.Wait(&self.fences[q], target) } {
@@ -1683,55 +1685,62 @@ impl Host {
                 match waited {
                     Ok(()) => {
                         working(false);
-                        #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                        // A submission the card has not finished in 5 s is
-                        // named with what it holds, then waited for as
-                        // before: a title that waits on it gives up
-                        // (the title's watchdog after about 30 s)
-                        // and nothing said which lists were on the card.
-                        #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                            let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
-                            tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
-                            for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                                let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
-                                tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
-                                // (all of them: the one the card stopped in may be the
-                                // list's first, as vkd3d-proton's breadcrumbs showed)
-                                for note in notes.iter().take(400) {
-                                    tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                        // Both builds take one decision on the first wait:
+                        // only a signaled event lets what the submission
+                        // holds be retired; a failed wait ends the run, as
+                        // the lists may still be on the card.
+                        let status = WaitForSingleObject(self.event, 5000);
+                        if let Err(code) = finish_submission_wait(status, || {
+                            // A submission the card has not finished in 5 s is
+                            // named with what it holds, then waited for as
+                            // before: a title that waits on it gives up
+                            // (the title's watchdog after about 30 s)
+                            // and nothing said which lists were on the card.
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
+                                tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
+                                for (n, run) in held.iter().enumerate() {
+                                    let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                    let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
+                                    tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
+                                    // (all of them: the one the card stopped in may be the
+                                    // list's first, as vkd3d-proton's breadcrumbs showed)
+                                    for note in notes.iter().take(400) {
+                                        tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
+                                    }
+                                }
+                                wait_long(self.event, "a host submission", std::time::Duration::from_secs(5));
+                            }
+                            // Without diagnostics: waited for in slices of 5 s,
+                            // each slice the card has not finished said (a hung
+                            // card was a silent freeze until the title's
+                            // watchdog); a removed device or a wait past
+                            // PALMLINE_CARD_WAIT_BOUND_S ends the run with a
+                            // message ([`card_wait_check`]).
+                            #[cfg(not(feature = "diagnostics"))]
+                            {
+                                let mut waited = std::time::Duration::ZERO;
+                                loop {
+                                    waited += std::time::Duration::from_secs(5);
+                                    tracing::warn!(
+                                        s = started.elapsed().as_secs(),
+                                        submission = this_submission,
+                                        lists = runs.len(),
+                                        "host submission: not finished yet; still waiting for the card"
+                                    );
+                                    card_wait_check("a host submission", waited);
+                                    match WaitSlice::from_win32(WaitForSingleObject(self.event, 5000)) {
+                                        WaitSlice::Signaled => break,
+                                        WaitSlice::TimedOut => {}
+                                        WaitSlice::Failed(code) => wait_failed("a host submission", code),
+                                    }
                                 }
                             }
-                            wait_long(self.event, "a host submission", std::time::Duration::from_secs(5));
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                        }
-                        // Without diagnostics: waited for in slices of 5 s,
-                        // each slice the card has not finished said (a hung
-                        // card was a silent freeze until the title's
-                        // watchdog); a removed device or a wait past
-                        // PALMLINE_CARD_WAIT_BOUND_S ends the run with a
-                        // message ([`card_wait_check`]).
-                        #[cfg(not(feature = "diagnostics"))]
-                        {
-                            let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            let mut slow = false;
-                            let mut waited = std::time::Duration::ZERO;
-                            while WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
-                                slow = true;
-                                waited += std::time::Duration::from_secs(5);
-                                tracing::warn!(
-                                    s = started.elapsed().as_secs(),
-                                    submission = this_submission,
-                                    lists = runs.len(),
-                                    "host submission: not finished yet; still waiting for the card"
-                                );
-                                card_wait_check("a host submission", waited);
-                            }
-                            if slow {
-                                tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
-                            }
+                        }) {
+                            wait_failed("a host submission", code);
                         }
                         stood(started);
                         working(true);

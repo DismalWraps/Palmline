@@ -136,7 +136,7 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            let count = self.layout_cache.entries(described, &mut built.entries)?;
+            let count = crate::tablefill::entries(described, &mut built.entries)?;
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()

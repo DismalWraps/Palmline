@@ -220,17 +220,70 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// A window of title memory (not one the GPU owns) leaves out the parts
+    /// of buffers the GPU has taken, each part copied under a guard that
+    /// holds off a take until it is done.
     pub(super) fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+        if self.window && !self.owned {
+            // The common case, nothing taken there, with one guard and
+            // nothing allocated. Else the gaps between the taken ranges
+            // read now, each guarded again for its copy: a take racing it
+            // either comes before a gap's guard or waits for its copy.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
+            }
+            let taken = crate::regions::taken_in(from, to);
+            if let Some(parts) = copy_parts(from, to, self.window, self.owned, || taken) {
+                return copy_guarded_parts(
+                    parts,
+                    crate::regions::guard_not_taken,
+                    |lo, hi| self.copy_range_unowned(lo, hi),
+                    |lo, hi| self.card_changed(lo - start, hi - start),
+                );
+            }
+            // Let go between the failed guard and the read: the whole range
+            // again, under a fresh guard.
+            if let Some(ownership) = crate::regions::guard_not_taken(from, to - from) {
+                let copied = self.copy_range_unowned(from, to);
+                drop(ownership);
+                self.card_changed(from - start, to - start);
+                return copied;
+            }
+            return 0;
+        }
+        self.copy_range(from, to)
+    }
+
+    /// Copies a range already cut to this copy's title memory.
+    #[inline]
+    fn copy_range(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
+        // SAFETY: inside the mapping (callers cut the range to the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
         self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// [`Shadow::copy_range`] with the ownership guard held by the caller.
+    #[inline]
+    fn copy_range_unowned(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
+        // SAFETY: inside the mapping (callers cut the range to the buffer).
+        let at = unsafe { self.data.add(from - start) };
+        crate::host::copy_mapped_unowned(at, from as *const u8, to - from);
         to - from
     }
 
@@ -305,5 +358,108 @@ impl Shadow {
     pub(crate) fn opening(&self, pieces: impl Iterator<Item = (usize, usize)>) {
         let start = self.start as usize;
         crate::watch::opening(pieces.map(|(at, n)| (start + at, n)));
+    }
+}
+
+/// The parts of `[from, to)` a copy may read when taken ranges must be left
+/// out: only for a window of title memory (not one the GPU owns) that meets
+/// a taken range (`taken`, asked only then).
+#[inline]
+fn copy_parts(
+    from: usize,
+    to: usize,
+    window: bool,
+    owned: bool,
+    taken: impl FnOnce() -> Vec<(usize, usize)>,
+) -> Option<Vec<(usize, usize)>> {
+    if !window || owned {
+        return None;
+    }
+    let taken = taken();
+    (!taken.is_empty()).then(|| outside(from, to, taken))
+}
+
+/// Copies the parts each while its ownership guard is held; a part that is
+/// taken by then is passed over.
+#[inline]
+fn copy_guarded_parts<G: Drop>(
+    parts: impl IntoIterator<Item = (usize, usize)>,
+    mut guard: impl FnMut(usize, usize) -> Option<G>,
+    mut copy: impl FnMut(usize, usize) -> usize,
+    mut changed: impl FnMut(usize, usize),
+) -> usize {
+    let mut copied = 0;
+    for (lo, hi) in parts {
+        let Some(ownership) = guard(lo, hi - lo) else {
+            continue;
+        };
+        copied += copy(lo, hi);
+        drop(ownership);
+        changed(lo, hi);
+    }
+    copied
+}
+
+#[cfg(test)]
+mod taken_copy_tests {
+    use super::{copy_guarded_parts, copy_parts};
+
+    #[test]
+    fn taken_ranges_are_skipped_only_for_non_owned_windows() {
+        let called = std::cell::Cell::new(false);
+        let parts = copy_parts(0x1000, 0x5000, true, false, || {
+            called.set(true);
+            vec![(0x3000, 0x4000), (0x2000, 0x2800)]
+        });
+        assert!(called.get());
+        assert_eq!(parts, Some(vec![(0x1000, 0x2000), (0x2800, 0x3000), (0x4000, 0x5000)]));
+        for (window, owned) in [(false, false), (true, true)] {
+            let called = std::cell::Cell::new(false);
+            assert_eq!(
+                copy_parts(0x1000, 0x5000, window, owned, || {
+                    called.set(true);
+                    vec![(0x2000, 0x3000)]
+                }),
+                None
+            );
+            assert!(!called.get());
+        }
+    }
+
+    #[test]
+    fn padded_fallback_window_copies_only_unowned_parts() {
+        // Addresses no other test has, never read or written.
+        const START: usize = 0x7240_0000_0000;
+        const TAKEN_LEN: usize = 0x48;
+        let taken_start = START + 0x548;
+        assert!(crate::regions::take(taken_start, TAKEN_LEN));
+        struct Untake(usize);
+        impl Drop for Untake {
+            fn drop(&mut self) {
+                let _ = crate::regions::untake(self.0);
+            }
+        }
+        let _untake = Untake(taken_start);
+
+        let (window, over_taken) = crate::regions::clamp_outside_taken(START + 0x800, START + 0x900, START, 0x4000);
+        assert!(!over_taken);
+        let (start, len) = window.expect("the ask is inside a gap the GPU does not own");
+        assert_eq!((start, len), (START, 0x10000));
+
+        let parts = copy_parts(start, start + len, true, false, || crate::regions::taken_in(start, start + len))
+            .expect("the window has a taken range to leave out");
+        let mut copied_ranges = Vec::new();
+        let copied = copy_guarded_parts(
+            parts,
+            crate::regions::guard_not_taken,
+            |lo, hi| {
+                copied_ranges.push((lo, hi));
+                hi - lo
+            },
+            |_, _| {},
+        );
+        assert_eq!(copied_ranges, vec![(START, taken_start), (taken_start + TAKEN_LEN, START + 0x10000)]);
+        assert_eq!(copied, 0x10000 - TAKEN_LEN);
+        assert!(crate::regions::guard_not_taken(taken_start, TAKEN_LEN).is_none());
     }
 }

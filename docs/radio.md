@@ -38,6 +38,22 @@ Without a radio folder, or with no songs in it, nothing changes in the game; the
 - **Same loudness.** Every song is brought to about the same loudness: from its ReplayGain tag when it has one, otherwise measured once in the background (the first start with many new songs takes a while for that; songs play meanwhile, some a little louder or softer). The results are kept in `.gains.tsv` in the radio folder.
 - **Sound output.** The radio plays on Windows' default sound output, beside the game's own sound, and follows a change of the default device.
 
+## On the game's radio wheel
+
+With `PALMLINE_RADIO_IN_MENU=1` your radio is not a sound of its own beside the game's but one more station on the game's own radio wheel, next to the game's stations, the way a community mod puts a music streaming app there:
+
+- **Picked on the wheel.** Open the radio wheel in a vehicle as usual: the station is at the wheel's end, named after the station of yours that plays (`Palmline Radio` until one has played), with Palmline's own icon (VI before a sunset; with `PALMLINE_RADIO_WHEEL_ICON=0`, or where it cannot go up, the icon of one of the game's stations). Pick it like any other; pick another station or "off" to leave it.
+- **Through the game's audio.** It plays from the car's speakers like the game's stations: with the game's radio volume, the car's sound, quieter from outside the car, paused with the game. Songs come out about as loud as the game's own (both at about -14 LUFS). The Volume row and `PALMLINE_RADIO_VOLUME` do not apply here; "Plays" ("always") neither: the game's radio is never switched off, ours is one of its stations.
+- **Song lines.** The wheel shows the song's title and artist (from the file's tags; the title is the file's name without them) as it does for the game's songs.
+- **Which of your stations.** The wheel has one station for the whole radio folder; `.` (the key) picks which of your stations it plays: station 1, 2, ..., then station 1 again (there is no "off": the wheel switches it off). The card in the corner says which, as without the switch.
+- **A live station.** As before: each of your stations runs on while you are not listening. A radio in the world that the game tunes to the station, or the car you got out of while it still plays, plays it too.
+
+The switch is read at the start: set it in `Palmline\bin\launch.ps1` (`$env:PALMLINE_RADIO_IN_MENU = '1'`) or put `radio_in_menu=1` in `menu_style.ini`. The car radio itself still has to be on (`PALMLINE_RADIO`, `F1` > Mods); turned off there while the game runs, the station stays on the wheel and is silent.
+
+Where it cannot go in (another game build; the game's code not as expected; the community mod `vi_radio` loaded, which does the same for its own station), the radio plays on Palmline's own output as without the switch, and one log line says why.
+
+How it works, in short: at the start Palmline takes over three small functions of the game (two that say which text the wheel shows for a song, one that looks a text up) and the first function of the game's wave players (which decode the radio's songs a mixer tick at a time). Once the game's radio has its stations, a copy of one of the game's stations that is not playing anything is added at the wheel's end, given the wheel row (name and icon) of a station that is not on the wheel. The game then plays a song of the copied station on it, as it would; after each mixer tick of that song its sound is written over with 256 frames of yours, raised by the song's headroom (which the game takes off again). The station's name and the song lines are texts of Palmline's that the game's text lookup gives out for the row's and the song's text keys. The icon: the row keeps the icon key of the station whose row it took (a station that is not on the wheel); when the wheel first shows the row, the game loads that icon into one of its texture slots, and Palmline puts a texture of its own there instead, made by the game's own texture function over Palmline's pixels (256 x 256, built into the program: `apps/palmline/assets/radio/wheel-icon.rgba`, converted once from `wheel-icon.png` by `tools/icon/wheel_icon.py`). When the game lets go of the slot (loading a save does), a new one goes up the next time the icon loads. If anything is not as expected, the row gets the borrowed icon back for the rest of the run and one log line says why.
+
 ## The key
 
 **`.`** (the period key) picks the next station: station 1, station 2, ..., off, station 1 again. The station's name shows for a few seconds on a card in the bottom left corner, drawn like the game's own menus (the plum card with a pink edge that the F1 menu and the benchmark use), and the song's title (from its tags, else its file name) whenever a new song begins. In the default mode with the game's radio on, the name shows with a reminder to switch the game's radio off.
@@ -72,15 +88,18 @@ Each change applies at once (a new DJ count from the next song on) and is kept i
 | `PALMLINE_RADIO_DJ_EVERY` | `0` to `100` | `2` | A DJ announcement or jingle after this many songs; `0` never. |
 | `PALMLINE_RADIO_VOLUME` | `0` to `100` | `70` | The radio's volume. |
 | `PALMLINE_RADIO_GAME_RADIO` | `off`, `any` | `off` | `any` ("always") replaces the game's radio: your station plays in any vehicle and the game's radio is switched off meanwhile, and on again once yours is off. |
+| `PALMLINE_RADIO_IN_MENU` | `0`, `1` | `0` | `1` puts the radio on the game's radio wheel as one station ([above](#on-the-games-radio-wheel)). Read at the start. |
+| `PALMLINE_RADIO_WHEEL_ICON` | `0`, `1` | `1` | With `PALMLINE_RADIO_IN_MENU=1`: `0` leaves the wheel row with the icon of one of the game's stations instead of Palmline's own. Read at the start (also `radio_wheel_icon=0` in `menu_style.ini`). |
 
 These go first over the F1 menu's choices. To set one with the bundled launchers, add it after the cleanup block in `Palmline\bin\launch.ps1`, e.g. `$env:PALMLINE_RADIO_VOLUME = '50'`; for all but the folder the F1 menu is the simpler way.
 
 ## Limits
 
 - Game build 1.0.2.1 only: the radio reads where the game keeps the player's vehicle and its radio switch, and those places are known for that build. With another build the key shows "Car radio: not available for this game build".
-- The radio is not part of the game's own mix: it does not get quieter in cutscenes or under dialogue, and has no in-car muffling.
+- The radio is not part of the game's own mix: it does not get quieter in cutscenes or under dialogue, and has no in-car muffling. On the game's radio wheel (`PALMLINE_RADIO_IN_MENU=1`) it is.
+- On the wheel: one station for all of yours (not one per folder), with one icon for all of them (Palmline's own, not your stations' covers); the controller has no button for the next of your stations (the key only).
 - On Linux the game's Windows build runs under Wine or Proton, where the radio's Windows sound output works as it is.
 
 ## In the log
 
-`radio: N stations in ...` at the start, `radio: game state: ...` when you get in or out of a vehicle or switch the game's radio, `radio: the game's radio switched off ...` / `... on again ...` when "always" replaces it, `radio: "<station>": <song>` for each song, and `radio: playing on "<device>"` when the sound output opens.
+`radio: N stations in ...` at the start (with `heard as one station on the game's radio wheel` when the switch is in), `radio: on the game's radio wheel (PALMLINE_RADIO_IN_MENU): hooks in` or `radio: not on the game's radio wheel (...)`, `radio: our station joined the game's radio wheel (slot N of M, ...)` a few seconds into the game, `radio: the wheel's name and song lines of our station are ours from now on (...)`, `radio: our own icon for our station's wheel row is ready` at the start and `radio: our own icon is on the wheel (slot entry ...)` the first time the wheel shows it (`radio: our own wheel icon is off ...` when it cannot, with the reason; `radio: the game released the icon's slot; ...` after a save is loaded), `radio: the game plays our station on its radio` / `radio: the game stopped playing our station (blocks ..., underruns ..., ...)`, `radio: game state: ...` when you get in or out of a vehicle or switch the game's radio, `radio: the game's radio switched off ...` / `... on again ...` when "always" replaces it, `radio: "<station>": <song>` for each song, and `radio: playing on "<device>"` when the sound output opens.

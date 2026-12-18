@@ -91,3 +91,13 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# The release build with one code generation unit per crate (`cargo build --profile release-cgu1
+# -p palmline`), in its own folder: the optimiser sees each crate whole, so calls between
+# modules of a crate (the recording path crosses `list`, `draw`, `descriptor`, `shadow`) can be
+# inlined as calls inside one are. The code does the same; it may only run faster. Builds of
+# the largest crates take several times longer, so it is not the release build until a
+# measurement says it is worth it.
+[profile.release-cgu1]
+inherits = "release"
+codegen-units = 1

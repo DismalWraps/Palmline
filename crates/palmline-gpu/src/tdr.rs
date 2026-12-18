@@ -28,12 +28,25 @@ pub(crate) struct Tdr {
 }
 
 impl Tdr {
-    pub(crate) fn read() -> Self {
+    /// The three values through `read_dword`, always.
+    fn read_raw_with(mut read_dword: impl FnMut(&str) -> Option<u32>) -> Self {
         Tdr {
-            level: dword("TdrLevel"),
-            delay: dword("TdrDelay"),
-            ddi_delay: dword("TdrDdiDelay"),
+            level: read_dword("TdrLevel"),
+            delay: read_dword("TdrDelay"),
+            ddi_delay: read_dword("TdrDdiDelay"),
         }
+    }
+
+    /// The values through `read_dword` on Windows; `None` under Wine, where
+    /// the host's kernel driver decides when a GPU is reset and Windows'
+    /// `GraphicsDrivers` values mean nothing, so they are not read, logged
+    /// or given as advice.
+    fn read_with(wine: bool, read_dword: impl FnMut(&str) -> Option<u32>) -> Option<Self> {
+        (!wine).then(|| Self::read_raw_with(read_dword))
+    }
+
+    pub(crate) fn read() -> Option<Self> {
+        Self::read_with(crate::host::on_wine(), dword)
     }
 
     /// What a hung GPU would do to the PC with these values, when that is
@@ -114,7 +127,7 @@ fn may_be_timeout(reason: Option<u32>) -> bool {
 /// `TdrDelay` is not expected to help, so nobody raises it for nothing. Reads only;
 /// never changes anything.
 pub(crate) fn note_removal(reason: Option<u32>) {
-    let tdr = Tdr::read();
+    let Some(tdr) = Tdr::read() else { return };
     if !may_be_timeout(reason) {
         tracing::error!(
             reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
@@ -137,9 +150,10 @@ pub(crate) fn note_removal(reason: Option<u32>) {
 }
 
 /// `TdrLevel`, `TdrDelay` and `TdrDdiDelay` as the registry has them (`None`:
-/// not set, Windows' default), for `palmline tdr`.
+/// not set, Windows' default), for `palmline tdr`. Read also under Wine: the
+/// command refuses there before it asks.
 pub fn read_values() -> [Option<u32>; 3] {
-    let tdr = Tdr::read();
+    let tdr = Tdr::read_raw_with(dword);
     [tdr.level, tdr.delay, tdr.ddi_delay]
 }
 
@@ -175,7 +189,7 @@ pub fn delete_value(name: &str) -> Result<(), u32> {
 /// Logs the values, and warns when a GPU hang would freeze the PC or stop
 /// it with a blue screen.
 pub(crate) fn log() {
-    let tdr = Tdr::read();
+    let Some(tdr) = Tdr::read() else { return };
     tracing::info!(
         level = %shown(tdr.level),
         delay = %shown(tdr.delay),
@@ -245,5 +259,38 @@ mod tests {
     fn shown_names_the_default() {
         assert_eq!(shown(None), "default");
         assert_eq!(shown(Some(60)), "60");
+    }
+
+    #[test]
+    fn windows_reads_all_three_values() {
+        let mut asked = Vec::new();
+        let tdr = Tdr::read_with(false, |name| {
+            asked.push(name.to_owned());
+            match name {
+                "TdrLevel" => Some(3),
+                "TdrDelay" => Some(10),
+                _ => None,
+            }
+        });
+        assert_eq!(
+            tdr,
+            Some(Tdr {
+                level: Some(3),
+                delay: Some(10),
+                ddi_delay: None,
+            })
+        );
+        assert_eq!(asked, ["TdrLevel", "TdrDelay", "TdrDdiDelay"]);
+    }
+
+    #[test]
+    fn wine_reads_no_value() {
+        let mut asked = 0;
+        let tdr = Tdr::read_with(true, |_| {
+            asked += 1;
+            Some(0)
+        });
+        assert_eq!(tdr, None);
+        assert_eq!(asked, 0);
     }
 }

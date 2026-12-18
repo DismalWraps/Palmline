@@ -1289,6 +1289,13 @@ pub(super) fn spawn_background_worker() -> bool {
                 super::contention::held_back(super::contention::LOOK_AGAIN);
                 continue;
             }
+            // Nor while the title's frames are under the line
+            // (`PALMLINE_PIPELINE_BACKGROUND_MIN_FPS`, off by default).
+            if !super::frame_pace::allows() {
+                std::thread::sleep(super::frame_pace::LOOK_AGAIN);
+                super::contention::held_back(super::frame_pace::LOOK_AGAIN);
+                continue;
+            }
             let p = next_background(slot);
             let asked = p.asked.load(Ordering::Relaxed) != u64::MAX;
             if boost_on_pop(lock, mark, &p, || {

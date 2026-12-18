@@ -508,7 +508,7 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    // Before the lock: the thread that makes textures ahead is started by
+    // Before the lock: the worker pool that makes textures ahead is started by
     // the run's first call here, not under the locks at its first texture.
     ahead_thread();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -543,7 +543,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 /// Puts `ops` on the queue `queued` (under its lock) and hands the
-/// textures they copy into or show to the thread that makes them ahead
+/// textures they copy into or show to the worker pool that makes them ahead
 /// of the drain ([`ahead`]).
 fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     let from = queued.len();
@@ -562,64 +562,72 @@ fn put(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
     }
 }
 
-/// Places held for the thread that makes textures ahead.
+/// Maximum workers in the [`ahead`] mip texture pre-creation pool.
+const AHEAD_MAX_WORKERS: usize = 4;
+/// Places held in the queue of the workers that make textures ahead.
 const AHEAD_PLACES: usize = 16384;
+/// Textures each of the pool's workers awake is left with before another is
+/// woken: a change queues a handful, which one worker that is still warm makes
+/// sooner than several woken for one each.
+const AHEAD_BACKLOG: usize = 16;
 
-/// Has the thread `palmline-mips-ahead` make `hosted`'s texture before the
+/// Has the `palmline-mips-ahead` worker pool make `hosted`'s texture before the
 /// drain that sends its copies needs it, so the submitting thread finds it
-/// made (`Host::mips_send`). Does not wait for a place in the thread's
-/// queue, nor for the thread to make anything: with no place left
-/// (diagnostics builds count the missed queue slot), or no thread, the drain
+/// made (`Host::mips_send`). Does not wait for a place in the workers'
+/// queue, nor for a worker to make anything: with no place left
+/// (diagnostics builds count the missed queue slot), or no pool, the drain
 /// makes it as
-/// before. The hand-over itself is the channel's (`try_send`): it shares
-/// the channel's synchronization with the thread's receive and wakes the
-/// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
-/// so a texture let go before the thread reaches it is not made and lives
-/// no longer.
+/// before. The hand-over itself pushes onto a shared queue: it shares the
+/// queue mutex with workers' pops and wakes the pool's lead worker if that
+/// sleeps, or another past [`AHEAD_BACKLOG`], so it is short, not free. It is
+/// sent as a `Weak`, so a texture let go before a worker reaches it is not
+/// made and lives no longer.
 ///
 /// Lock order: called under the handles' lock and the queue's ([`OPS`]);
-/// the channel is used last and only for the hand-over. The thread takes
-/// neither the handles' lock nor the queue's: it holds no lock of this
-/// module while it makes a texture.
+/// the work queue mutex is leaf-only and used only for the hand-over. The
+/// workers take neither the handles' lock nor `OPS`: they hold no lock of
+/// this module while making a texture.
 fn ahead(hosted: &Arc<Hosted>) {
     if hosted.settled() {
         return;
     }
-    if let Some(send) = ahead_thread()
-        && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
+    if let Some(queue) = ahead_thread()
+        && !queue.push(Arc::downgrade(hosted))
     {
         #[cfg(feature = "diagnostics")]
         AHEAD_NO_PLACE.fetch_add(1, Relaxed);
     }
 }
 
-/// The hand-over to the thread `palmline-mips-ahead` ([`ahead`]), which the
+type AheadQueue = std::sync::Arc<crate::work_queue::WorkQueue<Weak<Hosted>>>;
+
+/// The hand-over to the `palmline-mips-ahead` worker pool ([`ahead`]), which the
 /// first call starts: `None` when it could not be started. [`with_mips`]
 /// calls it ahead of the handles' lock, so the start (once a run) is paid
 /// by the run's first call into this module, with no lock of it held, and
-/// [`ahead`] finds the thread there.
-fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> {
-    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::sync_channel::<Weak<Hosted>>(AHEAD_PLACES);
-        let work = move || {
-            crate::host::frame_thread();
-            for hosted in receive {
+/// [`ahead`] finds the pool there.
+fn ahead_thread() -> Option<&'static AheadQueue> {
+    static POOL: OnceLock<Option<AheadQueue>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let workers = crate::work_queue::pool_workers(
+            crate::work_queue::available_parallelism(),
+            AHEAD_MAX_WORKERS,
+        );
+        crate::work_queue::spawn_pool(
+            "palmline-mips-ahead",
+            workers,
+            Some(AHEAD_PLACES),
+            AHEAD_BACKLOG,
+            crate::host::frame_thread,
+            |hosted: Weak<Hosted>| {
                 make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
-            }
-        };
-        match std::thread::Builder::new().name("palmline-mips-ahead".into()).spawn(work) {
-            Ok(_) => Some(send),
-            Err(e) => {
-                tracing::warn!("mip handles: no thread to make textures ahead, the drains make them: {e}");
-                None
-            }
-        }
-    });
-    thread.as_ref()
+            },
+        )
+    })
+    .as_ref()
 }
 
-/// Textures left to the drain because the queue of the thread that makes
+/// Textures left to the drain because the queue of the worker pool that makes
 /// them ahead had no place ([`ahead`]). Written under the queue's lock
 /// ([`OPS`]), so by one thread at a time; in diagnostics builds, for the drain
 /// line (`crate::texevents::DrainStats`).
@@ -632,7 +640,7 @@ pub(crate) fn ahead_no_place() -> u64 {
     AHEAD_NO_PLACE.load(Relaxed)
 }
 
-/// One texture for the thread that makes textures ahead: made with `make`
+/// One texture for the worker pool that makes textures ahead: made with `make`
 /// if it still lives and `settled` says none made it yet. Whether `make`
 /// ran.
 fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
@@ -1694,10 +1702,58 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+/// The title's streaming releases over the last frames, sampled at each
+/// look at the card's memory: the title has no area id to tell a large
+/// streaming change by, so a burst of released bytes stands in for one
+/// (`PALMLINE_KEPT_MIPS_RELEASE_TRIM`).
+#[derive(Default)]
+struct ReleaseWindow {
+    samples: [Option<(u64, usize)>; 16],
+    until: u64,
+}
+
+impl ReleaseWindow {
+    /// At `frame`, `total` bytes released so far (wrapping), the card's
+    /// memory `near_target` or not: whether the kept side is halved now.
+    /// [`RELEASE_BURST`] released within [`RELEASE_FRAMES`] near the target
+    /// halves it for [`RELEASE_HOLD`] frames; frames are absolute, so frames
+    /// with no look never stretch that.
+    fn observe(&mut self, frame: u64, total: usize, near_target: bool) -> bool {
+        let slot = frame as usize % self.samples.len();
+        if near_target
+            && self.samples.iter().flatten().any(|&(at, bytes)| {
+                frame.checked_sub(at).is_some_and(|age| age <= RELEASE_FRAMES) && total.wrapping_sub(bytes) >= RELEASE_BURST
+            })
+        {
+            self.until = frame.saturating_add(RELEASE_HOLD);
+            self.samples.fill(None);
+        }
+        self.samples[slot] = Some((frame, total));
+        near_target && frame < self.until
+    }
+}
+
+/// Released bytes within [`RELEASE_FRAMES`] that count as a large change.
+const RELEASE_BURST: usize = 128 << 20;
+const RELEASE_FRAMES: u64 = 16;
+/// Frames the kept side stays halved after one.
+const RELEASE_HOLD: u64 = 30;
+
+/// `PALMLINE_KEPT_MIPS_RELEASE_TRIM` (on unless an off word): after a
+/// large streaming release near the card's memory target the kept side is
+/// halved for a moment, so the textures no handle shows leave before the
+/// card goes over its budget.
+fn release_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::asked("PALMLINE_KEPT_MIPS_RELEASE_TRIM") != Some(false))
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
+    /// Recent streaming releases ([`ReleaseWindow`]).
+    releases: ReleaseWindow,
     by_name: HashMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
@@ -1832,6 +1888,20 @@ impl Store {
         (self.ceiling, self.high_tier) =
             kept_limit(figures.map(|f| f.target()), self.headroom, self.high_tier, kept_cap());
         self.limit = kept_limit_under(self.ceiling, crate::commit_pressure::current());
+        // A large streaming release near the target: half the kept side for
+        // a moment. An explicit cap is kept as it is; only textures no
+        // handle shows leave, oldest first, as at any trim.
+        if let Some(f) = figures
+            && kept_cap().is_none()
+            && release_trim_on()
+            && self.releases.observe(
+                frame,
+                crate::streamed::released_bytes(),
+                f.budget != 0 && f.used.saturating_add(f.reserve()) >= f.target(),
+            )
+        {
+            self.limit /= 2;
+        }
         self.trim_to_limit(frame);
         let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
@@ -1851,8 +1921,8 @@ impl Store {
         };
         let Some([heaps, taken]) = heap_bytes else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+        while let Some(why) = drop_reason(self.limit, self.kept_bytes, Some(Room { free, asked })) {
+            let Some(bytes) = self.drop_oldest(frame, why) else { break };
             free += bytes;
         }
     }
@@ -1872,26 +1942,46 @@ impl Store {
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
-        while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+        while let Some(why) = drop_reason(self.limit, self.kept_bytes, None) {
+            if self.drop_oldest(frame, why).is_none() {
                 break;
             }
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    /// The least recently kept texture leaves the store (counted, for
+    /// `why`): its bytes, none with nothing kept.
+    fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
+        crate::cardmem::kept_dropped(why, s.bytes);
         Some(s.bytes)
     }
+}
+
+/// The heaps' room at a look at the card ([`Store::trim`]): their free
+/// bytes (with those dropped that may not have gone yet) and the free bytes
+/// the card's target asks for.
+#[derive(Clone, Copy)]
+struct Room {
+    free: u64,
+    asked: u64,
+}
+
+/// Why the least recently kept texture leaves the store now, with the
+/// kept side's ceiling `limit` (zero: nothing is kept) and `kept` bytes
+/// kept, and the heaps' `room` at a look at the card; none: it stays. The
+/// ceiling is checked first, at every keep; the target only at a look.
+fn drop_reason(limit: u64, kept: u64, room: Option<Room>) -> Option<crate::cardmem::KeptDrop> {
+    use crate::cardmem::KeptDrop;
+    if limit == 0 || kept > limit {
+        return Some(KeptDrop::Ceiling);
+    }
+    room.filter(|r| r.free < r.asked).map(|_| KeptDrop::Target)
 }
 
 const MIN_RAM: u64 = 30 << 30;
@@ -2020,6 +2110,45 @@ fn kept_cap() -> Option<u64> {
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let mb: u64 = value?.trim().parse().ok()?;
     Some(mb.min(1 << 20) << 20)
+}
+
+#[cfg(test)]
+mod release_window_tests {
+    use super::ReleaseWindow;
+
+    const BURST: usize = 128 << 20;
+
+    #[test]
+    fn a_burst_needs_recent_samples_and_pressure_and_ends() {
+        let mut window = ReleaseWindow::default();
+        assert!(!window.observe(1, 0, true));
+        assert!(!window.observe(18, BURST, true));
+        assert!(!window.observe(19, 2 * BURST - 1, true));
+        assert!(!window.observe(20, 2 * BURST, false));
+        assert!(window.observe(21, 2 * BURST, true));
+        assert!(!window.observe(22, 2 * BURST, false));
+        assert!(window.observe(50, 2 * BURST, true));
+        assert!(!window.observe(51, 2 * BURST, true));
+    }
+
+    #[test]
+    fn a_window_ends_by_frame_number_even_with_no_look_between() {
+        let mut window = ReleaseWindow::default();
+        assert!(!window.observe(100, 0, true));
+        assert!(window.observe(116, BURST, true));
+        assert!(!window.observe(146, BURST, true));
+        // A long gap leaves no sample to date a new burst from.
+        assert!(!window.observe(200, 2 * BURST, true));
+        assert!(window.observe(201, 3 * BURST, true));
+    }
+
+    #[test]
+    fn the_counter_wrapping_keeps_the_threshold() {
+        let mut window = ReleaseWindow::default();
+        assert!(!window.observe(2, usize::MAX - 3, true));
+        assert!(!window.observe(3, 0, true));
+        assert!(window.observe(18, BURST - 4, true));
+    }
 }
 
 #[cfg(test)]
@@ -2176,6 +2305,39 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+
+#[cfg(test)]
+mod kept_drop_tests {
+    use super::{Room, drop_reason};
+    use crate::cardmem::KeptDrop;
+
+    const MB: u64 = 1 << 20;
+
+    /// A drop over the kept side's own ceiling is the ceiling's, also at a
+    /// look at the card where the heaps are short (the ceiling goes first):
+    /// only a kept side under its ceiling drops for the card's target.
+    #[test]
+    fn a_drop_is_the_ceilings_when_over_it_and_the_targets_only_under_it() {
+        let short = Some(Room { free: 10 * MB, asked: 50 * MB });
+        assert_eq!(drop_reason(320 * MB, 400 * MB, None), Some(KeptDrop::Ceiling));
+        assert_eq!(drop_reason(320 * MB, 400 * MB, short), Some(KeptDrop::Ceiling));
+        assert_eq!(drop_reason(320 * MB, 200 * MB, short), Some(KeptDrop::Target));
+        // No budget: the ceiling is zero and nothing is kept, whatever the
+        // heaps' room.
+        let roomy = Some(Room { free: 100 * MB, asked: 0 });
+        assert_eq!(drop_reason(0, 0, roomy), Some(KeptDrop::Ceiling));
+    }
+
+    /// Under the ceiling, with no look or with the room the target asks
+    /// for, nothing is dropped; at the ceiling is not over it.
+    #[test]
+    fn a_kept_side_under_its_ceiling_with_room_stays() {
+        assert_eq!(drop_reason(320 * MB, 200 * MB, None), None);
+        assert_eq!(drop_reason(320 * MB, 320 * MB, None), None);
+        assert_eq!(drop_reason(320 * MB, 200 * MB, Some(Room { free: 50 * MB, asked: 50 * MB })), None);
+    }
+}
+
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
@@ -3676,7 +3838,7 @@ mod make_ahead_tests {
     #[test]
     fn skips_a_texture_let_go_or_already_settled() {
         let calls = Cell::new(0);
-        // Let go before the thread reached it: not upgraded, not made.
+        // Let go before a worker reached it: not upgraded, not made.
         let gone = Arc::downgrade(&Arc::new(1u32));
         assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
         let never: Weak<u32> = Weak::new();

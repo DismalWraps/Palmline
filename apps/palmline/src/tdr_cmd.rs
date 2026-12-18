@@ -16,9 +16,25 @@
 //!
 //! Windows reads them at boot: a change takes effect after a restart.
 //!
+//! Under Wine these values decide nothing (the host's kernel driver resets
+//! a hung GPU), so the command refuses there before it reads or writes the
+//! registry.
+//!
 //! From larpcity/larp daf77783 (#4990, Kevin Rojo), GPL-3.0.
 
 use palmline_gpu::tdr::{self, DEFAULT_DDI_DELAY};
+
+/// Refuses the command under Wine, where Windows' `GraphicsDrivers` TDR
+/// values do not apply.
+fn check_host(wine: bool) -> anyhow::Result<()> {
+    if wine {
+        anyhow::bail!(
+            "Windows' GPU timeout values (TdrLevel, TdrDelay, TdrDdiDelay) do not apply under Wine: \
+             the host system's kernel driver decides when a hung GPU is reset"
+        );
+    }
+    Ok(())
+}
 
 /// The values `--delay` takes, seconds. Below 5 would leave driver calls
 /// less room than Windows' own `TdrDdiDelay` default.
@@ -71,6 +87,7 @@ fn partly(error: anyhow::Error, done: &[&str], what: &str) -> anyhow::Error {
 
 /// The `palmline tdr` command.
 pub fn command(delay: Option<u32>, remove: bool) -> anyhow::Result<()> {
+    check_host(palmline_core::wine::on_wine())?;
     let [level, now_delay, now_ddi] = tdr::read_values();
     if remove {
         let mut done: Vec<&str> = Vec::new();
@@ -161,5 +178,13 @@ mod tests {
         let said = format!("{second:#}");
         assert!(said.contains("TdrDelay was already set"), "{said}");
         assert!(said.contains("TdrDdiDelay: refused"), "{said}");
+    }
+
+    #[test]
+    fn wine_is_refused_and_windows_is_not() {
+        assert!(check_host(false).is_ok());
+        let said = format!("{:#}", check_host(true).unwrap_err());
+        assert!(said.contains("Wine"), "{said}");
+        assert!(said.contains("do not apply"), "{said}");
     }
 }

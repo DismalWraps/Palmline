@@ -32,6 +32,12 @@
 //!   `radio_dj_every`, `radio_key`, `radio_game_radio`); a `PALMLINE_RADIO*`
 //!   variable goes first and fixes its row. Off is the radio dropped: no
 //!   thread, no key (the game has it again), no sound, nothing shown.
+//! - `PALMLINE_RADIO_IN_MENU=1` (read at the start) puts the stations on
+//!   the game's own radio wheel instead, as one station heard through the
+//!   game's audio (`crate::radio_menu`); the key then picks which of ours
+//!   that station plays. When that cannot go in, the radio plays on
+//!   Palmline's own output as without the switch. Its row shows our own
+//!   icon there unless `PALMLINE_RADIO_WHEEL_ICON=0` (`radio_menu::icon`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -39,7 +45,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use palmline_gpu::overlay::{self, look::card::Card};
 use palmline_hle::modules::gameinput;
-use palmline_radio::{Notice, Radio, Settings};
+use palmline_radio::{Notice, Output, Radio, Settings};
 
 /// The key unless `PALMLINE_RADIO_KEY` names another: `.`, which neither
 /// Palmline's keys nor the game's keyboard controls take (and the station
@@ -52,7 +58,8 @@ pub(crate) const VOLUME: (&str, &str) = ("PALMLINE_RADIO_VOLUME", "radio_volume"
 pub(crate) const DJ_EVERY: (&str, &str) = ("PALMLINE_RADIO_DJ_EVERY", "radio_dj_every");
 pub(crate) const KEY: (&str, &str) = ("PALMLINE_RADIO_KEY", "radio_key");
 pub(crate) const GAME_RADIO: (&str, &str) = ("PALMLINE_RADIO_GAME_RADIO", "radio_game_radio");
-const SWITCHES: [(&str, &str); 5] = [ON, VOLUME, DJ_EVERY, KEY, GAME_RADIO];
+const SWITCHES: [(&str, &str); 7] =
+    [ON, VOLUME, DJ_EVERY, KEY, GAME_RADIO, crate::radio_menu::IN_MENU, crate::radio_menu::icon::SWITCH];
 
 /// The radio object's place in this build, made absolute.
 struct Reader {
@@ -173,6 +180,16 @@ pub fn start(blake3_hex: &str, base: usize, size: usize, data_dir: &Path) {
         gameinput::set_app_key_vk(key);
         return;
     }
+    if crate::radio_menu::asked(switch(crate::radio_menu::IN_MENU.0).as_deref())
+        && let Err(why) = crate::radio_menu::install(
+            blake3_hex,
+            base,
+            size,
+            crate::radio_menu::icon::wanted(switch(crate::radio_menu::icon::SWITCH.0).as_deref()),
+        )
+    {
+        tracing::warn!("radio: not on the game's radio wheel ({why}); it plays on Palmline's own output instead");
+    }
     if let Err(why) = launch(settings, key) {
         tracing::info!("radio: {why}; nothing plays");
     }
@@ -181,17 +198,22 @@ pub fn start(blake3_hex: &str, base: usize, size: usize, data_dir: &Path) {
 /// Starts the radio's threads with `settings`, gives it the key `key` and logs what plays.
 fn launch(settings: Settings, key: u8) -> Result<(), String> {
     let (dir, dj_every, volume, any) = (settings.root.clone(), settings.dj_every, settings.volume, settings.ignore_game_radio);
-    let radio = Radio::start(settings, notify)?;
+    let output = crate::radio_menu::feed().map_or(Output::System, Output::Game);
+    let radio = Radio::start_with(settings, notify, output)?;
+    let heard = if radio.in_game() {
+        "as one station on the game's radio wheel, through the game's audio at the game's radio volume".to_owned()
+    } else {
+        format!("in a vehicle {}; volume {volume}", if any { always() } else { "while the game's own radio is off" })
+    };
     tracing::info!(
-        "radio: {} stations in {} ({}); {} cycles them and off (now {}); DJ or jingle every {} songs; volume {volume}; heard in a \
-         vehicle {}",
+        "radio: {} stations in {} ({}); {} cycles them{} (now {}); DJ or jingle every {} songs; heard {heard}",
         radio.names().len(),
         dir.display(),
         radio.names().join(", "),
         gameinput::key_name(key),
+        if radio.in_game() { "" } else { " and off" },
         radio.picked().map_or_else(|| "off".to_owned(), |n| format!("\"{n}\"")),
         if dj_every == 0 { "never".to_owned() } else { dj_every.to_string() },
-        if any { always() } else { "while the game's own radio is off" },
     );
     *lock(&RADIO) = Some(Arc::new(radio));
     gameinput::set_app_key_vk(key);
@@ -228,7 +250,10 @@ pub(crate) fn tick() {
         *last = Some(now);
     }
     let state = game_state(r);
-    if let (Some(switch), Some((vehicle, on, _))) = (switch, state) {
+    // On the game's radio wheel: heard while the game plays our station
+    // there; the game's radio is never switched (ours is one of its stations).
+    let in_game = radio.as_ref().is_some_and(|r| r.in_game());
+    if let (Some(switch), Some((vehicle, on, _)), false) = (switch, state, in_game) {
         let replace = radio.as_ref().is_some_and(|r| r.ignore_game_radio() && r.picked().is_some());
         let turn = lock(&REPLACE).step(replace, vehicle, on);
         if let Some(turn) = turn {
@@ -237,7 +262,11 @@ pub(crate) fn tick() {
     }
     let Some(radio) = radio else { return };
     let (vehicle, on, _) = state.unwrap_or((0, false, false));
-    radio.game(vehicle != 0, on);
+    if in_game {
+        radio.game(crate::radio_menu::tick(Some(&*radio)).unwrap_or(false), false);
+    } else {
+        radio.game(vehicle != 0, on);
+    }
     radio.hold(palmline_hle::settings::pause_wanted());
     let code = match state {
         Some((v, o, s)) => u8::from(v != 0) | u8::from(o) << 1 | u8::from(s) << 2,
@@ -542,7 +571,7 @@ fn turn_game_radio(switch: &Switch, turn: Turn) {
 /// works out the extent of the region around the address, and in the
 /// title's huge regions that walk took milliseconds a call, several a
 /// frame (the frame rate halved with the radio on).
-fn read<T: Copy>(address: usize) -> Option<T> {
+pub(crate) fn read<T: Copy>(address: usize) -> Option<T> {
     if address < 0x1_0000 || address.checked_add(size_of::<T>()).is_none() {
         return None;
     }

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use crate::decode::Source;
 use crate::files::{self, Gains};
 use crate::gain::{CROSSFADE, DUCK_DB, DUCK_DOWN, DUCK_UP, FADE, Fader, RATE, db_to_gain, equal_power, replaygain_db, soft_clip};
-use crate::output::Ring;
+use crate::output::Queue;
 use crate::scan::{Station, file_title};
 use crate::schedule::{Between, Clock, Rng, pick_clip};
 use crate::{Notice, Notify, Shared};
@@ -90,6 +90,10 @@ struct Voice {
     /// Frames of silence before it starts.
     delay: usize,
     line: String,
+    /// What the game's radio shows of it: the title (or the file's name)
+    /// and the artist.
+    title: String,
+    artist: Option<String>,
 }
 
 impl Voice {
@@ -100,7 +104,9 @@ impl Voice {
         }
         let gain = lib.gain(path, src.tags().replaygain);
         let line = src.tags().line(&file_title(path));
-        Ok(Voice { src, song, gain, level: Fader::at(level), start, played: 0, delay: 0, line })
+        let title = src.tags().title.clone().unwrap_or_else(|| file_title(path));
+        let artist = src.tags().artist.clone();
+        Ok(Voice { src, song, gain, level: Fader::at(level), start, played: 0, delay: 0, line, title, artist })
     }
 
     fn at(&self) -> f64 {
@@ -150,7 +156,7 @@ struct On {
 pub(crate) struct Engine {
     pub lib: Library,
     pub shared: Arc<Shared>,
-    pub ring: Arc<Ring>,
+    pub ring: Arc<dyn Queue>,
     pub notify: Notify,
     pub rng: Rng,
     pub clocks: Vec<Clock>,
@@ -166,7 +172,7 @@ pub(crate) struct Engine {
 }
 
 impl Engine {
-    pub fn new(lib: Library, shared: Arc<Shared>, ring: Arc<Ring>, notify: Notify) -> Engine {
+    pub fn new(lib: Library, shared: Arc<Shared>, ring: Arc<dyn Queue>, notify: Notify) -> Engine {
         let dj_every = shared.dj_every.load(Ordering::Acquire);
         let mut rng = Rng::new(seed());
         let clocks = lib
@@ -208,7 +214,7 @@ impl Engine {
             self.step();
             std::thread::sleep(Duration::from_millis(5));
         }
-        self.ring.active.store(false, Ordering::Release);
+        self.ring.set_active(false);
     }
 
     fn step(&mut self) {
@@ -246,7 +252,7 @@ impl Engine {
             self.tune(st);
         }
         let Some(on_station) = self.on.as_ref().map(|o| o.station) else {
-            self.ring.active.store(!self.ring.is_empty(), Ordering::Release);
+            self.ring.set_active(self.ring.len() > 0);
             return;
         };
         let heard = wanted == Some(on_station) && ticking;
@@ -259,10 +265,10 @@ impl Engine {
                 self.off();
             }
             // Held (the game does not run): nothing is decoded until it does.
-            self.ring.active.store(!self.ring.is_empty(), Ordering::Release);
+            self.ring.set_active(self.ring.len() > 0);
             return;
         }
-        self.ring.active.store(true, Ordering::Release);
+        self.ring.set_active(true);
         while self.ring.len() < LEAD {
             if !self.render() {
                 break;
@@ -322,6 +328,10 @@ impl Engine {
         });
         self.master = Fader::at(0.0);
         self.master.to(1.0, FADE);
+        self.ring.tuned();
+        if let Some(v) = self.on.as_ref().and_then(|o| o.song.as_ref()) {
+            self.shared.now_playing(&name, &v.title, v.artist.as_deref());
+        }
         self.show(Notice::Song { station: name, song: line });
     }
 
@@ -373,7 +383,8 @@ impl Engine {
             self.retry_at = Some(Instant::now() + RETRY);
             return false;
         }
-        let volume = crate::gain::volume_gain(self.shared.volume.load(Ordering::Acquire));
+        // Through the game its own radio volume applies, not ours.
+        let volume = if self.shared.in_game { 1.0 } else { crate::gain::volume_gain(self.shared.volume.load(Ordering::Acquire)) };
         for out in self.block.iter_mut() {
             let m = self.master.step() * volume;
             let duck = on.duck.step();
@@ -495,6 +506,7 @@ impl Engine {
     fn started(&mut self, st: usize, v: &Voice) {
         let name = self.lib.stations[st].name.clone();
         tracing::info!("radio: \"{name}\": {}", v.line);
+        self.shared.now_playing(&name, &v.title, v.artist.as_deref());
         if self.master.target() > 0.0 {
             self.show(Notice::Song { station: name, song: v.line.clone() });
         }
@@ -510,6 +522,7 @@ fn seed() -> u64 {
 mod tests {
     use super::*;
     use crate::scratch::Scratch;
+    use crate::output::Ring;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 
     static SEEN: Mutex<Vec<Notice>> = Mutex::new(Vec::new());
@@ -547,6 +560,8 @@ mod tests {
             volume: AtomicU32::new(100),
             dj_every: AtomicU32::new(1),
             stop: Arc::new(AtomicBool::new(false)),
+            in_game: false,
+            now: Mutex::new(None),
         });
         let ring = Arc::new(Ring::default());
         let mut e = Engine::new(lib, shared.clone(), ring.clone(), note);
@@ -577,5 +592,48 @@ mod tests {
         assert!(e.on.is_none(), "stopped after the fade");
         assert!(!ring.active.load(Ordering::Acquire) || !ring.is_empty());
         assert!(e.clocks[0].at > 0.0);
+    }
+
+    /// Through the game: the frames go to the game's feed at full level
+    /// (the volume is the game's), and what plays is there for its radio
+    /// to show.
+    #[test]
+    fn through_the_game_the_feed_gets_the_station() {
+        let s = Scratch::new("engine-game");
+        let path = s.0.join("S/Some Song.wav");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::decode::tests::write_wav(&path, 48_000, 2.0, 0.3);
+        let stations = crate::scan::stations(&s.0);
+        let lib = Library { root: s.0.clone(), stations, gains: Default::default(), heard: Default::default() };
+        let shared = Arc::new(Shared {
+            selected: AtomicUsize::new(1),
+            presses: AtomicU32::new(0),
+            stations: 1,
+            in_vehicle: AtomicBool::new(true),
+            game_radio_on: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            last_tick: AtomicU64::new(0),
+            epoch: Instant::now(),
+            ignore_game_radio: AtomicBool::new(false),
+            volume: AtomicU32::new(0),
+            dj_every: AtomicU32::new(0),
+            stop: Arc::new(AtomicBool::new(false)),
+            in_game: true,
+            now: Mutex::new(None),
+        });
+        let feed = Arc::new(crate::feed::GameFeed::default());
+        let mut e = Engine::new(lib, shared.clone(), feed.clone(), note);
+        let (mut l, mut r) = ([0.0f32; 256], [0.0f32; 256]);
+        let mut loudest = 0.0f32;
+        for _ in 0..40 {
+            shared.last_tick.store(shared.epoch.elapsed().as_millis() as u64 + 1, Ordering::Release);
+            e.step();
+            while feed.queued() > 1024 && feed.take(&mut l, &mut r) {
+                loudest = l.iter().fold(loudest, |m, x| m.max(x.abs()));
+            }
+        }
+        assert!(loudest > 0.1, "heard at the game's level whatever our volume: {loudest}");
+        let now = shared.now.lock().unwrap().clone().unwrap();
+        assert_eq!((now.station.as_str(), now.title.as_str(), now.artist), ("S", "Some Song", None));
     }
 }

@@ -1609,7 +1609,8 @@ fn store() -> &'static Mutex<LiveStore> {
                 pad_remaps = 0,
                 "no controls.ini at the path the environment names (default keybinds in use); the F1 menu saves there"
             ),
-            None => tracing::warn!(
+            // Default keys are the usual case, not a fault: no warning.
+            None => tracing::info!(
                 searched = %file.tried.join("; "),
                 entries = 0,
                 pad_remaps = 0,

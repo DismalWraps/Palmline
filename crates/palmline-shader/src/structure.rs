@@ -104,6 +104,39 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// An atom's number xor this is its variable, and a smaller variable is nearer the root:
+    /// 0 for the earliest atom at the root, [`NEWEST_FIRST`] for the latest.
+    flip: u32,
+}
+
+/// [`Bools::flip`] for a later atom nearer the root. A branch tests an atom made after those
+/// of the conditions it is nested in: `reach and test` is then a node or two on top of
+/// `reach`, where the other order copies all of `reach` to put the test below it, for every
+/// block. Taken by [`structure_wide`] with `PALMLINE_LANE_ORDER=newest`
+/// ([`newest_first_asked`]).
+const NEWEST_FIRST: u32 = u32::MAX >> 1;
+
+/// Whether `PALMLINE_LANE_ORDER` asks for the structurisation's table with the latest atom
+/// at the root ([`NEWEST_FIRST`]): `newest` does, anything else (unset) keeps the earliest
+/// at the root. The functions are the same either way, but the code made from them can
+/// differ (a program whose case splits ran out in [`Bools::meet`] in the other order comes
+/// out smaller), so it is off by default; part of the shader cache's key
+/// ([`crate::SWITCHES`]).
+pub fn newest_first_asked() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NEWEST_FIRST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("PALMLINE_LANE_ORDER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("newest"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`newest_first_asked`] on this thread, whatever the variable says.
+    pub(crate) static TEST_NEWEST_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -242,7 +275,25 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            flip: 0,
         }
+    }
+
+    /// Whether the latest atom is at the root ([`NEWEST_FIRST`]).
+    pub(crate) fn newest_first(&self) -> bool {
+        self.flip == NEWEST_FIRST
+    }
+
+    /// An empty table of each order.
+    #[cfg(test)]
+    pub(crate) fn in_both_orders() -> [Self; 2] {
+        [0, NEWEST_FIRST].map(|flip| Bools { flip, ..Bools::new() })
+    }
+
+    /// The place of variable `v` among this table's variables, the root's first: a dense
+    /// index below the number of atoms, in either order.
+    fn rank(&self, v: u32) -> usize {
+        if self.flip == 0 { v as usize } else { self.atoms.len() - 1 - (v ^ self.flip) as usize }
     }
 
     /// `Bools::new()` in place, keeping the capacity of every table (never iterated, so
@@ -259,9 +310,16 @@ impl Bools {
     }
 
     /// An empty table that has a variable for each atom of `self`, a later atom nearer
-    /// the root (here, it is the other way round).
+    /// the root.
     fn reversed(&self) -> Self {
         let mut b = Bools::new();
+        if self.flip == NEWEST_FIRST {
+            b.atoms = self.atoms.clone();
+            b.born = self.born.clone();
+            b.ids = self.ids.clone();
+            b.flip = self.flip;
+            return b;
+        }
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
@@ -279,6 +337,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            flip: self.flip,
         }
     }
 
@@ -309,7 +368,7 @@ impl Bools {
         let (v, lo, hi) = other.nodes[x.0 as usize];
         let lo = self.import_bounded(other, lo, memo, limit)?;
         let hi = self.import_bounded(other, hi, memo, limit)?;
-        let var = self.ids[&other.atoms[v as usize]];
+        let var = self.ids[&other.atoms[(v ^ other.flip) as usize]] ^ self.flip;
         let var = self.mk_bounded(var, Bool::FALSE, Bool::TRUE, limit)?;
         let r = self.ite_bounded(var, hi, lo, limit)?;
         memo.insert(x, r);
@@ -424,14 +483,14 @@ impl Bools {
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
-        (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+        (v != TERMINAL).then(|| (self.atoms[(v ^ self.flip) as usize], lo, hi))
     }
 
-    /// The atoms `b` depends on, in variable order.
+    /// The atoms `b` depends on, the earliest first.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
-        let mut vars = self.vars(b);
-        vars.sort_unstable();
-        vars.into_iter().map(|v| self.atoms[v as usize]).collect()
+        let mut atoms: Vec<u32> = self.vars(b).into_iter().map(|v| v ^ self.flip).collect();
+        atoms.sort_unstable();
+        atoms.into_iter().map(|a| self.atoms[a as usize]).collect()
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
@@ -451,13 +510,13 @@ impl Bools {
         vars
     }
 
-    fn atom(&mut self, atom: Atom, born: usize) -> Bool {
+    pub(crate) fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
             self.born.push(born);
             (self.atoms.len() - 1) as u32
         });
-        self.mk(v, Bool::FALSE, Bool::TRUE)
+        self.mk(v ^ self.flip, Bool::FALSE, Bool::TRUE)
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
@@ -848,7 +907,7 @@ impl Bools {
         }
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
+        let r = if self.born[(v ^ self.flip) as usize] >= from {
             self.or(lo, hi)
         } else {
             self.mk(v, lo, hi)
@@ -883,7 +942,13 @@ impl Bools {
     /// The variable of `atom` as a boolean, if any function so far depends on it.
     pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
         let v = *self.ids.get(&atom)?;
-        Some(self.mk(v, Bool::FALSE, Bool::TRUE))
+        Some(self.mk(v ^ self.flip, Bool::FALSE, Bool::TRUE))
+    }
+
+    /// `b` where `atom`, which it depends on, is `value`.
+    pub(crate) fn with(&mut self, b: Bool, atom: Atom, value: bool) -> Bool {
+        let v = self.ids[&atom] ^ self.flip;
+        self.restrict(b, v, value, &mut Map::default())
     }
 
     /// `b` with the variable `var` (a [`Self::var`]) replaced by the function `f`.
@@ -910,7 +975,7 @@ impl Bools {
             }
             let lo = go(s, lo, gone, memo);
             let hi = go(s, hi, gone, memo);
-            let r = if gone(s.born[v as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
+            let r = if gone(s.born[(v ^ s.flip) as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
             memo.insert(b, r);
             r
         }
@@ -931,7 +996,8 @@ impl Bools {
         if n == 0 {
             return Some(Vec::new());
         }
-        let root_v = self.nodes[known.0 as usize].0 as usize;
+        // (each variable by its rank: dense, in the table's order)
+        let root_v = self.rank(self.nodes[known.0 as usize].0);
         let mut branch_seen = vec![0u8; n];
         let mut diff = vec![0i32; n + 1];
         if root_v > 0 {
@@ -946,7 +1012,7 @@ impl Bools {
             if v == TERMINAL {
                 continue;
             }
-            let vu = v as usize;
+            let vu = self.rank(v);
             for (child, bit) in [(lo, 1u8), (hi, 2u8)] {
                 if child == Bool::FALSE {
                     continue;
@@ -958,7 +1024,7 @@ impl Bools {
                     if visited.insert(child) {
                         stack.push(child);
                     }
-                    self.nodes[child.0 as usize].0 as usize
+                    self.rank(self.nodes[child.0 as usize].0)
                 };
                 if vu + 1 < cv {
                     diff[vu + 1] += 1;
@@ -990,7 +1056,7 @@ impl Bools {
         if let Some(&r) = memo.get(&b) {
             return r;
         }
-        let r = match forced.get(bv as usize).copied().unwrap_or(0) {
+        let r = match forced.get(self.rank(bv)).copied().unwrap_or(0) {
             1 => self.restrict_many(lo, forced, memo),
             2 => self.restrict_many(hi, forced, memo),
             _ => {
@@ -1243,7 +1309,20 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
     let _zone = palmline_tracy::zone!("shader: structurise");
+    if !newest_first_asked() {
+        return structure_in(program, wide, 0);
+    }
+    // (a later atom nearer the root makes far smaller tables, but for a few programs)
+    match structure_in(program, wide, NEWEST_FIRST) {
+        Err(e) if e == TOO_LARGE => structure_in(program, wide, 0),
+        r => r,
+    }
+}
+
+/// [`structure_wide`] with its table in the order `flip` ([`Bools::flip`]).
+fn structure_in(program: &Program, wide: &HashSet<usize>, flip: u32) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.b.flip = flip;
     l.wide = wide.clone();
     for &b in wide {
         if let Some(slot) = l.wide_bits.get_mut(b) {
@@ -2527,6 +2606,84 @@ mod tests {
         let mut fresh = Bools::new();
         same_as_reference(&mut fresh, 0xE703_7ED1_A0B4_28DB, 9, 4_000, usize::MAX);
         assert_eq!(b.nodes, fresh.nodes);
+    }
+
+    /// Whether `b` holds where the atoms are the bits of `lanes`.
+    fn holds(b: &Bools, mut x: Bool, lanes: u32) -> bool {
+        while let Some((atom, lo, hi)) = b.node(x) {
+            let Atom::Lane(Value(a)) = atom else { panic!("{atom:?}") };
+            x = if lanes >> a & 1 != 0 { hi } else { lo };
+        }
+        x == Bool::TRUE
+    }
+
+    /// Whether the lowering makes the same code of `x` of `a` and of `y` of `b`.
+    fn alike(a: &Reordered, x: Bool, b: &Reordered, y: Bool) -> bool {
+        match (a.node(x), b.node(y)) {
+            (None, None) => x == y,
+            (Some((p, l, h)), Some((q, m, i))) => p == q && alike(a, l, b, m) && alike(a, h, b, i),
+            _ => false,
+        }
+    }
+
+    /// Either order gives the same functions: of every operation the structurisation uses,
+    /// what holds where, the atoms each depends on, what each forces, and each again in the
+    /// lowering's table.
+    #[test]
+    fn either_order_gives_the_same_functions() {
+        const ATOMS: u32 = 7;
+        let [mut old, mut new] = Bools::in_both_orders();
+        let mut pool = vec![(Bool::FALSE, Bool::FALSE), (Bool::TRUE, Bool::TRUE)];
+        for a in 0..ATOMS {
+            let atom = Atom::Lane(Value(a));
+            pool.push((old.atom(atom, a as usize), new.atom(atom, a as usize)));
+        }
+        let mut state = 0x2545_F491_4F6C_DD1D;
+        for step in 0..600 {
+            let mut pick = || pool[next(&mut state) as usize % pool.len()];
+            let (f, g, h) = (pick(), pick(), pick());
+            let a = next(&mut state) as u32 % ATOMS;
+            let on = |b: &mut Bools, f: Bool, g: Bool, h: Bool| match step % 6 {
+                0 => b.and(f, g),
+                1 => b.xor(f, g),
+                2 => b.ite(f, g, h),
+                3 => b.given(f, g),
+                4 => b.forget(f, a as usize, &mut Map::default()),
+                _ => b.with(f, Atom::Lane(Value(a)), step % 12 == 5),
+            };
+            let (x, y) = (on(&mut old, f.0, g.0, h.0), on(&mut new, f.1, g.1, h.1));
+            for lanes in 0..1 << ATOMS {
+                assert_eq!(holds(&old, x, lanes), holds(&new, y, lanes), "step {step}");
+            }
+            assert_eq!(old.support(x), new.support(y));
+            assert_eq!(old.implies(f.0, g.0), new.implies(f.1, g.1));
+            assert_eq!(old.meet(&[(f.0, true), (g.0, false)]), new.meet(&[(f.1, true), (g.1, false)]));
+            pool.push((x, y));
+        }
+        let (mut a, mut b) = (Reordered::new(&old), Reordered::new(&new));
+        for &(x, y) in &pool {
+            let (x, y) = (a.import(&old, x).unwrap(), b.import(&new, y).unwrap());
+            assert!(alike(&a, x, &b, y));
+        }
+    }
+
+    /// A block's condition under one more test costs a node or two, however large it is: the
+    /// other order copies all of it.
+    #[test]
+    fn a_later_test_shares_the_condition_it_is_under() {
+        let grown = Bools::in_both_orders().map(|mut b| {
+            let mut reach = Bool::FALSE;
+            for n in 0..64 {
+                let [x, y] = [2 * n, 2 * n + 1].map(|v| b.atom(Atom::Lane(Value(v)), v as usize));
+                let odd = b.xor(x, y);
+                reach = b.xor(reach, odd);
+            }
+            let test = b.atom(Atom::Lane(Value(128)), 128);
+            let before = b.nodes.len();
+            b.and(reach, test);
+            b.nodes.len() - before
+        });
+        assert!(grown[0] > 200 && grown[1] <= 2, "{grown:?}");
     }
 
     #[test]

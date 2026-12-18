@@ -810,6 +810,25 @@ pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 12] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 12];
 
+/// Counts one constant view in [`CARD_CONSTANTS`] at `at`. Only diagnostics builds count: the
+/// counts are said on a debug line, which a release build never logs, and every recording thread
+/// adds to these few words at every table's constant view of a draw.
+#[inline]
+pub(crate) fn card_constant(at: usize) {
+    #[cfg(feature = "diagnostics")]
+    CARD_CONSTANTS[at].fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = at;
+}
+
+/// Counts one view read in place in [`CONSTANTS_IN_PLACE`] (diagnostics builds, as
+/// [`card_constant`]).
+#[inline]
+pub(crate) fn constant_in_place() {
+    #[cfg(feature = "diagnostics")]
+    CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Whether a title buffer copy (`Step::Copy`) whose source bytes a
 /// flight's shaders write is done on the card in queue order instead of
 /// settling the submission (with the relay's exact mode).

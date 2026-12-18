@@ -112,7 +112,7 @@ mod intel_tests;
 #[cfg(test)]
 mod partial_wave_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, rules_for, rules_for_program};
 
 /// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.
 pub fn container_hash(c: &Container<'_>) -> u64 {
@@ -261,7 +261,8 @@ pub fn join_edges() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `PALMLINE_SHADER_OPT`:
-/// - unset: the established passes (`127`); handle hoisting is opt-in.
+/// - unset: the established passes and native 16-bit floats (`1151`, where the
+///   host device passed the check; elsewhere as `127`); handle hoisting is opt-in.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -280,8 +281,12 @@ pub fn join_edges() -> bool {
 ///   keeps it off, `639` enables it with the established passes, `1023`
 ///   enables all passes above).
 ///   1024 16-bit float code in SM 6.2 `half` where the host device passed
-///   the check at start ([`host_native16`]; opt-in: `1151` enables it with
-///   the established passes, `2047` with every pass).
+///   the check at start ([`host_native16`]; on when the variable is unset,
+///   `127` turns it off).
+///   2048 small two-way branches of plain scalar arithmetic that only pick
+///   a value folded to selects, 4096 cheap scalar arithmetic moved down to
+///   the block that dominates its uses (both opt-in). `8191`
+///   requests every pass, `7167` every pass but native 16-bit floats.
 ///
 /// Part of the translation: the shader cache keys on it (`palmline-gpu`'s
 /// does).
@@ -380,8 +385,8 @@ fn parse_shader_number(value: Option<&str>) -> Option<u128> {
     Some(acc)
 }
 
-/// `PALMLINE_SHADER_OPT`'s value; the established passes when it is unset or
-/// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
+/// `PALMLINE_SHADER_OPT`'s value; the established passes and native FP16
+/// ([`bitcode::opt::UNSET`], `1151`) when it is unset or unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
 /// The bitmask is folded in `u32` (wrapping), so a bitmask past `u32::MAX`
 /// keeps its low pass bits -- the documented contract in
 /// `docs/environment-variables.md` -- instead of falling back to the
@@ -389,15 +394,15 @@ fn parse_shader_number(value: Option<&str>) -> Option<u128> {
 /// the same way, rather than saturating to all-ones).
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let Some((digits, radix)) = shader_number_digits(value) else {
-        return bitcode::opt::DEFAULT;
+        return bitcode::opt::UNSET;
     };
     if digits.is_empty() {
-        return bitcode::opt::DEFAULT;
+        return bitcode::opt::UNSET;
     }
     let mut low: u32 = 0;
     for c in digits.chars() {
         let Some(d) = c.to_digit(radix) else {
-            return bitcode::opt::DEFAULT;
+            return bitcode::opt::UNSET;
         };
         low = low.wrapping_mul(radix).wrapping_add(d);
     }
@@ -1197,7 +1202,7 @@ pub(crate) fn with_colour_out<R>(scrub: bool, clamp: bool, f: impl FnOnce() -> R
 
 #[cfg(test)]
 mod shader_env_tests {
-    use super::bitcode::opt::{ALL, DEFAULT};
+    use super::bitcode::opt::{ALL, UNSET};
     use super::{DEFAULT_LOOP_LIMIT, parse_loop_limit, parse_shader_opt};
 
     #[test]
@@ -1216,8 +1221,8 @@ mod shader_env_tests {
         assert_eq!(parse_shader_opt(Some("4294967312")), 16);
         assert_eq!(parse_shader_opt(Some("0x100000010")), 16);
         assert_eq!(parse_shader_opt(Some("4294967295")), ALL);
-        assert_eq!(parse_shader_opt(None), DEFAULT);
-        assert_eq!(parse_shader_opt(Some("junk")), DEFAULT);
+        assert_eq!(parse_shader_opt(None), UNSET);
+        assert_eq!(parse_shader_opt(Some("junk")), UNSET);
         // Past `u128::MAX` (`2^128`): the low 32 bits are still the low
         // pass bits, so truncation is the same at this width -- not the
         // fallback, and not a saturating all-ones mask.
@@ -1482,16 +1487,45 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     crate::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
+        .find(translated_stage)
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })
+}
+
+/// Whether [`translate`] translates a program of `p`'s stage.
+fn translated_stage(p: &NativeProgram) -> bool {
+    matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms)
+}
+
+/// The program of a container's programs (`crate::native_programs` of its DXIL part) that
+/// [`translate`] translates; `None` if it has none ([`translate`] then fails).
+pub fn translated_of(programs: &[NativeProgram]) -> Option<&NativeProgram> {
+    programs.iter().find(|p| translated_stage(p))
+}
+
+/// [`translate`] (with `quad_masked`, [`translate_quad_masked`]) of a container already parsed
+/// (`c`, from `container`), with its hash ([`container_hash`]) and its programs
+/// (`crate::native_programs` of its DXIL part), so that a caller that has them does not parse
+/// and unpack the container again. The same result as theirs.
+pub fn translate_parsed(
+    container: &[u8],
+    c: &Container<'_>,
+    hash: u64,
+    programs: &[NativeProgram],
+    quad_masked: bool,
+) -> Result<HostShader, ShaderError> {
+    match translated_of(programs) {
+        Some(native) => {
+            let _zone = palmline_tracy::zone!("shader: translate");
+            let run = || translate_native(c, hash, native, false, false).map(|(shader, _)| shader);
+            if quad_masked { lower::with_quad_mask(run) } else { run() }
+        }
+        // (its error, as they give it)
+        None if quad_masked => translate_quad_masked(container),
+        None => translate(container),
+    }
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -1614,6 +1648,17 @@ impl NoLiveQuads {
         }
     }
 
+    /// Whether any program is taken on a host (`host`, [`live_quads_host`]): what
+    /// `PALMLINE_KILLS_GO_ON` has to pick among ([`kills_go_on_key`]).
+    fn any(&self, host: bool) -> bool {
+        match self {
+            NoLiveQuads::ByHost => host,
+            NoLiveQuads::None => false,
+            NoLiveQuads::All => true,
+            NoLiveQuads::Named(named) => !named.is_empty(),
+        }
+    }
+
     /// What the translation cache keys: nothing when no program is taken, so the keys of
     /// the hosts and runs it changes nothing for stay as they were.
     fn key(&self, host: bool) -> Option<String> {
@@ -1667,6 +1712,202 @@ fn live_quads_host_for(amd: bool, intel: bool, wine: bool) -> bool {
     (amd || intel) && !wine
 }
 
+/// `PALMLINE_KILLS_GO_ON`: of the pixel programs [`no_live_quads`] takes, those translated with
+/// every lane going on past the kill, the killed ones until the export
+/// ([`lower::with_kills_going_on`]), instead of with the killed lanes leaving at the kill.
+/// `0`, `all`, `rdna-exclusions` or a list of program hashes ([`read_kills_go_on`]). Unset, it
+/// takes every such program on an AMD card but an RX 6000 one ([`kills_go_on_default`]), save
+/// the programs of [`AMD_UNSAFE_KILLS_GO_ON`] while [`amd_hang_guard`] holds; on another card it
+/// takes none, whatever it says ([`kills_go_on_takes`]). `0` gives the translations from before
+/// this form: the switch to set where the form removes the device.
+///
+/// With the killed lanes leaving at the kill, the lanes beside them lose their quad partners:
+/// the level of detail of a texture sampled past the kill is undefined there, which shows as
+/// thin stair-stepped outlines above tree canopies. In this form a lane that goes on keeps
+/// its partners, and as in the other form no lane reads the live bits of its quad
+/// (`isHelperLane`, quad reads) and none leaves at the kill: the two things the first form
+/// does where AMD's Windows driver removed the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KillsGoOn {
+    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds, but
+    /// the guarded ones ([`amd_hang_guard`]).
+    ByHost,
+    /// The host's default without the programs of [`AMD_UNSAFE_KILLS_GO_ON`], whatever
+    /// [`amd_hang_guard`] says.
+    RdnaExclusions,
+    /// `0`, `off`, `none`, `false`, `no`.
+    None,
+    /// `1`, `on`, `all`, `true`, `yes`, also as one entry of a list (`all,<hash>`).
+    All,
+    /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
+    Named(Vec<u64>),
+}
+
+/// Pixel programs that removed the device (`0x887A0006`) on AMD's Windows driver unless their
+/// killed lanes leave at once: left out of the host default of `PALMLINE_KILLS_GO_ON` while
+/// [`amd_hang_guard`] holds (a named list or `all` still takes them). Sorted.
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// [`KillsGoOn`] of a `PALMLINE_KILLS_GO_ON` value, and the entries of a list that are no
+/// program hash and no word for every program, as written (for the log, [`kills_go_on_unread`]).
+fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
+    let v = value.map(str::trim).unwrap_or_default();
+    if v.is_empty() {
+        return (KillsGoOn::ByHost, Vec::new());
+    }
+    if v.eq_ignore_ascii_case("rdna-exclusions") {
+        return (KillsGoOn::RdnaExclusions, Vec::new());
+    }
+    if names_none(v) {
+        return (KillsGoOn::None, Vec::new());
+    }
+    if names_all(v) {
+        return (KillsGoOn::All, Vec::new());
+    }
+    let hash = |h: &str| {
+        let digits = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
+        (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let (mut named, mut unread, mut all) = (Vec::new(), Vec::new(), false);
+    for entry in v.split(',').map(str::trim).filter(|h| !h.is_empty()) {
+        if names_all(entry) {
+            all = true;
+        } else if let Some(h) = hash(entry) {
+            named.push(h);
+        } else {
+            unread.push(entry.to_owned());
+        }
+    }
+    let asked = if all {
+        // Every program: the hashes beside it name some of them.
+        KillsGoOn::All
+    } else if named.is_empty() || !unread.is_empty() {
+        // An entry that is no hash: as not set, so the host keeps its default.
+        KillsGoOn::ByHost
+    } else {
+        named.sort_unstable();
+        named.dedup();
+        KillsGoOn::Named(named)
+    };
+    (asked, unread)
+}
+
+impl KillsGoOn {
+    /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
+    /// is what unset says ([`kills_go_on_default`]) and `guard` is [`amd_hang_guard`].
+    fn takes(&self, default: bool, guard: bool, hash: u64) -> bool {
+        let unsafe_program = AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_ok();
+        match self {
+            KillsGoOn::ByHost => default && !(guard && unsafe_program),
+            KillsGoOn::RdnaExclusions => default && !unsafe_program,
+            KillsGoOn::None => false,
+            KillsGoOn::All => true,
+            KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
+        }
+    }
+
+    /// What the translation cache keys: nothing when no program is taken. The host's default
+    /// keys whether the guarded programs are left out, so that it never shares a key with
+    /// `all`, which takes them.
+    fn key(&self, default: bool, guard: bool) -> Option<String> {
+        match self {
+            KillsGoOn::ByHost => default.then(|| if guard { "all-but-guarded" } else { "all" }.to_owned()),
+            KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
+            KillsGoOn::None => None,
+            KillsGoOn::All => Some("all".to_owned()),
+            KillsGoOn::Named(named) => {
+                Some(named.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","))
+            }
+        }
+    }
+}
+
+fn kills_go_on_read() -> &'static (KillsGoOn, Vec<String>) {
+    static ASKED: std::sync::OnceLock<(KillsGoOn, Vec<String>)> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_kills_go_on(std::env::var("PALMLINE_KILLS_GO_ON").ok().as_deref()))
+}
+
+fn kills_go_on() -> &'static KillsGoOn {
+    &kills_go_on_read().0
+}
+
+/// Whether `asked` (`PALMLINE_KILLS_GO_ON`) takes the pixel program `hash`: only on an AMD card
+/// (`host`), where unset it says `default` ([`kills_go_on_default`]); `guard`:
+/// [`amd_hang_guard`]. The form stands in for the first one, which that host cannot run; another
+/// host (an Intel card [`no_live_quads`] takes too) keeps the killed lanes leaving at the kill,
+/// whatever the switch says.
+fn kills_go_on_takes(asked: &KillsGoOn, host: bool, default: bool, guard: bool, hash: u64) -> bool {
+    host && asked.takes(default, guard, hash)
+}
+
+/// Whether `PALMLINE_KILLS_GO_ON` unset takes programs on this host ([`kills_go_on_default_for`]).
+/// The host's vendor and family are read at each call (`set_host_amd`, `set_host_rdna2`, when
+/// the host device is made), not kept.
+fn kills_go_on_default() -> bool {
+    kills_go_on_default_for(lower::host_is_amd(), lower::host_rdna2())
+}
+
+/// [`kills_go_on_default`] of a host by its vendor and whether it is an RX 6000 card
+/// ([`lower::host_rdna2`]): on for AMD cards but those, where the form is not confirmed;
+/// there `PALMLINE_KILLS_GO_ON=all` asks for it.
+fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {
+    is_amd && !rdna2
+}
+
+/// The entries of `PALMLINE_KILLS_GO_ON` that were not read (no program hash, no word for every
+/// program), as written: for the log, which this crate does not write.
+pub fn kills_go_on_unread() -> &'static [String] {
+    &kills_go_on_read().1
+}
+
+/// `PALMLINE_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and
+/// the log: a word, a list of hashes, or nothing where it changes no translation
+/// ([`kills_go_on_key_of`]), so the keys of the hosts and runs it changes nothing for stay as
+/// they were.
+pub fn kills_go_on_key() -> Option<String> {
+    kills_go_on_key_of(
+        no_live_quads().any(live_quads_host()),
+        kills_go_on(),
+        lower::host_is_amd(),
+        kills_go_on_default(),
+        amd_hang_guard(),
+    )
+}
+
+/// [`kills_go_on_key`] of the switches as read (`no_live`: any program is taken by
+/// [`no_live_quads`] on this host; `asked`: `PALMLINE_KILLS_GO_ON`) on a host (`host`: an AMD
+/// card; `default`: [`kills_go_on_default`]; `guard`: [`amd_hang_guard`]). The form is for
+/// programs [`no_live_quads`] takes ([`translate_built_hashed`]), so the key has nothing of the
+/// switch where it takes none of them: with `0`, on another card ([`kills_go_on_elsewhere`]),
+/// with `PALMLINE_NO_LIVE_QUADS` off, and unset on an RX 6000 card.
+fn kills_go_on_key_of(no_live: bool, asked: &KillsGoOn, host: bool, default: bool, guard: bool) -> Option<String> {
+    if !host || !no_live {
+        return None;
+    }
+    asked.key(default, guard)
+}
+
+/// `PALMLINE_KILLS_GO_ON` as set on a host that does not take it (no AMD card): for the log,
+/// so that a switch that changes nothing there says so.
+pub fn kills_go_on_elsewhere() -> Option<String> {
+    (!lower::host_is_amd()).then(|| kills_go_on().key(false, false)).flatten()
+}
+
+/// `PALMLINE_AMD_HANG_GUARD` (`0` off; default on): the programs of [`AMD_UNSAFE_KILLS_GO_ON`]
+/// keep their killed lanes leaving at the kill under `PALMLINE_KILLS_GO_ON`'s default. (The
+/// other half of the same guard elsewhere, descriptor joins after per-lane skips kept per lane
+/// in compute programs on an AMD host, is `PALMLINE_AMD_SPLIT_JOINS`, [`amd_split_joins`].)
+pub fn amd_hang_guard() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| repeated_tests_off(std::env::var("PALMLINE_AMD_HANG_GUARD").ok().as_deref()))
+}
+
 /// [`translate`] with every pixel program's killed lanes leaving at the kill, whatever
 /// `PALMLINE_NO_LIVE_QUADS` says: the form [`NoLiveQuads`] picks, for tools and tests.
 pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1679,7 +1920,11 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
 
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
-/// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
+/// leaving at the kill ([`structure::without_live_quads`]), as before they went on. With
+/// [`no_live_quads`] taking the program, the first form is not tried: such a program is
+/// translated with every lane going on past the kill if `PALMLINE_KILLS_GO_ON` takes it
+/// ([`kills_go_on`]: an AMD card's default but on RDNA 2, unless turned off), else with the
+/// killed lanes leaving at the kill.
 fn translate_built_hashed(
     c: &Container,
     hash: u64,
@@ -1692,6 +1937,17 @@ fn translate_built_hashed(
         return structure::without_live_quads(|| translate_structured(c, hash, native, p));
     }
     if no_live_quads().takes(live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
+        if kills_go_on_takes(kills_go_on(), lower::host_is_amd(), kills_go_on_default(), amd_hang_guard(), hash) {
+            // Every lane goes on past the kills; a program that does not translate so leaves
+            // at them, as one that does not translate in the first form does.
+            return match lower::with_kills_going_on(|| translate_structured(c, hash, native, p)) {
+                Err(e) => {
+                    FELL_BACK.with(|f| f.set(Some(e)));
+                    structure::without_live_quads(|| translate_structured(c, hash, native, p))
+                }
+                r => r,
+            };
+        }
         return structure::without_live_quads(|| translate_structured(c, hash, native, p));
     }
     match translate_structured(c, hash, native, p) {
@@ -4276,5 +4532,164 @@ mod loop_report_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod kills_go_on_tests {
+    use super::{AMD_UNSAFE_KILLS_GO_ON, KillsGoOn, kills_go_on_default_for, kills_go_on_key_of, kills_go_on_takes, read_kills_go_on};
+
+    const A: u64 = 0xc10e_7d95_d826_6d2a;
+    const B: u64 = 0x43fc_2af1_f709_20f1;
+    const SAFE: u64 = 0x1111_2222_3333_4444;
+
+    #[test]
+    fn rdna_exclusions_only_change_the_five_programs_on_an_enabled_amd_host() {
+        let (policy, unread) = read_kills_go_on(Some(" RDNA-exclusions "));
+        assert!(unread.is_empty());
+        assert_eq!(policy, KillsGoOn::RdnaExclusions);
+        for hash in AMD_UNSAFE_KILLS_GO_ON {
+            for guard in [false, true] {
+                // The hang guard keeps its own programs leaving at their kills.
+                assert_eq!(kills_go_on_takes(&KillsGoOn::ByHost, true, true, guard, hash), !guard);
+                assert!(!kills_go_on_takes(&policy, true, true, guard, hash));
+                assert!(kills_go_on_takes(&KillsGoOn::All, true, true, guard, hash));
+                assert!(kills_go_on_takes(&KillsGoOn::Named(vec![hash]), true, true, guard, hash));
+            }
+        }
+        assert!(kills_go_on_takes(&policy, true, true, true, SAFE));
+        assert!(!kills_go_on_takes(&policy, true, false, true, SAFE));
+        assert!(!kills_go_on_takes(&policy, false, true, true, SAFE));
+        assert_eq!(kills_go_on_key_of(true, &policy, true, true, true).as_deref(), Some("rdna-exclusions"));
+        assert_eq!(kills_go_on_key_of(false, &policy, true, true, true), None);
+        assert_eq!(kills_go_on_key_of(true, &policy, false, true, true), None);
+        assert_eq!(kills_go_on_key_of(true, &policy, true, false, true), None);
+    }
+
+    /// Unset takes every program on an AMD host (but an RX 6000 one) except the guarded ones,
+    /// and its key is never that of `all`, which takes them. `0` and its other words take none
+    /// and are in no key, so a run with them is translated as before the form. A list takes
+    /// the programs it names.
+    #[test]
+    fn kills_go_on_is_an_amd_hosts_default_and_zero_turns_it_off() {
+        for unset in [None, Some(""), Some("  ")] {
+            let (asked, unread) = read_kills_go_on(unset);
+            assert_eq!(asked, KillsGoOn::ByHost, "{unset:?}");
+            assert!(unread.is_empty(), "{unset:?}");
+            assert!(kills_go_on_takes(&asked, true, true, true, SAFE), "{unset:?}");
+            for &unsafe_hash in &AMD_UNSAFE_KILLS_GO_ON {
+                assert!(!kills_go_on_takes(&asked, true, true, true, unsafe_hash), "{unset:?} {unsafe_hash:016x}");
+                assert!(kills_go_on_takes(&asked, true, true, false, unsafe_hash), "{unset:?} {unsafe_hash:016x}");
+            }
+            assert_eq!(asked.key(true, true).as_deref(), Some("all-but-guarded"), "{unset:?}");
+            assert_eq!(asked.key(true, false).as_deref(), Some("all"), "{unset:?}");
+        }
+        assert_eq!(KillsGoOn::All.key(true, true).as_deref(), Some("all"));
+        for off in ["0", "off", " NONE ", "false", "no"] {
+            let (asked, unread) = read_kills_go_on(Some(off));
+            assert_eq!(asked, KillsGoOn::None, "{off:?}");
+            assert!(unread.is_empty(), "{off:?}");
+            for (host, default) in [(false, false), (true, false), (true, true)] {
+                assert!(
+                    !kills_go_on_takes(&asked, host, default, true, A) && !kills_go_on_takes(&asked, host, default, true, B),
+                    "{off:?} host={host} default={default}"
+                );
+                assert_eq!(asked.key(default, true), None, "{off:?} default={default}");
+            }
+        }
+        let (asked, _) = read_kills_go_on(Some("0xC10E7D95D8266D2A"));
+        assert_eq!(asked, KillsGoOn::Named(vec![A]));
+        assert!(kills_go_on_takes(&asked, true, true, true, A) && !kills_go_on_takes(&asked, true, true, true, B));
+        let (asked, _) = read_kills_go_on(Some(" C10E7D95D8266D2A , 0x43fc2af1f70920f1,c10e7d95d8266d2a,"));
+        assert_eq!(asked, KillsGoOn::Named(vec![B, A]));
+        for all in ["1", "on", "All", " YES ", "all,c10e7d95d8266d2a", "yes,0x43fc2af1f70920f1"] {
+            assert_eq!(read_kills_go_on(Some(all)).0, KillsGoOn::All, "{all:?}");
+        }
+    }
+
+    /// The switch picks among the programs `PALMLINE_NO_LIVE_QUADS` takes. Where that takes
+    /// none no translation changes with it, so the cache's key has nothing of it, unset or set.
+    #[test]
+    fn kills_go_on_is_in_no_key_where_no_live_quads_takes_no_program() {
+        let read = |value: Option<&str>| read_kills_go_on(value).0;
+        let key = |no_live: bool, value: Option<&str>, host: bool| kills_go_on_key_of(no_live, &read(value), host, host, true);
+        for value in [None, Some("all"), Some("0"), Some("c10e7d95d8266d2a"), Some("of")] {
+            assert_eq!(key(false, value, true), None, "{value:?}");
+        }
+        assert_eq!(key(true, None, true).as_deref(), Some("all-but-guarded"));
+        assert_eq!(key(true, Some("all"), true).as_deref(), Some("all"));
+        assert_eq!(key(true, Some("0"), true), None);
+        let list = key(true, Some("c10e7d95d8266d2a,0x43FC2AF1F70920F1"), true);
+        assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
+        for value in [None, Some("all"), Some("c10e7d95d8266d2a")] {
+            assert_eq!(key(true, value, false), None, "{value:?}");
+        }
+    }
+
+    /// On an RX 6000 card the form is not confirmed: unset takes no program there and the
+    /// cache's key has nothing of it. Asked for there (`all`, a list), it is taken as on another
+    /// AMD card.
+    #[test]
+    fn kills_go_on_is_off_on_rdna2_unless_asked_for() {
+        let read = |value: Option<&str>| read_kills_go_on(value).0;
+        assert!(kills_go_on_default_for(true, false));
+        assert!(!kills_go_on_default_for(true, true));
+        assert!(!kills_go_on_default_for(false, false) && !kills_go_on_default_for(false, true));
+        let default = kills_go_on_default_for(true, true);
+        let key = |value: Option<&str>| kills_go_on_key_of(true, &read(value), true, default, true);
+        for value in [None, Some(""), Some("0"), Some("of"), Some("rdna-exclusions")] {
+            assert_eq!(key(value), None, "{value:?}");
+            assert!(!kills_go_on_takes(&read(value), true, default, true, SAFE), "{value:?}");
+        }
+        assert_eq!(key(Some("all")).as_deref(), Some("all"));
+        assert_eq!(key(Some("1")).as_deref(), Some("all"));
+        assert_eq!(key(Some("c10e7d95d8266d2a")).as_deref(), Some("c10e7d95d8266d2a"));
+        // What the key says is what is taken.
+        for (value, takes) in [(None, false), (Some("0"), false), (Some("all"), true), (Some("c10e7d95d8266d2a"), true)] {
+            assert_eq!(kills_go_on_takes(&read(value), true, default, true, A), takes, "{value:?}");
+            assert_eq!(key(value).is_some(), takes, "{value:?}");
+        }
+        assert!(!kills_go_on_takes(&read(Some("c10e7d95d8266d2a")), true, default, true, B));
+    }
+
+    /// The switch is for an AMD card: on another host (an Intel card `PALMLINE_NO_LIVE_QUADS`
+    /// takes too) it takes no program, unset and `all` included.
+    #[test]
+    fn kills_go_on_takes_programs_on_an_amd_host_only() {
+        for value in [None, Some("all"), Some("1"), Some("c10e7d95d8266d2a"), Some("all,c10e7d95d8266d2a")] {
+            let (asked, _) = read_kills_go_on(value);
+            let target = if value == Some("c10e7d95d8266d2a") { A } else { SAFE };
+            assert!(kills_go_on_takes(&asked, true, true, true, target), "{value:?}");
+            for default in [false, true] {
+                assert!(
+                    !kills_go_on_takes(&asked, false, default, true, A) && !kills_go_on_takes(&asked, false, default, true, B),
+                    "{value:?}"
+                );
+            }
+        }
+    }
+
+    /// A value with an entry that is no hash (a mistyped `off` too) is read as unset, so an AMD
+    /// host keeps its default, and the entry is named as written for the log.
+    #[test]
+    fn kills_go_on_names_the_entries_it_did_not_read() {
+        for (value, entry) in [("of", "of"), ("c10e7d95d8266d2a, XYZ", "XYZ"), ("c10e7d95", "c10e7d95")] {
+            let (asked, unread) = read_kills_go_on(Some(value));
+            assert_eq!(asked, KillsGoOn::ByHost, "{value:?}");
+            assert_eq!(unread, [entry], "{value:?}");
+            assert!(
+                kills_go_on_takes(&asked, true, true, true, SAFE) && !kills_go_on_takes(&asked, false, true, true, SAFE),
+                "{value:?}"
+            );
+        }
+        let (asked, unread) = read_kills_go_on(Some("all,Junk"));
+        assert_eq!(asked, KillsGoOn::All);
+        assert_eq!(unread, ["Junk"]);
+    }
+
+    /// The guarded programs' table stays sorted: it is searched by halves.
+    #[test]
+    fn the_guarded_programs_are_sorted() {
+        assert!(AMD_UNSAFE_KILLS_GO_ON.windows(2).all(|w| w[0] < w[1]));
     }
 }

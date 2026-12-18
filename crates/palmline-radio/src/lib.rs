@@ -16,13 +16,18 @@
 //!
 //! Threads of its own: the mixer (`crate::engine`), the output
 //! (`crate::output`, WASAPI on Windows), and the loudness measurement in
-//! the background (`crate::analyze`). [`clip`] plays a short sound once
+//! the background (`crate::analyze`). Heard through the game's own radio
+//! instead ([`Output::Game`], `docs/radio.md`), there is no output thread:
+//! the game's mixer takes the frames from a [`feed::GameFeed`], the app
+//! tells [`Radio::game`] whether the game plays the station, and
+//! [`Radio::now_playing`] says what the game's radio is to show. [`clip`] plays a short sound once
 //! through the same output (the achievements' chime), apart from the radio.
 
 mod analyze;
 pub mod clip;
 mod decode;
 mod engine;
+pub mod feed;
 pub mod files;
 pub mod gain;
 mod loudness;
@@ -34,7 +39,7 @@ mod wasapi;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// What is worth a short line on screen.
@@ -50,6 +55,28 @@ pub enum Notice {
 
 /// Shows a notice (`Some`) or takes it away (`None`), from the mixer's thread.
 pub type Notify = fn(Option<&Notice>);
+
+/// Where the radio is heard.
+#[derive(Clone)]
+pub enum Output {
+    /// Palmline's own sound output, beside the game's sound.
+    System,
+    /// Through the game's own radio, which takes the frames from the feed.
+    /// There the station never is "off" (the game's radio wheel picks it or
+    /// not), and the game's radio volume applies instead of ours.
+    Game(Arc<feed::GameFeed>),
+}
+
+/// What plays now, for the game's radio to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlaying {
+    pub station: String,
+    /// The song's title, or its file's name.
+    pub title: String,
+    pub artist: Option<String>,
+    /// Counts up with each change.
+    pub generation: u32,
+}
 
 /// Whether a value of `PALMLINE_RADIO` turns the radio off: `0`, `off`,
 /// `false` or `no`, any case.
@@ -118,6 +145,10 @@ pub(crate) struct Shared {
     /// A DJ clip or jingle after this many songs; 0 never.
     dj_every: AtomicU32,
     stop: Arc<AtomicBool>,
+    /// Heard through the game's radio ([`Output::Game`]).
+    in_game: bool,
+    /// What plays now (none before the first tune-in).
+    now: Mutex<Option<NowPlaying>>,
 }
 
 impl Shared {
@@ -128,6 +159,23 @@ impl Shared {
     fn since_tick(&self) -> Option<Duration> {
         let at = self.last_tick.load(Ordering::Acquire).checked_sub(1)?;
         Some(self.epoch.elapsed().saturating_sub(Duration::from_millis(at)))
+    }
+
+    /// A song began, or a station was tuned in.
+    fn now_playing(&self, station: &str, title: &str, artist: Option<&str>) {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = now.as_ref().map_or(1, |n| n.generation.wrapping_add(1));
+        *now = Some(NowPlaying { station: station.to_owned(), title: title.to_owned(), artist: artist.map(str::to_owned), generation });
+    }
+
+    /// The next pick after `selected` (0 off, else index + 1): after the last
+    /// station off, after off the first; through the game, never off.
+    fn next(&self, selected: usize) -> usize {
+        match (self.in_game, self.stations) {
+            (_, 0) => 0,
+            (true, n) => selected % n + 1,
+            (false, n) => (selected + 1) % (n + 1),
+        }
     }
 }
 
@@ -142,6 +190,11 @@ impl Radio {
     /// Finds the stations and starts the threads. `Err` (no folder, no
     /// songs, no output on this system) says why it does not run.
     pub fn start(settings: Settings, notify: Notify) -> Result<Radio, String> {
+        Radio::start_with(settings, notify, Output::System)
+    }
+
+    /// As [`Radio::start`], heard where `output` says.
+    pub fn start_with(settings: Settings, notify: Notify, output: Output) -> Result<Radio, String> {
         let stations = scan::stations(&settings.root);
         if stations.is_empty() {
             return Err(format!(
@@ -149,14 +202,19 @@ impl Radio {
                 settings.root.display()
             ));
         }
-        let Some(sink) = output::system_sink() else {
-            return Err("no sound output of Palmline's on this system".to_owned());
+        let sink = match &output {
+            Output::System => {
+                Some(output::system_sink().ok_or_else(|| "no sound output of Palmline's on this system".to_owned())?)
+            }
+            Output::Game(_) => None,
         };
+        let in_game = sink.is_none();
         let names: Vec<String> = stations.iter().map(|s| s.name.clone()).collect();
         let picked = match files::read_state(&settings.root) {
             Some(Some(name)) => names.iter().position(|n| *n == name).map_or(1, |i| i + 1),
-            Some(None) => 0,
-            None => 1,
+            // Through the game, the wheel switches it off: the first station.
+            Some(None) if !in_game => 0,
+            _ => 1,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared {
@@ -172,6 +230,8 @@ impl Radio {
             volume: AtomicU32::new(settings.volume.min(100)),
             dj_every: AtomicU32::new(settings.dj_every),
             stop: stop.clone(),
+            in_game,
+            now: Mutex::new(None),
         });
         let mut gains = files::Gains::read(&settings.root);
         // Every file, the picked station's first, for the measurement.
@@ -183,14 +243,20 @@ impl Radio {
         gains.keep_only(&settings.root, &all);
         let gains = Arc::new(Mutex::new(gains));
         let ring = Arc::new(output::Ring::default());
+        let queue: Arc<dyn output::Queue> = match &output {
+            Output::System => ring.clone() as Arc<dyn output::Queue>,
+            Output::Game(feed) => feed.clone() as Arc<dyn output::Queue>,
+        };
         let lib = engine::Library { root: settings.root.clone(), stations, gains: gains.clone(), heard: Default::default() };
-        let engine = engine::Engine::new(lib, shared.clone(), ring.clone(), notify);
+        let engine = engine::Engine::new(lib, shared.clone(), queue, notify);
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new().name(format!("radio: {name}")).spawn(f).map(drop).map_err(|e| e.to_string())
         };
         spawn("mixer", Box::new(move || engine.run()))?;
-        let (r, s) = (ring.clone(), stop.clone());
-        spawn("output", Box::new(move || output::run(sink, r, s)))?;
+        if let Some(sink) = sink {
+            let (r, s) = (ring.clone(), stop.clone());
+            spawn("output", Box::new(move || output::run(sink, r, s)))?;
+        }
         let (root, s) = (settings.root.clone(), stop.clone());
         spawn("loudness", Box::new(move || analyze::run(root, all, gains, s)))?;
         Ok(Radio { shared, names, root: settings.root })
@@ -209,11 +275,23 @@ impl Radio {
         self.shared.picked().map(|i| self.names[i].as_str())
     }
 
-    /// The key: the next station, after the last one off, after off the first.
+    /// The key: the next station, after the last one off, after off the
+    /// first (through the game: after the last the first).
     pub fn cycle(&self) {
-        let n = self.names.len() + 1;
-        let _ = self.shared.selected.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some((v + 1) % n));
-        self.shared.presses.fetch_add(1, Ordering::AcqRel);
+        let s = &self.shared;
+        let _ = s.selected.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| Some(s.next(v)));
+        s.presses.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Heard through the game's radio ([`Output::Game`]).
+    pub fn in_game(&self) -> bool {
+        self.shared.in_game
+    }
+
+    /// What plays now (the station tuned in last and its song); none
+    /// before the first tune-in.
+    pub fn now_playing(&self) -> Option<NowPlaying> {
+        self.shared.now.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// From the game's update thread, after a tick: where the player is.
@@ -339,6 +417,8 @@ mod tests {
             volume: AtomicU32::new(VOLUME),
             dj_every: AtomicU32::new(DJ_EVERY),
             stop: Arc::new(AtomicBool::new(true)),
+            in_game: false,
+            now: Mutex::new(None),
         });
         let radio = Radio { shared, names: vec!["a".into(), "b".into()], root: PathBuf::new() };
         let mut seen = vec![radio.picked().map(str::to_owned)];
@@ -370,6 +450,8 @@ mod tests {
             volume: AtomicU32::new(VOLUME),
             dj_every: AtomicU32::new(DJ_EVERY),
             stop: Arc::new(AtomicBool::new(true)),
+            in_game: false,
+            now: Mutex::new(None),
         });
         let radio = Radio { shared, names: vec!["a".into()], root: PathBuf::new() };
         assert_eq!((radio.volume(), radio.dj_every(), radio.ignore_game_radio()), (VOLUME, DJ_EVERY, false));
@@ -379,6 +461,43 @@ mod tests {
         assert_eq!((radio.volume(), radio.dj_every(), radio.ignore_game_radio()), (100, 0, true));
         radio.set_volume(35);
         assert_eq!(radio.volume(), 35);
+    }
+
+    /// Through the game the key never turns the radio off (the game's radio
+    /// wheel does), and what plays counts up with each change.
+    #[test]
+    fn through_the_game_the_key_skips_off() {
+        let shared = Arc::new(Shared {
+            selected: AtomicUsize::new(1),
+            presses: AtomicU32::new(0),
+            stations: 3,
+            in_vehicle: AtomicBool::new(false),
+            game_radio_on: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            last_tick: AtomicU64::new(0),
+            epoch: Instant::now(),
+            ignore_game_radio: AtomicBool::new(false),
+            volume: AtomicU32::new(VOLUME),
+            dj_every: AtomicU32::new(DJ_EVERY),
+            stop: Arc::new(AtomicBool::new(true)),
+            in_game: true,
+            now: Mutex::new(None),
+        });
+        let radio = Radio { shared, names: vec!["a".into(), "b".into(), "c".into()], root: PathBuf::new() };
+        assert!(radio.in_game());
+        let mut seen = vec![];
+        for _ in 0..4 {
+            radio.cycle();
+            seen.push(radio.picked().map(str::to_owned));
+        }
+        let s = |x: &str| Some(x.to_owned());
+        assert_eq!(seen, [s("b"), s("c"), s("a"), s("b")]);
+        assert_eq!(radio.shared.next(0), 1, "from off (an old .state) to the first");
+        assert_eq!(radio.now_playing(), None);
+        radio.shared.now_playing("a", "Song", Some("Band"));
+        radio.shared.now_playing("a", "Next", None);
+        let now = radio.now_playing().unwrap();
+        assert_eq!((now.station.as_str(), now.title.as_str(), now.artist, now.generation), ("a", "Next", None, 2));
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Root arguments: root views, root constants and tables as the host list
 //! has them ([`Sent`]), and the user-data words translated shaders read.
 
-use std::sync::atomic::Ordering;
 
 use palmline_shader::RootType;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -46,7 +45,7 @@ pub(super) fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u6
         shadow.refresh(list, address, len, ask);
         let card = list.card_constants(&shadow, address, len);
         if card.is_some() {
-            crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
+            crate::host::card_constant(6);
         } else {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, len as usize);
         }

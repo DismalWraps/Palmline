@@ -20,6 +20,14 @@
 //!   an empty model info for an id with none: no flag set, so the title goes
 //!   its own way for neither flag. `PALMLINE_MODEL_INFO_GUARD=0` leaves it
 //!   out.
+//! - [`leaving`]: the title takes a person's or a vehicle's record away a
+//!   little before its place in the pool is free, and its own removals use
+//!   the record they look up without a check: a write to +0x14 at
+//!   +0x24A5EEE, reads of +0x6A0 at +0x2363D4C and, for the vehicle another
+//!   hangs on, at +0x2363D86. A mod that deletes people and vehicles again
+//!   and again gets there. With no record the three calls now get one that
+//!   says "already leaving", and the title's own tests for that end the
+//!   removal. `PALMLINE_LEAVING_GUARD=0` leaves it out.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -170,6 +178,137 @@ pub fn model_info(blake3_hex: &str, base: usize, image_size: usize) {
     }
 }
 
+/// A call of a removal that uses the record it looks up unchecked, the
+/// instruction after it that reads the answer, and what is called in place
+/// of the lookup.
+struct RecordCall {
+    what: &'static str,
+    at: usize,
+    old: [u8; 5],
+    /// The read of the answer right after the call, compared with the image
+    /// too, so [`LEAVING`] is known to cover it.
+    read: &'static [u8],
+    /// `(entity id) -> record, or 0`.
+    lookup: usize,
+    own: &'static AtomicUsize,
+    ours: extern "system" fn(u32) -> usize,
+}
+
+/// The title's two lookups, as they are.
+static PERSON_RECORD: AtomicUsize = AtomicUsize::new(0);
+static VEHICLE_RECORD: AtomicUsize = AtomicUsize::new(0);
+const RECORD_CALLS: [RecordCall; 3] = [
+    RecordCall {
+        what: "a person already leaving is not deleted again",
+        at: 0x24A_5EE9,
+        old: [0xE8, 0x62, 0x32, 0x9B, 0x02],
+        // lock bts dword [rax+0x14], 0; jb <out>
+        read: &[0xF0, 0x0F, 0xBA, 0x68, 0x14, 0x00, 0x72],
+        lookup: 0x4E5_9150,
+        own: &PERSON_RECORD,
+        ours: person_record,
+    },
+    RecordCall {
+        what: "a vehicle already leaving is not deleted again",
+        at: 0x236_3D47,
+        old: [0xE8, 0xF4, 0x25, 0xA5, 0x02],
+        // mov r15d, [rax+0x6A0]; test r15b, 0xA; jne <out>
+        read: &[0x44, 0x8B, 0xB8, 0xA0, 0x06, 0x00, 0x00, 0x41, 0xF6, 0xC7, 0x0A, 0x0F, 0x85],
+        lookup: 0x4DB_6340,
+        own: &VEHICLE_RECORD,
+        ours: vehicle_record,
+    },
+    RecordCall {
+        what: "a vehicle may hang on one already leaving",
+        at: 0x236_3D81,
+        old: [0xE8, 0xBA, 0x25, 0xA5, 0x02],
+        // test byte [rax+0x6A0], 2; je <take it instead>
+        read: &[0xF6, 0x80, 0xA0, 0x06, 0x00, 0x00, 0x02, 0x74],
+        lookup: 0x4DB_6340,
+        own: &VEHICLE_RECORD,
+        ours: vehicle_record,
+    },
+];
+
+/// The record given for one that is gone, with the flags each removal
+/// tests for "already leaving": a person's bit 0 at +0x14 (set, and written
+/// again by the test), a vehicle's bits 1 and 3 at +0x6A0. Nothing else of
+/// it is used.
+static LEAVING: [AtomicU32; 0x6A4 / 4] = {
+    let mut words = [const { AtomicU32::new(0) }; 0x6A4 / 4];
+    words[0x14 / 4] = AtomicU32::new(1);
+    words[0x6A0 / 4] = AtomicU32::new(0xA);
+    words
+};
+/// How often a record was gone (said in the log at 1, 2, 4, 8, ...).
+static LEAVING_GIVEN: AtomicU32 = AtomicU32::new(0);
+
+extern "system" fn person_record(id: u32) -> usize {
+    record_or_leaving(&PERSON_RECORD, id, "person")
+}
+
+extern "system" fn vehicle_record(id: u32) -> usize {
+    record_or_leaving(&VEHICLE_RECORD, id, "vehicle")
+}
+
+fn record_or_leaving(own: &AtomicUsize, id: u32, what: &str) -> usize {
+    // SAFETY: the title's lookup ([`leaving`] stores it before placing the
+    // call), with the call's own argument.
+    let lookup: extern "system" fn(u32) -> usize = unsafe { std::mem::transmute(own.load(Ordering::Acquire)) };
+    let found = lookup(id);
+    if found != 0 {
+        return found;
+    }
+    let times = LEAVING_GIVEN.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if times.is_power_of_two() {
+        tracing::warn!(
+            id,
+            times,
+            "title fix: a {what} already leaving was deleted again; let go (said at the 1st, 2nd, 4th... time)"
+        );
+    }
+    LEAVING.as_ptr() as usize
+}
+
+/// A person or vehicle deleted while the title already takes it away is let
+/// go, in the image at `base` (see the module's notes). Call before the
+/// title runs.
+pub fn leaving(blake3_hex: &str, base: usize, image_size: usize) {
+    const SWITCH: &str = "PALMLINE_LEAVING_GUARD";
+    const WHAT: &str = "a person or vehicle deleted while already leaving is let go";
+    if blake3_hex != RETAIL_BUILD {
+        tracing::debug!("title fix: none for this build ({WHAT})");
+        return;
+    }
+    if !wanted(SWITCH) {
+        tracing::info!("title fix: left out ({SWITCH}=0): {WHAT}");
+        return;
+    }
+    let all_ok = RECORD_CALLS.iter().all(|c| {
+        let after = c.at + 5;
+        c.lookup < image_size
+            && after + c.read.len() <= image_size
+            // SAFETY: inside the mapped image (checked first), read only.
+            && unsafe { std::slice::from_raw_parts((base + after) as *const u8, c.read.len()) } == c.read
+    });
+    if !all_ok {
+        tracing::warn!("title fix: the code after the removals' lookups is not the table's; {WHAT}: left out");
+        return;
+    }
+    for c in &RECORD_CALLS {
+        c.own.store(base + c.lookup, Ordering::Release);
+        // SAFETY: the bytes are the retail build's (its hash), mapped at
+        // `base` and compared before they are written; the stand-in has the
+        // lookup's signature and calling convention, and the code after each
+        // call reads only its answer and registers a callee keeps; no title
+        // code runs yet.
+        match unsafe { palmline_loader::call_site(base + c.at, &c.old, c.ours as *const () as usize) } {
+            Ok(()) => tracing::info!("title fix: {} (title+{:#x}; {SWITCH}=0 leaves it out)", c.what, c.at),
+            Err(e) => tracing::warn!("title fix: {}: not placed at title+{:#x} ({e})", c.what, c.at),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +393,52 @@ mod tests {
         }
         // The lookup's end: `xor eax, eax; ret` for an id with none.
         assert_eq!(executable(MODEL_INFO_LOOKUP + 0x48, 3).unwrap(), [0x31, 0xC0, 0xC3]);
+        for c in &RECORD_CALLS {
+            assert_eq!(executable(c.at, 5).unwrap(), c.old, "{}", c.what);
+            assert_eq!(executable(c.at + 5, c.read.len()).unwrap(), c.read, "{}", c.what);
+            // Both lookups end the same way for an id with none.
+            assert_eq!(executable(c.lookup + 0x48, 3).unwrap(), [0x31, 0xC0, 0xC3], "{}", c.what);
+        }
+    }
+
+    /// The title's record lookup knows every id but 0: the record is the id
+    /// itself.
+    extern "system" fn record_of(id: u32) -> usize {
+        id as usize
+    }
+
+    #[test]
+    fn a_person_or_vehicle_with_no_record_reads_as_one_already_leaving() {
+        PERSON_RECORD.store(record_of as *const () as usize, Ordering::Release);
+        VEHICLE_RECORD.store(record_of as *const () as usize, Ordering::Release);
+        assert_eq!([person_record(7), vehicle_record(9)], [7, 9], "a record that is there is given as it is");
+        // SAFETY: inside LEAVING, which both offsets lie in; atomics, as the
+        // title may write it too.
+        let word = |record: usize, at: usize| unsafe { &*((record + at) as *const AtomicU32) };
+        for _ in 0..2 {
+            // `lock bts dword [rax+0x14], 0; jb <out>`: it writes there, and
+            // leaves when the bit was set.
+            assert_eq!(word(person_record(0), 0x14).fetch_or(1, Ordering::Relaxed) & 1, 1);
+            // `test r15b, 0xA; jne <out>`, and of the one it hangs on
+            // `test byte [rax+0x6A0], 2`.
+            assert_eq!(word(vehicle_record(0), 0x6A0).load(Ordering::Relaxed) & 0xA, 0xA);
+        }
+    }
+
+    #[test]
+    fn the_record_calls_are_the_lookups_and_their_reads_lie_in_the_stand_in() {
+        for c in &RECORD_CALLS {
+            let to = i32::from_le_bytes(c.old[1..].try_into().unwrap());
+            assert_eq!((c.old[0], (c.at + 5).wrapping_add_signed(to as isize)), (0xE8, c.lookup), "{}", c.what);
+        }
+        // The offsets the reads after the calls name: +0x14 (a byte form),
+        // +0x6A0 (a dword form) twice.
+        assert_eq!(RECORD_CALLS[0].read[4], 0x14);
+        for c in &RECORD_CALLS[1..] {
+            let at = c.read.iter().position(|&b| b == 0xA0).unwrap();
+            assert_eq!(u32::from_le_bytes(c.read[at..at + 4].try_into().unwrap()), 0x6A0);
+        }
+        assert!(0x6A0 + 4 <= std::mem::size_of_val(&LEAVING));
     }
 
     /// A lookup that knows every id but 0.

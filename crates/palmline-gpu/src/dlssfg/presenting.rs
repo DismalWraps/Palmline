@@ -274,6 +274,10 @@ pub(super) struct Presenting {
     pub(super) sent: u64,
     /// Auto-reset Win32 event signalled when `fence` reaches `sent`.
     event: HANDLE,
+    /// A drain that did not see `sent` reached: that submission is only
+    /// read again at later presents, with no other event registered and no
+    /// other 2 s spent on it.
+    deferred: Option<(u64, crate::completion::Drained)>,
     lists: Vec<OwnList>,
     pub(super) pictures: Option<Arc<Pictures>>,
     /// Window-sized premultiplied-alpha UI target registered with AMD's proxy
@@ -337,6 +341,134 @@ unsafe impl Sync for NgxFeature {}
 
 pub(super) static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// Takes the owner out of `slot` for a drain (`wait`) run without the
+/// slot's lock; the pacer finds the slot empty meanwhile. A drain that does
+/// not reach the fence puts the whole owner back, so neither a new
+/// presenting side nor a resize goes past its fence; `Err` then.
+pub(super) fn take_drained<T>(
+    slot: &Mutex<Option<T>>,
+    wait: impl FnOnce(&mut T) -> crate::completion::Drained,
+) -> Result<Option<T>, ()> {
+    let Some(mut owner) = super::asking::held(slot).take() else { return Ok(None) };
+    if wait(&mut owner) != crate::completion::Drained::Reached {
+        *super::asking::held(slot) = Some(owner);
+        return Err(());
+    }
+    Ok(Some(owner))
+}
+
+/// A drain of our lists up to `sent`: the fence's reading alone says they
+/// ran (a wake may be left from an earlier registration), also at the
+/// timeout. A drain that ended without it is kept in `deferred`, and the
+/// same submission is then only read again, not waited for. `wait` sets up
+/// the event and waits it for the milliseconds given; None where it could
+/// not be set up.
+fn wait_for_lists(
+    sent: u64,
+    deferred: &mut Option<(u64, crate::completion::Drained)>,
+    mut completed: impl FnMut() -> u64,
+    wait: impl FnOnce(u32) -> Option<windows::Win32::Foundation::WAIT_EVENT>,
+) -> crate::completion::Drained {
+    use crate::completion::{Drained, LOST, reached};
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    const LIMIT_MS: u32 = 2_000;
+    let mut check = || {
+        let done = completed();
+        if done == LOST {
+            Some(Drained::DeviceRemoved)
+        } else {
+            reached(done, sent).then_some(Drained::Reached)
+        }
+    };
+    if let Some(outcome) = check() {
+        *deferred = None;
+        return outcome;
+    }
+    if let Some((target, outcome)) = *deferred
+        && target == sent
+    {
+        return outcome;
+    }
+    let until = Instant::now() + Duration::from_millis(u64::from(LIMIT_MS));
+    let result = wait(LIMIT_MS);
+    let outcome = loop {
+        if let Some(outcome) = check() {
+            *deferred = None;
+            return outcome;
+        }
+        match result {
+            Some(status) if status == WAIT_OBJECT_0 && Instant::now() < until => {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            Some(status) if status == WAIT_OBJECT_0 || status == WAIT_TIMEOUT => break Drained::TimedOut,
+            _ => break Drained::Failed,
+        }
+    };
+    *deferred = Some((sent, outcome));
+    outcome
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::{take_drained, wait_for_lists};
+    use crate::completion::Drained;
+    use std::sync::{Arc, Mutex};
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+    #[test]
+    fn only_a_real_fence_value_releases_the_presenter() {
+        for (result, expected) in [(Some(WAIT_TIMEOUT), Drained::TimedOut), (Some(WAIT_FAILED), Drained::Failed), (None, Drained::Failed)] {
+            let resource = Arc::new(());
+            let live = Arc::downgrade(&resource);
+            let slot = Mutex::new(Some((resource, None)));
+            let drain = |done| {
+                take_drained(&slot, |(_, deferred)| {
+                    assert!(slot.try_lock().is_ok(), "wait outside the presenter lock");
+                    wait_for_lists(7, deferred, || done, |_| panic!("do not set the same wait up again"))
+                })
+            };
+            let first = take_drained(&slot, |(_, deferred)| {
+                let outcome = wait_for_lists(7, deferred, || 5, |ms| {
+                    assert_eq!(ms, 2_000);
+                    result
+                });
+                assert_eq!(outcome, expected);
+                outcome
+            });
+            assert!(first.is_err());
+            assert!(drain(6).is_err());
+            assert!(live.upgrade().is_some(), "still in flight after {expected:?}");
+            drop(drain(7).expect("fence reached").expect("presenter kept"));
+            assert!(live.upgrade().is_none(), "let go at completion");
+        }
+    }
+
+    #[test]
+    fn removed_device_never_retires_even_after_a_wake() {
+        let slot = Mutex::new(Some(42));
+        let result = take_drained(&slot, |_| {
+            let mut reads = [4, u64::MAX].into_iter();
+            let outcome = wait_for_lists(5, &mut None, || reads.next().unwrap(), |_| Some(WAIT_OBJECT_0));
+            assert_eq!(outcome, Drained::DeviceRemoved);
+            outcome
+        });
+        assert_eq!(result, Err(()));
+        assert_eq!(*slot.lock().unwrap(), Some(42));
+        assert_eq!(wait_for_lists(0, &mut None, || u64::MAX, |_| unreachable!()), Drained::DeviceRemoved);
+        assert_eq!(wait_for_lists(5, &mut None, || 6, |_| unreachable!()), Drained::Reached);
+    }
+
+    #[test]
+    fn completion_is_read_again_after_the_wait_and_before_a_retry() {
+        for result in [WAIT_OBJECT_0, WAIT_TIMEOUT] {
+            let mut reads = [2, 3].into_iter();
+            let mut deferred = Some((2, Drained::TimedOut));
+            assert_eq!(wait_for_lists(3, &mut deferred, || reads.next().unwrap(), |_| Some(result)), Drained::Reached);
+            assert_eq!(deferred, None);
+        }
+    }
+}
+
 /// Told when [`Presenting::waiting`] gains a picture.
 pub(super) static WAITING: Condvar = Condvar::new();
 
@@ -366,12 +498,10 @@ pub(super) fn wake_pacer() {
 impl Drop for Presenting {
     fn drop(&mut self) {
         disarm();
-        // A wait that gave up may have left the fence to signal the event
-        // later: then the handle is left open, so the fence never signals a
-        // closed (or reused) handle value. That happens only after a 2 s
-        // timeout (`switch` waits before it drops one).
-        // SAFETY: our fence.
-        if !self.event.is_invalid() && unsafe { self.fence.GetCompletedValue() } >= self.sent {
+        // Never a handle the fence may still signal: one a wait gave up on
+        // is left open, so the fence never signals a closed (or reused)
+        // handle value.
+        if !self.event.is_invalid() && crate::completion::fence_reached(&self.fence, self.sent) {
             // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
             unsafe {
                 let _ = CloseHandle(self.event);
@@ -452,6 +582,7 @@ impl Presenting {
             fence,
             sent: 0,
             event,
+            deferred: None,
             lists: Vec::new(),
             pictures: None,
             proxy_ui: None,
@@ -845,36 +976,41 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    pub(super) fn wait(&self) {
-        let completed = crate::completion::read(&self.fence);
-        // (A removed device's fence: nothing more will run, nothing to wait for.)
-        if crate::completion::reached(completed, self.sent) || completed == crate::completion::LOST {
-            return;
+    /// Waits, at most 2 s, until every list of ours has run; only a fence
+    /// read at `sent` lets what they name go ([`wait_for_lists`]).
+    pub(super) fn wait(&mut self) -> crate::completion::Drained {
+        let outcome = wait_for_lists(
+            self.sent,
+            &mut self.deferred,
+            || crate::completion::read(&self.fence),
+            |ms| {
+                if self.event.is_invalid() {
+                    return None;
+                }
+                // SAFETY: our fence and live auto-reset event, which stays
+                // with the fence if the registration outlives this bounded
+                // wait. The event may still be set by a completion an earlier
+                // wait gave up on: cleared first, and the fence read again
+                // after the wait, so a stale signal never ends it early.
+                unsafe {
+                    ResetEvent(self.event).ok()?;
+                    self.fence.SetEventOnCompletion(self.sent, self.event).ok()?;
+                    Some(WaitForSingleObject(self.event, ms))
+                }
+            },
+        );
+        if outcome != crate::completion::Drained::Reached {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    ?outcome,
+                    target = self.sent,
+                    "frame generation: the card did not finish our lists within 2 s; what they name is kept and \
+                     the change is tried again at a later present (said once)"
+                );
+            });
         }
-        let until = Instant::now() + Duration::from_secs(2);
-        // The event may still be signalled by a completion an earlier wait
-        // gave up on: cleared first, and the fence read again after the wait
-        // (the loop below), so a stale signal never ends this wait early.
-        // SAFETY: our fence and event; wait at most 2 seconds.
-        if !self.event.is_invalid()
-            && unsafe {
-                let _ = ResetEvent(self.event);
-                self.fence.SetEventOnCompletion(self.sent, self.event)
-            }
-            .is_ok()
-        {
-            // SAFETY: live event handle with finite timeout.
-            unsafe { WaitForSingleObject(self.event, 2000) };
-        }
-        // SAFETY: our fence.
-        while !crate::completion::fence_reached(&self.fence, self.sent)
-            && crate::completion::read(&self.fence) != crate::completion::LOST
-            && Instant::now() < until
-        {
-            std::thread::sleep(Duration::from_micros(200));
-        }
+        outcome
     }
 
     /// Our pictures for a frame of this size and format, with `count`

@@ -295,7 +295,15 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 #[track_caller]
 pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (mut start, mut len) = window_of(address, end, WINDOW);
+    // Cut clear of the buffers the GPU has taken, where the ask lies in a
+    // gap between them; `over_taken`: the ask itself meets one.
+    let (clamped, over_taken) =
+        crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize);
+    if let Some((cut_start, cut_len)) = clamped {
+        start = cut_start as u64;
+        len = cut_len as u64;
+    }
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -352,12 +360,11 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Sha
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted). That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
-    // (`lookup`), and a view through the window reads its own range alone,
-    // so only an ask whose reach meets the taken buffer is said as an error.
-    if crate::regions::touches_taken(start as usize, len as usize) {
+    // The ask itself meets a taken buffer (`crate::wcheap`), whose bytes
+    // the buffer's copy holds (`lookup`): said, and no new window is made
+    // that could read memory the GPU still owns (one made already is
+    // reused above, its copies guarded).
+    if over_taken {
         crate::regions::window_over_taken(
             address as usize,
             (end - address) as usize,
@@ -375,6 +382,7 @@ pub(super) fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Sha
                 std::panic::Location::caller(),
             );
         }
+        return None;
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mapped = window_mapped_for(len);

@@ -78,6 +78,7 @@ mod background;
 mod claims;
 mod contention;
 mod creation;
+pub(crate) mod frame_pace;
 mod guard;
 mod hold;
 mod leave_out;
@@ -92,8 +93,44 @@ mod tests;
 
 #[cfg(test)]
 mod guard_and_glass_tests {
-    use super::guard::guard_for;
+    use super::guard::{fault_access_kind, guard_for, guarded_access};
     use super::leave_out::glass_skipped;
+
+    /// The compiler's faults the guard takes: reads, writes and (calls to
+    /// null) executes of the first pages, and RDNA2's indexed null write;
+    /// nothing else.
+    #[test]
+    fn low_page_accesses_and_the_rdna2_indexed_null_write_are_guarded() {
+        assert!(guarded_access(1, 0), "null write");
+        assert!(guarded_access(1, 0xffff), "last low-page write");
+        assert!(guarded_access(0, 0), "null read");
+        assert!(guarded_access(0, 8), "near-null read");
+        assert!(guarded_access(0, 0xffff), "last low-page read");
+        assert!(guarded_access(8, 0), "a call to null");
+        assert!(guarded_access(1, 0x2000_000c), "RDNA2 indexed null write");
+
+        assert!(!guarded_access(2, 8), "unknown access kind in the low pages");
+        assert!(!guarded_access(0, 0x2000_000c), "read at the RDNA2 address");
+        assert!(!guarded_access(8, 0x2000_000c), "execute at the RDNA2 address");
+        assert!(!guarded_access(2, 0x2000_000c), "unknown access kind at the RDNA2 address");
+        assert!(!guarded_access(1, 0x1_0000), "first address past the low pages");
+        assert!(!guarded_access(0, 0x1_0000), "first read past the low pages");
+        assert!(!guarded_access(1, 0x2000_0000), "page of the RDNA2 address");
+        assert!(!guarded_access(1, 0x2000_000b), "byte before the RDNA2 address");
+        assert!(!guarded_access(1, 0x2000_000d), "byte after the RDNA2 address");
+        assert!(!guarded_access(1, 0x1234_5678), "a heap write");
+        assert!(!guarded_access(0, 0x1234_5678), "a heap read");
+        assert!(!guarded_access(1, usize::MAX), "a high write");
+    }
+
+    #[test]
+    fn fault_access_kinds_are_named() {
+        assert_eq!(fault_access_kind(0), "read");
+        assert_eq!(fault_access_kind(1), "write");
+        assert_eq!(fault_access_kind(8), "execute");
+        assert_eq!(fault_access_kind(2), "unknown");
+        assert_eq!(fault_access_kind(usize::MAX), "unknown");
+    }
 
     /// The guard: on x86_64 only, as the variable says, else on.
     #[test]

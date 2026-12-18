@@ -4,13 +4,14 @@
 use std::sync::Arc;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering::Relaxed;
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering::{Relaxed, Release};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::at::*;
 
-use super::{SHADER_READ, add};
+use super::{SHADER_READ, add, with_registry};
 #[cfg(feature = "diagnostics")]
 use super::mips;
 #[cfg(feature = "diagnostics")]
@@ -20,7 +21,7 @@ use super::hosted::Hosted;
 use super::lookup::waited;
 use super::objects::ObjectUpload;
 use super::shapes::Shape;
-use super::uploads::{Bytes, Late, Pending, read_late, with_queue};
+use super::uploads::{Bytes, Ready, Taken, read_late, with_queue};
 
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
@@ -90,10 +91,23 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
-/// What waits for the submission about to start (`Host::texture_send`):
-/// the uploads in event order, those that waited without bytes read and
-/// detiled now. None if nothing waits.
-pub(crate) fn take() -> Option<Drained> {
+/// Takes from `mirrors` the slots whose own record (`written`, the registry's)
+/// views a texture placed at one of the sorted `addresses`.
+fn take_written(written: &BTreeMap<u64, u64>, mirrors: &mut Vec<u64>, addresses: &[u64]) -> Vec<u64> {
+    mirrors
+        .extract_if(.., |handle| {
+            written
+                .get(handle)
+                .and_then(|&key| crate::descriptor::placed_address(key as u32, (key >> 32) as u32))
+                .is_some_and(|address| addresses.binary_search(&address).is_ok())
+        })
+        .collect()
+}
+
+/// What waits for the submission `number` about to start
+/// (`Host::texture_send`): the uploads in event order, those that waited
+/// without bytes read and detiled now. None if nothing waits.
+pub(crate) fn take(number: u64) -> Option<Drained> {
     let _zone = palmline_tracy::zone!("texture events: take for a submission");
     #[cfg(feature = "diagnostics")]
     {
@@ -109,32 +123,33 @@ pub(crate) fn take() -> Option<Drained> {
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
+    // the texture workers have not reached, and waits for any they are in.
     // One pass over the queue under its lock: with nothing unread (the
     // common case) all of it is taken there; else those unread are read
     // with the lock let go, and the queue is looked at again.
-    let (pending, mirrors, unbind) = loop {
-        let taken = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            let unread: Vec<Arc<Late>> = q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect();
-            if !unread.is_empty() {
-                return Err(unread);
-            }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Ok(None);
-            }
-            q.taken();
-            Ok(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
-        });
-        match taken {
-            Ok(taken) => break taken?,
-            Err(unread) => {
-                for late in &unread {
-                    read_late(late, true);
-                }
+    // One whose host texture cannot be made yet is left for a later drain: to
+    // wait for it here would hold the submission for as long as that takes.
+    let Ready { pending, mut mirrors, unbind, mut later } = loop {
+        match with_queue(|q| q.take_read(number)) {
+            Taken::Unread => {}
+            Taken::Nothing => return None,
+            Taken::Drain(ready) => break ready,
+        }
+        for late in &with_queue(|q| q.unread(number)) {
+            if read_late(late, true) {
+                late.left_by.store(number, Release);
             }
         }
     };
+    if !later.is_empty() {
+        later.sort_unstable();
+        later.dedup();
+        // Their slots wait with them. Made now, a slot would read null with
+        // nothing to make it again, or show the texture, should it be made in
+        // this very moment, to lists sent ahead of its copy.
+        let wait = with_registry(|r| take_written(&r.written, &mut mirrors, &later));
+        with_queue(|q| q.mirrors.extend(wait));
+    }
     add(DRAINS, 1);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
@@ -205,10 +220,10 @@ pub(crate) struct DrainStats {
     /// Host textures the mip handles' copies were the first to need
     /// ([`Maker::Handles`]): those not made ahead.
     pub(crate) made_handles: u64,
-    /// Host textures the mip handles' thread made ahead of the drain that
+    /// Host textures the mip handles' worker pool made ahead of the drain that
     /// sends their copies ([`Maker::Ahead`]).
     pub(crate) made_ahead: u64,
-    /// Textures left to the drain because the thread's queue had no place
+    /// Textures left to the drain because the ahead pool's queue had no place
     /// for them (`crate::mips::ahead_no_place`), and because the host had
     /// no memory for the make ahead.
     pub(crate) ahead_no_place: u64,
@@ -261,4 +276,30 @@ pub(crate) fn drain_totals() -> DrainStats {
 /// The host state of the registry's textures after a drain.
 pub(crate) fn shader_read() -> D3D12_RESOURCE_STATES {
     SHADER_READ
+}
+
+#[cfg(test)]
+mod left_tests {
+    use std::collections::BTreeMap;
+
+    use super::take_written;
+
+    /// The slots that wait with an upload are those whose own record views the
+    /// texture at its address.
+    #[test]
+    fn only_the_slots_of_a_left_upload_wait_with_it() {
+        // The record words of a view of placed memory: its kind in the two bits
+        // on top, its address in the low 40.
+        let placed = |address: u64| {
+            (1..4u64)
+                .map(|kind| kind << 62 | address)
+                .find(|&key| crate::descriptor::placed_address(key as u32, (key >> 32) as u32) == Some(address))
+                .expect("one kind of record names placed memory")
+        };
+        // (Slot 3's record is of another kind, with the same low bits.)
+        let written = BTreeMap::from([(1, placed(0x2000)), (2, placed(0x3000)), (3, 0x2000)]);
+        let mut mirrors = vec![1, 2, 3, 4];
+        assert_eq!(take_written(&written, &mut mirrors, &[0x2000, 0x9000]), [1]);
+        assert_eq!(mirrors, [2, 3, 4]);
+    }
 }

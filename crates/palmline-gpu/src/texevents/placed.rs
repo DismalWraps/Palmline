@@ -111,6 +111,9 @@ pub(crate) fn placed(view: &View) {
         told(address);
         return;
     };
+    // Initialize the texture worker pool before taking `REGISTRY` so thread
+    // spawning never runs under the registry lock.
+    let _ = super::uploads::late_pool();
     let (kind, refill, others) = with_registry(|r| {
         let found = match r.entries.get(&address) {
             Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),

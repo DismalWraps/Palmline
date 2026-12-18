@@ -610,6 +610,10 @@ fn locked_look() -> Option<std::sync::MutexGuard<'static, Look>> {
         let small = small_card_of(physical, uma, system);
         note_card_for_auto(physical, uma, system);
         let budget = if asked == 0 { smoothed } else { smoothed.min(asked) };
+        // What the card really holds, where less than the system says
+        // (`crate::cardroom`, `PALMLINE_CARD_ROOM=1`).
+        crate::cardroom::start();
+        let budget = crate::cardroom::room().map_or(budget, |room| budget.min(room));
         let shared = Shared::of(shared_budget, shared_used, architecture);
         Figures { budget, system, used, commit_room, small, shared }
     });
@@ -814,13 +818,14 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refused hand-outs or the card's use past its target; down one after
-/// a calm of [`LOWER_FRAMES`] frames (no refusals, the pool under nine
-/// tenths of its budget, the card under its target), the calm asked for
-/// doubling each time a lowering is undone soon after ([`BOUNCE_FRAMES`]),
+/// a calm of [`LOWER_FRAMES`] frames (no refusals, the card under its
+/// target; the title keeps its pool full as a cache, so a full pool that
+/// takes what it asks for is calm), the calm asked for doubling each time a
+/// lowering is undone soon after ([`BOUNCE_FRAMES`]),
 /// up to [`MOST_BOUNCES`] doublings. The card past its target alone raises
 /// to [`CARD_OVER_MOST`] at most. A card with room stays at level 0; cards
 /// of 10 GiB and more are never stepped. `PALMLINE_STREAM_PRESSURE=0` turns
-/// it off.
+/// it off; `PALMLINE_CARD_SETTLE=1` steps it more gently ([`SETTLE_PACE`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pressure {
     level: u32,
@@ -838,8 +843,6 @@ struct Pressure {
 struct Sample {
     /// Hand-outs refused since the last step.
     refused: u64,
-    /// The pool's use in thousandths of its budget.
-    pool_milli: u64,
     /// The card's use is past the layer's target.
     card_over: bool,
 }
@@ -851,6 +854,45 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
+
+/// How [`Pressure::step`] raises: the most the card past its target alone
+/// raises to, and the frames in a row under pressure before a level is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pace {
+    over_most: u32,
+    raise: u32,
+}
+
+/// The usual pace: [`CARD_OVER_MOST`], [`RAISE_FRAMES`].
+const PACE: Pace = Pace { over_most: CARD_OVER_MOST, raise: RAISE_FRAMES };
+
+/// The pace with `PALMLINE_CARD_SETTLE=1` ([`settle`]): the card past its
+/// target alone thins only the farthest bands, by one level, and a level is
+/// taken after about a second at 30 fps, one at a time, so the cache and the
+/// heaps settle between two instead of every band thinning at once. Said to
+/// end a stutter late in long sessions on 12 GB cards; not measured here.
+const SETTLE_PACE: Pace = Pace { over_most: 1, raise: 30 };
+
+/// Whether `PALMLINE_CARD_SETTLE=1` asks for [`SETTLE_PACE`] and
+/// [`SETTLE_SHARE_UNDER`]. Off unless set.
+fn settle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::on("PALMLINE_CARD_SETTLE");
+        if on {
+            tracing::info!(
+                "card memory: the streaming pressure takes a level a second and the card past its target thins only the \
+                 farthest bands; the alias pool shares under a 12 GB budget (PALMLINE_CARD_SETTLE=1)"
+            );
+        }
+        on
+    })
+}
+
+/// The pace [`Pressure::step`] goes by.
+fn pace() -> Pace {
+    if settle() { SETTLE_PACE } else { PACE }
+}
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
 
@@ -866,12 +908,17 @@ impl Pressure {
 
     /// Steps by one frame's figures; the new level if it changed.
     fn step(&mut self, s: Sample) -> Option<u32> {
+        self.step_by(s, pace())
+    }
+
+    /// [`Pressure::step`] at the pace `pace`.
+    fn step_by(&mut self, s: Sample, pace: Pace) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
-        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
+        let card_pressed = s.card_over && self.level < pace.over_most;
         if s.refused > 0 || card_pressed {
             self.calm = 0;
             self.hot += 1;
-            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+            if self.hot >= pace.raise && self.level < MOST_PRESSURE {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
@@ -882,8 +929,8 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
-            // Full but taking what it asks for: hold.
+        if s.card_over && self.level <= pace.over_most {
+            // The card past its target holds what it raised to.
             self.calm = 0;
             return None;
         }
@@ -925,6 +972,7 @@ fn pressure_on() -> bool {
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing; nor does a call on a card that is not small or with no figures.
 pub(crate) fn pressure_tick(frame: u64) {
+    crate::pager::fit_tick(frame);
     if !pressure_on() {
         return;
     }
@@ -939,8 +987,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let card_over = f.under_pressure();
-    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -1131,6 +1178,7 @@ impl ShareSource {
             ShareSource::Override => "PALMLINE_ALIAS_SHARE",
             ShareSource::Uma => "the card's memory is the system's",
             ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
+            ShareSource::Budget { threshold: SETTLE_SHARE_UNDER, .. } => "the card's budget is under 12 GB",
             ShareSource::Budget { .. } => "the card's budget is under 10 GB",
         }
     }
@@ -1194,11 +1242,12 @@ fn pack_copies_asked(value: Option<&str>) -> Option<bool> {
 }
 
 /// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
-/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
+/// [`SHARE_UNDER`] ([`SETTLE_SHARE_UNDER`] with `PALMLINE_CARD_SETTLE=1`),
+/// on Windows' own driver. Under Wine the calls go to
 /// vkd3d-proton, whose small committed buffers were not measured, so there
 /// each copy stays committed (`PALMLINE_PACK_COPIES=1` still packs them).
 fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
-    amd && !wine && budget < SHARE_UNDER
+    amd && !wine && budget < share_under(false)
 }
 
 /// Parses `PALMLINE_ALIAS_SHARE` using the shared switch words (case-insensitive,
@@ -1218,6 +1267,10 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 /// layer held 9.4 to 9.7 GB on the card. (The system's budget is under the
 /// card's size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+
+/// [`SHARE_UNDER`] with `PALMLINE_CARD_SETTLE=1` ([`settle`]): a 12 GB card,
+/// whose budget is about 10.5 to 11 GiB, shares too.
+const SETTLE_SHARE_UNDER: u64 = 12 << 30;
 
 /// The budget under which the alias pool's host copies share memory under
 /// Wine ([`share_pool`]). Native Windows keeps [`SHARE_UNDER`]. A budget is
@@ -1244,7 +1297,11 @@ const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 /// The budget under which the alias pool's host copies share memory.
 fn share_under(wine: bool) -> u64 {
-    if wine { SHARE_UNDER_WINE } else { SHARE_UNDER }
+    match (wine, settle()) {
+        (true, _) => SHARE_UNDER_WINE,
+        (false, true) => SETTLE_SHARE_UNDER,
+        (false, false) => SHARE_UNDER,
+    }
 }
 
 /// The bytes [`may_place`] allowed since the last look at the system.
@@ -1253,9 +1310,9 @@ static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
-/// Kept textures dropped for the target, and their bytes.
-pub(crate) const KEPT_DROPPED: usize = 2;
-pub(crate) const KEPT_DROPPED_BYTES: usize = 3;
+/// Kept textures dropped for the target, and their bytes ([`KeptDrop`]).
+const KEPT_DROPPED: usize = 2;
+const KEPT_DROPPED_BYTES: usize = 3;
 /// Textures placed in a heap made past the target (no room in the heaps
 /// there were), and textures larger than a heap, given one of their own.
 pub(crate) const PAST_TARGET: usize = 4;
@@ -1266,13 +1323,51 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped because the kept side was over its own ceiling,
+/// and their bytes ([`KeptDrop`]).
+const KEPT_CEILING: usize = 9;
+const KEPT_CEILING_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
     COUNT[what].fetch_add(n, Relaxed);
+}
+
+/// Why a kept texture (`crate::mips` `Store::trim`) left the store: each
+/// reason has its own counts on the line, so drops for the card's target
+/// are told apart from the kept side's own trimming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptDrop {
+    /// The streamed textures' heaps needed the free space the card's target
+    /// asks for.
+    Target,
+    /// The kept side was over its ceiling, whatever the card's use.
+    Ceiling,
+}
+
+impl KeptDrop {
+    /// Its count of textures and its count of their bytes.
+    fn counts(self) -> [usize; 2] {
+        match self {
+            KeptDrop::Target => [KEPT_DROPPED, KEPT_DROPPED_BYTES],
+            KeptDrop::Ceiling => [KEPT_CEILING, KEPT_CEILING_BYTES],
+        }
+    }
+}
+
+/// Counts a kept texture of `bytes` dropped for `why`.
+pub(crate) fn kept_dropped(why: KeptDrop, bytes: u64) {
+    count_kept_drop(&COUNT, why, bytes);
+}
+
+/// [`kept_dropped`] into the counts `count`.
+fn count_kept_drop(count: &[AtomicU64; COUNTS], why: KeptDrop, bytes: u64) {
+    let [textures, of_bytes] = why.counts();
+    count[textures].fetch_add(1, Relaxed);
+    count[of_bytes].fetch_add(bytes, Relaxed);
 }
 
 /// The budget's part of the account's line (`crate::hostmem` `line`), with
@@ -1313,13 +1408,13 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     );
     format!(
         "; the card's budget: target {} of a budget of {}{}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{}",
+         is with the required){heaps}; {}{}",
         mb(f.target()),
         mb(f.budget),
         if f.budget >= f.system {
             ""
+        } else if crate::cardroom::room().is_some_and(|r| r == f.budget) {
+            " (what the card really holds, PALMLINE_CARD_ROOM)"
         } else if budget_mean_looks() != 0 {
             " (PALMLINE_VRAM_BUDGET_MEAN, or one named)"
         } else if ASKED.load(Relaxed) == 0 {
@@ -1334,16 +1429,29 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
+        since_line(&c),
+        shared_text(f.shared),
+    )
+}
+
+/// The counts `c` of [`line`], taken since the last line.
+fn since_line(c: &[u64; COUNTS]) -> String {
+    let mb = |b: u64| b >> 20;
+    format!(
+        "since the last line: {} of {} looks over the target, {} kept textures dropped for it ({} MB) and {} for the \
+         kept side's ceiling ({} MB), {} textures placed in a heap made past the target, {} given a heap of their own; \
+         of {} streamed textures placed {} on 4 KiB, {} MB less than at 64 KiB",
         c[LOOKS_OVER],
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_CEILING],
+        mb(c[KEPT_CEILING_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
-        shared_text(f.shared),
     )
 }
 
@@ -1624,8 +1732,43 @@ mod tests {
         assert_eq!(read_room(&word), (4, Some(0)));
     }
 
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    /// A kept texture dropped for the card's target and those dropped for
+    /// the kept side's own ceiling land in counts of their own, of sizes
+    /// that differ per reason, so one counted under the other shows.
+    #[test]
+    fn kept_drops_are_counted_by_their_reason() {
+        let count: [AtomicU64; COUNTS] = std::array::from_fn(|_| AtomicU64::new(0));
+        count_kept_drop(&count, KeptDrop::Target, 5 << 20);
+        count_kept_drop(&count, KeptDrop::Ceiling, 3 << 20);
+        count_kept_drop(&count, KeptDrop::Ceiling, 4 << 20);
+        let c: [u64; COUNTS] = std::array::from_fn(|i| count[i].load(Relaxed));
+        let mut want = [0u64; COUNTS];
+        want[KEPT_DROPPED] = 1;
+        want[KEPT_DROPPED_BYTES] = 5 << 20;
+        want[KEPT_CEILING] = 2;
+        want[KEPT_CEILING_BYTES] = 7 << 20;
+        assert_eq!(c, want);
+    }
+
+    /// The line says the target's drops "for it" and the ceiling's apart,
+    /// each with its own MB, among counts that all differ.
+    #[test]
+    fn the_line_says_the_targets_and_the_ceilings_drops_apart() {
+        let mut c: [u64; COUNTS] = std::array::from_fn(|i| 100 + i as u64);
+        c[KEPT_DROPPED] = 2;
+        c[KEPT_DROPPED_BYTES] = 11 << 20;
+        c[KEPT_CEILING] = 7;
+        c[KEPT_CEILING_BYTES] = 13 << 20;
+        let text = since_line(&c);
+        assert!(
+            text.contains("2 kept textures dropped for it (11 MB) and 7 for the kept side's ceiling (13 MB), "),
+            "{text}"
+        );
+        assert!(text.starts_with("since the last line: 101 of 100 looks over the target, "), "{text}");
+    }
+
+    const PRESSED: Sample = Sample { refused: 1000, card_over: false };
+    const CALM: Sample = Sample { refused: 0, card_over: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -1652,7 +1795,6 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::NEW;
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -1661,24 +1803,62 @@ mod tests {
         let mut p = Pressure::NEW;
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
         assert!(run(&mut p, PRESSED, 1000).is_empty());
-        // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         let mut q = Pressure::NEW;
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn calm_lowers_one_level_per_calm_down_to_zero() {
+        let mut p = Pressure::NEW;
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        for level in (0..MOST_PRESSURE).rev() {
+            assert!(run(&mut p, CALM, LOWER_FRAMES - 1).is_empty(), "lowered early to {}", p.level);
+            assert_eq!(run(&mut p, CALM, 1), [level]);
+        }
+        assert!(run(&mut p, CALM, 10_000).is_empty());
+        assert_eq!(p.level, 0);
     }
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, card_over: true };
         let mut p = Pressure::NEW;
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        let hot = Sample { refused: 5, card_over: true };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn the_settle_pace_takes_a_level_at_a_time_and_thins_only_the_farthest() {
+        const OVER: Sample = Sample { refused: 0, card_over: true };
+        let mut p = Pressure::NEW;
+        let run_by = |p: &mut Pressure, s: Sample, frames: u32| -> Vec<u32> {
+            (0..frames).filter_map(|_| p.step_by(s, SETTLE_PACE)).collect()
+        };
+        assert!(run_by(&mut p, OVER, SETTLE_PACE.raise - 1).is_empty());
+        assert_eq!(run_by(&mut p, OVER, 1), [1]);
+        assert!(run_by(&mut p, OVER, 100_000).is_empty());
+        assert_eq!(p.level, SETTLE_PACE.over_most);
+        let hot = Sample { refused: 5, card_over: true };
+        assert_eq!(run_by(&mut p, hot, SETTLE_PACE.raise * (MOST_PRESSURE - 1)), [2, 3, 4]);
+        let levels = run_by(&mut p, OVER, 1_000_000);
+        assert_eq!(levels.last(), Some(&SETTLE_PACE.over_most));
+        assert!(levels.iter().all(|&l| l >= SETTLE_PACE.over_most));
+        // Calm lowers as at the usual pace.
+        let calm = LOWER_FRAMES << p.bounces;
+        assert_eq!(run_by(&mut p, CALM, calm), [0]);
+    }
+
+    #[test]
+    fn the_settle_threshold_names_its_own_reason() {
+        let source = ShareSource::Budget { budget: 11 << 30, threshold: SETTLE_SHARE_UNDER };
+        assert_eq!(source.why(), "the card's budget is under 12 GB");
+        assert!(SHARE_UNDER < SETTLE_SHARE_UNDER && SETTLE_SHARE_UNDER < SHARE_UNDER_WINE);
     }
 
     #[test]

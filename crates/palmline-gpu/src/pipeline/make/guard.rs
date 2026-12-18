@@ -216,8 +216,10 @@ pub(super) fn guard_for(asked: Option<bool>, x86_64: bool) -> bool {
 /// Worker threads that can be told apart by the guard, over the run.
 const MAX_SLOTS: usize = 128;
 
-/// Per worker slot: its compile crashed (set in the handler), where.
+/// Per worker slot: its compile crashed (set in the handler), how and where.
 static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX_SLOTS];
+
+static FAULT_ACCESS: [AtomicUsize; MAX_SLOTS] = [const { AtomicUsize::new(0) }; MAX_SLOTS];
 
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 
@@ -364,9 +366,45 @@ pub(super) fn compiler_fault_at(rip: u64, kind: usize, rsp: u64, base: u64, end:
     None
 }
 
+/// `ExceptionInformation[0]` of an access violation: a read.
+const ACCESS_VIOLATION_READ: usize = 0;
+/// A write.
+const ACCESS_VIOLATION_WRITE: usize = 1;
+/// An execute (DEP, or a call to an address with nothing there).
+const ACCESS_VIOLATION_EXECUTE: usize = 8;
+/// The end of the first pages, whose accesses the guard takes.
+const GUARD_LOW_PAGE_LIMIT: usize = 0x1_0000;
+/// The address RDNA2's `amdxc64.dll` writes to through an indexed null
+/// pointer.
+const GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR: usize = 0x2000_000c;
+
+/// A name for an access violation's kind (`ExceptionInformation[0]`).
+pub(super) fn fault_access_kind(access: usize) -> &'static str {
+    match access {
+        ACCESS_VIOLATION_READ => "read",
+        ACCESS_VIOLATION_WRITE => "write",
+        ACCESS_VIOLATION_EXECUTE => "execute",
+        _ => "unknown",
+    }
+}
+
+/// Whether an access violation of kind `access` at `address` is one the
+/// guard takes from the compiler: a read, write or execute of the first
+/// pages (an execute only reaches here as a call to null from the
+/// compiler, [`compiler_fault_at`]), or a write at the address RDNA2's
+/// compiler writes to through an indexed null pointer. Anything else goes
+/// on to the next handler: parking a worker can strand the driver's locks.
+pub(super) fn guarded_access(access: usize, address: usize) -> bool {
+    let near_null = address < GUARD_LOW_PAGE_LIMIT
+        && matches!(access, ACCESS_VIOLATION_READ | ACCESS_VIOLATION_WRITE | ACCESS_VIOLATION_EXECUTE);
+    let rdna2_indexed_null_write = access == ACCESS_VIOLATION_WRITE && address == GUARD_RDNA2_INDEXED_NULL_WRITE_ADDR;
+    near_null || rdna2_indexed_null_write
+}
+
 /// The handler: a worker inside a compile read, wrote or executed one of the
-/// first pages, at an instruction of `amdxc64.dll` (or, executing it, called
-/// there from one: [`compiler_fault_at`]). See [`guard_start`].
+/// first pages, or wrote RDNA2's indexed null address ([`guarded_access`]),
+/// at an instruction of `amdxc64.dll` (or, executing, called there from one:
+/// [`compiler_fault_at`]). See [`guard_start`].
 unsafe extern "system" fn compiler_crashed(
     info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
@@ -378,7 +416,7 @@ unsafe extern "system" fn compiler_crashed(
         let record = &*(*info).ExceptionRecord;
         if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || record.NumberParameters < 2
-            || record.ExceptionInformation[1] >= 0x10000
+            || !guarded_access(record.ExceptionInformation[0], record.ExceptionInformation[1])
         {
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -412,6 +450,7 @@ unsafe extern "system" fn compiler_crashed(
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let _ = COMPILING.try_with(|c| c.set(false));
+        FAULT_ACCESS[slot].store(record.ExceptionInformation[0], Ordering::Relaxed);
         FAULT_ADDR[slot].store(record.ExceptionInformation[1] as u64, Ordering::Relaxed);
         // (for a call to null, the compiler's instruction after the call)
         #[cfg(target_arch = "x86_64")]
@@ -500,9 +539,11 @@ fn lost(slot: usize) {
     // `done` above: its replacement has a slot of its own and never pops
     // for this one.)
     GUARD_CAUGHT.fetch_add(1, Ordering::Relaxed);
+    let access = FAULT_ACCESS[slot].load(Ordering::Relaxed);
     tracing::error!(
         key = p.key,
         shaders = ?p.shaders,
+        access = format_args!("{} ({access})", fault_access_kind(access)),
         rip = format_args!("{:#x}", FAULT_RIP[slot].load(Ordering::Relaxed)),
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced (PALMLINE_COMPILER_GUARD is on)"

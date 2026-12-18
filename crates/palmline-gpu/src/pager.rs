@@ -285,18 +285,21 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// The title's budgets are sized for a console's memory and
 /// it asks the system nothing, so on an 8 GB card the unasked-for budget
 /// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
+/// and the layer's own heaps. The room is the process budget, capped by
+/// the dedicated memory on a discrete card and the system budget on UMA.
+/// A discrete card's share is that room less [`DISCRETE_REST`], which
+/// leaves the title's other memory and the layer's heaps a fixed amount
+/// rather than a part that shrinks with the card, so the share grows by
+/// all the room a card has beyond that rest. On UMA the share is a third,
+/// as the system's other memory comes out of the same budget.
 ///
-/// The third is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
-/// budget of about 5.1 GB) it is about 1.7 GB, and the title cannot fit
-/// what it must show in that. It retries the refused loads without end
-/// (50 to 125 million refusals a minute on an RTX 3060 Laptop 6 GB, #3080),
-/// which burns the CPU and leaves roads, faces and lights unloaded, and
-/// the run then ends at `palmline-image+0x2279daa`. The same card at 2200 and
-/// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
-/// past its budget by some hundreds of MB, which the system places in the
-/// PC's memory. [`lower_budget`] still only ever lowers.
+/// The share is held at [`AUTO_FLOOR`] at least: on a 6 GB card (a process
+/// budget of about 5.1 GB) the room less the rest is about 1.1 GB, and the
+/// title cannot fit what it must show in that. It then retries the refused
+/// loads without end, which burns the CPU, leaves roads, faces and lights
+/// unloaded and ends in a crash. At the floor the card's use can pass its
+/// budget by some hundreds of MB, which the system places in the PC's
+/// memory. [`lower_budget`] still only ever lowers.
 fn auto_stream_budget_for_adapter(
     figures: Option<crate::cardmem::Figures>,
     dedicated: u64,
@@ -314,19 +317,25 @@ fn auto_stream_budget_for_adapter(
     if limit == 0 || limit >= (10 << 30) {
         return 0;
     }
-    let third = (figures.budget.min(limit) / 3) & !0xFFFF;
+    let room = figures.budget.min(limit);
+    let third = (room / 3) & !0xFFFF;
     // Keep the discrete policy. On UMA even a sub-page share needs the
     // floor, since returning zero would leave the entire title pool intact.
     if !uma && third == 0 {
         return 0;
     }
+    let share = if uma { third } else { room.saturating_sub(DISCRETE_REST) & !0xFFFF };
     // Half the memory bounds the floor on cards of 4 GB and less, where
     // 2400 MB would leave the rest too little.
-    third.max(AUTO_FLOOR.min((limit / 2) & !0xFFFF))
+    share.max(AUTO_FLOOR.min((limit / 2) & !0xFFFF))
 }
 
 /// The least automatic pool budget (a multiple of 64 KiB).
 const AUTO_FLOOR: u64 = 2400 << 20;
+
+/// What a discrete card's automatic budget leaves of the room: the title's
+/// memory outside the pool, the layer's own heaps and a reserve.
+const DISCRETE_REST: u64 = 4 << 30;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
@@ -392,12 +401,26 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     let Some(asked) = lower_pool_budget(own, asked) else {
-        tracing::warn!(
-            asked_mb = asked >> 20,
-            title_mb = own >> 20,
-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-            source
-        );
+        // Only a launch option that cannot take effect is worth a warning;
+        // an automatic share at or above the title's pool is expected on
+        // cards with the room for it.
+        if from == BUDGET_ASKED {
+            tracing::warn!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+                source
+            );
+        } else {
+            tracing::info!(
+                asked_mb = asked >> 20,
+                title_mb = own >> 20,
+                "streamed memory: the budget asked for ({}) is not below the title's, which stays",
+                source
+            );
+            // SAFETY: the title's ten budgets, as below; read only.
+            fit_arm(unsafe { categories_of(t) });
+        }
         return;
     };
     let mut categories = [[0u64; 2]; CATEGORIES];
@@ -419,6 +442,9 @@ fn lower_budget() {
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
+    if from == BUDGET_AUTO {
+        fit_arm(categories.map(|c| c[1]));
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB \
@@ -431,6 +457,10 @@ fn lower_budget() {
     );
 }
 
+/// The categories whose budget the layer leaves as the title set it
+/// ([`lowered_category`], [`Fit::budgets`]).
+const SMALL_CATEGORY: u64 = 32 << 20;
+
 /// A category budget `own_category` of the title's, lowered in the pool's
 /// ratio `asked / own` ([`lower_budget`]), on whole 64 KiB. Categories of
 /// 32 MiB or less keep the title's budget: lowering them in the pool's ratio
@@ -439,7 +469,6 @@ fn lower_budget() {
 /// cards; larp-amd issue 376, oloStar1337's analysis there;
 /// iceboerg00/larp-amd 730235c, GPL-3.0).
 fn lowered_category(own_category: u64, asked: u64, own: u64) -> u64 {
-    const SMALL_CATEGORY: u64 = 32 << 20;
     if own_category <= SMALL_CATEGORY || own == 0 {
         return own_category;
     }
@@ -2110,6 +2139,160 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
     Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
+// ---------------------------------------------------------------------------
+// The categories' fit to the card.
+//
+// The category budgets are set once, as the pager opens ([`lower_budget`]),
+// while what the driver holds in no pool's name keeps growing: on an 8 GB
+// card from 0.9 to 1.65 GB in 90 minutes. The card then stays past its
+// budget, the system pages, and the same scenes fell from 29 to 19-23 frames
+// a second there. So on a small card, with `PALMLINE_STREAM_FIT=1`, the
+// launch's category budgets go down by a step while the card stays past its
+// budget, and back up once one more step fits. The title fits its categories
+// by lowering the level caps of the owners it ranks lowest; the pool's own
+// budget is not touched, nor are the categories of [`SMALL_CATEGORY`] or
+// less (a map that never finished loading on 8 GB cards).
+
+/// The launch's category budgets and the part of them given, in twentieths.
+static FIT: Mutex<Option<Fit>> = Mutex::new(None);
+/// [`FIT`] holds a fit ([`fit_tick`] looks no further otherwise).
+static FIT_ARMED: AtomicBool = AtomicBool::new(false);
+/// The frame [`fit_tick`] last looked in.
+static FIT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+const FIT_WHOLE: u64 = 20;
+/// The least the fit goes to: half of the launch's budgets.
+const FIT_LEAST: u64 = 10;
+/// Frames between two looks (a second at 30), and the looks in a row past
+/// the budget, or with room, before a step.
+const FIT_FRAMES: u64 = 30;
+const FIT_OVER: u32 = 3;
+const FIT_ROOM: u32 = 20;
+/// What stays free past a step up. (A step moved the streamed pool by some
+/// 75 MB, more than its part of the budgets.)
+const FIT_SPARE: u64 = 192 << 20;
+
+#[derive(Clone, Copy, Debug)]
+struct Fit {
+    launch: [u64; CATEGORIES],
+    part: u64,
+    over: u32,
+    room: u32,
+}
+
+impl Fit {
+    fn new(launch: [u64; CATEGORIES]) -> Fit {
+        Fit { launch, part: FIT_WHOLE, over: 0, room: 0 }
+    }
+
+    /// The budgets at the part given, on whole 64 KiB; the small categories
+    /// keep the launch's.
+    fn budgets(&self) -> [u64; CATEGORIES] {
+        self.launch.map(|b| if b <= SMALL_CATEGORY { b } else { (b * self.part / FIT_WHOLE) & !0xFFFF })
+    }
+
+    /// Whether one step more would still leave the card within its budget.
+    /// (The layer's other pools fill up to near the budget, so waiting for
+    /// them to leave the margin held the fit at its least for good.)
+    fn has_room(&self, used: u64, budget: u64) -> bool {
+        let fitted: u64 = self.launch.iter().filter(|&&b| b > SMALL_CATEGORY).sum();
+        used.saturating_add(fitted / FIT_WHOLE).saturating_add(FIT_SPARE) <= budget
+    }
+
+    /// One look's step: whether the budgets changed.
+    fn step(&mut self, over: bool, room: bool) -> bool {
+        self.over = if over { self.over + 1 } else { 0 };
+        self.room = if room { self.room + 1 } else { 0 };
+        let part = if self.over >= FIT_OVER {
+            self.over = 0;
+            (self.part - 1).max(FIT_LEAST)
+        } else if self.room >= FIT_ROOM {
+            self.room = 0;
+            (self.part + 1).min(FIT_WHOLE)
+        } else {
+            self.part
+        };
+        std::mem::replace(&mut self.part, part) != part
+    }
+}
+
+/// Whether `PALMLINE_STREAM_FIT=1` asks for the fit. Off unless set.
+fn fit_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::on("PALMLINE_STREAM_FIT"))
+}
+
+/// Arms the fit with the `launch` category budgets the automatic budget
+/// left ([`lower_budget`]), on a small card and with `PALMLINE_STREAM_FIT=1`.
+fn fit_arm(launch: [u64; CATEGORIES]) {
+    if !fit_on() || !crate::cardmem::figures().is_some_and(|f| f.small) {
+        return;
+    }
+    *FIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Fit::new(launch));
+    FIT_ARMED.store(true, Relaxed);
+    tracing::info!(
+        "streamed memory: the category budgets follow the card, down to half while it stays past its budget \
+         (PALMLINE_STREAM_FIT=1)"
+    );
+}
+
+/// Steps the fit for the title's frame `frame` (`crate::cardmem`
+/// `pressure_tick`): a look every [`FIT_FRAMES`], once a frame.
+pub(crate) fn fit_tick(frame: u64) {
+    if !FIT_ARMED.load(Relaxed) || !frame.is_multiple_of(FIT_FRAMES) || ARENA[1].load(Relaxed) == 0 {
+        return;
+    }
+    if FIT_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
+    let Some(card) = crate::cardmem::figures().filter(|f| f.small && f.budget != 0) else { return };
+    let mut g = FIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(fit) = g.as_mut() else { return };
+    let before = fit.budgets();
+    if !fit.step(card.used > card.budget, fit.has_room(card.used, card.budget)) {
+        return;
+    }
+    // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+    if unsafe { replace_categories(title(), &before, &fit.budgets()) } {
+        tracing::info!(
+            percent = fit.part * 100 / FIT_WHOLE,
+            card_mb = card.used >> 20,
+            budget_mb = card.budget >> 20,
+            "streamed memory: category budgets fitted to the card, percent of the launch's"
+        );
+    } else {
+        tracing::warn!("streamed memory: the title set its category budgets again; they stay as it set them");
+        *g = None;
+        FIT_ARMED.store(false, Relaxed);
+    }
+}
+
+/// The title's category budgets now.
+///
+/// # Safety
+/// The category array is live title memory.
+unsafe fn categories_of(t: &Title) -> [u64; CATEGORIES] {
+    // SAFETY: the caller's; aligned words the title reads one at a time.
+    std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() })
+}
+
+/// Puts `new` in the title's category budgets if they are still `old`.
+///
+/// # Safety
+/// The category array is live title memory.
+unsafe fn replace_categories(t: &Title, old: &[u64; CATEGORIES], new: &[u64; CATEGORIES]) -> bool {
+    let at = |i: usize| (t.categories + i * 8) as *mut u64;
+    // SAFETY: the caller's; aligned words the title reads one at a time.
+    unsafe {
+        if (0..CATEGORIES).any(|i| at(i).read_volatile() != old[i]) {
+            return false;
+        }
+        for (i, &v) in new.iter().enumerate() {
+            at(i).write_volatile(v);
+        }
+    }
+    true
+}
+
 /// The shortest time between two INFO lines of refused hand-outs.
 const REFUSALS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -2512,6 +2695,75 @@ mod tests {
     }
 
     #[test]
+    fn the_category_fit_steps_down_past_the_budget_and_back_with_room() {
+        const MB: u64 = 1 << 20;
+        let launch = [1 << 30, 40 * MB, 20 << 16, 0, 0, 0, 0, 0, 0, 0];
+        let mut f = Fit::new(launch);
+        assert_eq!(f.budgets(), launch);
+        // A short spike changes nothing.
+        assert!(!f.step(true, false) && !f.step(true, false) && !f.step(false, false) && !f.step(true, false));
+        assert!(!f.step(true, false) && f.step(true, false));
+        assert_eq!(f.budgets()[0], ((1u64 << 30) * 19 / 20) & !0xFFFF);
+        assert_eq!(f.budgets()[1], (40 * MB * 19 / 20) & !0xFFFF);
+        // A category of 32 MiB or less keeps the launch's.
+        assert_eq!(f.budgets()[2], 20 << 16);
+        for _ in 0..1000 {
+            f.step(true, false);
+        }
+        assert_eq!(f.part, FIT_LEAST);
+        assert_eq!(f.budgets()[0], 1 << 29);
+        // Between the two it holds.
+        for _ in 0..1000 {
+            assert!(!f.step(false, false));
+        }
+        assert_eq!((0..FIT_ROOM).filter(|_| f.step(false, true)).count(), 1);
+        for _ in 0..1000 {
+            f.step(false, true);
+        }
+        assert_eq!(f.budgets(), launch);
+    }
+
+    #[test]
+    fn the_category_fit_comes_back_once_a_step_fits() {
+        const MB: u64 = 1 << 20;
+        let mut launch = [0; CATEGORIES];
+        launch[0] = 4000 * MB;
+        // Small categories are not fitted, so not in a step either.
+        launch[1] = 32 * MB;
+        let f = Fit::new(launch);
+        // A step is 200 MB here, and FIT_SPARE stays free past it.
+        assert!(f.has_room(5608 * MB, 6000 * MB));
+        assert!(!f.has_room(5609 * MB, 6000 * MB));
+        assert!(!f.has_room(6100 * MB, 6000 * MB));
+        assert!(!f.has_room(u64::MAX, 6000 * MB));
+    }
+
+    #[test]
+    fn category_budgets_the_title_changed_are_left_alone() {
+        let mut live = [7u64 << 16; CATEGORIES];
+        let t = Title {
+            lock: 0,
+            lock_fn: 0,
+            unlock_fn: 0,
+            used: 0,
+            budget: 0,
+            starved: 0,
+            peak: 0,
+            categories: live.as_mut_ptr() as usize,
+            pause: 0,
+        };
+        let (old, new) = ([7 << 16; CATEGORIES], [6 << 16; CATEGORIES]);
+        // SAFETY: `live` outlives the calls.
+        assert_eq!(unsafe { categories_of(&t) }, old);
+        // SAFETY: as above.
+        assert!(unsafe { replace_categories(&t, &old, &new) });
+        // SAFETY: as above.
+        assert!(!unsafe { replace_categories(&t, &old, &new) });
+        // SAFETY: the array the calls went to.
+        assert_eq!(unsafe { (&raw const live).read_volatile() }, new);
+    }
+
+    #[test]
     fn the_floor_is_never_past_half_a_small_cards_memory() {
         const MIB: u64 = 1 << 20;
         let figures = Some(crate::cardmem::Figures { system: 16 << 30, budget: 3584 * MIB, used: 0, commit_room: u64::MAX, small: false, shared: crate::cardmem::Shared::NONE });
@@ -2582,10 +2834,92 @@ mod tests {
         assert_eq!(discrete(0, 8 << 30), 0);
         assert_eq!(discrete(10 << 30, 8 << 30), 0);
         assert_eq!(discrete(16 << 30, 4 << 30), 0);
-        assert_eq!(discrete(8 << 30, 9 << 30), 43_690 << 16);
-        assert_eq!(discrete(9 << 30, 8 << 30), 43_690 << 16);
+        // 8 GiB of room, the lesser of the two, less the 4 GiB rest.
+        assert_eq!(discrete(8 << 30, 9 << 30), 4 << 30);
+        assert_eq!(discrete(9 << 30, 8 << 30), 4 << 30);
         assert_eq!(discrete(6 << 30, 5226 << 20), AUTO_FLOOR);
         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
+    }
+
+    #[test]
+    fn discrete_budget_is_the_room_less_the_rest() {
+        const MIB: u64 = 1 << 20;
+        let discrete = |dedicated: u64, budget: u64| {
+            auto_stream_budget_for_adapter(
+                sample(9 << 30, budget * MIB),
+                dedicated * MIB,
+                Some(false),
+            )
+        };
+        // The room is the lesser of the budget and the dedicated memory;
+        // 4,096 MiB of it stays for the rest.
+        assert_eq!(discrete(7_956, 7_188), (7_188 - 4_096) * MIB);
+        assert_eq!(discrete(7_956, 6_500), (6_500 - 4_096) * MIB);
+        assert_eq!(discrete(7_956, 7_956), (7_956 - 4_096) * MIB);
+        assert_eq!(discrete(7_956, 9_000), (7_956 - 4_096) * MIB);
+        // 6,496 - 4,096 is the floor itself; less room keeps the floor.
+        assert_eq!(discrete(7_956, 6_496), AUTO_FLOOR);
+        assert_eq!(discrete(6_144, 5_226), AUTO_FLOOR);
+        // (Half of a 4 GiB card's memory bounds the floor there.)
+        assert_eq!(discrete(4_096, 3_600), AUTO_FLOOR.min(2_048 * MIB));
+        // Just under the 10 GiB gate the share can exceed a title's pool,
+        // which then stays, and still lowers a larger one.
+        let share = discrete(10_200, 9_100);
+        assert_eq!(share, (9_100 - 4_096) * MIB);
+        assert_eq!(lower_pool_budget(4_000 * MIB, share), None);
+        assert_eq!(lower_pool_budget(6_000 * MIB, share), Some(share));
+        // Unaligned OS budgets round down to whole 64 KiB pages.
+        let raw = |dedicated_bytes: u64, budget_bytes: u64| {
+            auto_stream_budget_for_adapter(
+                sample(9 << 30, budget_bytes),
+                dedicated_bytes,
+                Some(false),
+            )
+        };
+        assert_eq!(raw(7_956 * MIB, 7_188 * MIB + 0x1234), (7_188 - 4_096) * MIB);
+        assert_eq!(raw(7_956 * MIB, 7_188 * MIB + 0xFFFF), (7_188 - 4_096) * MIB);
+        assert_eq!(
+            raw(7_956 * MIB, 7_188 * MIB + 0x10000),
+            (7_188 - 4_096) * MIB + 0x10000
+        );
+    }
+
+    #[test]
+    fn discrete_budget_under_the_gate_never_falls_below_a_third_or_the_floor() {
+        const STEP: u64 = 64 << 20;
+        let discrete = |dedicated: u64, budget: u64| {
+            auto_stream_budget_for_adapter(sample(9 << 30, budget), dedicated, Some(false))
+        };
+        let mut previous = 0;
+        // From twice the floor on: below it half a small card's memory bounds
+        // the floor ([`AUTO_FLOOR`]), so the share depends on the card too.
+        for room in ((2 * AUTO_FLOOR) / STEP..(10 << 30) / STEP).map(|i| i * STEP) {
+            let least = ((room / 3) & !0xFFFF).max(AUTO_FLOOR);
+            // The room set by both figures, by the budget, and by the card.
+            let shares = [
+                discrete(room, room),
+                discrete((10 << 30) - STEP, room),
+                discrete(room, 16 << 30),
+            ];
+            for asked in shares {
+                assert!(asked >= least, "room = {room}: {asked} below {least}");
+                assert_eq!(
+                    asked & 0xFFFF,
+                    0,
+                    "room = {room}: {asked} not whole 64 KiB pages"
+                );
+                assert_eq!(
+                    asked, shares[0],
+                    "room = {room}: the share depends on the room alone"
+                );
+            }
+            assert!(
+                shares[0] >= previous,
+                "room = {room}: {} below {previous}",
+                shares[0]
+            );
+            previous = shares[0];
+        }
     }
 
     #[test]

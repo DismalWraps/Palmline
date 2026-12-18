@@ -682,6 +682,52 @@ mod tests {
     /// (around a block where the halves must meet) goes by: the halves cannot vote on that
     /// scalar branch, so the lane-mask branch around the read is the one to take by the whole
     /// wave. Where every lane runs the read, the scalar branch is the wave's already.
+    /// `PALMLINE_LANE_ORDER=newest` structures a program with the latest atom at the root and
+    /// tells the same branches under the same conditions.
+    #[test]
+    fn the_lane_order_switch_structures_alike() {
+        let words = [
+            sop1(S_MOV_B32, 4, int(0)),
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
+            vop1(V_READFIRSTLANE_B32, 4, v(0)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            sopc(S_CMP_EQ_U32, 4, int(0)),
+            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
+            vop1(V_MOV_B32, 1, int(0)),
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 8).unwrap();
+        let [old, new] = [false, true].map(|order| {
+            structure::TEST_NEWEST_FIRST.set(Some(order));
+            let st = structure::structure(&p);
+            structure::TEST_NEWEST_FIRST.set(None);
+            st.unwrap()
+        });
+        assert!(!old.bools.newest_first() && new.bools.newest_first());
+        assert_eq!(old.exits.len(), new.exits.len());
+        let mut branches = 0;
+        for (a, b) in old.exits.iter().zip(&new.exits) {
+            match (a, b) {
+                (
+                    LaneExit::Branch { when: x, taken: t, not_taken: n },
+                    LaneExit::Branch { when: y, taken: u, not_taken: m },
+                ) => {
+                    branches += 1;
+                    assert_eq!((t, n), (u, m));
+                    let (mut f, mut g) = (old.bools.support(*x), new.bools.support(*y));
+                    f.sort_by_key(|a| format!("{a:?}"));
+                    g.sort_by_key(|a| format!("{a:?}"));
+                    assert_eq!(f, g);
+                }
+                _ => assert_eq!(a, b),
+            }
+        }
+        assert!(branches > 0);
+    }
+
     #[test]
     fn branches_around_widen_the_lane_branch_around_a_scalar_branch_maker() {
         let behind = [

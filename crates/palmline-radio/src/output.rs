@@ -22,6 +22,7 @@ impl Ring {
         self.lock().len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.lock().is_empty()
     }
@@ -48,6 +49,35 @@ impl Ring {
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<[f32; 2]>> {
         self.frames.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Where the mixer puts its frames: the [`Ring`] of Palmline's own output,
+/// or the game's radio (`crate::feed::GameFeed`), which the game's mixer
+/// drains.
+pub(crate) trait Queue: Send + Sync {
+    /// Frames queued and not yet taken.
+    fn len(&self) -> usize;
+    fn push(&self, block: &[[f32; 2]]);
+    /// The mixer has something to play (or is fading it out).
+    fn set_active(&self, on: bool);
+    /// A station is tuned in: what was queued before it is not to be heard.
+    fn tuned(&self) {}
+}
+
+impl Queue for Ring {
+    fn len(&self) -> usize {
+        Ring::len(self)
+    }
+
+    fn push(&self, block: &[[f32; 2]]) {
+        Ring::push(self, block);
+    }
+
+    fn set_active(&self, on: bool) {
+        self.active.store(on, Ordering::Release);
+    }
+
+    // The fade's last frames play out on Palmline's own output, as before.
 }
 
 /// An audio output for 48 kHz float stereo.

@@ -498,7 +498,7 @@ de0d9bc; Darner sets it in its launcher, Palmline in `cardmem`; `PALMLINE_WINE_C
 Already here: larp-amd 434ceb0 and LaLarp 410bb0c, c641928, e77a9af.
 
 **For the F1 menu, not taken:** vanya890's 15 and 20 fps caps in the F10 menu (c3c5b57,
-frame-cap-15-20): a choice for weak PCs, to be built into the new F1 menu.
+agent/frame-cap-15-20): a choice for weak PCs, to be built into the new F1 menu.
 
 **Needs a run:** e60de8a's fence cost; the rcp correction (SSR squares gone, no cost); the rayQuery bound
 and the record-set guard in a long session; `PALMLINE_HEAP_NONUNIFORM` on an RDNA 2 card and
@@ -691,3 +691,26 @@ None changes what is recorded or drawn. The gains are CPU time on the recording 
 be small; a house run against vrt should show no change in fps or picture and no rise of the DROPPED count.
 Changes that could move more (per-slot descriptor mirroring, overlap copies, the fence's SetEvent under its
 lock, the barrier for an indirect dispatch of the exposure program) were written down, not applied.
+
+## 2026-12-18: the frame path's CPU time, read from a sampling profile (branch opt-runtime; no game run)
+
+The sampler's two runs of 12-14 (kept outside the tree as prof-cp-base1 and -base2: the drive route, RTX 5090,
+the first while pipelines were still made, the second in the world) were read again against the current code.
+Most of what they showed was taken in the cpu-fps work since (a lock per global table block, the list and copy
+fast paths). Still there:
+
+- The panels' squeeze (`overlay::squeeze`): on a monitor that is not 16:9 every painted panel is squeezed on the
+  CPU at the present, and the performance card is painted anew each frame. In the world 44 % of what the present's
+  thread ran in the layer was the squeeze (about 6 % of its wall time, some 2 ms a frame at 30), a fifth of that
+  the C library's `roundf`; with the pipelines' card in the middle it was half the thread's time. The rounding is
+  now done without `roundf`, to the same byte (`byte_of`, tested against `round().clamp() as u8`).
+- Counters said only on debug lines, which a release build never logs, were added to by every recording thread
+  at every announcement of the fed heap (two clock reads, one under the feed's lock) and at every table constant
+  view of a draw. They count in diagnostics builds only now (`heapfeed::count`, `host::card_constant`).
+- Reads of title memory through the kernel (`ZwReadVirtualMemory`, about 2 % of the recording threads' time):
+  mostly pieces' system copies in the pager's arena, which `safecopy` does not know readable. Left as it is: an
+  in-place read there would change how a read racing a release behaves, and wants a switch and a house run.
+- `release-cgu1`, a build profile with one code generation unit per crate, for a measurement of whether whole-crate
+  inlining helps the recording path.
+
+None changes what is recorded, drawn or when; the picture of a squeezed panel is the same to the byte.

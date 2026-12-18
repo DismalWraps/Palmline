@@ -139,7 +139,7 @@ pub(super) const MISSING_BYTES: usize = 151;
 /// Reads of an upload's bytes thrown away: their memory was released
 /// while they were read.
 pub(super) const READ_RELEASED: usize = 152;
-/// Microseconds the texture thread, and the drains, read and detiled.
+/// Microseconds the texture workers, and the drains, read and detiled.
 pub(super) const LATE_US: usize = 153;
 pub(super) const DRAIN_READ_US: usize = 154;
 /// Slots the title freed (`super::slot_freed`) while they showed a

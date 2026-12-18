@@ -861,7 +861,7 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
                 }
                 let dst_row = &mut pixels[y * nw..(y + 1) * nw];
                 for (dst, acc) in dst_row.iter_mut().zip(row_acc.iter()) {
-                    *dst = acc.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                    *dst = acc.map(byte_of);
                 }
             }
             return pixels;
@@ -881,7 +881,7 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
                             sum[n] += f32::from(p[n]) * wt;
                         }
                     }
-                    *dst = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                    *dst = sum.map(byte_of);
                 }
             }
             return pixels;
@@ -917,7 +917,7 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
             }
             let dst_row = &mut pixels[y * nw..(y + 1) * nw];
             for (dst, acc) in dst_row.iter_mut().zip(row_acc.iter()) {
-                *dst = acc.map(|v| v.round().clamp(0.0, 255.0) as u8);
+                *dst = acc.map(byte_of);
             }
         }
         pixels
@@ -930,6 +930,23 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
     Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+}
+
+/// `v.round().clamp(0.0, 255.0) as u8`, the same byte for every `v` (NaN and infinities
+/// included), without the C library's `roundf`: `squeeze` ends four of them per pixel, and on
+/// the present's thread with a panel redrawn each frame (the performance card) on a monitor
+/// that is not 16:9 they were about a quarter of its time. Rounds half away from zero, as
+/// `f32::round`: the clamp to -1..256 first gives the same end byte (a value past either bound
+/// rounds past the byte's range all the same; NaN becomes -1, which ends as 0, as NaN did).
+#[inline]
+fn byte_of(v: f32) -> u8 {
+    let c = v.max(-1.0).min(256.0);
+    // SAFETY: `c` is finite and within -1..=256, which an `i32` holds.
+    let t = unsafe { c.to_int_unchecked::<i32>() };
+    // Exact: `c - t` is the part of `c` after its whole number, which an `f32` holds.
+    let f = c - t as f32;
+    let r = t + i32::from(f >= 0.5) - i32::from(f <= -0.5);
+    r.clamp(0, 255) as u8
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -1592,6 +1609,55 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    /// `byte_of` gives the byte `round`, `clamp` and the cast give, for every value a sum of
+    /// weighted bytes can take and for the edges of `f32` besides.
+    #[test]
+    fn byte_of_matches_round_clamp_cast() {
+        let reference = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        let mut values = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            0.49999997,
+            0.50000006,
+            -0.49999997,
+            254.5,
+            255.49998,
+            255.5,
+            256.0,
+            256.5,
+            -1.0,
+            -1.5,
+        ];
+        // Every f32 from -2 to 300 near a half and a whole, and a stride through the rest.
+        for k in -4..=600 {
+            let half = k as f32 / 2.0;
+            values.extend([half, half.next_up(), half.next_down()]);
+        }
+        let mut bits: u32 = 0;
+        while let Some(next) = bits.checked_add(0x0000_1003) {
+            values.push(f32::from_bits(bits));
+            bits = next;
+        }
+        for v in values {
+            assert_eq!(super::byte_of(v), reference(v), "{v:?} ({:#010x})", v.to_bits());
+        }
+        // Every f32 from 253 to 257, all of them (the top of the byte's range).
+        let (mut v, end) = (253.0f32, 257.0f32);
+        while v <= end {
+            assert_eq!(super::byte_of(v), reference(v), "{v:?}");
+            v = v.next_up();
+        }
     }
 
     #[test]

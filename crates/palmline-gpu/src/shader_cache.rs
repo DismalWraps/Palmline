@@ -15,13 +15,14 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use anyhow::Context as _;
 use palmline_pipeline::{Cache, CacheKey, Converter};
 use palmline_shader::emit::{HostShader, StaticSampler, UserData};
 use palmline_shader::native::StageIo;
 use palmline_shader::resource::RootIndexedView;
-use palmline_shader::{HwStage, NativeProgram, RootType, UsedResource};
+use palmline_shader::{Container, FourCC, HwStage, NativeProgram, RootType, UsedResource};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -41,6 +42,15 @@ pub fn use_shader_cache(dir: PathBuf) {
 pub(crate) fn end() {
     if let Some(cache) = CACHE.get() {
         cache.flush();
+    }
+}
+
+/// Waits until every translation put into the cache is on disk, however
+/// long it takes: for `palmline shaders`, whose process ends once it has
+/// translated them all (`crate::shader_index::save`).
+pub(crate) fn flush_all() {
+    if let Some(cache) = CACHE.get() {
+        cache.flush_all();
     }
 }
 
@@ -182,6 +192,14 @@ fn hash_settings(hash: &mut blake3::Hasher) {
         hash.update(value.as_bytes());
         hash.update(&[0]);
     }
+    // And `PALMLINE_KILLS_GO_ON` as it comes out on this host, the guard of
+    // `PALMLINE_AMD_HANG_GUARD` included: nothing where it takes no program or
+    // this is no AMD card, so the keys of other hosts stay as they were.
+    if let Some(value) = palmline_shader::emit::kills_go_on_key() {
+        hash.update(b"PALMLINE_KILLS_GO_ON=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
     // And which clean-up passes ran over the translated code.
     hash.update(&palmline_shader::emit::shader_opt().to_le_bytes());
     // And whether 16-bit floats are lowered to native halves (`PALMLINE_SHADER_OPT` bit
@@ -265,6 +283,71 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| palmline_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, QUAD, translate)
+}
+
+/// A container parsed and its programs unpacked once, for its translations and their
+/// entries' keys: [`host_shader`] and [`entry_key`] parse and unpack it each time they are
+/// asked (and the translation once more), this does it once for all of them.
+pub(crate) struct Parsed<'a> {
+    container: &'a [u8],
+    c: Container<'a>,
+    hash: u64,
+    programs: Vec<NativeProgram>,
+    rules: [u8; 32],
+}
+
+impl<'a> Parsed<'a> {
+    /// `container` parsed, with the programs of its DXIL part (none without one); the error of
+    /// the parse or of the programs' unpacking.
+    pub(crate) fn new(container: &'a [u8]) -> Result<Self, String> {
+        let c = Container::parse(container).map_err(|e| e.to_string())?;
+        let programs = match c.part(FourCC::DXIL) {
+            Some(part) => palmline_shader::native_programs(part.data).map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        let hash = palmline_shader::emit::container_hash(&c);
+        let rules =
+            palmline_shader::emit::rules_for_program(&c, hash, palmline_shader::emit::translated_of(&programs));
+        Ok(Parsed { container, c, hash, programs, rules })
+    }
+
+    /// The container's programs.
+    pub(crate) fn programs(&self) -> &[NativeProgram] {
+        &self.programs
+    }
+
+    /// [`host_shader`] (with `quad`, [`host_shader_quad_masked`]) of the container.
+    pub(crate) fn host_shader(&self, quad: bool) -> Result<HostShader, String> {
+        let translate = |_: &[u8]| {
+            palmline_shader::emit::translate_parsed(self.container, &self.c, self.hash, &self.programs, quad)
+                .map_err(|e| e.to_string())
+        };
+        match CACHE.get() {
+            Some(cache) => cached(
+                cache,
+                if quad { QUAD } else { PLAIN },
+                build(),
+                palmline_shader::emit::host_uses_wave32(),
+                palmline_shader::emit::differs_by_diagnostics_hash(self.hash),
+                &self.rules,
+                self.container,
+                translate,
+            ),
+            None => translate(self.container),
+        }
+    }
+
+    /// [`entry_key`] of the container.
+    pub(crate) fn entry_key(&self, quad: bool) -> CacheKey {
+        key_of(
+            if quad { QUAD } else { PLAIN },
+            build(),
+            palmline_shader::emit::host_uses_wave32(),
+            palmline_shader::emit::differs_by_diagnostics_hash(self.hash),
+            &self.rules,
+            self.container,
+        )
+    }
 }
 
 /// What a pipeline needs to know of a container's console programs besides their
@@ -386,30 +469,26 @@ pub(crate) fn folder() -> Option<&'static std::path::Path> {
 /// The key of the entry [`host_shader`] (with `quad`, [`host_shader_quad_masked`])
 /// looks `container` up by: the one a run of this build on this host reads.
 pub(crate) fn entry_key(container: &[u8], quad: bool) -> CacheKey {
-    let converter = Translate {
-        id: if quad { QUAD } else { PLAIN },
-        translate: |_: &[u8]| -> Result<HostShader, String> { Err(String::new()) },
-        ran: AtomicBool::new(false),
-    };
-    let input = keyed_input(
+    key_of(
+        if quad { QUAD } else { PLAIN },
         build(),
         palmline_shader::emit::host_uses_wave32(),
         palmline_shader::emit::differs_by_diagnostics(container),
         &palmline_shader::emit::rules_for(container),
         container,
-    );
-    CacheKey::new(&converter, &input)
+    )
 }
 
-/// Whether the entry with `key` is in the cache.
+/// Whether the entry with `key` is in the cache (on disk, or still to be
+/// written there).
 pub(crate) fn has_entry(key: &CacheKey) -> bool {
-    CACHE.get().is_some_and(|cache| cache.path_for(key).is_file())
+    CACHE.get().is_some_and(|cache| cache.contains(key))
 }
 
 /// The translation the entry with `key` holds; `None` if it is not there
 /// or does not read.
 pub(crate) fn read_entry(key: &CacheKey) -> Option<HostShader> {
-    decode(&std::fs::read(CACHE.get()?.path_for(key)).ok()?)
+    CACHE.get()?.read(key, decode)
 }
 
 /// What every entry's key holds besides its container: this translator's
@@ -425,7 +504,7 @@ pub(crate) fn translator() -> [u8; 32] {
 fn translation(
     container: &[u8],
     id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
         Some(cache) => cached(
@@ -442,41 +521,28 @@ fn translation(
     }
 }
 
-/// The cache entry's converter: the build, host wave mode, diagnostics mark,
-/// rules and container in ([`KEYED`] bytes before the container), the encoded
-/// translation out. `ran` tells a miss from a hit.
-struct Translate<F> {
-    /// The converter's name: the translation or its quad mask variant.
-    id: &'static str,
-    translate: F,
-    ran: AtomicBool,
-}
+/// The cache entry's converter, for its name and version in the key alone:
+/// the entries are made and read by [`cached`] (`Cache::get_or_insert_with`).
+struct KeyOnly(&'static str);
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<F> {
+impl Converter for KeyOnly {
     fn id(&self) -> &'static str {
-        self.id
+        self.0
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
         2
     }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[KEYED..]).map_err(anyhow::Error::msg)?;
-        let _zone = palmline_tracy::zone!("shader cache: encode");
-        Ok(encode(&shader))
+    fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        unreachable!("shader cache entries are made by `cached`")
     }
 }
 
-/// The key's bytes before the container: the build, the host wave mode, the
-/// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32;
-
-/// The input an entry is keyed by: [`KEYED`] bytes, then the container.
-fn keyed_input(build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> Vec<u8> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
-    input
+/// The key of an entry: the converter `id`, then the build, the host wave
+/// mode, the diagnostics mark, the rules and the container, hashed one after
+/// the other as one input (the key an input of all of them joined has).
+fn key_of(id: &'static str, build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 32], container: &[u8]) -> CacheKey {
+    CacheKey::from_parts(&KeyOnly(id), &[build, &[u8::from(wave32)], &[u8::from(diagnostics)], rules, container])
 }
 
 /// `diagnostics`: whether this build's translation of the container is one a
@@ -485,6 +551,11 @@ fn keyed_input(build: &[u8; 32], wave32: bool, diagnostics: bool, rules: &[u8; 3
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
 /// container's program (`palmline_shader::emit::rules_for`).
+///
+/// A translation made here is handed back as made and written to disk by the
+/// cache's own thread, framed with a check of its bytes: no wait for the disk
+/// on the translating thread, and no read of the entry just written.
+#[allow(clippy::too_many_arguments)]
 fn cached(
     cache: &Cache,
     id: &'static str,
@@ -493,37 +564,23 @@ fn cached(
     diagnostics: bool,
     rules: &[u8; 32],
     container: &[u8],
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
 ) -> Result<HostShader, String> {
-    let input = keyed_input(build, wave32, diagnostics, rules, container);
-    let converter = Translate {
-        id,
-        translate,
-        ran: AtomicBool::new(false),
-    };
-    for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        let read = {
-            let _zone = palmline_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
-        };
-        if let Some(shader) = read {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
-                (&MISSES, "translated and cached")
-            } else {
-                (&HITS, "from the cache")
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
-        }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    let key = key_of(id, build, wave32, diagnostics, rules, container);
+    let (shader, hit) = cache
+        .get_or_insert_with(&key, decode, || {
+            let shader = translate(container)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("converter {id} v{}", KeyOnly(id).version()))?;
+            let _zone = palmline_tracy::zone!("shader cache: encode");
+            let bytes = encode(&shader);
+            Ok((shader, bytes))
+        })
+        .map_err(|e| format!("{e:#}"))?;
+    let (counter, what) = if hit { (&HITS, "from the cache") } else { (&MISSES, "translated and cached") };
+    counter.fetch_add(1, Ordering::Relaxed);
+    tracing::trace!(key = %key.to_hex(), "shader cache: {what}");
+    Ok(shader)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -810,3 +867,8 @@ fn page_boundary_shader_cache_replays_dispatch() {
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
 }
+
+// (In a file of its own: this file is part of the translator's key, its tests need not be.)
+#[cfg(test)]
+#[path = "shader_cache_tests.rs"]
+mod cached_tests;

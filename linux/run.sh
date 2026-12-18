@@ -246,6 +246,7 @@ export PALMLINE_DSTORAGE_CACHE_GB="${PALMLINE_DSTORAGE_CACHE_GB:-64}"
 
 # Discover libraries without pinning the upscaler or its mode over settings.ini/F10.
 dlss_symlinks=()
+fsr_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
@@ -292,6 +293,11 @@ case "$GPU_VENDOR" in
       PALMLINE_FSR_PATH="$(palmline_to_wine_path "$REPO_ROOT/bin/fsr")"
       export PALMLINE_FSR_PATH
     fi
+    for fsr_dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
+      if [[ -e "$PALMLINE_LINUX_FSR_DIR/$fsr_dll" ]]; then
+        fsr_symlinks+=("$PALMLINE_LINUX_FSR_DIR/$fsr_dll")
+      fi
+    done
     if [[ "${PALMLINE_RADV_TRANSFER_QUEUE:-0}" == "1" ]]; then
       case ",${RADV_EXPERIMENTAL:-}," in
         *,transfer_queue,*) ;;
@@ -309,7 +315,9 @@ PV_RW="$(palmline_collect_pv_paths \
   "$PALMLINE_LINUX_CACHE" \
   "$WINEPREFIX" \
   "$PALMLINE_LINUX_DLSS_DIR" \
-  "${dlss_symlinks[@]}")"
+  "$PALMLINE_LINUX_FSR_DIR" \
+  "${dlss_symlinks[@]}" \
+  "${fsr_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
 fi

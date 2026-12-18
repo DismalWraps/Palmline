@@ -34,6 +34,44 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// With [`hold_peak`], how long a user keeps as many arenas as it last had
+/// busy at once before that peak may fall.
+const PEAK_HOLD_MS: u64 = 300_000;
+
+/// `PALMLINE_STAGING_HOLD` (off unless an on word): a user keeps as many
+/// arenas as it had busy at once within the last [`PEAK_HOLD_MS`], however
+/// long they idle, so a burst of streaming (aiming, zooming, a fast drive)
+/// does not make and release 16 MiB arenas again each time. Costs the
+/// memory of the held arenas (upload memory, or card memory where they are
+/// card-mapped); adds no work to a cut. Off until a run shows it helps.
+fn hold_peak() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::on("PALMLINE_STAGING_HOLD");
+        if on {
+            tracing::info!("upload staging: each user keeps its peak of busy arenas for 5 minutes (PALMLINE_STAGING_HOLD)");
+        }
+        on
+    })
+}
+
+/// The most arenas a user had busy at once, and when that was last reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Peak {
+    busy: usize,
+    at: u64,
+}
+
+impl Peak {
+    /// Notes `busy` arenas in use at `now`; the peak to keep. A peak older
+    /// than [`PEAK_HOLD_MS`] falls to what is busy now.
+    fn note(&mut self, busy: usize, now: u64) -> usize {
+        if busy >= self.busy || now.saturating_sub(self.at) >= PEAK_HOLD_MS {
+            *self = Peak { busy, at: now };
+        }
+        self.busy
+    }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -86,6 +124,8 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// [`hold_peak`]'s record.
+    peak: Peak,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -97,7 +137,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, made, peak: Peak { busy: 0, at: 0 } }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -213,10 +253,26 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        self.trim_with(finished, now, hold_peak())
+    }
+
+    /// [`Staging::trim`]; with `hold`, never below the recent peak of busy
+    /// arenas ([`Peak`]).
+    fn trim_with(&mut self, finished: u64, now: u64, hold: bool) -> Vec<ID3D12Resource> {
+        let mut keep = 0;
+        if hold {
+            let busy = self.arenas.iter().flatten().filter(|a| !a.usage.reusable(finished)).count();
+            keep = self.peak.note(busy, now);
+        }
+        let mut alive = self.arenas.iter().flatten().count();
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if alive <= keep {
+                break;
+            }
             if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
                 released.push(slot.take().unwrap().buffer);
+                alive -= 1;
             }
         }
         released
@@ -311,6 +367,18 @@ mod tests {
         assert!(usage.expired(14, idle_since + IDLE_MS));
     }
 
+    /// The peak rises at once, holds for [`PEAK_HOLD_MS`] and then falls to
+    /// what is busy at that moment.
+    #[test]
+    fn the_staging_peak_holds_then_falls() {
+        let mut peak = Peak { busy: 0, at: 0 };
+        assert_eq!(peak.note(3, 0), 3);
+        assert_eq!(peak.note(1, 1_000), 3);
+        assert_eq!(peak.note(5, 2_000), 5);
+        assert_eq!(peak.note(0, 2_000 + PEAK_HOLD_MS - 1), 5);
+        assert_eq!(peak.note(1, 2_000 + PEAK_HOLD_MS), 1);
+    }
+
     #[test]
     fn allocate_staging_gates_card_mapped_on_wine_budget_and_falls_back_to_upload() {
         let mut fallback_called = false;
@@ -380,11 +448,11 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        assert!(staging.trim_with(7, IDLE_MS, false).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim_with(7, IDLE_MS * 2, false).is_empty());
+        assert!(staging.trim_with(8, IDLE_MS * 3, false).is_empty());
+        let released = staging.trim_with(8, IDLE_MS * 4, false);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);

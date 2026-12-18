@@ -3089,6 +3089,28 @@ pub(in crate::emit) fn take_live_quads() -> [u32; 2] {
 }
 
 thread_local! {
+    /// See [`with_kills_going_on`].
+    pub(super) static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with every lane of a pixel program going on past its kills
+/// ([`Lower::quad_live`] taken as true everywhere): no lane asks its quad and none leaves at
+/// the kill, the killed ones run on until the export, which discards them. The lanes that go
+/// on keep their quad partners, so what they sample past the kill has its derivatives; the
+/// lanes of a quad without a live lane run on where the console's are out of EXEC, as at a
+/// kill inside a per-lane branch. The setting before is back when `f` returns or unwinds.
+pub(in crate::emit) fn with_kills_going_on<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KILLS_GO_ON.set(self.0);
+        }
+    }
+    let _restore = Restore(KILLS_GO_ON.replace(true));
+    f()
+}
+
+thread_local! {
     /// [`take_loop_barriers`].
     pub(super) static LOOP_BARRIERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

@@ -371,10 +371,10 @@ impl Host {
         }
     }
 
-    /// What the copy queue's fence has reached.
+    /// What the copy queue's fence has reached (a removed device's fence:
+    /// nothing, so no list is given back as finished).
     fn copied(&self) -> u64 {
-        // SAFETY: a plain query.
-        unsafe { self.copy_fence.GetCompletedValue() }
+        crate::completion::fence_progress(&self.copy_fence)
     }
 
     /// On the lander, once submissions have finished: the lists sent ahead
@@ -1055,7 +1055,7 @@ impl Host {
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         let did_mips = self.mips_send(number, pre);
-        let did_events = if let Some(drained) = crate::texevents::take() {
+        let did_events = if let Some(drained) = crate::texevents::take(number) {
             self.texture_drain(number, drained, pre);
             true
         } else {

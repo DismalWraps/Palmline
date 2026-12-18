@@ -90,12 +90,12 @@ pub use host_window::{
 };
 pub(crate) use landing::{
     settle_for_suspend,
-    CARD_CONSTANTS, CONSTANTS_IN_PLACE, flights_write, flights_write_only, late, late_met, late_signal,
+    card_constant, constant_in_place, flights_write, flights_write_only, late, late_met, late_signal,
     settle_for_fence,
 };
 #[cfg(test)]
 pub(crate) use landing::set_line_landing;
-pub(crate) use mapped::{copy_mapped, read_into, read_title, write_mapped};
+pub(crate) use mapped::{copy_mapped, copy_mapped_unowned, read_into, read_title, write_mapped};
 pub use mapped::on_wine;
 pub(crate) use moments::{
     again_on_oom, available_physical_ram, long_ago, moment, note_used, now_ms, now_us, ram_idle_ms, relieving,
@@ -969,9 +969,9 @@ type EarlyBuffers = (u64, Vec<ID3D12Resource>);
 static EARLY_BUFFERS: Mutex<Vec<EarlyBuffers>> = Mutex::new(Vec::new());
 
 pub(crate) fn release_early(host: &Host) {
-    // SAFETY: query only, with the host fence alive. A later append can
-    // safely wait for the next sweep if this snapshot misses it.
-    let completed = unsafe { host.copy_fence.GetCompletedValue() };
+    // A later append can safely wait for the next sweep if this snapshot
+    // misses it. A removed device's fence lets nothing go.
+    let completed = crate::completion::fence_progress(&host.copy_fence);
     let mut held = EARLY_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let ready = held.partition_point(|(at, _)| *at <= completed);
     let expired: Vec<_> = held.drain(..ready).collect();
@@ -1267,7 +1267,8 @@ pub(crate) fn host() -> Option<&'static Host> {
 
 #[cfg(test)]
 mod twin_copy_indices_tests {
-    use crate::host::plane::twin_copy_indices;
+    use crate::barriers::WHOLE;
+    use crate::host::plane::{is_all_subresources, twin_copy_indices};
 
     /// What the copy named before the range was clamped, for a range whose
     /// sums do not overflow.
@@ -1309,6 +1310,47 @@ mod twin_copy_indices_tests {
         assert!(twin_copy_indices([0, 1, 3, 1, 0, 1], 4, 3).is_empty());
         assert!(twin_copy_indices([0, 1, 0, 0, 0, 1], 4, 3).is_empty());
         assert!(twin_copy_indices([0, 1, 0, 1, 0, 1], u32::MAX, u32::MAX).is_empty());
+    }
+
+    #[test]
+    fn all_subresources_ignores_trailing_array_and_plane_fields() {
+        assert!(is_all_subresources(WHOLE));
+        assert!(is_all_subresources([u32::MAX, 0, 3, 1, 0, 1]));
+        assert!(is_all_subresources([u32::MAX, 0, u32::MAX, u32::MAX, 1, 1]));
+        assert_eq!(twin_copy_indices([u32::MAX, 0, 3, 1, 0, 1], 2, 2), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn explicit_single_subresource_and_plane_ranges_are_not_all_subresources() {
+        for sub in [
+            [0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0],
+            [1, 0, 3, 1, 0, 1],
+            [1, 0, 0, 0, 1, 1],
+            [0, 1, 0, 1, 0, 1],
+            [0, 1, 0, 1, 1, 1],
+            [0, 1, 0, 1, 0, 2],
+            [0, u32::MAX, 0, u32::MAX, 0, 1],
+            [0, u32::MAX, 0, u32::MAX, 1, 1],
+            [0, u32::MAX, 0, u32::MAX, 0, 2],
+        ] {
+            assert!(!is_all_subresources(sub), "{sub:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_or_out_of_bounds_ranges_are_not_all_subresources() {
+        for sub in [
+            [u32::MAX, 1, 0, 1, 0, 1],
+            [u32::MAX, u32::MAX, 0, 1, 0, 1],
+            [u32::MAX - 1, 0, 0, 0, 0, 0],
+            [4, 1, 0, 1, 0, 1],
+            [0, 1, 3, 1, 0, 0],
+        ] {
+            assert!(!is_all_subresources(sub), "{sub:?}");
+        }
+        assert!(twin_copy_indices([u32::MAX, 1, 0, 1, 0, 1], 4, 3).is_empty());
+        assert!(twin_copy_indices([u32::MAX - 1, 0, 0, 0, 0, 0], 4, 3).is_empty());
     }
 }
 

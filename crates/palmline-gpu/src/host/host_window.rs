@@ -685,8 +685,11 @@ mod presenter_window_proc_tests {
         // Unconsumed message passes through (returns false).
         assert!(!handle_presenter_window_proc(fake_hwnd, WM_MOUSEMOVE, 0x55, 0x66));
 
+        // Only this test's window: a real window another test makes meanwhile reaches the
+        // handler too (its WM_NCCREATE), which is no fault of the routing.
+        let ours: Vec<_> = RECORDED.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|r| r.0 == 0x5050).collect();
         assert_eq!(
-            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            ours,
             vec![
                 (0x5050, WM_LBUTTONDOWN, 0x11, 0x22),
                 (0x5050, WM_LBUTTONDOWN, 0x33, 0x44),

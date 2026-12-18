@@ -421,6 +421,19 @@ mod fill_run_tests {
 /// tables to the region's end), which made copies run at 100-200 MB/s.
 #[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    copy_mapped_inner(dst, src, len, title_dst, false);
+}
+
+/// [`copy_mapped`] from title memory while the caller holds a guard that
+/// the source range is no buffer the GPU owns
+/// (`crate::regions::guard_not_taken`); the guard outlives the call.
+#[track_caller]
+pub(crate) fn copy_mapped_unowned(dst: *mut u8, src: *const u8, len: usize) {
+    copy_mapped_inner(dst, src, len, false, true);
+}
+
+#[track_caller]
+fn copy_mapped_inner(dst: *mut u8, src: *const u8, len: usize, title_dst: bool, source_is_unowned: bool) {
     let _zone = palmline_tracy::zone_fine!("copy of title memory");
     // A title copy to or from a piece's address (`crate::pieces`) is made
     // on the card (`crate::list` `copy_owned`); here it is refused.
@@ -435,7 +448,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     // A source in a buffer the GPU owns (`crate::wcheap`): its bytes there
     // are not the GPU's; counted by reader.
-    if crate::regions::touches_taken(src as usize, len) {
+    if !source_is_unowned && crate::regions::touches_taken(src as usize, len) {
         crate::regions::stale_read(src as usize, len, std::panic::Location::caller());
     }
     if len == 0 {
@@ -685,14 +698,67 @@ pub(super) fn card_wait_check(what: &str, waited: std::time::Duration) {
     }
 }
 
+/// What one slice of a wait for the card's event ended in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WaitSlice {
+    Signaled,
+    TimedOut,
+    Failed(u32),
+}
+
+impl WaitSlice {
+    pub(super) fn from_win32(status: windows::Win32::Foundation::WAIT_EVENT) -> Self {
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        if status == WAIT_OBJECT_0 {
+            Self::Signaled
+        } else if status == WAIT_TIMEOUT {
+            Self::TimedOut
+        } else {
+            Self::Failed(status.0)
+        }
+    }
+}
+
+/// Ends the run for a wait for the card that failed (`code`, the wait's
+/// status) while `what` waited: what the wait guarded is still in use on
+/// the card as far as anyone knows, so nothing may count it finished. A
+/// removed device is named as such.
+pub(super) fn wait_failed(what: &str, code: u32) -> ! {
+    if let Some(host) = host()
+        && crate::host::removed_reason(&host.device).is_err()
+    {
+        fail(format_args!("host GPU device removed while {what} waited for the card"));
+    }
+    fail(format_args!("WaitForSingleObject failed (status {code:#x}) while {what} waited for the card"))
+}
+
+/// A submission's first wait for the card, of `status`: only a signaled
+/// event lets what it holds be retired. On a timeout `wait_longer` must
+/// wait for the signal or end the run before it returns; a failed wait is
+/// the wait's status, for the caller to end the run with.
+pub(super) fn finish_submission_wait(
+    status: windows::Win32::Foundation::WAIT_EVENT,
+    wait_longer: impl FnOnce(),
+) -> Result<(), u32> {
+    match WaitSlice::from_win32(status) {
+        WaitSlice::Signaled => {}
+        WaitSlice::TimedOut => wait_longer(),
+        WaitSlice::Failed(code) => return Err(code),
+    }
+    Ok(())
+}
+
 /// The rest of a wait for the card, in 1 s slices, each followed by
-/// [`card_wait_check`]; `waited`: what the wait's slices took so far.
+/// [`card_wait_check`]; `waited`: what the wait's slices took so far. A
+/// failed wait ends the run ([`wait_failed`]).
 pub(super) fn wait_long(event: HANDLE, what: &str, mut waited: std::time::Duration) {
     const SLICE: std::time::Duration = std::time::Duration::from_secs(1);
     loop {
         // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, SLICE.as_millis() as u32) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+        match WaitSlice::from_win32(unsafe { WaitForSingleObject(event, SLICE.as_millis() as u32) }) {
+            WaitSlice::Signaled => return,
+            WaitSlice::Failed(code) => wait_failed(what, code),
+            WaitSlice::TimedOut => {}
         }
         waited += SLICE;
         card_wait_check(what, waited);
@@ -715,8 +781,10 @@ pub(crate) fn wait_card(event: HANDLE, what: &'static str) {
     #[cfg(not(feature = "diagnostics"))]
     let first = std::time::Duration::from_secs(5);
     // SAFETY: an event of ours.
-    if unsafe { WaitForSingleObject(event, first.as_millis() as u32) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-        return;
+    match WaitSlice::from_win32(unsafe { WaitForSingleObject(event, first.as_millis() as u32) }) {
+        WaitSlice::Signaled => return,
+        WaitSlice::Failed(code) => wait_failed(what, code),
+        WaitSlice::TimedOut => {}
     }
     tracing::warn!(what, s = first.as_secs(), "card wait: not ended yet");
     #[cfg(feature = "diagnostics")]
@@ -728,8 +796,35 @@ pub(crate) fn wait_card(event: HANDLE, what: &'static str) {
 
 #[cfg(test)]
 mod card_wait_tests {
-    use super::parse_card_wait_bound;
+    use super::{WaitSlice, finish_submission_wait, parse_card_wait_bound};
     use std::time::Duration;
+
+    #[test]
+    fn submission_wait_only_continues_on_timeout_and_propagates_failures() {
+        use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_EVENT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+        for (status, expected, should_wait) in [
+            (WAIT_OBJECT_0, Ok(()), false),
+            (WAIT_TIMEOUT, Ok(()), true),
+            (WAIT_FAILED, Err(WAIT_FAILED.0), false),
+            (WAIT_ABANDONED, Err(WAIT_ABANDONED.0), false),
+            (WAIT_EVENT(42), Err(42), false),
+        ] {
+            let mut waited = false;
+            let result = finish_submission_wait(status, || waited = true);
+            assert_eq!(result, expected, "status {status:?}");
+            assert_eq!(waited, should_wait, "status {status:?}");
+        }
+    }
+
+    #[test]
+    fn wait_slices_name_only_the_object_and_the_timeout_as_such() {
+        use windows::Win32::Foundation::{WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        assert_eq!(WaitSlice::from_win32(WAIT_OBJECT_0), WaitSlice::Signaled);
+        assert_eq!(WaitSlice::from_win32(WAIT_TIMEOUT), WaitSlice::TimedOut);
+        assert_eq!(WaitSlice::from_win32(WAIT_FAILED), WaitSlice::Failed(WAIT_FAILED.0));
+        assert_eq!(WaitSlice::from_win32(WAIT_ABANDONED), WaitSlice::Failed(WAIT_ABANDONED.0));
+    }
 
     #[test]
     fn card_wait_bound_parses() {

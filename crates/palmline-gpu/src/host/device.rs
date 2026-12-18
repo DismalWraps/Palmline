@@ -1232,6 +1232,23 @@ pub(super) fn create() -> windows::core::Result<Host> {
                 "PALMLINE_NO_LIVE_QUADS: entries that are no 16-digit shader hash (nor all); the value is read as unset unless all is in it"
             );
         }
+        if let Some(programs) = palmline_shader::emit::kills_go_on_key() {
+            tracing::info!(
+                programs,
+                hang_guard = palmline_shader::emit::amd_hang_guard(),
+                "shader translation: killed pixels go on past the kill until the export, keeping their quad partners (PALMLINE_KILLS_GO_ON; 0 turns it off)"
+            );
+        }
+        if let Some(programs) = palmline_shader::emit::kills_go_on_elsewhere() {
+            tracing::warn!(programs, "PALMLINE_KILLS_GO_ON: not applied: it is for AMD cards, and this host is not one");
+        }
+        let unread = palmline_shader::emit::kills_go_on_unread();
+        if !unread.is_empty() {
+            tracing::warn!(
+                ?unread,
+                "PALMLINE_KILLS_GO_ON: entries that are no 16-digit shader hash (nor all, nor 0); the value is read as unset unless all is in it"
+            );
+        }
         // The card's kind for the Arc guards (`crate::arc`), which say which are on.
         crate::arc::set_card(vendor, &desc.as_ref().map(adapter_name).unwrap_or_default());
         if native {

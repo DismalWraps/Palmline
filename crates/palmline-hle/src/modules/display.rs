@@ -137,8 +137,15 @@ fn last_error() -> HRESULT {
 // a hook in the GPU side: the last presented frame read back as BGRA8 (size,
 // row pitch, bytes) on request, e.g. `palmline_gpu::last_frame() ->
 // Option<Frame>`, copied from the back buffer after `PresentX`.
+// The first ask is said in every build, so a run's log tells whether the
+// title takes screenshots at all (and the hook is worth making).
 extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!("screenshot: the title asked for one; not taken (capture is not there), said once");
+    } else {
+        tracing::debug!("screenshot: not taken");
+    }
     NOT_SUPPORTED
 }
 

@@ -60,6 +60,7 @@ mod heaps;
 mod sparse;
 mod cullfirst;
 pub mod cardmem;
+mod cardroom;
 mod commit_pressure;
 mod hostmem;
 pub mod icon;
@@ -188,6 +189,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
 

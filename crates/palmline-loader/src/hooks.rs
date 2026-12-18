@@ -108,6 +108,11 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "set `stream_budget = default` in options.ini (never below the automatic value); on 6 GB and 8 GB cards start with series-s.cmd and lower Texture Detail in F10 instead",
     },
     KnownEnd {
+        rvas: &[0x24a5eee, 0x2363d4c],
+        cause: "a person or vehicle was deleted while the title was already taking it away (mods that delete people and cars again and again, such as a menu's No NPCs, get there)",
+        what_helps: "keep PALMLINE_LEAVING_GUARD on (the default): it lets such a delete go; if it still happens with it on, send the `palmline zip-logs` archive with a report",
+    },
+    KnownEnd {
         rvas: &[0x2215c35, WATCHDOG_TRAP],
         cause: "the title's 30-second watchdog ended the run because its main loop stood still (usually pipelines compiling for the first time, or a slow disk)",
         what_helps: "start again: the pipelines compiled so far are kept. PALMLINE_STACKS_AT_KILL=1 shows what stood still; PALMLINE_TITLE_WATCHDOG=0 tells the watchdog to quit",

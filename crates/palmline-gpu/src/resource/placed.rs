@@ -326,7 +326,10 @@ fn texture_at_cache_on() -> bool {
 }
 
 /// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
-const TEXTURE_AT_TLS_MAX: usize = 16_384;
+/// The title's binds name tens of thousands of placed textures a frame, so a
+/// smaller bound clears the whole cache mid-frame and goes back to
+/// `PLACED_TEXTURES`' lock. Full, a thread's table is about 10 MB.
+const TEXTURE_AT_TLS_MAX: usize = 65_536;
 
 /// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
 /// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life

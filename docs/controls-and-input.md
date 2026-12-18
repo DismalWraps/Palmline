@@ -143,7 +143,7 @@ Enhanced `palmline.exe` includes **native HID support** over **both USB and Blue
    - **Dynamic Light Bar**: follows the title's live PS5 light bar effects (e.g. flashing red/blue police lights) unless overridden via `PALMLINE_DS_LIGHTBAR`.
    - **USB Audio Haptics (`PadHaptics`)** (`PALMLINE_DS_HAPTICS=1`, default auto): streams the title's `PadHaptics` submix to channels 3–4 (the actuators) of the 4-channel USB DualSense audio endpoint when connected over USB. Channels 1–2 are zeroed, so the **DualSense built-in speaker stays silent**.
    - **Capacitive Touchpad** (`PALMLINE_DS_TOUCHPAD`, default `auto`/`on`, USB and Bluetooth): on the world map (build `1.0.2.1`), **1-finger drag** pans the map and **2-finger pinch** zooms smoothly around the center reticle; during gameplay, deliberate **4-direction 1-finger swipes** emit D-pad taps (up/down/left/right) with deadzone and duration filtering to ignore accidental thumb brushes. Set `PALMLINE_DS_TOUCHPAD=map` for map pan/pinch only, `split` to also split right-half clicks to `Menu` (left half stays `View`), or `0`/`off` to disable capacitive gestures (physical click stays `View`).
-   - **Not with `SDL3.dll`:** the trigger effects and the light bar are sent by palmline's own HID reader, which only runs while pads are read through XInput. If `SDL3.dll` is in `Palmline\bin\` (or in the folder `PALMLINE_SDL_PATH` names) and starts, SDL becomes the pad source and reads the gamepads it recognizes, a DualSense included, and palmline's HID reader is not started, so the triggers and light bar get nothing from the game. `play.log` tells which path is active: `host pads: from SDL <version> (<path>)` means SDL, while `PlayStation pad connected` and `PlayStation pad active: ...` mean the HID reader. To get them, remove or rename `SDL3.dll`, or point `$env:PALMLINE_SDL_PATH` in `launch.ps1` at an empty folder. See #1083 for reading PlayStation pads over HID even with SDL present.
+   - **With `SDL3.dll`:** the trigger effects, light bar and haptics are sent by palmline's own HID reader, which only runs while pads are read through XInput. When a DualSense or DualShock 4 is connected at the start, SDL is therefore not started, even if `SDL3.dll` is there, and the HID reader reads the pad (`host pads: a PlayStation pad is connected, ...` in `play.log`). A PlayStation pad connected only later, or any pad with `PALMLINE_SDL=1`, is read by SDL and gets no trigger effects or light bar. `play.log` tells which path is active: `host pads: from SDL <version> (<path>)` means SDL, while `PlayStation pad connected` and `PlayStation pad active: ...` mean the HID reader. `PALMLINE_SDL=0` never starts SDL.
 5. **Optional Customization** (live in **`F1 → Controls → Pad`**, or via `Palmline\bin\launch.ps1`):
 5. **Optional Customization** (live in **`F1 → Controls → Controller`**, or via `Palmline\user.ps1`):
    - **DualSense trigger intensity** (`PALMLINE_DS_TRIGGER_STRENGTH`): scale adaptive trigger strength live between `Strong` (default), `Medium`, `Weak`, or `Off`
@@ -158,7 +158,7 @@ Enhanced `palmline.exe` includes **native HID support** over **both USB and Blue
 
 Without extra files, `palmline.exe` reads pads through **XInput**, which only sees Xbox controllers (and pads that pretend to be one). A Nintendo Switch Pro Controller, 8BitDo pads in Switch/Android mode, or a generic Bluetooth gamepad can work everywhere else in Windows and still do nothing in the game.
 
-`palmline.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there; the package does not ship it.
+`palmline.exe` can read those through **SDL3**'s gamepad API. It loads `SDL3.dll` at startup if the file is there (the release package ships it beside `palmline.exe`).
 
 1. Download the official Windows build from the [SDL releases](https://github.com/libsdl-org/SDL/releases): `SDL3-<version>-win32-x64.zip` (larp is built against SDL 3.4's headers; take a 3.4.x or newer release).
 2. Extract **`SDL3.dll`** only, into **`Palmline\bin\`** (next to `palmline.exe`). To keep it somewhere else, set `$env:PALMLINE_SDL_PATH` in `Palmline\user.ps1` to that folder.
@@ -170,7 +170,8 @@ Without extra files, `palmline.exe` reads pads through **XInput**, which only se
 Notes:
 - **Button prompts follow the last device used** with `PALMLINE_CONTROLS=auto`. A pad read through SDL cannot say it is a PlayStation pad, so it gets Xbox prompts unless a PlayStation pad was seen over HID at start; force the style you want in `user.ps1`: `$env:PALMLINE_PROMPTS = 'playstation'`. With `PALMLINE_CONTROLS=mnk` or `pad`, prompts are chosen once at start.
 - **Input starts once pipeline compilation reaches 100 %**, the same as for any pad.
-- **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). Leave `SDL3.dll` out if you only play with a PlayStation pad.
+- **A DualSense read by SDL gets no adaptive triggers or light bar effects** (see section 2). A PlayStation pad connected when the game starts is left to palmline's own reader, so SDL does not take it; connect it before you start.
+- **Trigger motors:** Xbox One and Series pads read through SDL get the game's trigger rumble where SDL's driver can reach the trigger motors (`PALMLINE_TRIGGER_RUMBLE=0` leaves it out). Through XInput there is none.
 
 ### Steam Controller (2026 / Gen 2) on Windows
 
