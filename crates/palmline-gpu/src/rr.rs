@@ -287,7 +287,8 @@ fn status_text(s: Standing) -> (&'static str, &'static str) {
     } else if !s.available {
         (
             "status.rr_no_runtime",
-            "Ray Reconstruction needs nvngx_dlssd.dll in the dlss folder.",
+            "Ray Reconstruction needs nvngx_dlssd.dll beside nvngx_dlss.dll in the DLSS model folder \
+             (PALMLINE_DLSS_PATH, or dlss\\ beside palmline.exe).",
         )
     } else if s.stopped {
         (
@@ -342,7 +343,7 @@ const RG16F: u32 = DXGI_FORMAT_R16G16_FLOAT.0 as u32;
 ///   `x² (2 - x²)`.
 ///
 /// The decoding (`convert`) is the inverse of the title's encoding, in the
-/// title's arithmetic.
+/// title's arithmetic (`docs/agents/shaders.md`).
 pub(crate) const PASS: PassShape = PassShape {
     formats: [RGBA8_SRGB, RGBA8, RGBA8, RGBA8, RG16F, RGBA8],
     depth: true,

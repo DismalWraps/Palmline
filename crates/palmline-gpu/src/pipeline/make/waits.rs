@@ -835,7 +835,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let maker = p.maker.load(Ordering::Acquire);
         // Still asked for and not taken: next for a worker with a permit.
         bump(p);
-        let limit = world_wait_limit(p, in_world(), bounded_world_wait());
+        let limit = world_wait_limit(p, in_world(), world_wait_mode());
         // A permit given back meanwhile, and still not taken by a worker:
         // this thread's after all. `queue_state` first, so that a wake for
         // another pipeline does not take `QUEUE` once a worker has this one.
@@ -922,53 +922,91 @@ fn in_world() -> bool {
     !warming_up() && super::world_load::render_phases_built()
 }
 
-/// `PALMLINE_PSO_WAIT_LIMIT`: whether in-world waits for a worker making a pipeline are
-/// bounded ([`world_wait_limit`]); on unless `0`/`off`.
-fn parse_wait_limit(value: Option<&str>) -> bool {
-    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+/// `PALMLINE_PSO_WAIT_LIMIT`: which in-world waits for a worker making a pipeline end at
+/// their limit and miss the draw ([`world_wait_limit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitLimit {
+    /// `0`/`off`: every wait lasts until the pipeline is made.
+    Off,
+    /// The default (unset, `1`, `on`, `scene`): only draws whose loss leaves out an object of
+    /// the scene ([`Pending::loss_is_local`]) are missed past the limit; every other wait
+    /// goes on, said once past it. A lighting, light volume, full-screen or compute pass
+    /// missed blacked or unlit the whole frame for seconds (a tunnel at night, 12.20).
+    Scene,
+    /// `all`: every wait but the culling chain's misses its draw past the limit.
+    All,
+}
+
+/// [`WaitLimit`] by the variable's value; any other value is the default.
+fn parse_wait_limit(value: Option<&str>) -> WaitLimit {
+    match value.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => WaitLimit::Off,
+        Some(v) if v.eq_ignore_ascii_case("all") => WaitLimit::All,
+        _ => WaitLimit::Scene,
+    }
 }
 
 /// [`parse_wait_limit`] of the variable, read once and said.
-fn bounded_world_wait() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_wait_limit(std::env::var("PALMLINE_PSO_WAIT_LIMIT").ok().as_deref());
+fn world_wait_mode() -> WaitLimit {
+    static MODE: OnceLock<WaitLimit> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_wait_limit(std::env::var("PALMLINE_PSO_WAIT_LIMIT").ok().as_deref());
         tracing::info!(
-            on,
-            "pipelines: in-world waits for a worker making a pipeline end after 4 s (10 s for compute and bakes); \
-             culling and the start wait however long (PALMLINE_PSO_WAIT_LIMIT=0: every wait unbounded)"
+            mode = ?mode,
+            "pipelines: in-world waits for a worker making a pipeline pass their limit after 4 s (10 s for compute \
+             and bakes); past it only scene geometry's draws are missed until made, lighting, full-screen and \
+             compute passes wait on; culling and the start wait however long (PALMLINE_PSO_WAIT_LIMIT=all: every \
+             draw missed past the limit, 0: no limit)"
         );
-        on
+        mode
     })
 }
 
-/// How long a title thread in the world waits for a worker making `p` ([`wait_for`]): 4 s,
-/// 10 s for one whose loss lasts ([`Pending::lasting`]: compute and the decoration bake);
-/// unbounded at the start (`world` false), for the title's culling chain (a cull missed
-/// leaves indirect draws reading another frame's counts) and with the switch off. A wait
-/// for a pipeline the driver compiles without its cache froze the world 4 to 12 s.
-fn world_wait_limit(p: &Pending, world: bool, bounded: bool) -> Option<Duration> {
-    if !world || !bounded || p.culls() {
-        return None;
-    }
-    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+/// An in-world wait's limit ([`world_wait_limit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Limit {
+    /// How long the wait lasts before it is past its limit.
+    after: Duration,
+    /// Past it, the draw or dispatch is missed and the pipeline marked [`Pending::slow`];
+    /// else the wait goes on, said once.
+    misses: bool,
 }
 
-/// Waits for the worker making `p` until it is made or `limit` has passed since `started`
-/// (none: however long, said every doubling of a minute). Past the limit `p` is marked
-/// [`Pending::slow`], said once, and the draw or dispatch is dropped. At each wake the
-/// worker making it is raised ([`boost_maker`], outside `DONE`'s lock), and `claim_late`
-/// may give this thread a compile permit given back meanwhile: then `p` is this thread's
-/// to make, with that permit (returned).
+/// How long a title thread in the world waits for a worker making `p` ([`wait_for`]) before
+/// it is past its limit: 4 s, 10 s for one whose loss lasts ([`Pending::lasting`]: compute
+/// and the decoration bake); none at the start (`world` false), for the title's culling
+/// chain (a cull missed leaves indirect draws reading another frame's counts) and with the
+/// switch off. A wait for a pipeline the driver compiles without its cache froze the world
+/// 4 to 12 s; a draw missed in its place is only a gap where its loss is an object of the
+/// scene ([`Pending::loss_is_local`]), so other waits go on unless the switch says `all`.
+fn world_wait_limit(p: &Pending, world: bool, mode: WaitLimit) -> Option<Limit> {
+    if !world || mode == WaitLimit::Off || p.culls() {
+        return None;
+    }
+    Some(Limit {
+        after: Duration::from_secs(if p.lasting() { 10 } else { 4 }),
+        misses: mode == WaitLimit::All || p.loss_is_local(),
+    })
+}
+
+/// Waits for the worker making `p` until it is made, or until past `limit` since `started`
+/// for one whose draws may be missed (none: however long, said every doubling of a minute).
+/// Past a limit that misses, `p` is marked [`Pending::slow`], said once, and the draw or
+/// dispatch is dropped; past one that does not, that is said once and the wait goes on. At
+/// each wake the worker making it is raised ([`boost_maker`], outside `DONE`'s lock), and
+/// `claim_late` may give this thread a compile permit given back meanwhile: then `p` is this
+/// thread's to make, with that permit (returned).
 fn wait_for_worker<'a>(
     p: &Pending,
     frame: u64,
     started: Instant,
-    limit: Option<Duration>,
+    limit: Option<Limit>,
     mut claim_late: impl FnMut() -> Option<CompilePermit<'a>>,
 ) -> Option<CompilePermit<'a>> {
     let (lock, done) = &DONE;
     let mut said = Duration::from_secs(60);
+    let mut said_past = false;
+    let mut tell_past = None;
     loop {
         // A worker that took it ([`Queue::pop_with`] sets its maker under the
         // queue's lock) runs below normal, this thread does not, so it is
@@ -980,8 +1018,8 @@ fn wait_for_worker<'a>(
                 return None;
             }
             let elapsed = started.elapsed();
-            if let Some(max) = limit
-                && elapsed >= max
+            if let Some(Limit { after, misses: true }) = limit
+                && elapsed >= after
             {
                 drop(held);
                 if !p.slow.swap(true, Ordering::Relaxed) {
@@ -997,9 +1035,22 @@ fn wait_for_worker<'a>(
                 }
                 return None;
             }
-            let step =
-                limit.map_or(Duration::from_secs(1), |max| max.saturating_sub(elapsed).min(Duration::from_secs(1)));
+            if let Some(Limit { after, misses: false }) = limit
+                && elapsed >= after
+                && !said_past
+            {
+                said_past = true;
+                tell_past = Some(elapsed);
+            }
+            let step = match limit {
+                Some(Limit { after, .. }) if !said_past => after.saturating_sub(elapsed).min(Duration::from_secs(1)),
+                _ => Duration::from_secs(1),
+            };
             let _ = done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner());
+        }
+        // Said outside `DONE`'s lock, which a worker takes to tell it made one.
+        if let Some(elapsed) = tell_past.take() {
+            said_past_limit(p, elapsed, frame);
         }
         if p.made.get().is_some() {
             return None;
@@ -1016,6 +1067,26 @@ fn wait_for_worker<'a>(
         if let Some(permit) = claim_late() {
             return Some(permit);
         }
+    }
+}
+
+/// A wait past its limit that goes on, as its draws' loss would black or unlight the frame
+/// ([`world_wait_limit`]): said for the first 16 and then at each power of two.
+fn said_past_limit(p: &Pending, waited: Duration, frame: u64) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth <= 16 || nth.is_power_of_two() {
+        tracing::warn!(
+            s = waited.as_secs(),
+            frame,
+            lasting = p.lasting(),
+            compute = p.computes(),
+            pso = %p.key(),
+            shaders = ?p.shaders,
+            nth,
+            "pipeline: world wait past its limit (PALMLINE_PSO_WAIT_LIMIT); still waiting, as missing this pass could \
+             black or unlight the frame (PALMLINE_PSO_WAIT_LIMIT=all drops it instead)"
+        );
     }
 }
 
@@ -1317,36 +1388,88 @@ mod limit_tests {
     }
 
     #[test]
-    fn the_limit_is_on_unless_switched_off() {
-        assert!(parse_wait_limit(None));
-        assert!(parse_wait_limit(Some("1")));
-        assert!(!parse_wait_limit(Some("0")));
-        assert!(!parse_wait_limit(Some(" off ")));
+    fn the_limit_misses_scene_geometry_only_unless_switched() {
+        for value in [None, Some("1"), Some("on"), Some(" scene "), Some("anything")] {
+            assert_eq!(parse_wait_limit(value), WaitLimit::Scene, "{value:?}");
+        }
+        assert_eq!(parse_wait_limit(Some("0")), WaitLimit::Off);
+        assert_eq!(parse_wait_limit(Some(" off ")), WaitLimit::Off);
+        assert_eq!(parse_wait_limit(Some("ALL")), WaitLimit::All);
+    }
+
+    fn drawn(writes_depth: bool) -> Pending {
+        Pending::new(
+            vec![named("vertex", b"VS_Mesh_0123abcd_Wrapped"), named("pixel", b"PS_Gbuffer_0123abcd_Wrapped")],
+            Some(Arc::new(crate::pipeline::host::GraphicsState::depth_tested(writes_depth))),
+        )
+    }
+
+    fn limit(after: u64, misses: bool) -> Option<Limit> {
+        Some(Limit { after: Duration::from_secs(after), misses })
     }
 
     #[test]
     fn world_waits_are_bounded_and_culls_and_the_start_are_not() {
-        let graphics = Pending::new(
+        let fullscreen = Pending::new(
             vec![named("vertex", b"VS_Quad_0123abcd_Wrapped"), named("pixel", b"PS_Tonemap_0123abcd_Wrapped")],
             None,
         );
         let compute = Pending::new(vec![named("compute", b"g:CS_Tonemap_0123abcd_Wrapped")], None);
         let cull = Pending::new(vec![named("compute", b"g:CS_Tree_BatchCull_0123abcd_Wrapped")], None);
-        assert_eq!(world_wait_limit(&graphics, true, true), Some(Duration::from_secs(4)));
-        assert_eq!(world_wait_limit(&compute, true, true), Some(Duration::from_secs(10)));
-        assert_eq!(world_wait_limit(&cull, true, true), None);
-        assert_eq!(world_wait_limit(&graphics, false, true), None, "the start waits however long");
-        assert_eq!(world_wait_limit(&compute, true, false), None, "switched off");
+        let geometry = drawn(true);
+        let light_volume = drawn(false);
+        for mode in [WaitLimit::Scene, WaitLimit::All] {
+            let all = mode == WaitLimit::All;
+            assert_eq!(world_wait_limit(&geometry, true, mode), limit(4, true), "{mode:?}");
+            assert_eq!(world_wait_limit(&light_volume, true, mode), limit(4, all), "{mode:?}");
+            assert_eq!(world_wait_limit(&fullscreen, true, mode), limit(4, all), "{mode:?}");
+            assert_eq!(world_wait_limit(&compute, true, mode), limit(10, all), "{mode:?}");
+            assert_eq!(world_wait_limit(&cull, true, mode), None, "{mode:?}");
+            assert_eq!(world_wait_limit(&geometry, false, mode), None, "the start waits however long");
+        }
+        assert_eq!(world_wait_limit(&geometry, true, WaitLimit::Off), None, "switched off");
+        assert_eq!(world_wait_limit(&compute, true, WaitLimit::Off), None, "switched off");
+    }
+
+    /// Only a draw whose state lays scene depth is one whose loss is local; a
+    /// quad mask variant goes by its base's state.
+    #[test]
+    fn scene_geometry_alone_may_be_missed() {
+        assert!(drawn(true).loss_is_local());
+        assert!(!drawn(false).loss_is_local());
+        assert!(!Pending::new(vec![named("compute", b"g:CS_Light_0123abcd_Wrapped")], None).loss_is_local());
+        let base = Arc::new(drawn(true));
+        assert!(Pending::quad_of(&base).loss_is_local());
+        let base = Arc::new(drawn(false));
+        assert!(!Pending::quad_of(&base).loss_is_local());
     }
 
     #[test]
     fn an_expired_wait_marks_the_pipeline_slow() {
         let p = Pending::new(Vec::new(), None);
         let started = Instant::now();
-        let _ = wait_for_worker(&p, 7, started, Some(Duration::from_millis(50)), || None);
+        let limit = Some(Limit { after: Duration::from_millis(50), misses: true });
+        let _ = wait_for_worker(&p, 7, started, limit, || None);
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert!(p.slow.load(Ordering::Relaxed));
         assert!(p.made.get().is_none());
+    }
+
+    /// Past a limit that does not miss, the wait goes on until the pipeline is
+    /// made, and the pipeline is not marked slow.
+    #[test]
+    fn a_wait_past_a_limit_that_does_not_miss_lasts_until_made() {
+        let p = Pending::new(Vec::new(), None);
+        let limit = Some(Limit { after: Duration::from_millis(20), misses: false });
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait_for_worker(&p, 7, Instant::now(), limit, || None).is_none());
+            std::thread::sleep(Duration::from_millis(120));
+            assert!(!waiter.is_finished(), "past the limit the wait goes on");
+            assert!(p.made.set(None).is_ok());
+            made_one();
+            assert!(waiter.join().unwrap());
+        });
+        assert!(!p.slow.load(Ordering::Relaxed));
     }
 
     #[test]

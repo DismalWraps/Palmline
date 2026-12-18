@@ -142,12 +142,18 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => dlss_ready(NGX.get()),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
         XESS => crate::xess::ready(),
         _ => true,
     }
+}
+
+/// Whether DLSS can answer with `ngx`: it is there, and NGX did not refuse
+/// super resolution's feature in this run ([`gave_up`]).
+fn dlss_ready(ngx: Option<&Ngx>) -> bool {
+    ngx.is_some_and(|ngx| ngx.refused.get().is_none())
 }
 
 fn name(upscaler: u32) -> &'static str {
@@ -262,6 +268,11 @@ pub fn unavailable(upscaler: u32) -> Option<String> {
     if !matches!(upscaler, DLSS | FSR | DITTO | XESS) || ready(upscaler) {
         return None;
     }
+    if upscaler == DLSS
+        && let Some(why) = refused_why()
+    {
+        return Some(palmline_core::i18n::format("status.dlss_refused_why", &[&why]));
+    }
     Some(
         MISSING[upscaler as usize - 1]
             .get()
@@ -284,7 +295,11 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
-    if matches!(asked, DLSS | FSR | DITTO | XESS) && !ready(asked) {
+    if asked == DLSS
+        && let Some(why) = refused_why()
+    {
+        said.push(palmline_core::i18n::format("status.dlss_refused", &[&why]));
+    } else if matches!(asked, DLSS | FSR | DITTO | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
             .map(String::as_str)
@@ -980,6 +995,13 @@ pub(crate) struct Ngx {
     preset_override: Option<u32>,
     negate_jitter: bool,
     bias_mask: BiasMask,
+    /// Super resolution's modes whose asked preset NGX refused in this run, a
+    /// bit per mode (`PerfQualityValue`, [`mode_bit`]): their features are made
+    /// with NGX's default at once ([`presets_to_try`]).
+    preset_refused: AtomicU32,
+    /// Why NGX would not make super resolution's feature in this run
+    /// ([`gave_up`]): DLSS is not ready from then on ([`dlss_ready`]).
+    refused: OnceLock<String>,
 }
 
 impl Ngx {
@@ -1364,6 +1386,8 @@ pub fn prepare() -> Result<String, String> {
         preset_override,
         negate_jitter,
         bias_mask,
+        preset_refused: AtomicU32::new(0),
+        refused: OnceLock::new(),
     });
     if let Some((available, old_driver, init_result)) = rr_missing {
         tracing::info!(
@@ -2140,21 +2164,147 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// What NGX was asked of a feature when it failed: the step and its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MakeFailed {
+    what: &'static str,
+    result: u32,
+}
+
+/// The step at which NGX refuses a feature for what it is asked (its preset among
+/// it), as against a parameter map it could not give.
+const CREATING: &str = "creating the feature";
+
+/// The presets a feature of `kind` is made with, in turn, where its mode asks
+/// `asked`: super resolution's asked one, then NGX's default (0) if NGX refuses
+/// that; the default at once where the asked one was refused before in this run
+/// (`refused_before`). Ray reconstruction is always asked the default
+/// ([`hint_preset`]), so it has no other to try.
+fn presets_to_try(kind: FeatureKind, asked: u32, refused_before: bool) -> Vec<u32> {
+    match kind {
+        FeatureKind::SuperResolution if asked != 0 && refused_before => vec![0],
+        FeatureKind::SuperResolution if asked != 0 => vec![asked, 0],
+        _ => vec![asked],
+    }
+}
+
+/// A mode's bit in [`Ngx::preset_refused`] (none for a value out of range).
+fn mode_bit(quality: i32) -> u32 {
+    u32::try_from(quality).ok().and_then(|q| 1u32.checked_shl(q)).unwrap_or(0)
+}
+
+/// A preset as the log and the settings menu name it: its letter, or NGX's
+/// default.
+fn preset_said(preset: u32) -> String {
+    if preset == 0 { "NGX's default".to_owned() } else { format!("preset {}", preset_name(preset)) }
+}
+
+/// Why NGX would not make super resolution's feature, for the log and the
+/// settings menu: the step that failed, its result, and the presets tried.
+fn refusal_text(failed: MakeFailed, tried: &[u32]) -> String {
+    let tried: Vec<String> = tried.iter().map(|&p| preset_said(p)).collect();
+    format!("{} failed with {}; tried {}", failed.what, result_text(failed.result), tried.join(" and "))
+}
+
 /// Makes a feature of `shape`'s kind on `list`, for its render size (super
-/// resolution: up to it), output size and mode.
+/// resolution: up to it), output size and mode. A super resolution feature
+/// NGX refuses with the preset asked is asked again with NGX's default
+/// ([`presets_to_try`]); refused that way too, DLSS gives way to the title's
+/// own upscaler for the rest of the run ([`gave_up`]).
 fn make_feature(ngx: &Ngx, ctx: &Context, list: *mut c_void, shape: Shape) -> Option<Feature> {
+    let Shape { kind, quality, .. } = shape;
+    let asked = ngx.preset_for(kind, quality);
+    let bit = mode_bit(quality);
+    let presets = presets_to_try(kind, asked, ngx.preset_refused.load(Relaxed) & bit != 0);
+    let mut tried = Vec::with_capacity(presets.len());
+    let mut last = None;
+    for (n, &preset) in presets.iter().enumerate() {
+        tried.push(preset);
+        match create_feature(ngx, ctx, list, shape, (preset != asked).then_some(preset)) {
+            Ok(feature) => {
+                if preset != asked {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if n > 0 || !SAID.swap(true, Relaxed) {
+                        tracing::warn!(
+                            refused = preset_said(asked),
+                            made_with = preset_said(preset),
+                            perf_quality = quality,
+                            "DLSS: NGX refused the preset asked at this mode; the feature is made with NGX's default \
+                             preset, as it is at this mode for the rest of the run"
+                        );
+                    }
+                }
+                return Some(feature);
+            }
+            Err(failed) => {
+                last = Some(failed);
+                if failed.what != CREATING || n + 1 == presets.len() {
+                    break;
+                }
+                ngx.preset_refused.fetch_or(bit, Relaxed);
+                tracing::warn!(
+                    preset = preset_said(preset),
+                    perf_quality = quality,
+                    result = %result_text(failed.result),
+                    "DLSS: NGX refused the feature with the preset asked; it is asked again with NGX's default preset"
+                );
+            }
+        }
+    }
+    let failed = last?;
+    match kind {
+        FeatureKind::SuperResolution => {
+            once_failed(failed.what, failed.result);
+            gave_up(ngx, refusal_text(failed, &tried));
+        }
+        FeatureKind::RayReconstruction => once_rr_failed(failed.what, failed.result),
+    }
+    None
+}
+
+/// NGX would not make super resolution's feature: `why`, kept for the rest of
+/// the run. DLSS is then not ready ([`ready`]): what is asked falls back to the
+/// title's own upscaler, taken at its next frame reset as a choice of it in the
+/// settings is ([`render_frame_begins`], [`resetting`]), so the picture is drawn
+/// by the title again in place of an output DLSS never writes. The settings
+/// keep DLSS, which the next start asks again. Ray reconstruction's refusals
+/// leave super resolution to answer and do not come here.
+fn gave_up(ngx: &Ngx, why: String) {
+    if ngx.refused.set(why).is_ok() {
+        tracing::error!(
+            why = ngx.refused.get().map(String::as_str),
+            taken_at_once = live(),
+            "DLSS: NGX refused to make the super resolution feature; the title's own upscaler answers from its next \
+             frame reset until the next start (the settings keep DLSS)"
+        );
+    }
+}
+
+/// Why NGX refused DLSS in this run ([`gave_up`]), where it did.
+fn refused_why() -> Option<&'static str> {
+    NGX.get()?.refused.get().map(String::as_str)
+}
+
+/// Makes a feature of `shape`'s kind on `list` as [`make_feature`] asks: with
+/// `preset` at every mode's hint where it is given, else with each mode's own.
+fn create_feature(
+    ngx: &Ngx,
+    ctx: &Context,
+    list: *mut c_void,
+    shape: Shape,
+    preset: Option<u32>,
+) -> Result<Feature, MakeFailed> {
     let Shape { kind, render, output, quality, auto_exposure } = shape;
-    let (named, failed): (_, fn(&str, u32)) = match kind {
-        FeatureKind::SuperResolution => ("DLSS", once_failed),
-        FeatureKind::RayReconstruction => ("DLSS Ray Reconstruction", once_rr_failed),
+    let named = match kind {
+        FeatureKind::SuperResolution => "DLSS",
+        FeatureKind::RayReconstruction => "DLSS Ray Reconstruction",
     };
     let _zone = palmline_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
     if !succeeded(result) || params.is_null() {
-        failed("allocating a parameter map", result);
-        return None;
+        return Err(MakeFailed { what: "allocating a parameter map", result });
     }
     let map = Map { params, layout: ngx.layout };
     let mut flags = 0;
@@ -2217,7 +2367,7 @@ fn make_feature(ngx: &Ngx, ctx: &Context, list: *mut c_void, shape: Shape) -> Op
         }
     };
     for (hint, mode) in hints.into_iter().zip(MODES) {
-        map.set_u32(hint, ngx.preset_for(kind, mode));
+        map.set_u32(hint, preset.unwrap_or_else(|| ngx.preset_for(kind, mode)));
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -2234,19 +2384,18 @@ fn make_feature(ngx: &Ngx, ctx: &Context, list: *mut c_void, shape: Shape) -> Op
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
-        failed("creating the feature", result);
-        return None;
+        return Err(MakeFailed { what: CREATING, result });
     }
     CREATED.fetch_add(1, Relaxed);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset_for(kind, quality)),
+        preset = preset_name(preset.unwrap_or_else(|| ngx.preset_for(kind, quality))),
         flags = format_args!("{flags:#x}"),
         "{named}: feature made"
     );
-    Some(Feature {
+    Ok(Feature {
         handle: handle as usize,
         params: params as usize,
         history: crate::ffx::History::default(),
@@ -3573,6 +3722,7 @@ mod tests {
             static CREATED: RefCell<Vec<i32>> = RefCell::default();
             static EVALUATED: Cell<u32> = const { Cell::new(0) };
             static REFUSES: Cell<bool> = const { Cell::new(false) };
+            static REFUSES_PRESETS: Cell<bool> = const { Cell::new(false) };
         }
 
         fn set(name: *const u8, value: u64) {
@@ -3611,6 +3761,9 @@ mod tests {
             if REFUSES.get() {
                 return 0xBAD0_0001;
             }
+            if REFUSES_PRESETS.get() && given("DLSS.Hint.Render.Preset.Balanced").is_some_and(|p| p != 0) {
+                return 0xBAD0_0005;
+            }
             // SAFETY: the caller's slot for the handle.
             unsafe { handle.write(std::ptr::without_provenance_mut(0x10)) };
             1
@@ -3648,6 +3801,8 @@ mod tests {
                 preset_override: None,
                 bias_mask: crate::dlss::BiasMask::Reactive,
                 negate_jitter: false,
+                preset_refused: std::sync::atomic::AtomicU32::new(0),
+                refused: std::sync::OnceLock::new(),
             }
         }
 
@@ -3664,6 +3819,10 @@ mod tests {
         }
         pub(super) fn refuse(yes: bool) {
             REFUSES.set(yes);
+        }
+        /// NGX refuses every preset but its default.
+        pub(super) fn refuse_presets(yes: bool) {
+            REFUSES_PRESETS.set(yes);
         }
     }
 
@@ -3721,6 +3880,100 @@ mod tests {
 
     const NO_MASK: super::Reactive =
         super::Reactive { mask: std::ptr::null(), stated: 0, title_inputs: [std::ptr::null(); 4], title_out: std::ptr::null() };
+
+    /// Super resolution's asked preset, then NGX's default; the default at once
+    /// where the asked one was refused before; ray reconstruction and an asked
+    /// default have nothing else to try.
+    #[test]
+    fn a_refused_preset_is_tried_again_with_ngx_default() {
+        use super::presets_to_try;
+        assert_eq!(presets_to_try(FeatureKind::SuperResolution, K, false), [K, 0]);
+        assert_eq!(presets_to_try(FeatureKind::SuperResolution, M, true), [0]);
+        assert_eq!(presets_to_try(FeatureKind::SuperResolution, 0, false), [0]);
+        assert_eq!(presets_to_try(FeatureKind::SuperResolution, 0, true), [0]);
+        assert_eq!(presets_to_try(FeatureKind::RayReconstruction, 0, false), [0]);
+        let bits: Vec<u32> = MODES.iter().map(|&m| super::mode_bit(m)).collect();
+        assert!(bits.iter().all(|b| b.count_ones() == 1));
+        assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones(), 6, "one bit per mode");
+        assert_eq!(super::mode_bit(-1), 0);
+    }
+
+    #[test]
+    fn a_refusal_names_the_step_the_result_and_the_presets_tried() {
+        let failed = super::MakeFailed { what: super::CREATING, result: 0xBAD0_0001 };
+        let text = super::refusal_text(failed, &[M, 0]);
+        assert!(text.starts_with("creating the feature failed with 0xbad00001 (FeatureNotSupported"), "{text}");
+        assert!(text.ends_with("; tried preset M and NGX's default"), "{text}");
+    }
+
+    /// NGX refusing the preset asked (K on this adapter) makes the feature with
+    /// its default, and a later feature of the mode goes to the default at once.
+    #[test]
+    fn a_feature_refused_with_its_preset_is_made_with_the_default() {
+        let (ngx, ctx) = (fake::ngx(), context());
+        fake::refuse_presets(true);
+        let shape = |render: [u32; 2]| Shape {
+            kind: FeatureKind::SuperResolution,
+            render,
+            output: [2560, 1440],
+            quality: BALANCED,
+            auto_exposure: true,
+        };
+        let made = super::make_feature(&ngx, &ctx, std::ptr::null_mut(), shape([1480, 834]));
+        assert!(made.is_some());
+        assert_eq!(fake::created(), [SR, SR], "asked with K, then with the default");
+        assert_eq!(fake::given("DLSS.Hint.Render.Preset.Balanced"), Some(0));
+        assert_ne!(ngx.preset_refused.load(Relaxed) & super::mode_bit(BALANCED), 0);
+        assert!(super::dlss_ready(Some(&ngx)), "made: DLSS stays");
+        let again = super::make_feature(&ngx, &ctx, std::ptr::null_mut(), shape([1500, 844]));
+        assert!(again.is_some());
+        assert_eq!(fake::created(), [SR, SR, SR], "the default at once");
+        fake::refuse_presets(false);
+    }
+
+    /// NGX refusing super resolution with the default too: DLSS is no longer
+    /// ready, so what is asked falls back to the title's own upscaler, and the
+    /// refusal is kept with its reason; the frame records no output of DLSS's.
+    #[test]
+    fn super_resolution_refused_with_every_preset_gives_way_to_the_titles_upscaler() {
+        let (ngx, ctx) = (fake::ngx(), context());
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        let mut state = crate::draw::State::default();
+        let pass = pass(&ngx, &ctx, &list, 1);
+        assert!(super::dlss_ready(Some(&ngx)));
+        fake::refuse(true);
+        assert_eq!(super::super_resolve(&pass, &mut state, &NO_MASK).reset, None);
+        assert_eq!(fake::created(), [SR, SR], "asked with K, then with the default");
+        let why = ngx.refused.get().expect("the refusal is kept");
+        assert!(why.contains("FeatureNotSupported") && why.contains("preset K and NGX's default"), "{why}");
+        assert!(!super::dlss_ready(Some(&ngx)));
+        let ready = |u| u != super::DLSS || super::dlss_ready(Some(&ngx));
+        assert_eq!(super::answer_for(super::DLSS, ready), super::OWN);
+        // The same dispatch again asks NGX nothing.
+        assert_eq!(super::super_resolve(&pass, &mut state, &NO_MASK).reset, None);
+        assert_eq!(fake::created(), [SR, SR]);
+        fake::refuse(false);
+        assert!(!super::dlss_ready(Some(&ngx)), "for the rest of the run");
+        assert!(!super::dlss_ready(None));
+    }
+
+    /// Ray reconstruction refused leaves DLSS ready: super resolution answers.
+    #[test]
+    fn a_refused_ray_reconstruction_leaves_dlss_ready() {
+        let (ngx, ctx) = (fake::ngx(), context());
+        fake::refuse(true);
+        let shape = Shape {
+            kind: FeatureKind::RayReconstruction,
+            render: [1280, 720],
+            output: [2560, 1440],
+            quality: MAX_PERF,
+            auto_exposure: true,
+        };
+        assert!(super::make_feature(&ngx, &ctx, std::ptr::null_mut(), shape).is_none());
+        fake::refuse(false);
+        assert_eq!(fake::created(), [RR]);
+        assert!(super::dlss_ready(Some(&ngx)));
+    }
 
     #[test]
     fn a_feature_made_on_a_list_lives_until_the_list_is_done_even_if_the_frame_goes_without_it() {

@@ -227,8 +227,9 @@ pub(crate) struct Pending {
     /// `wait_for` / inline `claim()` while a worker is building the PSO, while
     /// preserving strictly-later-frame full-wait protection (#335).
     dropped_frame: AtomicU64,
-    /// An in-world wait for a worker making it ran past its limit
-    /// (`waits::world_wait_limit`, `PALMLINE_PSO_WAIT_LIMIT`): later draws and
+    /// An in-world wait for a worker making it ran past its limit, and its
+    /// draws may be missed (`waits::world_wait_limit`, `PALMLINE_PSO_WAIT_LIMIT`;
+    /// by default only those of scene geometry, [`Pending::loss_is_local`]): later draws and
     /// dispatches with it take only the frame's budget and leave it to its
     /// worker, dropped until it is made.
     slow: AtomicBool,
@@ -621,6 +622,20 @@ impl Pending {
     /// (`crate::cullfirst`); a quad mask variant is not, as its base stands in for it.
     fn culls(&self) -> bool {
         self.base.is_none() && self.shaders.iter().any(|s| s.cull)
+    }
+
+    /// Whether its draws, missed for a moment, leave out only an object of the
+    /// scene: a graphics pipeline that lays scene depth
+    /// ([`GraphicsState::lays_scene_depth`]; a quad mask variant by its base's state),
+    /// neither lasting nor of the culling chain. Lighting, light volumes,
+    /// full-screen, post and compute passes are not: missed, the frame can be
+    /// black or unlit (`waits::world_wait_limit`).
+    fn loss_is_local(&self) -> bool {
+        let graphics = match &self.base {
+            Some(base) => base.graphics.as_deref(),
+            None => self.graphics.as_deref(),
+        };
+        !self.lasting() && !self.culls() && graphics.is_some_and(GraphicsState::lays_scene_depth)
     }
 
     /// Its shaders with the title's names for them, from their containers

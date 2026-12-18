@@ -243,6 +243,36 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether a draw with this pipeline lays an object of the scene into a
+    /// depth target: triangles, depth tested by a comparison and written
+    /// (`ALWAYS` is a copy or a clear of depth, not an object). G-buffer,
+    /// shadow and depth pre-pass draws are such; missed for a moment, the
+    /// frame lacks that object. Lighting and light volumes, full-screen and
+    /// post passes (rectangle lists among them), transparencies and the user
+    /// interface write no depth: missed, they can black or unlight the whole
+    /// frame (`super::make` `world_wait_limit`).
+    pub(crate) fn lays_scene_depth(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+            && self.depth.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS
+            && self.depth.DepthFunc != D3D12_COMPARISON_FUNC_NEVER
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
+    /// For tests elsewhere: a triangle state with a depth target, depth
+    /// tested by `LESS` and written as `writes` says.
+    #[cfg(test)]
+    pub(crate) fn depth_tested(writes: bool) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = if writes { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO };
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        g.depth_format = DXGI_FORMAT(20);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g
+    }
+
     /// Whether the constant depth bias is scaled for the 24-bit depth that
     /// stands in for the title's 16-bit one ([`Self::host_rasterizer`]).
     fn d16_bias_scaled(&self) -> bool {
@@ -2173,6 +2203,31 @@ mod quad_mask_tests {
             let mut g = eligible();
             g.samples.Count = count;
             assert!(!g.takes_quad_mask(), "{count} samples");
+        }
+    }
+
+    /// Only depth-writing triangle draws against a depth target count as an
+    /// object of the scene; the default state (no depth target) does not.
+    #[test]
+    fn scene_depth_is_tested_and_written_triangles_with_a_target() {
+        assert!(GraphicsState::depth_tested(true).lays_scene_depth());
+        assert!(!GraphicsState::depth_tested(false).lays_scene_depth(), "light volume: tested, not written");
+        assert!(!GraphicsState::default().lays_scene_depth(), "no depth target");
+
+        let mut g = GraphicsState::depth_tested(true);
+        g.depth.DepthEnable = false.into();
+        assert!(!g.lays_scene_depth(), "full-screen pass: depth off");
+
+        for func in [D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_NEVER] {
+            let mut g = GraphicsState::depth_tested(true);
+            g.depth.DepthFunc = func;
+            assert!(!g.lays_scene_depth(), "depth copy or clear: {func:?}");
+        }
+
+        for topology in [0, 1, 2, 4, super::RECTANGLES] {
+            let mut g = GraphicsState::depth_tested(true);
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(topology);
+            assert!(!g.lays_scene_depth(), "topology type {topology}");
         }
     }
 
