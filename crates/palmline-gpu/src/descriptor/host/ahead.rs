@@ -104,13 +104,19 @@ impl AheadSlot {
         }
     }
 
+    /// Whether `index` is reserved. `u32::MAX`, the idle value, never is.
     #[inline]
     pub(super) fn is_reserved(&self, index: u32) -> bool {
         // Acquire: pairs with Release in `try_reserve_raw` and `release`.
-        self.slot.load(std::sync::atomic::Ordering::Acquire) == index
+        index != u32::MAX && self.slot.load(std::sync::atomic::Ordering::Acquire) == index
     }
 
+    /// Reserves `index` if nothing is reserved. `u32::MAX`, the idle value,
+    /// cannot be reserved.
     pub(super) fn try_reserve_raw(&self, index: u32) -> bool {
+        if index == u32::MAX {
+            return false;
+        }
         let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if *cur != u32::MAX {
             return false;
@@ -122,7 +128,9 @@ impl AheadSlot {
     }
 
     pub(super) fn try_reserve(&self, index: u32) -> Option<AheadGuard<'_>> {
-        self.try_reserve_raw(index).then_some(AheadGuard { ahead: self, index })
+        // Lazily: a guard made and dropped on a failed reservation would
+        // release the owner's.
+        self.try_reserve_raw(index).then(|| AheadGuard { ahead: self, index })
     }
 
     fn release(&self, index: u32) {
@@ -135,7 +143,12 @@ impl AheadSlot {
         self.done.notify_all();
     }
 
+    /// Waits until `index` is not reserved. `u32::MAX`, the idle value,
+    /// never is, so it does not wait.
     pub(super) fn wait_not(&self, index: u32) {
+        if index == u32::MAX {
+            return;
+        }
         let mut cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while *cur == index {
             #[cfg(test)]

@@ -26,6 +26,25 @@ const THUNK_SIZE: usize = 32;
 
 /// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
 static TITLE_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// The thunks the title's loads were redirected to (0: none were).
+static THUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The title's code `original` (its bytes in the file), which lies at `at` in the mapped image,
+/// as this loader left it in memory: each TLS-array load in it rewritten into the call of its
+/// thunk exactly as [`redirect`] wrote it. `original` itself while no load was redirected (the
+/// OS gave the title index 0, or the image is not mapped yet). For code that compares a title
+/// function's first bytes before it calls it: compare with what the runtime itself wrote.
+pub fn title_code_as_mapped(at: usize, original: &[u8]) -> Vec<u8> {
+    as_mapped(at, original, THUNKS.load(std::sync::atomic::Ordering::Acquire))
+}
+
+fn as_mapped(at: usize, original: &[u8], thunks: usize) -> Vec<u8> {
+    let mut code = original.to_vec();
+    if thunks != 0 && patch(&mut code, at, thunks).is_err() {
+        return original.to_vec();
+    }
+    code
+}
 
 /// The slot of the thread's TLS array that holds the title's static TLS
 /// block (`gs:[0x58]` then `[index]`): what the title's `[gs:58h][0]`
@@ -77,6 +96,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         return Ok(0);
     }
     let thunks = thunks(near(base, info.size_of_image as usize)?, index)?;
+    THUNKS.store(thunks, std::sync::atomic::Ordering::Release);
     let mut patched = 0;
     for section in info
         .sections
@@ -295,6 +315,25 @@ mod tests {
         assert_eq!(code[18], 0xE8);
         assert_eq!(code[19..23], i32::try_from(rel_r8).unwrap().to_le_bytes());
         assert_eq!(code[23..27], [0x0F, 0x1F, 0x40, 0x00]);
+    }
+
+    /// What a caller compares a function's entry with: the loads in it as `patch` writes them
+    /// at that address, the rest as it was; the original while nothing was redirected.
+    #[test]
+    fn the_mapped_form_is_what_patch_writes_there() {
+        let at = 0x0000_7FF6_8000_0000;
+        let thunks = 0x0000_7FF6_9000_0000;
+        // push rsi; sub rsp, 20h; mov rax, gs:[58h]
+        let entry = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+        let mapped = as_mapped(at, &entry, thunks);
+        let mut image = vec![0xCCu8; 64];
+        image[..entry.len()].copy_from_slice(&entry);
+        patch(&mut image, at, thunks).unwrap();
+        assert_eq!(mapped, image[..entry.len()]);
+        assert_eq!(mapped[..5], entry[..5]);
+        assert_eq!(mapped[5], 0xE8);
+        assert_eq!(as_mapped(at, &entry, 0), entry, "nothing redirected");
+        assert_ne!(as_mapped(at + 1, &entry, thunks), mapped, "another place, another call");
     }
 
     #[test]

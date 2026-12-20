@@ -15,12 +15,14 @@
 //! a host texture whose bytes are copied in at the next submission, and a
 //! list sent before reads the texture's piece of the heap as it was left.
 //!
-//! So the push waits: [`defer`] (from the detour of `desc_view_pool_free`,
-//! on the title's thread) queues the slot, and it is pushed (by the
-//! slot-upkeep worker after a landing, [`send_landed`], or by the submitting
-//! thread where that worker does not come to it, [`send`], and at each later
-//! free) when [`FRAMES`] frames have begun since and every
-//! submission started by then has finished. The frames counted are the
+//! So the push waits, in two phases: [`defer`] (from the detour of
+//! `desc_view_pool_free`, on the title's thread) queues the slot; once
+//! [`frames_for`] frames have begun since, the submitting thread ([`send`],
+//! in `Host::submit` just before it counts its next submission) stamps it
+//! with that next submission; and it is pushed (by the slot-upkeep worker
+//! after a landing, [`send_landed`], or by the submitting thread where that
+//! worker does not come to it, [`send`], and at each later free) when that
+//! submission has finished. The frames counted are the
 //! title's submit thread's (`crate::frame::current`: the frame-begin items it
 //! has processed), not its render thread's, and a frame's lists are all
 //! submitted once the submit thread begins the next frame. While the render
@@ -29,8 +31,19 @@
 //! before the last, no more.
 //! Once it has recorded M, that last frame is M+1, which the update thread
 //! builds then and whose draw data may name the slot, and the count is M-1
-//! at least. Either way the count rises by three before every such list is
-//! submitted. Until the
+//! at least. How far the render thread runs ahead follows the presents'
+//! queue: the swap chain's back buffers, and one frame more while frame
+//! generation holds a title picture back ([`queue_depth`]). So the wait is
+//! one frame past that depth, four at least.
+//!
+//! Only the submitting thread stamps, under the submission lock: a free can
+//! run on any title thread while lists the title's queues hold back still
+//! wait to be submitted, and those may name the slot. The stamp is the next
+//! submission (started + 1), waited for even if the card has finished
+//! everything started so far. With `PALMLINE_SLOTFREE_TWO_PHASE=0` the wait
+//! is the one before it: [`FRAMES`] frames, then every submission started by
+//! then (stamped by whichever thread looks at the queue), and the oldest
+//! pushed early past [`LIMIT`]. Until the
 //! push no view can be written in the slot: the pool does not have it. The
 //! layer's own state is as before: the detour tells it at the title's call
 //! that the slot is freed (`crate::descriptor` `view_slot_freeing`,
@@ -52,30 +65,104 @@
 //!
 //! The pool has no count of its own and `desc_view_pool_alloc` returns 0
 //! from an empty list, untested by its callers. More than [`LIMIT`] slots
-//! waiting is taken as a fault of this module's: the oldest are pushed
-//! early, their holds ended first all the same, counted and said once.
+//! waiting is warned of (once) and counted, but pressure never lets a slot
+//! past either phase: pushed early, a slot's next view overwrote what lists
+//! still in flight read (stale textures). With
+//! `PALMLINE_SLOTFREE_TWO_PHASE=0` the oldest are pushed early, their holds
+//! ended first all the same, counted and said once.
 //!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
 
 /// Frames the submit thread must have begun since a free before its stamp
-/// is taken (module comment).
+/// is taken with `PALMLINE_SLOTFREE_TWO_PHASE=0` (module comment).
 const FRAMES: u64 = 3;
 
-/// Slots waiting at most. The pool holds 327,680; a driven run frees up to
-/// some 2,800 a frame.
+/// `PALMLINE_SLOTFREE_TWO_PHASE`: freed view slots wait in two phases, past
+/// the presents' queue (module comment). On unless `0`; read once.
+fn two_phase() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::asked("PALMLINE_SLOTFREE_TWO_PHASE").unwrap_or(true);
+        if !on {
+            tracing::info!(
+                "freed view slots: PALMLINE_SLOTFREE_TWO_PHASE=0, back to the pool after {FRAMES} frames and the \
+                 submissions started by then, the oldest early past {LIMIT} waiting"
+            );
+        }
+        on
+    })
+}
+
+/// How deep the presents' queue is: the swap chain's back buffers
+/// (`PALMLINE_SWAP_BUFFERS`, or Streamline's `PALMLINE_SL_BUFFERS` while it
+/// owns the swap chain; Intel's swap chain for XeSS frame generation is made
+/// with the same count), and one more while frame generation holds a title
+/// picture back to generate from ([`generating`]).
+fn queue_depth() -> u64 {
+    u64::from(crate::host::back_buffers()) + u64::from(generating())
+}
+
+/// Whether frame generation runs, as `crate::antilag` reads it: the layer's
+/// own (DLSS's or FSR's, AMD's swap chain included), Streamline's, or
+/// Intel's. 3x and 4x hold no more title pictures than 2x: the generated
+/// frames go between two of them.
+fn generating() -> bool {
+    crate::dlssfg::generated_each() != 0
+        || (crate::slfg::live() && crate::dlssfg::asked_count() != 0)
+        || crate::xefg::active()
+}
+
+/// Frames the submit thread must have begun since a free before its stamp
+/// is taken in two phases: one past the presents' queue `depth`, four at
+/// least (module comment).
+fn frames_for(depth: u64) -> u64 {
+    depth.max(3) + 1
+}
+
+/// How the queue goes by ([`two_phase`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rule {
+    /// The frames waited before the stamp.
+    frames: u64,
+    /// Only [`Queue::submit`] stamps, with the next submission, and no slot
+    /// goes early; otherwise every look stamps, with the last submission
+    /// started, and past [`LIMIT`] the oldest go early.
+    two_phase: bool,
+}
+
+impl Rule {
+    /// The rule with `PALMLINE_SLOTFREE_TWO_PHASE=0`.
+    const OLD: Rule = Rule { frames: FRAMES, two_phase: false };
+
+    /// The rule now; `depth` (the presents' queue) is asked only in two
+    /// phases.
+    fn now(depth: impl FnOnce() -> u64) -> Rule {
+        if two_phase() { Rule { frames: frames_for(depth()), two_phase: true } } else { Rule::OLD }
+    }
+
+    /// The rule for a look that takes no stamp in two phases (a free, the
+    /// worker's push): the presents' queue is not asked.
+    fn taking() -> Rule {
+        Rule::now(|| 0)
+    }
+}
+
+/// Slots waiting before a warning (two phases), or at most (with
+/// `PALMLINE_SLOTFREE_TWO_PHASE=0`). The pool holds 327,680; a driven run
+/// frees up to some 2,800 a frame.
 const LIMIT: usize = 65_536;
 
 /// Slots waiting from which the submitting thread pushes the ready ones
 /// itself ([`send`]), well before [`LIMIT`] has any pushed early.
 const NEAR_LIMIT: usize = LIMIT - LIMIT / 4;
 
-/// Frames past [`FRAMES`] the oldest slot may wait, ready, for the
+/// Frames past the stamp's wait the oldest slot may wait, ready, for the
 /// slot-upkeep worker: then the submitting thread pushes the ready ones
 /// itself, so that a worker that does not get to run keeps no texture of a
 /// freed slot on the card.
@@ -85,8 +172,8 @@ struct Waiting {
     slot: u64,
     /// The frame of the free.
     frame: u64,
-    /// The last submission started when [`FRAMES`] frames had begun since
-    /// the free; 0 until then.
+    /// The submission to wait for once the frames' wait is over (the next
+    /// one in two phases, else the last one started then); 0 until then.
     stamp: u64,
 }
 
@@ -133,12 +220,14 @@ impl Queue {
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
     }
 
-    /// Stamps newly eligible entries starting at `self.stamped`.
-    fn stamp(&mut self, frame: u64, started: u64) {
+    /// Stamps newly eligible entries starting at `self.stamped`: those whose
+    /// `rule` frames are over, with the next submission (`started + 1`) in two
+    /// phases, else with the last one started.
+    fn stamp(&mut self, frame: u64, started: u64, rule: Rule) {
         // Oldest first, so the frames and the stamps rise along the queue.
-        let stamp_value = started.max(1);
+        let stamp_value = if rule.two_phase { started.saturating_add(1) } else { started.max(1) };
         while let Some(w) = self.entries.get_mut(self.stamped) {
-            if frame < w.frame.saturating_add(FRAMES) {
+            if frame < w.frame.saturating_add(rule.frames) {
                 break;
             }
             w.stamp = stamp_value;
@@ -149,25 +238,30 @@ impl Queue {
     /// Stamps what can be ([`Queue::stamp`]), then says what the submitting
     /// thread does about the entries: with the slot-upkeep worker `serving`,
     /// those whose wait is over are left to it, but for a queue near
-    /// [`LIMIT`] or an oldest entry left [`WORKER_FRAMES`] too long.
-    fn submit(&mut self, serving: bool, frame: u64, started: u64, finished: u64) -> Submit {
-        self.stamp(frame, started);
+    /// [`LIMIT`] or an oldest entry left [`WORKER_FRAMES`] too long. The
+    /// only stamp taken in two phases.
+    fn submit(&mut self, serving: bool, frame: u64, started: u64, finished: u64, rule: Rule) -> Submit {
+        self.stamp(frame, started, rule);
         let Some(oldest) = self.entries.front() else { return Submit::Wait };
         let ready = oldest.stamp != 0 && finished >= oldest.stamp;
-        let late = ready && frame >= oldest.frame.saturating_add(FRAMES + WORKER_FRAMES);
+        let late = ready && frame >= oldest.frame.saturating_add(rule.frames + WORKER_FRAMES);
         if !serving || late || self.entries.len() >= NEAR_LIMIT {
-            return Submit::Push(self.take_ready(frame, started, finished));
+            return Submit::Push(self.take_ready(frame, started, finished, rule));
         }
         if ready { Submit::Tell } else { Submit::Wait }
     }
 
-    /// Stamps what can be ([`Queue::stamp`]) and drains all entries whose wait
-    /// is over (or that exceed `LIMIT`).
-    fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> Taken {
-        self.stamp(frame, started);
+    /// Drains all entries whose wait is over: stamped, and their submission
+    /// finished. In two phases it takes no stamp ([`Queue::submit`] does) and
+    /// lets none go early; otherwise it stamps what can be ([`Queue::stamp`])
+    /// and drains the oldest past `LIMIT` too.
+    fn take_ready(&mut self, frame: u64, started: u64, finished: u64, rule: Rule) -> Taken {
+        if !rule.two_phase {
+            self.stamp(frame, started, rule);
+        }
         let mut taken = Taken::default();
         while let Some(w) = self.entries.front() {
-            let over = self.entries.len() > LIMIT;
+            let over = !rule.two_phase && self.entries.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
                 break;
             }
@@ -236,10 +330,13 @@ const WAITED_FRAMES: usize = 3;
 /// view's slot and stride until the push, `HostHeap::buffer_slot_freeing`).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 const NULLED_WAITING: usize = 4;
-const COUNTS: usize = 6;
+/// Frees with more than [`LIMIT`] slots waiting, in two phases (must be 0).
+const OVER_LIMIT: usize = 6;
+const COUNTS: usize = 7;
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static MOST: AtomicU64 = AtomicU64::new(0);
 static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
+static OVER_SAID: AtomicU64 = AtomicU64::new(0);
 /// Diagnostics: the slots in [`QUEUE`], by their record's address, for
 /// [`nulled`].
 #[cfg(feature = "diagnostics")]
@@ -282,28 +379,48 @@ pub fn defer(slot: u64) {
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
-    let taken = with_queue(|q, frame, started, finished| {
+    // A free only drains what is over; it never stamps in two phases.
+    let rule = Rule::taking();
+    let (taken, over) = with_queue(|q, frame, started, finished| {
         q.push(slot, frame);
         MOST.fetch_max(q.entries.len() as u64, Relaxed);
-        (push != 0).then(|| q.take_ready(frame, started, finished))
+        let over = rule.two_phase && q.entries.len() > LIMIT;
+        ((push != 0).then(|| q.take_ready(frame, started, finished, rule)), over)
     });
+    if over {
+        over_limit();
+    }
     if let Some(taken) = taken {
         finish_send(push, taken, end_holds);
     }
 }
 
-/// Once a submission (`Host::submit`): stamps the slots that have waited
-/// their frames, and leaves the ready ones to the slot-upkeep worker
+/// A free with more than [`LIMIT`] slots waiting, in two phases: counted and
+/// warned of once; no slot goes back before its lists have finished.
+fn over_limit() {
+    FRAME[OVER_LIMIT].fetch_add(1, Relaxed);
+    if OVER_SAID.swap(1, Relaxed) == 0 {
+        tracing::warn!(
+            "freed view slots: more than {LIMIT} wait to go back to the title's pool; none goes back before its lists \
+             have finished (said once; counted in the periodic line)"
+        );
+    }
+}
+
+/// Once a submission (`Host::submit`, under the submission lock, just before
+/// it counts the next submission): stamps the slots that have waited their
+/// frames, and leaves the ready ones to the slot-upkeep worker
 /// (`crate::descriptor` `upkeep`), which is told of them in case no landing
 /// told it. Without that worker, or where it does not keep up
-/// ([`Queue::submit`]), they are pushed here.
+/// ([`Queue::submit`]), they are pushed here. In two phases the only stamp.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
     if push == 0 || !any_waiting() {
         return;
     }
     let serving = crate::descriptor::slot_upkeep_serving();
-    match with_queue(|q, frame, started, finished| q.submit(serving, frame, started, finished)) {
+    let rule = Rule::now(queue_depth);
+    match with_queue(|q, frame, started, finished| q.submit(serving, frame, started, finished, rule)) {
         Submit::Wait => {}
         Submit::Tell => crate::descriptor::wake_slot_upkeep_after_landing(),
         Submit::Push(taken) => {
@@ -324,7 +441,8 @@ pub(crate) fn send_landed() {
     if push == 0 || !any_waiting() {
         return;
     }
-    let taken = with_queue(|q, frame, started, finished| q.take_ready(frame, started, finished));
+    let rule = Rule::taking();
+    let taken = with_queue(|q, frame, started, finished| q.take_ready(frame, started, finished, rule));
     finish_send(push, taken, end_holds_on_worker);
 }
 
@@ -454,7 +572,7 @@ static NULLED_BY: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex:
 
 /// The periodic line (diagnostics builds): per frame, the frees held back
 /// and the slots pushed, how long they waited, those pushed early for the
-/// limit (must be 0), and the host slots made null while they waited
+/// limit and the frees past it (must be 0), and the host slots made null while they waited
 /// ([`nulled`]), then those of texture and other views by what they showed.
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
@@ -464,13 +582,15 @@ pub(crate) fn line(frames: f64) {
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
-                 on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
+                 on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0), {:.2} frees with \
+                 more than that waiting (expected 0); host slots made \
                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
                  {:.2} (expected 0 but after a replaced alias pool); now {waiting} wait, the most since the start {}",
                 c[DEFERRED] / frames,
                 c[PUSHED] / frames,
                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
                 c[EARLY] / frames,
+                c[OVER_LIMIT] / frames,
                 c[NULLED_WAITING] / frames,
                 c[NULLED_WAITING + 1] / frames,
                 MOST.load(Relaxed),
@@ -568,7 +688,7 @@ mod tests {
                 slot += 0x20;
                 fast.push(slot, frame);
                 reference.push_back(Waiting { slot, frame, stamp: 0 });
-                let got = fast.take_ready(frame, started, finished);
+                let got = fast.take_ready(frame, started, finished, Rule::OLD);
                 let exp = ref_take_ready(&mut reference, frame, started, finished);
                 assert_eq!(got, exp);
                 check_invariant(&fast, &reference);
@@ -579,7 +699,7 @@ mod tests {
         frame += FRAMES + 1;
         started += 1;
         finished = started;
-        let got = fast.take_ready(frame, started, finished);
+        let got = fast.take_ready(frame, started, finished, Rule::OLD);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert!(fast.entries.is_empty());
@@ -591,7 +711,7 @@ mod tests {
             fast.push(slot, frame);
             reference.push_back(Waiting { slot, frame, stamp: 0 });
         }
-        let got = fast.take_ready(frame, started, finished);
+        let got = fast.take_ready(frame, started, finished, Rule::OLD);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(got.early, 11);
@@ -601,7 +721,7 @@ mod tests {
         // Exceed LIMIT with a mix of stamped (unfinished) and unstamped entries.
         frame += FRAMES;
         started += 10;
-        let got = fast.take_ready(frame, started, finished);
+        let got = fast.take_ready(frame, started, finished, Rule::OLD);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(fast.stamped, LIMIT);
@@ -610,7 +730,7 @@ mod tests {
             fast.push(slot, frame);
             reference.push_back(Waiting { slot, frame, stamp: 0 });
         }
-        let got = fast.take_ready(frame, started, finished);
+        let got = fast.take_ready(frame, started, finished, Rule::OLD);
         let exp = ref_take_ready(&mut reference, frame, started, finished);
         assert_eq!(got, exp);
         assert_eq!(got.early, 5);
@@ -633,16 +753,16 @@ mod tests {
     #[test]
     fn the_submitting_thread_leaves_ready_slots_to_a_running_worker() {
         let mut q = freed_at_one(3);
-        assert_eq!(q.submit(true, 1 + FRAMES - 1, 7, 7), Submit::Wait, "too few frames");
+        assert_eq!(q.submit(true, 1 + FRAMES - 1, 7, 7, Rule::OLD), Submit::Wait, "too few frames");
         assert_eq!(q.stamped, 0);
-        assert_eq!(q.submit(true, 1 + FRAMES, 7, 6), Submit::Wait, "submission 7 is not finished");
+        assert_eq!(q.submit(true, 1 + FRAMES, 7, 6, Rule::OLD), Submit::Wait, "submission 7 is not finished");
         assert_eq!(q.stamped, 3, "stamped though the worker pushes them");
         // Submissions started since do not move the stamp.
-        assert_eq!(q.submit(true, 1 + FRAMES, 9, 7), Submit::Tell);
+        assert_eq!(q.submit(true, 1 + FRAMES, 9, 7, Rule::OLD), Submit::Tell);
         assert_eq!(q.entries.len(), 3, "left to the worker");
-        let Submit::Push(taken) = q.submit(false, 1 + FRAMES, 9, 7) else { panic!("no worker: pushed here") };
+        let Submit::Push(taken) = q.submit(false, 1 + FRAMES, 9, 7, Rule::OLD) else { panic!("no worker: pushed here") };
         assert_eq!((taken.ready, taken.early), (vec![0x1000, 0x1020, 0x1040], 0));
-        assert_eq!(q.submit(true, 1 + FRAMES, 9, 7), Submit::Wait, "nothing waits");
+        assert_eq!(q.submit(true, 1 + FRAMES, 9, 7, Rule::OLD), Submit::Wait, "nothing waits");
     }
 
     /// A worker that does not come to a ready slot loses it to the submitting
@@ -651,25 +771,26 @@ mod tests {
     fn a_ready_slot_left_too_long_is_pushed_by_the_submitting_thread() {
         let mut q = freed_at_one(2);
         let late = 1 + FRAMES + WORKER_FRAMES;
-        assert_eq!(q.submit(true, late, 7, 6), Submit::Wait, "late, but its lists run");
-        assert_eq!(q.submit(true, late - 1, 7, 7), Submit::Tell, "ready, and not late yet");
-        let Submit::Push(taken) = q.submit(true, late, 7, 7) else { panic!("ready and late: pushed here") };
+        assert_eq!(q.submit(true, late, 7, 6, Rule::OLD), Submit::Wait, "late, but its lists run");
+        assert_eq!(q.submit(true, late - 1, 7, 7, Rule::OLD), Submit::Tell, "ready, and not late yet");
+        let Submit::Push(taken) = q.submit(true, late, 7, 7, Rule::OLD) else { panic!("ready and late: pushed here") };
         assert_eq!((taken.ready.len(), taken.early), (2, 0));
     }
 
     /// Near the limit the submitting thread pushes what is ready, and past it
-    /// the oldest whether ready or not, worker or no worker.
+    /// the oldest whether ready or not, worker or no worker
+    /// (`PALMLINE_SLOTFREE_TWO_PHASE=0`).
     #[test]
     fn the_limit_has_slots_pushed_early_with_a_worker_running_too() {
         let mut q = freed_at_one(NEAR_LIMIT - 1);
-        assert_eq!(q.submit(true, 1, 7, 6), Submit::Wait, "below the limits");
+        assert_eq!(q.submit(true, 1, 7, 6, Rule::OLD), Submit::Wait, "below the limits");
         q.push(0x10, 1);
-        let Submit::Push(near) = q.submit(true, 1, 7, 6) else { panic!("near the limit: pushed here") };
+        let Submit::Push(near) = q.submit(true, 1, 7, 6, Rule::OLD) else { panic!("near the limit: pushed here") };
         assert_eq!(near, Taken::default(), "none is ready, none goes early");
         while q.entries.len() < LIMIT + 5 {
             q.push(0x20, 1);
         }
-        let Submit::Push(past) = q.submit(true, 1, 7, 6) else { panic!("past the limit: pushed here") };
+        let Submit::Push(past) = q.submit(true, 1, 7, 6, Rule::OLD) else { panic!("past the limit: pushed here") };
         assert_eq!((past.ready.len(), past.early), (5, 5));
         assert_eq!(past.ready[0], 0x1000, "the oldest first");
         assert_eq!(q.entries.len(), LIMIT);
@@ -721,7 +842,7 @@ mod tests {
                     return got;
                 }
                 *clock += 1;
-                let taken = q.take_ready(*clock, *clock, clock.saturating_sub(2));
+                let taken = q.take_ready(*clock, *clock, clock.saturating_sub(2), Rule::OLD);
                 assert_eq!(taken.early, 0);
                 got.extend(taken.ready);
             }
@@ -735,6 +856,157 @@ mod tests {
         all.sort_unstable();
         assert!(all.into_iter().eq((0..SLOTS).map(|i| 0x1000 + i * 0x20)));
         assert_eq!(shared.into_inner().unwrap().0.stamped, 0);
+    }
+
+    /// The two phases' rule.
+    fn two(depth: u64) -> Rule {
+        Rule { frames: frames_for(depth), two_phase: true }
+    }
+
+    #[test]
+    fn the_wait_follows_the_presents_queue() {
+        assert_eq!(frames_for(2), 4);
+        assert_eq!(frames_for(3), 4);
+        // Four buffers, or three with frame generation holding a picture.
+        assert_eq!(frames_for(4), 5);
+        assert_eq!(frames_for(8), 9);
+        if std::env::var_os("PALMLINE_SLOTFREE_TWO_PHASE").is_none() {
+            assert_eq!(Rule::now(|| 4), two(4));
+            assert!(Rule::taking().two_phase);
+        }
+    }
+
+    /// In two phases a free or the worker's look never stamps, even with the
+    /// card done with everything started; the submission stamps with the
+    /// next one, which is waited for.
+    #[test]
+    fn in_two_phases_only_the_submission_stamps_and_with_the_next_one() {
+        let mut q = Queue::new();
+        q.push(32, 1);
+        let rule = two(3);
+        assert_eq!(q.take_ready(20, 8, 8, rule), Taken::default());
+        assert_eq!(q.stamped, 0);
+        assert_eq!(q.submit(true, 20, 8, 8, rule), Submit::Wait, "submission 9 has not finished");
+        assert_eq!(q.entries[0].stamp, 9);
+        assert_eq!(q.take_ready(20, 8, 8, rule), Taken::default());
+        assert_eq!(q.take_ready(21, 10, 9, rule), Taken { ready: vec![32], early: 0, waited_frames: 20 });
+        assert_eq!(q.stamped, 0);
+    }
+
+    #[test]
+    fn in_two_phases_slots_pass_the_frame_and_submission_gates_in_order() {
+        let mut q = Queue::new();
+        for (slot, frame) in [(32, 1), (64, 2)] {
+            q.push(slot, frame);
+        }
+        let rule = two(3);
+        for frame in 1..5 {
+            assert_eq!(q.submit(true, frame, 9, 0, rule), Submit::Wait);
+            assert_eq!(q.stamped, 0);
+        }
+        q.submit(true, 5, 10, 0, rule);
+        assert_eq!(q.stamped, 1);
+        assert_eq!(q.entries[0].stamp, 11);
+        assert!(q.take_ready(5, 10, 10, rule).ready.is_empty());
+        q.submit(true, 6, 11, 0, rule);
+        assert_eq!(q.take_ready(6, 11, 11, rule).ready, [32]);
+        assert_eq!(q.take_ready(6, 12, 12, rule).ready, [64]);
+        assert!(q.entries.is_empty());
+    }
+
+    /// A deeper presents' queue (four buffers, or frame generation holding a
+    /// picture) waits a frame longer before the stamp.
+    #[test]
+    fn a_deeper_presents_queue_waits_longer() {
+        let mut q = freed_at_one(1);
+        q.submit(true, 5, 9, 0, two(4));
+        assert_eq!(q.stamped, 0, "five frames for four buffers");
+        q.submit(true, 6, 9, 0, two(4));
+        assert_eq!(q.entries[0].stamp, 10);
+    }
+
+    /// In two phases pressure past the limit lets no slot go back before its
+    /// stamp has finished, at a free, the worker's look or the submission.
+    #[test]
+    fn in_two_phases_pressure_never_returns_an_unstamped_or_unfinished_slot() {
+        let mut q = freed_at_one(LIMIT + 1);
+        let rule = two(3);
+        assert_eq!(q.take_ready(5, 9, 9, rule), Taken::default());
+        let Submit::Push(near) = q.submit(true, 5, 9, 9, rule) else { panic!("near the limit: pushed here") };
+        assert_eq!(near, Taken::default(), "stamped with 10, none finished");
+        assert_eq!(q.stamped, LIMIT + 1);
+        q.push(0, 5);
+        assert_eq!(q.take_ready(5, 9, 9, rule), Taken::default());
+        let taken = q.take_ready(5, 10, 10, rule);
+        assert_eq!((taken.ready.len(), taken.early), (LIMIT + 1, 0));
+        assert_eq!(q.stamped, 0);
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(q.entries[0].slot, 0);
+    }
+
+    /// The two phases' queue against a full scan of it: stamps only where the
+    /// submission looks, with the next submission, drained in order.
+    #[test]
+    fn in_two_phases_the_stamp_cursor_matches_a_full_scan() {
+        fn reference(q: &mut VecDeque<Waiting>, frame: u64, started: u64, finished: u64, stamping: bool) -> Taken {
+            if stamping {
+                for w in q.iter_mut() {
+                    if w.stamp == 0 && frame >= w.frame + frames_for(3) {
+                        w.stamp = started + 1;
+                    }
+                }
+            }
+            let mut taken = Taken::default();
+            while let Some(w) = q.front() {
+                if w.stamp == 0 || finished < w.stamp {
+                    break;
+                }
+                taken.waited_frames += frame - w.frame;
+                taken.ready.push(w.slot);
+                q.pop_front();
+            }
+            taken
+        }
+        let rule = two(3);
+        let mut fast = Queue::new();
+        let mut full: VecDeque<Waiting> = VecDeque::new();
+        let (mut slot, mut frame, mut started, mut finished) = (0x1000u64, 1u64, 1u64, 0u64);
+        let same = |q: &Queue, r: &VecDeque<Waiting>| {
+            assert_eq!(q.entries.len(), r.len());
+            for (i, (a, b)) in q.entries.iter().zip(r.iter()).enumerate() {
+                assert_eq!((a.slot, a.frame, a.stamp), (b.slot, b.frame, b.stamp));
+                assert_eq!(a.stamp != 0, i < q.stamped, "{i}");
+            }
+        };
+        for step in 0..400u64 {
+            if step % 20 == 0 {
+                frame += 1;
+            }
+            if step % 7 == 0 {
+                started += 1;
+            }
+            if step % 11 == 0 && finished < started {
+                finished += 1;
+            }
+            for _ in 0..5 {
+                slot += 0x20;
+                fast.push(slot, frame);
+                full.push_back(Waiting { slot, frame, stamp: 0 });
+                let stamping = step % 3 == 0;
+                if stamping {
+                    fast.stamp(frame, started, rule);
+                }
+                assert_eq!(fast.take_ready(frame, started, finished, rule), reference(&mut full, frame, started, finished, stamping));
+                same(&fast, &full);
+            }
+        }
+        frame += frames_for(3);
+        fast.stamp(frame, started, rule);
+        for done in [started, started + 1] {
+            assert_eq!(fast.take_ready(frame, started, done, rule), reference(&mut full, frame, started, done, true));
+            same(&fast, &full);
+        }
+        assert!(fast.entries.is_empty());
     }
 
     #[test]
@@ -753,7 +1025,7 @@ mod tests {
             }
         }
         // Frame 4: frame-1 entries get stamped with stamp=10 (still in flight, finished=9).
-        let _ = fast.take_ready(4, 10, 9);
+        let _ = fast.take_ready(4, 10, 9, Rule::OLD);
         let _ = ref_take_ready(&mut old, 4, 10, 9);
 
         let defers = 2_800u64;
@@ -769,7 +1041,7 @@ mod tests {
         for i in 0..defers {
             let s = (5u64 << 20) + i * 32;
             fast.push(s, 4);
-            std::hint::black_box(fast.take_ready(4, 10, 9));
+            std::hint::black_box(fast.take_ready(4, 10, 9, Rule::OLD));
         }
         let new_dt = t1.elapsed();
 

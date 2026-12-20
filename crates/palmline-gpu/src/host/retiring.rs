@@ -357,8 +357,17 @@ pub(crate) fn retire<T: 'static>(object: T) {
 
 /// Title textures' host copies the title let go off NVIDIA's cards, kept
 /// [`texture_grace`] frames ([`retire_title_texture`]): the frame they were
-/// let go in, the submissions started then, the copy.
-static LATE: Mutex<Vec<(u64, u64, Retired)>> = Mutex::new(Vec::new());
+/// let go in, the submissions started then, the moment ([`now_ms`]), its bytes, the copy.
+static LATE: Mutex<Vec<Late>> = Mutex::new(Vec::new());
+
+/// A let-go title texture's host copy in [`LATE`].
+struct Late {
+    frame: u64,
+    started: u64,
+    at_ms: u64,
+    bytes: u64,
+    _copy: Retired,
+}
 
 /// The frames a title texture's host copy stands after the title lets it go
 /// (`PALMLINE_TEXTURE_GRACE`; by default 180 off NVIDIA's cards, none on
@@ -396,12 +405,34 @@ fn grace_for(vendor: u32, value: Option<&str>) -> u64 {
         .unwrap_or(if vendor == 0x10de { 0 } else { 180 })
 }
 
+/// The frames a title texture's host copy stands while the card's use is at or over its target
+/// (`PALMLINE_TEXTURE_GRACE_FULL`, default 30; never more than [`texture_grace`]). Counted in
+/// frames, the full grace is 90 s at 2 frames a second: Arc runs that slow kept 3-5 GB a minute of
+/// let-go textures on the card after an upscaler change and went past their budget into
+/// E_OUTOFMEMORY and the title's watchdog. 30 frames still cover a late read for a second at 30.
+fn texture_grace_full() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| full_grace_for(std::env::var("PALMLINE_TEXTURE_GRACE_FULL").ok().as_deref()))
+}
+
+/// [`texture_grace_full`] for the switch's `value`.
+fn full_grace_for(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(30)
+}
+
+/// Whether the card's last look found its use at or over the target: the full grace's time with
+/// the card guard off (`crate::cardguard::hold`, which goes by its own level otherwise).
+fn tight_now(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.used >= f.target())
+}
+
 /// [`retire`] for a title texture's host copy the title let go: with
 /// [`texture_grace`], dropped that many frames later and once every
 /// submission running now has finished. `say`: what to log of it, if
 /// anything (`crate::resource`: the large targets, depth and unordered
-/// textures, off NVIDIA's cards).
-pub(crate) fn retire_title_texture<T: 'static>(object: T, say: impl FnOnce() -> Option<String>) {
+/// textures, off NVIDIA's cards). `bytes`: what the copy holds of the card, counted when the card
+/// guard frees it early (`crate::cardguard`).
+pub(crate) fn retire_title_texture<T: 'static>(object: T, bytes: u64, say: impl FnOnce() -> Option<String>) {
     let grace = texture_grace();
     if grace == 0 {
         retire(object);
@@ -412,26 +443,43 @@ pub(crate) fn retire_title_texture<T: 'static>(object: T, say: impl FnOnce() -> 
         tracing::info!(frame, grace, "title texture let go by the title, its host copy kept a while: {what}");
     }
     let started = STARTED.load(Ordering::Acquire);
-    LATE.lock().unwrap_or_else(|e| e.into_inner()).push((frame, started, Retired(Box::new(object))));
+    let late = Late { frame, started, at_ms: now_ms(), bytes, _copy: Retired(Box::new(object)) };
+    LATE.lock().unwrap_or_else(|e| e.into_inner()).push(late);
 }
 
-/// Drops the title textures' copies past their grace whose submissions
-/// have finished ([`retire_title_texture`]).
+/// Drops the title textures' copies past their hold whose submissions have finished
+/// ([`retire_title_texture`]): the whole grace, or less while the card is past its target or its
+/// budget (`crate::cardguard::hold`). Those let go before their whole grace are counted there.
 fn bury_late(finished: u64) {
-    let done: Vec<(u64, u64, Retired)> = {
+    let done: Vec<Late> = {
         let mut late = LATE.lock().unwrap_or_else(|e| e.into_inner());
         if late.is_empty() {
             return;
         }
-        let now = crate::frame::current();
+        let (now, at) = (crate::frame::current(), now_ms());
         let grace = texture_grace();
-        let (done, keep) = std::mem::take(&mut *late)
+        let hold = crate::cardguard::hold(grace, texture_grace_full(), tight_now(crate::cardmem::last_figures()));
+        let (done, keep): (Vec<Late>, Vec<Late>) = std::mem::take(&mut *late)
             .into_iter()
-            .partition(|(frame, started, _)| frame + grace <= now && *started <= finished);
+            .partition(|l| l.started <= finished && hold.past(l.frame, l.at_ms, now, at));
         *late = keep;
+        for l in done.iter().filter(|l| l.frame.saturating_add(grace) > now) {
+            crate::cardguard::freed_early(l.bytes);
+        }
         done
     };
     drop(done);
+}
+
+/// The bytes of the let-go title textures' host copies standing now ([`LATE`]).
+pub(crate) fn late_bytes() -> u64 {
+    LATE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|l| l.bytes).sum()
+}
+
+/// [`bury_late`] now, for what the last finished submission allows: the card guard's, which frees
+/// the copies while no submission finishes (`crate::cardguard`).
+pub(crate) fn bury_late_now() {
+    bury_late(finished());
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
@@ -1148,6 +1196,10 @@ mod reaper_tests {
         assert_eq!(super::grace_for(0x10de, Some("60")), 60);
         assert_eq!(super::grace_for(0x1002, Some(" 0 ")), 0);
         assert_eq!(super::grace_for(0x1002, Some("x")), 180);
+        assert_eq!(super::full_grace_for(None), 30);
+        assert_eq!(super::full_grace_for(Some(" 60 ")), 60);
+        assert_eq!(super::full_grace_for(Some("x")), 30);
+        assert!(!super::tight_now(None), "no figures: the whole grace");
     }
 
     #[test]

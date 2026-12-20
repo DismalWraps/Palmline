@@ -432,6 +432,9 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
     let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    // The buffers the builds write their structures into, for a wait after them scoped to them
+    // ([`after_builds`]).
+    let mut built: Vec<ID3D12Resource> = Vec::new();
     {
         let mut table_cursor = 0;
         'jobs: for (k, job) in recording_jobs(jobs, clear_destination) {
@@ -620,6 +623,9 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             let size = lease.as_ref().map_or(plan.bytes, |l| l.len);
             scratch_at.push((scratch_pos, need.max(1), size.max(1)));
             l.keep(&resource);
+            if !built.contains(&resource) {
+                built.push(resource.clone());
+            }
             keep_span(l, &span);
             // (a prebuilt structure's range: not handed out again before this list has run,
             // should its memory be taken back first)
@@ -707,6 +713,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                     compacted,
                     updated,
                     indices: job.kept.clone(),
+                    versions: Default::default(),
                 },
             );
             descs.push((
@@ -727,6 +734,10 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            // (bottom levels built or rehydrated: a loading screen's, for the hold)
+            if matches!(counter, C_BUILDS | C_REHYDRATES) {
+                super::hold::world_built();
+            }
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -841,7 +852,26 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // Global ([`after_builds`]): it also orders the title's later writes to the geometry
+        // the builds read, and the positions' pool and counts the passes above wrote.
+        let title_scratch = scratch_at.iter().any(|(at, ..)| at.is_ok());
+        match after_builds(scoped_barriers(), title_scratch, copied, !tables.is_empty()) {
+            None => l4.ResourceBarrier(&[uav_barrier()]),
+            Some(AfterBuilds { pool, counts }) => {
+                let mut after: Vec<_> = built.iter().map(uav_barrier_for).collect();
+                after.extend(scratch.as_ref().map(uav_barrier_for));
+                if pool {
+                    after.push(uav_barrier_for(&ready.copies.pool));
+                }
+                if counts {
+                    after.push(uav_barrier_for(&ready.counts));
+                }
+                if built.is_empty() {
+                    after = vec![uav_barrier()];
+                }
+                l4.ResourceBarrier(&after);
+            }
+        }
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -884,17 +914,66 @@ pub(crate) fn barrier_after_copies(copied: bool, wine: bool, nvidia: bool) -> bo
     copied && wine && nvidia
 }
 
-/// [`barrier_after_copies`] on this host; said once.
+/// Puts the barrier after the position copies on any host (`1`) or on none (`0`); unset, as
+/// [`barrier_after_copies`] says. For tests on native Windows, where a card that removes its
+/// device while ray tracing builds structures can show whether the copies and the builds
+/// overlapping is the cause.
+const COPY_BARRIER: &str = "PALMLINE_RT_COPY_BARRIER";
+
+/// [`barrier_after_copies`] on this host, or as [`COPY_BARRIER`] asks; said once.
 fn barrier_here(copied: bool) -> bool {
     let HostFacts { wine, nvidia } = host_facts();
-    let barrier = barrier_after_copies(copied, wine, nvidia);
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| palmline_core::switch::asked(COPY_BARRIER));
+    let barrier = copied && asked.unwrap_or_else(|| barrier_after_copies(true, wine, nvidia));
     if barrier {
         static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::info!("host ray tracing: builds wait for the position copies (NVIDIA under Wine)");
+        SAID.call_once(|| match asked {
+            Some(true) => tracing::info!("host ray tracing: builds wait for the position copies ({COPY_BARRIER}=1)"),
+            _ => tracing::info!("host ray tracing: builds wait for the position copies (NVIDIA under Wine)"),
         });
     }
     barrier
+}
+
+/// What the wait after a call's structure builds is scoped to, where it is not global: the
+/// built structures' buffers and the layer's scratch always, and the positions' pool and counts
+/// where the call wrote them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AfterBuilds {
+    /// The call copied positions into the pool ([`write_copies`]).
+    pub(super) pool: bool,
+    /// The call wrote instance arrays, and with them the counts.
+    pub(super) counts: bool,
+}
+
+/// The wait after a call's structure builds: global (`None`) unless `scoped`
+/// ([`SCOPED_BARRIERS`]), and global then too where a build used the title's scratch
+/// (`title_scratch`), whose buffer is not known here.
+///
+/// The global wait orders more than the builds' own writes: the title's later writes to the
+/// geometry the builds read (a vertex buffer skinned again while a build still reads it leaves
+/// a corrupt structure, which traces can hang on), and everything the call's passes wrote
+/// before the builds. The scoped one waits only on what the call names by its buffer; it is
+/// for measuring what the global wait costs.
+pub(super) fn after_builds(scoped: bool, title_scratch: bool, copied: bool, tables: bool) -> Option<AfterBuilds> {
+    (scoped && !title_scratch).then_some(AfterBuilds { pool: copied || tables, counts: tables })
+}
+
+/// Scopes the wait after a call's structure builds to the buffers it knows (`1`;
+/// [`after_builds`]); unset or `0`, it is global.
+const SCOPED_BARRIERS: &str = "PALMLINE_RT_SCOPED_BARRIERS";
+
+/// [`SCOPED_BARRIERS`], read once; said once when on.
+fn scoped_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::on(SCOPED_BARRIERS);
+        if on {
+            tracing::info!("host ray tracing: the wait after structure builds is scoped to their buffers ({SCOPED_BARRIERS}=1)");
+        }
+        on
+    })
 }
 
 /// What host workarounds ask of this host: Wine, and the card's vendor.
@@ -1378,7 +1457,18 @@ mod update_and_batch_tests {
 mod kept_whole_tests {
     use std::cell::Cell;
 
-    use super::{ALLOW_UPDATE, AsClone, barrier_after_copies, kept_whole, sized_here};
+    use super::{ALLOW_UPDATE, AfterBuilds, AsClone, after_builds, barrier_after_copies, kept_whole, sized_here};
+
+    #[test]
+    fn the_wait_after_builds_is_global_unless_scoped_and_the_scratch_is_known() {
+        for (title_scratch, copied, tables) in [(false, false, false), (true, true, true), (false, true, true)] {
+            assert_eq!(after_builds(false, title_scratch, copied, tables), None);
+        }
+        assert_eq!(after_builds(true, true, true, false), None);
+        assert_eq!(after_builds(true, false, false, false), Some(AfterBuilds { pool: false, counts: false }));
+        assert_eq!(after_builds(true, false, true, false), Some(AfterBuilds { pool: true, counts: false }));
+        assert_eq!(after_builds(true, false, false, true), Some(AfterBuilds { pool: true, counts: true }));
+    }
 
     #[test]
     fn a_compaction_copy_of_a_source_kept_whole_is_a_clone_and_of_one_not_it_compacts() {

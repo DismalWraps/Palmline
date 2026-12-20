@@ -556,6 +556,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::draw::bindsplit::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -656,9 +657,13 @@ impl Meter {
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
+            let shown = self.intervals.clone();
             self.intervals_line();
+            crate::gameclock::line(&shown);
             presents_ahead_line();
             reaper_line();
+            #[cfg(not(feature = "diagnostics"))]
+            crate::rr::minute_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -1464,6 +1469,12 @@ mod meter_tests {
             card_memory_line([[mb(10_300), mb(9_012), 1, 2], [mb(15_000), mb(312), 3, 4]]),
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
+        );
+        // With the card's memory reserved, the reservation after it.
+        assert_eq!(
+            card_memory_line([[mb(7_300), mb(6_900), mb(3_650), mb(7_178)], [mb(15_000), mb(312), 3, 4]]),
+            "  card memory, the system's count: the card's own in use 6900 MB of a budget of 7300 MB, the PC's \
+             shared with the card in use 312 MB of 15000 MB; 7178 MB of the card's own reserved"
         );
     }
 

@@ -13,13 +13,10 @@
 
 use std::path::Path;
 
-/// The release this executable was built as (`PALMLINE_BUILD` at compile time),
-/// or "dev".
+/// The release this executable was built as (`palmline_core::build`: the
+/// repository's `VERSION` file, or `PALMLINE_BUILD` at compile time).
 pub fn build_name() -> &'static str {
-    match option_env!("PALMLINE_BUILD") {
-        Some(name) if !name.trim().is_empty() => name.trim(),
-        _ => "dev",
-    }
+    palmline_core::build::name()
 }
 
 /// The source commit `build.rs` found (`PALMLINE_COMMIT`, else git's), or
@@ -36,8 +33,11 @@ pub fn commit() -> &'static str {
 fn flavor(build: &str) -> &'static str {
     let name = build.to_ascii_lowercase();
     let has = |word: &str| name.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == word);
+    let dated = |part: &str| part.split('.').count() >= 3 && part.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     if name == "dev" {
         "a development build, not a release"
+    } else if dated(name.strip_prefix('v').unwrap_or(&name)) {
+        "release"
     } else if has("amd") {
         "AMD build"
     } else if has("linux") {
@@ -402,6 +402,11 @@ mod tests {
         assert_eq!(flavor("v1.2.6-rc.2"), "release line not named by the build");
         // A word inside another is not the word.
         assert_eq!(flavor("v2-envy"), "release line not named by the build");
+        // The dated releases (the repository's `VERSION` file).
+        assert_eq!(flavor("2026.12.22"), "release");
+        assert_eq!(flavor("v2026.12.22"), "release");
+        assert_eq!(flavor("2026.12.04.01"), "release");
+        assert_eq!(flavor("2026.12"), "release line not named by the build");
     }
 
     #[test]

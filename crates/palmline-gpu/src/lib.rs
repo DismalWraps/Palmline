@@ -59,6 +59,7 @@ mod made;
 mod heaps;
 mod sparse;
 mod cullfirst;
+mod cardguard;
 pub mod cardmem;
 mod cardroom;
 mod commit_pressure;
@@ -91,6 +92,7 @@ pub mod dlss;
 pub mod dlssfg;
 mod drivercache;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
+pub mod custom_dof;
 pub mod dof;
 pub mod mfg;
 pub mod slfg;
@@ -98,6 +100,8 @@ pub mod ffx;
 pub mod fsr;
 pub mod xess;
 pub mod xefg;
+mod xepacing;
+mod xeunlock;
 mod fsrfg;
 mod mvfg;
 pub mod capture;
@@ -122,6 +126,7 @@ pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+pub mod gameclock;
 pub mod gps_line;
 mod finals;
 pub mod cardzones;
@@ -197,7 +202,7 @@ pub use host::{
     WindowMessageHandler, alt_enter, apply_host_native16, device_removed, dispatch_presenter_message, erase_background,
     is_title_window, log_removal_context, native16_env_override, on_alt_enter, on_every_report, on_failure, on_frame_thread,
     on_presenter_message, on_report, on_window_gone, on_wine, presentation_hwnd, priority_switch, probe_device_native16,
-    set_borderless, window_destroyed,
+    set_borderless, title_window_made, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;

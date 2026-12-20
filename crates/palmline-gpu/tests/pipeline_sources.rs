@@ -33,6 +33,7 @@ const NOT_DESCRIBING: &[(&str, &str)] = &[
     ("copyback", "copies back to the processor"),
     ("copystat", "copy and allocation counters"),
     ("cullfirst", "which pipelines a draw waits for and never skips, by their programs' names"),
+    ("custom_dof", "the depth of field of ours, passes of our own beside the title's"),
     ("dlss", "the upscaler's runtime state"),
     ("drivercache", "the driver's own shader cache: its views trimmed from the working set, mapped at the loading screen"),
     ("exposure_barrier", "a barrier between the exposure passes, recorded on lists"),
@@ -101,6 +102,11 @@ const NOT_DESCRIBING_PARTS: &[(&str, &str)] = &[
          gives is only looked up in the manifest, a key it changes finds no entry",
     ),
     ("pipeline/make/", "the makers' parts: the queue, its workers, the hold, waits, residency"),
+    (
+        "pipeline/memory_gate.rs",
+        "how many threads a warm makes pipelines on, by the free memory; not what a pipeline is \
+         described as",
+    ),
     (
         "pipeline/catalog.rs",
         "how the catalogs' bytes are read (a file mapping or a copy of the valid records); what \

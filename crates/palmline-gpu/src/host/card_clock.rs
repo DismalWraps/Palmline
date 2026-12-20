@@ -487,13 +487,15 @@ pub(super) fn card_clock_text([idle, behind, stood, both, graphics, compute]: [f
 /// ([`Host::video_memory_groups`]), in the words of the memory account's
 /// line (`crate::hostmem`).
 pub(super) fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
+    let reserved = own[3] >> 20;
     format!(
         "  card memory, the system's count: the card's own in use {} MB of a budget of {} MB, the PC's shared with the \
-         card in use {} MB of {} MB",
+         card in use {} MB of {} MB{}",
         own[1] >> 20,
         own[0] >> 20,
         shared[1] >> 20,
         shared[0] >> 20,
+        if reserved == 0 { String::new() } else { format!("; {reserved} MB of the card's own reserved") },
     )
 }
 

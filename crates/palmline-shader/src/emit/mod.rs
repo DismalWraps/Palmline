@@ -105,8 +105,14 @@ mod buffer_tests;
 mod gi_reflect_tests;
 #[cfg(test)]
 mod mesh_tests;
+/// Pixel programs' `SV_Barycentrics` that no code reads (`PALMLINE_UNUSED_BARYCENTRICS`).
+#[cfg(test)]
+mod unused_barycentrics_tests;
 #[cfg(test)]
 mod intel_tests;
+/// Unused packed pixel inputs take their register's live interpolation mode.
+#[cfg(test)]
+mod lower_tests;
 /// Wave64 programs on a 64-lane host where not every lane runs: translated; the 16-bit sum
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]
@@ -129,6 +135,8 @@ pub mod host;
 mod lower;
 pub mod loop_budget;
 mod made;
+pub use bitcode::mesh_compute;
+pub mod mesh_link;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -328,17 +336,19 @@ pub(crate) fn with_shader_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Whether mesh primitive exports strip edge flags from their vertex indices.
-/// Only the literal `PALMLINE_MESH_EDGE_FLAGS=1` enables this translation
-/// setting, through the shared exact-word reader: it trims the surrounding
-/// whitespace cmd keeps before `&&` (so a padded `1` still enables), an
-/// explicit off word (`0`, `off`, ...) is a quiet off, and any other
-/// non-empty value warns and reads as off. Part of the translation: the
-/// shader cache keys
-/// on its value as read.
+/// Whether mesh primitive exports strip edge flags from their vertex indices
+/// (`PALMLINE_MESH_EDGE_FLAGS`): on unless an off word (`0`, `off`, ...)
+/// asks for the old reading of all ten bits as the index. Unset or empty,
+/// and any other value (with a warning), keep it on. Part of the
+/// translation: the shader cache keys on its value as read.
 pub fn mesh_edge_flags() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| palmline_core::switch::exact_on("PALMLINE_MESH_EDGE_FLAGS", "1"))
+    *ON.get_or_init(|| mesh_edge_flags_in(std::env::var_os("PALMLINE_MESH_EDGE_FLAGS").as_deref()))
+}
+
+/// [`mesh_edge_flags`] of a value already read.
+fn mesh_edge_flags_in(value: Option<&std::ffi::OsStr>) -> bool {
+    palmline_core::switch::asked_in("PALMLINE_MESH_EDGE_FLAGS", value).unwrap_or(true)
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -873,6 +883,43 @@ thread_local! {
     pub(crate) static AMD_TEXTURE_SIZES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// `PALMLINE_UNUSED_BARYCENTRICS` (`0`, `off`, `false` or `no` keep them, read as
+/// `PALMLINE_REPEATED_TESTS` is; unset or anything else: on for an AMD card under Windows, off on
+/// any other card and under Wine, whatever it says): a pixel program's `SV_Barycentrics` that
+/// no code reads once the clean-up passes ran leaves its input signature, and with the last of
+/// them the program no longer declares the barycentrics feature (`shader.rs`
+/// `finish_with_exits`). The lowering declares the element where it takes a console
+/// barycentric register as a value, and the clean-up often removes that read: 2,627 of the
+/// 12,067 pixel programs of build 1.0.2.1 declared one that nothing read. Each pixel program of
+/// the draws an RX 7900 XT stopped in with DRED on (0x887A0006, ray tracing on) was one of them:
+/// d42a2d8a9d2c954a (with mesh 38ad582f523fd7cf), 26319e68357cef57 and 085d374c5a795549, as
+/// were 6590393ed93ff071 and b5640b1075483a54, where other RX 7000 cards stopped; neither
+/// program of those draws has a loop, a group barrier in a branch or an output count past its
+/// maxima, and either form of their kills stopped the card. The element read nothing, so the
+/// picture is the same. NVIDIA and Intel keep their translations. Part of the translation: the
+/// shader cache keys on it while it is on.
+pub fn unused_barycentrics_dropped() -> bool {
+    #[cfg(test)]
+    if let Some(on) = UNUSED_BARYCENTRICS_TEST.get() {
+        return on;
+    }
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| repeated_tests_off(std::env::var("PALMLINE_UNUSED_BARYCENTRICS").ok().as_deref()));
+    unused_barycentrics_for(off, lower::host_is_amd(), on_wine())
+}
+
+/// [`unused_barycentrics_dropped`] for a variable that says `off` or not, on an AMD card or
+/// not, under Wine or not. Pure, for testing.
+pub(crate) fn unused_barycentrics_for(off: bool, is_amd: bool, wine: bool) -> bool {
+    !off && is_amd && !wine
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' choice for [`unused_barycentrics_dropped`] on this thread.
+    pub(crate) static UNUSED_BARYCENTRICS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `PALMLINE_PLAIN_BRANCHES` (`0`, `off`, `false` or `no` off, read as
 /// `PALMLINE_REPEATED_TESTS` is; unset or anything else: on for an AMD host, off on any other,
 /// whatever it says): a branch on the negation of a condition goes on the condition itself,
@@ -1258,6 +1305,44 @@ mod shader_env_tests {
         assert_eq!(parse_loop_limit(Some("0")), DEFAULT_LOOP_LIMIT);
         assert_eq!(parse_loop_limit(None), DEFAULT_LOOP_LIMIT);
         assert_eq!(parse_loop_limit(Some("junk")), DEFAULT_LOOP_LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod mesh_edge_flags_tests {
+    use super::{corner_index_mask_for, mesh_edge_flags_in};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn edge_flags_are_stripped_unless_turned_off() {
+        for value in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("junk")] {
+            assert!(mesh_edge_flags_in(value.map(OsStr::new)), "{value:?}");
+        }
+        for value in ["0", "0 ", "off", "false", "no"] {
+            assert!(!mesh_edge_flags_in(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    /// A primitive export as the console packs it: three corners of a 9-bit index and an
+    /// edge flag above it (bits 9, 19, 29), read corner by corner as the lowering does
+    /// (shift by 10 per corner, then the mask).
+    #[test]
+    fn a_corner_with_its_edge_flag_set_keeps_its_index() {
+        let corners = [255u32, 0, 17];
+        for flags in 0..8u32 {
+            let mut packed = 0;
+            for (k, index) in corners.iter().enumerate() {
+                packed |= (index | ((flags >> k) & 1) << 9) << (10 * k);
+            }
+            for (k, index) in corners.iter().enumerate() {
+                let read = (packed >> (10 * k)) & corner_index_mask_for(true);
+                assert_eq!(read, *index, "flags {flags:03b}, corner {k}");
+                let old = (packed >> (10 * k)) & corner_index_mask_for(false);
+                let flagged = (flags >> k) & 1 == 1;
+                // The old reading: a flagged corner names a vertex past any count of 256.
+                assert_eq!(old >= 256, flagged, "flags {flags:03b}, corner {k}");
+            }
+        }
     }
 }
 
@@ -2951,15 +3036,17 @@ fn widen_loop(
 
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
 /// gives each corner ten bits: a 9-bit index and above it the corner's edge flag (bits 9,
-/// 19 and 29), which is no part of the index. `PALMLINE_MESH_EDGE_FLAGS=1` reads it so;
-/// without it all ten bits are taken as the index, and a primitive with an edge flag set
-/// names a vertex past the declared count and is culled.
+/// 19 and 29), which is no part of the index: a mesh program has at most 256 vertices, so
+/// nine bits hold every index. Read so by default; with `PALMLINE_MESH_EDGE_FLAGS=0` all
+/// ten bits are taken as the index, as before, and a primitive with an edge flag set names
+/// a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
-    if mesh_edge_flags() {
-        0x1FF
-    } else {
-        0x3FF
-    }
+    corner_index_mask_for(mesh_edge_flags())
+}
+
+/// [`corner_index_mask`] with the edge flags stripped or not.
+const fn corner_index_mask_for(edge_flags: bool) -> u32 {
+    if edge_flags { 0x1FF } else { 0x3FF }
 }
 
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
@@ -3141,13 +3228,7 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+            .map(|(n, &w)| StaticSampler::from_words_for(w, l.cmp_samplers >> n & 1 != 0))
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,

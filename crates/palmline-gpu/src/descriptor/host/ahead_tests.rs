@@ -520,6 +520,79 @@ fn an_event_view_is_judged_the_same_from_one_description() {
     assert!(fit > 0 && unfit > 0, "{fit} fit, {unfit} do not");
 }
 
+/// `u32::MAX`, the idle value, neither waits nor reserves; a real slot
+/// still does.
+#[test]
+fn ahead_slot_rejects_idle_sentinel_without_waiting() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let ahead = AheadSlot::new();
+        ahead.wait_not(u32::MAX);
+        assert!(!ahead.is_reserved(u32::MAX));
+        assert!(!ahead.try_reserve_raw(u32::MAX));
+        let _guard = ahead.try_reserve(0).expect("slot zero is valid");
+        assert!(ahead.is_reserved(0));
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("idle sentinel must not park");
+    worker.join().unwrap();
+}
+
+/// A reservation that fails leaves the owner's in place.
+#[test]
+fn ahead_slot_failed_reservations_preserve_the_owner() {
+    let ahead = Arc::new(AheadSlot::new());
+    let guard = ahead.try_reserve(3).expect("initial reservation");
+    let other = Arc::clone(&ahead);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for index in [4, 3] {
+            assert!(other.try_reserve(index).is_none());
+            assert!(other.is_reserved(3));
+        }
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).expect("contender must return");
+    worker.join().unwrap();
+    drop(guard);
+    assert!(ahead.try_reserve(4).is_some());
+}
+
+/// Slots outside the heap (`u32::MAX`, the count) take no stripe: with every
+/// stripe held they return at once, and `apart` still runs its write.
+#[test]
+fn ahead_slot_out_of_range_skips_locked_stripes() {
+    if host().is_none() {
+        eprintln!("no host GPU; skipped");
+        return;
+    }
+    let heap = Arc::new(HostHeap::new(false, 64).expect("a host view heap"));
+    let last = heap.count - 1;
+    heap.apart(last, || {
+        assert!(heap.made_locks[heap.stripes.at(last)].0.try_lock().is_err());
+    });
+    #[cfg(feature = "diagnostics")]
+    assert_eq!(heap.describe_slot(last).as_deref(), Some("null"));
+
+    let texture = streamed_texture();
+    let other = Arc::clone(&heap);
+    let locks: Vec<_> = heap.made_locks.iter().map(|stripe| stripe.0.lock().unwrap()).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for index in [u32::MAX, other.count] {
+            #[cfg(feature = "diagnostics")]
+            assert!(other.describe_slot(index).is_none());
+            assert!(!other.unmake_shown(index, 0, &texture));
+            assert_eq!(other.apart(index, || index), index);
+        }
+        tx.send(()).unwrap();
+    });
+    let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(locks);
+    result.expect("invalid indices must bypass all stripes");
+    worker.join().unwrap();
+}
+
 /// `AheadSlot` reservation lets sibling slots on the same stripe lock the
 /// stripe mutex without blocking, while a colliding caller on the reserved
 /// slot releases the stripe mutex before parking so it never stalls

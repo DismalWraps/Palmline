@@ -4,7 +4,7 @@ Builds Palmline's built-in mods (mods\*) and puts each into a package's mods fol
 
 .DESCRIPTION
 Each folder under mods\ with a mod.toml is an SDK mod of the package: lightbar, open-interiors,
-flying-cars. This script runs `cargo build --release --locked` for them, with the paths of the
+flying-cars, speedometer. This script runs `cargo build --release --locked` for them, with the paths of the
 build machine remapped and the symbols stripped, and copies into -Out\<id>\:
 
   <entry>.dll         the mod, as mod.toml's `entry` names it
@@ -13,7 +13,7 @@ build machine remapped and the symbols stripped, and copies into -Out\<id>\:
   src\                its source (Palmline loads no mod without its source)
 
 Nothing else in -Out\<id>\ is touched: the settings a player chose (settings.toml) stay. Every
-built-in mod is off until switched on in F1 > Mod settings. Windows with the MSVC toolchain.
+built-in mod but the dashboard (speedometer) is off until switched on in F1 > Mod settings. Windows with the MSVC toolchain.
 
 .PARAMETER Out
 The package's mods folder; made when missing. Default: target\builtin-mods\mods under the

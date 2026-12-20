@@ -847,6 +847,16 @@ fn apply_split_click(state: &mut PadState, create_held: bool) {
     state.buttons |= MENU;
 }
 
+/// A stick byte (0 to 255, the hardware's centre 128) as -1 to 1 with the
+/// centre exactly 0: 128 steps below it, 127 above. Centred on 127.5
+/// instead, a stick at rest read +1/255 on every axis. Not a calibration
+/// and no dead zone: the ends still reach -1 and 1, and the gameplay
+/// response (`super::sticks`) is unchanged.
+fn stick_axis(v: u8) -> f32 {
+    let from_centre = f32::from(v) - 128.0;
+    (from_centre / if v < 128 { 128.0 } else { 127.0 }).clamp(-1.0, 1.0)
+}
+
 /// The pad in one input report, `None` for a report of another kind.
 /// `bluetooth`: the pad is connected over Bluetooth, where the DualSense's
 /// full report is 0x31 (one byte further in) and 0x01 is the short report
@@ -864,7 +874,7 @@ pub(super) fn parse(pad: Sony, report: &[u8], bluetooth: bool) -> Option<PadStat
     }
     let bytes = &report[buttons..buttons + 3];
     // 0 to 255 with 128 centred; down is positive on the pad, up here.
-    let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
+    let axis = stick_axis;
     Some(PadState {
         buttons: BUTTONS
             .iter()
@@ -898,6 +908,64 @@ fn full_press_short_of_end(state: &mut PadState) {
     let stretch = |value: f32| (value / FULL_PRESS).min(1.0);
     state.left_trigger = stretch(state.left_trigger);
     state.right_trigger = stretch(state.right_trigger);
+}
+
+/// How far (in the pad's 255 steps) a DualSense trigger has to move before
+/// the title sees the new value: `PALMLINE_DS_TRIGGER_HOLD`, default 6, `0`
+/// passes every step.
+///
+/// An adaptive trigger that vibrates (the title's trigger rumble while the
+/// engine works, or its resistance) moves under a finger that holds it still,
+/// a few steps up and down; the throttle followed it, the engine's load
+/// changed the rumble, and the revs went up and down on their own at the
+/// resistance point. Steps inside the band are taken for the value held;
+/// a release (0) and a full press pass at once.
+#[cfg(any(windows, test))]
+fn trigger_hold_band() -> f32 {
+    static BAND: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
+        let steps = std::env::var("PALMLINE_DS_TRIGGER_HOLD")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(6);
+        hold_band_of(steps)
+    });
+    *BAND
+}
+
+/// The band for `steps` of the pad's 255, as the title reads it after
+/// [`full_press_short_of_end`].
+#[cfg(any(windows, test))]
+fn hold_band_of(steps: u8) -> f32 {
+    f32::from(steps) / 255.0 / FULL_PRESS
+}
+
+/// The trigger values last passed on, per pad (see [`trigger_hold_band`]).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TriggerHold {
+    left: f32,
+    right: f32,
+}
+
+#[cfg(any(windows, test))]
+impl TriggerHold {
+    /// Holds each trigger of `state` at its last value while it moved less than
+    /// the band since.
+    pub(super) fn apply(&mut self, state: &mut PadState) {
+        self.apply_with(state, trigger_hold_band());
+    }
+
+    pub(super) fn apply_with(&mut self, state: &mut PadState, band: f32) {
+        let hold = |last: &mut f32, value: &mut f32| {
+            if *value <= 0.0 || *value >= 1.0 || (*value - *last).abs() >= band {
+                *last = *value;
+            } else {
+                *value = *last;
+            }
+        };
+        hold(&mut self.left, &mut state.left_trigger);
+        hold(&mut self.right, &mut state.right_trigger);
+    }
 }
 
 /// The Bluetooth address in a pairing feature report (0x09, the address at

@@ -68,6 +68,14 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
     u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
 }
 
+/// Whether a build asks for the kept views of its table's entries ahead of
+/// their lookups (`crate::descriptor::load_ahead`; `PALMLINE_TABLE_PREFETCH`,
+/// off unless an on word).
+fn load_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::asked("PALMLINE_TABLE_PREFETCH").unwrap_or(false))
+}
+
 impl State {
     /// Makes `built` the list of the view table at `table`, descriptor
     /// `first` of `heap`, as `described` lays it out, for a bind by a stage
@@ -113,6 +121,7 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
+            let _split = super::bindsplit::span(super::bindsplit::BUILD);
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -136,7 +145,10 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            let count = crate::tablefill::entries(described, &mut built.entries)?;
+            let count = {
+                let _split = super::bindsplit::span(super::bindsplit::LAYOUT);
+                crate::tablefill::entries(described, &mut built.entries)?
+            };
             if from_before
                 && built.entries.len() == built.before.len()
                 && (built.records.len() != built.entries.len()
@@ -175,6 +187,15 @@ impl State {
             built.found.clear();
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
+            }
+            // The kept views the entries name, asked for together.
+            if load_ahead() {
+                for &e in &built.entries {
+                    let k = e & tablefill::INDEX;
+                    if title(k).is_some() {
+                        crate::descriptor::load_ahead(handle(k));
+                    }
+                }
             }
             built.rebuild_entries(|built, i, e| {
                 let k = e & tablefill::INDEX;
@@ -224,7 +245,10 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let slot_read = title(k).map(|_| crate::descriptor::read_slot(handle(k)));
+                let slot_read = {
+                    let _split = super::bindsplit::span(super::bindsplit::SLOT);
+                    title(k).map(|_| crate::descriptor::read_slot(handle(k)))
+                };
                 let entry = match slot_read.and_then(|s| match s.kind {
                     crate::descriptor::SlotKind::Staged(r) => bytes_word(list, host, &r),
                     _ => None,
@@ -259,6 +283,14 @@ impl State {
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
+            if super::bindsplit::repeats() {
+                let records = super::bindsplit::records_hash(built.records.iter().copied());
+                super::bindsplit::built_content(layout ^ u64::from(count) << 48, records, list.id(), built.entries.len());
+            }
+            if from_before {
+                super::bindsplit::add(super::bindsplit::FROM_BEFORE, 1);
+                super::bindsplit::add(super::bindsplit::CARRIED, carried);
+            }
             if !from_before {
                 return Some(());
             }
@@ -336,11 +368,27 @@ impl State {
             if stands {
                 tablefill::add(N::Found, 1);
                 tablefill::add(N::Skipped, 1);
+                super::bindsplit::add(super::bindsplit::STOOD, 1);
             }
             return Some(());
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
+        let _owed_split = super::bindsplit::span(super::bindsplit::OWED);
+        // The kept views of the owed entries the stage names, asked for
+        // together (as at a build).
+        if load_ahead() {
+            for at in 0..built.owing.len().min(reads.bits.len()) {
+                let mut both = built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
+                while both != 0 {
+                    let k = at as u32 * 64 + both.trailing_zeros();
+                    if title(k).is_some() {
+                        crate::descriptor::load_ahead(handle(k));
+                    }
+                    both &= both - 1;
+                }
+            }
+        }
         let mut worked = 0;
         let mut work = |state: &mut Self, built: &mut Built, k: u32| {
             let i = usize::from(built.at[k as usize]) - 1;

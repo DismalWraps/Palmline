@@ -1221,7 +1221,10 @@ unsafe fn record_pool_empty(r: &palmline_game::hooks::RecordPool, pool: usize) -
 /// 2-17 minutes in. The set keeps its record for now; its rebuild word
 /// stays negative, so a later call rebuilds it once a record is freed.
 /// This guard works whether or not the heap is fed, since the detour is
-/// placed either way.
+/// placed either way. Another thread can take the last record between the
+/// check and the allocator; that case the allocator's own stub catches
+/// (`hooks::record_pool`: the none record and a scratch record of the
+/// thread's).
 extern "system" fn record_rebuilt(set: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };

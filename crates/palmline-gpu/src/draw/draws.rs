@@ -52,7 +52,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::hudless::wanted() || crate::gps_line::pending() {
+        if crate::hudless::wanted() || crate::gps_line::pending() || crate::custom_dof::pending() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let prepared = self.prepare(list, false);
@@ -280,7 +280,7 @@ impl State {
         self.trace("indexed", indices, first);
         // (Indexed rectangles the pipeline cannot draw are dropped in
         // `prepare_for`.)
-        if crate::hudless::wanted() || crate::gps_line::pending() {
+        if crate::hudless::wanted() || crate::gps_line::pending() || crate::custom_dof::pending() {
             self.before_shown_target(list, false);
         }
         let prepared = self.prepare(list, true);

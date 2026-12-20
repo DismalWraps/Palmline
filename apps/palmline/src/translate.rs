@@ -70,6 +70,11 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// Mesh programs past the output limit, checked as a compute writer and a
+    /// vertex reader each (`emit::mesh_compute`), counted apart.
+    ms_pairs: usize,
+    ms_pairs_validated: usize,
+    ms_pairs_pipelines: usize,
     /// Programs whose code was replaced by our own (`shader_replace`).
     replaced: usize,
     /// Pixel programs emitted whose killed lanes go on with their quad, their kills (a quad
@@ -82,6 +87,10 @@ struct Tally {
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
     lds_meetings: [usize; 2],
+    /// Programs with waterfall loops over an M0 register index proven to run
+    /// once per lane (`resource::Waterfall::movrel`), and those loops.
+    movrel_programs: usize,
+    movrel_loops: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -143,6 +152,9 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.ms_pairs += other.ms_pairs;
+        self.ms_pairs_validated += other.ms_pairs_validated;
+        self.ms_pairs_pipelines += other.ms_pairs_pipelines;
         self.replaced += other.replaced;
         self.live_quads += other.live_quads;
         self.live_quad_kills[0] += other.live_quad_kills[0];
@@ -151,6 +163,8 @@ impl Tally {
         self.lds_split += other.lds_split;
         self.lds_meetings[0] += other.lds_meetings[0];
         self.lds_meetings[1] += other.lds_meetings[1];
+        self.movrel_programs += other.movrel_programs;
+        self.movrel_loops += other.movrel_loops;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -290,6 +304,10 @@ pub fn run(
         t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
     );
     println!(
+        "             {} M0 register-index waterfall loops in {} programs run once per lane",
+        t.movrel_loops, t.movrel_programs
+    );
+    println!(
         "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
         t.used,
         t.untraced_used.values().sum::<usize>(),
@@ -313,6 +331,13 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    if t.ms_pairs != 0 {
+        println!(
+            "             of these, {} past the output limit as compute writer and vertex reader; {} validated, \
+             {} pipeline pairs (apart from the mesh pipelines)",
+            t.ms_pairs, t.ms_pairs_validated, t.ms_pairs_pipelines
+        );
+    }
     println!(
         "live quads   {} pixel programs whose killed lanes go on with their quad ({} kills a quad \
          without a live lane leaves at, {} every lane goes on past; listed with --list); {} \
@@ -449,6 +474,18 @@ fn translate_program(
             let res = match resource::track(&program, &p.layout, p.stage, lanes) {
                 Ok(r) => {
                     tally_resources(p, &r, t);
+                    let loops = r.waterfall.movrel.len();
+                    if loops > 0 {
+                        t.movrel_programs += 1;
+                        t.movrel_loops += loops;
+                        if t.list {
+                            t.lines.push(format!(
+                                "{} {:?}  M0 register-index waterfall loops run once per lane: {loops}",
+                                example(),
+                                p.stage
+                            ));
+                        }
+                    }
                     Some(r)
                 }
                 Err(ShaderError::Unsupported { offset, what }) => {
@@ -529,13 +566,39 @@ fn translate_program(
                         // the translation's; the checks below are then of it.
                         let replaced = shader_replace::stage_name(shader.stage)
                             .and_then(|stage| shader_replace::apply(hash, stage, &mut shader));
-                        if let Some(file) = replaced {
+                        if let Some(file) = &replaced {
                             t.replaced += 1;
                             if t.list {
                                 t.lines.push(format!("{}  replaced by {}", label(), file.display()));
                             }
                         }
-                        check(shader, t, checks, label);
+                        // A mesh program past the output limit has no pixel program here to
+                        // be linked to (the layer links it in play): its whole interface is
+                        // checked as two stages, a compute writer and a vertex reader.
+                        if p.stage == HwStage::Ms
+                            && replaced.is_none()
+                            && emit::mesh_link::needs_link(&shader.dxil).is_ok_and(|past| past)
+                        {
+                            match emit::mesh_compute::emit(|| emit::emit(container, p, &program, &s, &i, &r)) {
+                                Ok(pair) => {
+                                    t.ms_pairs += 1;
+                                    if t.list {
+                                        t.lines.push(format!(
+                                            "{}  past the output limit: compute writer and vertex reader, {} bytes a group",
+                                            label(),
+                                            pair.layout.group_bytes()
+                                        ));
+                                    }
+                                    let a = check_stage(pair.compute, t, checks, || format!("{} CS", label()));
+                                    let b = check_stage(pair.vertex, t, checks, || format!("{} VS", label()));
+                                    t.ms_pairs_validated += usize::from(a.validated && b.validated);
+                                    t.ms_pairs_pipelines += usize::from(a.pipeline && b.pipeline);
+                                }
+                                Err(e) => t.fail(format!("compute mesh: {e}"), label),
+                            }
+                        } else {
+                            check(shader, t, checks, label);
+                        }
                     }
                     Err(ShaderError::Unsupported { offset, what }) => t
                         .fail(format!("emit: {what}"), || {
@@ -575,11 +638,32 @@ fn translate_program(
 
 /// Validates an emitted shader if asked to.
 fn check(
-    mut shader: emit::HostShader,
+    shader: emit::HostShader,
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
+    let stage = shader.stage;
+    let result = check_stage(shader, t, checks, label);
+    *counter(t, stage, 2) += usize::from(result.validated);
+    *counter(t, stage, 3) += usize::from(result.pipeline);
+}
+
+/// What [`check_stage`] found of a stage.
+#[derive(Default)]
+struct Checked {
+    validated: bool,
+    pipeline: bool,
+}
+
+/// [`check`] of one stage, its counts left to the caller.
+fn check_stage(
+    mut shader: emit::HostShader,
+    t: &mut Tally,
+    checks: &mut Checks,
+    label: impl Fn() -> String,
+) -> Checked {
+    let mut result = Checked::default();
     if t.list && !shader.half_views.is_empty() {
         t.lines.push(format!(
             "{}  moves halves as unsigned integers through table places {:?} ({} accesses)",
@@ -620,7 +704,7 @@ fn check(
         };
         match made {
             Ok(()) => {
-                *counter(t, shader.stage, 3) += 1;
+                result.pipeline = true;
                 if t.list {
                     t.lines.push(format!("{}  pipeline created", label()));
                 }
@@ -629,11 +713,11 @@ fn check(
         }
     }
     let Some(v) = checks.validator.as_mut() else {
-        return;
+        return result;
     };
     match v.validate(&mut shader.dxil) {
         Ok(()) => {
-            *counter(t, shader.stage, 2) += 1;
+            result.validated = true;
             if t.list {
                 t.lines.push(format!("{}  validated", label()));
             }
@@ -665,6 +749,7 @@ fn check(
             t.fail(format!("validator: {first}"), label);
         }
     }
+    result
 }
 
 /// Emission counts of `stage`'s kind: 0 programs, 1 emitted, 2 validated,

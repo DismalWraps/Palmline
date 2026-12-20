@@ -45,6 +45,7 @@ macro_rules! once {
 }
 
 mod bind;
+pub(crate) mod bindsplit;
 mod built;
 mod capture;
 mod dispatch;

@@ -2075,8 +2075,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -2116,6 +2115,15 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             FFX_UNKNOWN_DESCTYPE
         }
     }
+}
+
+/// Jitter phases for a render width and a display width: as FSR, 8 times
+/// the ratio of pixel areas, rounded up (NVIDIA's DLSS guide lists 24 for
+/// Balanced, where cutting off gave 23), worked out in whole numbers so an
+/// exact ratio stays exact.
+fn phase_count(render: u32, display: u32) -> i32 {
+    let phases = (8 * u128::from(display).pow(2)).div_ceil(u128::from(render).pow(2));
+    i32::try_from(phases).unwrap_or(i32::MAX)
 }
 
 fn once_unknown(call: &str, kind: u64) {
@@ -3278,7 +3286,7 @@ mod tests {
         Context, FeatureKind, MaskUse, Placed, PreExposures, Shape, Slot, after_ray_reconstruction, default_preset,
         ensure_feature, feature_fits, feature_shape_for_create, find_or_make, fits_output, hint_preset,
         hold_ray_reconstruction, leave_ray_reconstruction, mask_use, parse_negate_jitter, parse_preset, perf_quality,
-        preset_for_mode, retire, should_release_sr, with_mask_moved,
+        phase_count, preset_for_mode, retire, should_release_sr, with_mask_moved,
     };
     use crate::ffx::History;
     use crate::mfg::Arch;
@@ -3305,6 +3313,22 @@ mod tests {
         assert!(!parse_negate_jitter(Some("")));
         assert!(!parse_negate_jitter(Some("on")));
         assert!(!parse_negate_jitter(Some("negated")));
+    }
+
+    /// Render widths against a 2560 display (Performance, Balanced,
+    /// Quality, Ultra Performance) give NVIDIA's table; a ratio just over a
+    /// whole number rounds up, an exact one stays.
+    #[test]
+    fn jitter_phases_round_up_to_nvidias_table() {
+        assert_eq!(phase_count(1280, 2560), 32);
+        assert_eq!(phase_count(1485, 2560), 24);
+        assert_eq!(phase_count(1707, 2560), 18);
+        assert_eq!(phase_count(853, 2560), 73);
+        assert_eq!(phase_count(1280 * 3, 1280 * 9), 72);
+        assert_eq!(phase_count(2560, 2560), 8);
+        assert_eq!(phase_count(1478, 2560), 25, "24.0005 rounds up");
+        assert_eq!(phase_count(1414, 3840), 60);
+        assert_eq!(phase_count(1, u32::MAX), i32::MAX);
     }
 
     #[test]

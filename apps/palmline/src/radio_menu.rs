@@ -25,6 +25,9 @@
 //!   lookup returns it ([`lookup`]); if the lookup never shows it (the
 //!   wheel's name may be read another way), a one-time scan of the game's
 //!   memory finds that text object and points it at our name ([`scan`]).
+//!   The name is the station's that is picked (the folder's name); each
+//!   time it becomes ours or changes, the wheel is told to read its rows
+//!   again (it keeps the texts it read until then).
 //! - Heard (the radio's mixer runs): the player's radio plays our station,
 //!   or the game ran our wave players in the last 600 ms (the car the player
 //!   got out of, a radio in the world tuned to it).
@@ -75,7 +78,7 @@ const STATION_HASH: u32 = joaat("palmline_radio_station");
 const TITLE_KEYS: u32 = joaat("palmline_radio_song_title");
 const ARTIST_KEYS: u32 = joaat("palmline_radio_song_artist");
 const KEYS: u32 = 64;
-/// The name shown before a station plays.
+/// The name shown while no station is picked.
 const NAME: &str = "Palmline Radio";
 
 /// Frames a mixer tick, and how long a wave player's channel buffer is.
@@ -97,7 +100,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(2);
 const TRY_EVERY: Duration = Duration::from_secs(1);
 /// After the insert, how long the lookup has to show the row's text
 /// object before the memory is scanned for it.
-const SCAN_AFTER: Duration = Duration::from_secs(15);
+const SCAN_AFTER: Duration = Duration::from_secs(5);
 
 /// The facts made absolute.
 struct Game {
@@ -124,6 +127,9 @@ static LOOKUP: AtomicUsize = AtomicUsize::new(0);
 /// Our text page ([`texts`]) and the text objects' vtable once known.
 static TEXTS: AtomicUsize = AtomicUsize::new(0);
 static TEXT_VTABLE: AtomicUsize = AtomicUsize::new(0);
+/// The wheel still shows a name it read before ours was in place: it is
+/// told to read its rows again at the next tick.
+static NAME_STALE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Counts for the log.
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -650,8 +656,12 @@ struct Wheel {
     hits: u64,
     hits_at: Option<Instant>,
     heard: bool,
+    /// The player's own radio plays our station.
+    players: bool,
     /// The song shown (its number in the radio's count).
     shown: u32,
+    /// The station's name written last.
+    name: String,
     /// Our wheel row, as last found (0 none).
     row: usize,
 }
@@ -669,14 +679,17 @@ static WHEEL: Mutex<Wheel> = Mutex::new(Wheel {
     hits: 0,
     hits_at: None,
     heard: false,
+    players: false,
     shown: 0,
+    name: String::new(),
     row: 0,
 });
 
 /// On the update thread after the in-game tick (every 100 ms): our station
 /// onto the wheel when it can go there, what plays onto the wheel's lines,
-/// and whether the game plays our station (`None` before [`install`]).
-pub(crate) fn tick(radio: Option<&palmline_radio::Radio>) -> Option<bool> {
+/// whether the game plays our station, and whether the player's own radio
+/// does (not only a car in the world nearby) (`None` before [`install`]).
+pub(crate) fn tick(radio: Option<&palmline_radio::Radio>) -> Option<(bool, bool)> {
     let g = GAME.get()?;
     let mut w = WHEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = Instant::now();
@@ -685,13 +698,21 @@ pub(crate) fn tick(radio: Option<&palmline_radio::Radio>) -> Option<bool> {
     if valid && radio.is_some() {
         place(g, &mut w, object, now);
     }
-    if let Some(radio) = radio
-        && let Some(np) = radio.now_playing()
-        && np.generation != w.shown
-    {
-        w.shown = np.generation;
-        set_text(texts::NAME, texts::NAME_ROOM, &np.station);
-        set_song(&np.title, np.artist.as_deref().unwrap_or(""));
+    if let Some(radio) = radio {
+        let np = radio.now_playing();
+        if let Some(np) = &np
+            && np.generation != w.shown
+        {
+            w.shown = np.generation;
+            set_song(&np.title, np.artist.as_deref().unwrap_or(""));
+        }
+        // The station's own name: the one playing, else the one picked.
+        let name = np.as_ref().map(|n| n.station.as_str()).or(radio.picked()).unwrap_or(NAME);
+        if name != w.name {
+            set_text(texts::NAME, texts::NAME_ROOM, name);
+            w.name = name.to_owned();
+            NAME_STALE.store(true, Ordering::Release);
+        }
     }
     let hits = HITS.load(Ordering::Relaxed);
     if hits != w.hits {
@@ -699,6 +720,13 @@ pub(crate) fn tick(radio: Option<&palmline_radio::Radio>) -> Option<bool> {
         w.hits_at = Some(now);
     }
     let station = STATION.load(Ordering::Acquire);
+    // Our name in place (the lookup's text object, or the game's pointed at ours): the wheel
+    // reads its rows again, as it does after our row went in.
+    if valid && station != 0 && TEXT_VTABLE.load(Ordering::Acquire) != 0 && NAME_STALE.swap(false, Ordering::AcqRel) {
+        // SAFETY: the radio object checked by its vtable; on the update thread.
+        unsafe { ((object + g.m.changed) as *mut u32).write_unaligned(0x0001_0001) };
+        tracing::info!("radio: the wheel reads its rows again for our station's name {:?}", w.name);
+    }
     if valid && station != 0 && icon::active() {
         if !our_row(g, object, w.row) {
             w.row = find_row(g, object).map(|(at, _)| at).filter(|&at| our_row(g, object, at)).unwrap_or(0);
@@ -707,8 +735,13 @@ pub(crate) fn tick(radio: Option<&palmline_radio::Radio>) -> Option<bool> {
     }
     // SAFETY: the radio object checked by its vtable; on the update thread.
     let (tuned, playing) = if valid && station != 0 { unsafe { player_station(g, object) } } else { (0, false) };
-    let heard = station != 0
-        && ((tuned == station && playing) || w.hits_at.is_some_and(|t| now.duration_since(t) < PLAYS_WINDOW));
+    let players = station != 0 && tuned == station && playing;
+    let heard = players || (station != 0 && w.hits_at.is_some_and(|t| now.duration_since(t) < PLAYS_WINDOW));
+    if players != w.players {
+        w.players = players;
+        let yes = if players { "is on" } else { "is not on" };
+        tracing::info!("radio: the player's own radio {yes} our station");
+    }
     if heard != w.heard {
         w.heard = heard;
         if heard {
@@ -739,7 +772,7 @@ pub(crate) fn tick(radio: Option<&palmline_radio::Radio>) -> Option<bool> {
             tracing::warn!("radio: the wheel's text not looked for: {e}");
         }
     }
-    Some(heard)
+    Some((heard, players))
 }
 
 /// How long the game's radio may be there without our station before the
@@ -943,7 +976,13 @@ fn row(g: &Game, object: usize) -> Result<(), String> {
     if crate::radio::read::<u32>(at) == Some(g.m.donor_row)
         && let Some(own) = crate::radio::read::<u64>(at + 8)
     {
-        icon::row_given(own, if icon != 0 { icon as u64 } else { own });
+        // Whether another row of the wheel shows the donor row's icon too (its slot is then not
+        // the donor's alone, and our texture there would change that row's icon as well).
+        let shared = (0..n).any(|i| {
+            let r = rows + i * 0x18;
+            r != at && crate::radio::read::<u64>(r + 8) == Some(own)
+        });
+        icon::row_given(own, if icon != 0 { icon as u64 } else { own }, shared);
     }
     // SAFETY: a row of the wheel's table, read just now; on the update thread.
     unsafe {
@@ -1061,6 +1100,8 @@ fn scan(key: u32, base: usize, size: usize) {
             // as long as the process.
             unsafe { ((obj + 8) as *mut usize).write_unaligned(page + texts::NAME) };
             learn_vtable(vt, "found by a scan of the game's memory");
+            // The wheel read the row's old text already: it reads it again at the next tick.
+            NAME_STALE.store(true, Ordering::Release);
             tracing::info!("radio: the wheel's name of our station set ({mib} MiB looked through in {:.1} s)", t0.elapsed().as_secs_f32());
         }
         None if TEXT_VTABLE.load(Ordering::Acquire) != 0 => {}

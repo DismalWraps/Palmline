@@ -137,6 +137,18 @@ impl Class {
     }
 }
 
+/// [`Sparse::heap_kind`] of a buffer of `class` mapped in chunks of `chunk` bytes: streamed
+/// geometry's small card chunks (`crate::pieces::SMALL_CARD_CHUNK`, which only a small card's
+/// buffers are made with) lie in heaps of their own (`crate::heaps::Kind::Geometry`), so the few
+/// a piece holds for a while keep none of the card's buffer heaps from emptying.
+fn heap_kind_of(class: Class, chunk: u64) -> crate::heaps::Kind {
+    if class == Class::Geometry && chunk == crate::pieces::SMALL_CARD_CHUNK {
+        crate::heaps::Kind::Geometry
+    } else {
+        crate::heaps::Kind::Card
+    }
+}
+
 /// `PALMLINE_RT_DEFER_UNMAP` (module comment): when a chunk of ray tracing's buffers is mapped
 /// to NULL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,6 +546,13 @@ impl Sparse {
         &self.resource
     }
 
+    /// The heaps its chunks' memory is taken from: streamed geometry's chunks of a small card
+    /// (`crate::pieces::SMALL_CARD_CHUNK`) from heaps of their own, the rest from the card's
+    /// buffer heaps.
+    fn heap_kind(&self) -> crate::heaps::Kind {
+        heap_kind_of(self.class, self.chunk)
+    }
+
     /// A span of the `len` bytes at `at` (from its start): every chunk they touch counts a user
     /// more, and one with no memory takes a piece of a heap now. `None` (counted, said once)
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
@@ -550,7 +569,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(&host.device, self.heap_kind(), self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None, released: (0, 0) });
                     to_map.insert((self.id, c));
@@ -914,6 +933,19 @@ pub(crate) fn counts(class: Class) -> Counts {
 #[cfg(test)]
 mod span_tests {
     use super::{DEFER_DEFAULT, DEFER_FRAMES, Defer, defer_of, geometry_whole_fits, round_up_to_chunk, span_chunks, wine_no_sparse};
+
+    #[test]
+    fn only_small_card_geometry_chunks_take_heaps_of_their_own() {
+        use super::{Class, heap_kind_of};
+        use crate::heaps::Kind;
+        let small = crate::pieces::SMALL_CARD_CHUNK;
+        assert_eq!(heap_kind_of(Class::Geometry, small), Kind::Geometry);
+        assert_eq!(heap_kind_of(Class::Geometry, 4 << 20), Kind::Card);
+        for class in [Class::Positions, Class::Structures] {
+            assert_eq!(heap_kind_of(class, small), Kind::Card);
+            assert_eq!(heap_kind_of(class, 4 << 20), Kind::Card);
+        }
+    }
 
     #[test]
     fn rt_defer_unmap_reads_its_words() {

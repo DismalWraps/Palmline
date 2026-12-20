@@ -136,12 +136,25 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
+/// Whether a screen of the title was up at the last 8 ms poll
+/// ([`refresh_radial_wheel_cache`]): see [`hud_now`].
+static SCREEN_CACHED: AtomicBool = AtomicBool::new(false);
+
+/// Refreshes the cached radial-wheel state from the 8 ms input poll thread,
+/// and with it whether a screen of the title is up ([`title_screen_open`]).
 pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
+    let (screen, open) = hud_now();
+    SCREEN_CACHED.store(screen, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
     open
+}
+
+/// Whether a screen of the title was up at the last input poll: its front
+/// end, a pause, its pause or shop menu, or no player (loading). False
+/// where the build is not the known one, which alone is read.
+pub fn title_screen_open() -> bool {
+    SCREEN_CACHED.load(Ordering::Relaxed)
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -161,10 +174,12 @@ pub fn add_motion(dx: i32, dy: i32) {
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+/// Drops motion not yet given to the camera (the mouse was let go), with
+/// the counts the game clock's share held back.
 pub fn clear_motion() {
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    palmline_gpu::gameclock::mouse_clear();
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -181,6 +196,10 @@ pub fn camera_live() -> bool {
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
+/// The camera turns by the share of its counts the game clock gives the
+/// tick (`palmline_gpu::gameclock`, `PALMLINE_SMOOTH_CLOCK`): a tick given
+/// less time than it took holds the rest for the next, so the view turns
+/// as evenly as the world moves.
 fn take_motion(block: usize) -> (i32, i32) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
@@ -191,7 +210,13 @@ fn take_motion(block: usize) -> (i32, i32) {
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
+        palmline_gpu::gameclock::mouse_clear();
+        (0, 0)
+    } else {
+        let [dx, dy] = palmline_gpu::gameclock::mouse_counts([dx, dy]);
+        (dx, dy)
+    };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -350,9 +375,17 @@ fn hud_query_base() -> usize {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
+    hud_now().1
+}
+
+/// What the title shows now, `(screen, wheel)`: `screen` its front end, a
+/// pause, its pause or shop menu, or no player (loading); `wheel` its weapon
+/// / equipment / radio wheel (`hud_quick_select`) with no such screen. Both
+/// false where the build is not the known one.
+fn hud_now() -> (bool, bool) {
     let base = hud_query_base();
     if base == 0 {
-        return false;
+        return (false, false);
     }
     // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
@@ -362,18 +395,18 @@ pub fn is_radial_wheel_active() -> bool {
             || *((base + SYS_PAUSE) as *const u8) != 0
             || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
         {
-            return false;
+            return (true, false);
         }
         if let Some((entries, count)) = hud_table(base) {
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
             {
-                return false;
+                return (true, false);
             }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            return (false, hud_comp_visible(base, entries, count, HUD_QUICK_SELECT));
         }
     }
-    false
+    (false, false)
 }
 
 // --- Stick puzzles (hot-wiring and the like) ---------------------------------

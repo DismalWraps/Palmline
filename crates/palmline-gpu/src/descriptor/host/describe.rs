@@ -27,6 +27,9 @@ impl HostHeap {
     /// a slot never made or left null.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn describe_slot(&self, index: u32) -> Option<String> {
+        if index >= self.count {
+            return None;
+        }
         let _stripe = self.lock_stripe(index);
         let key = self.made.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
         if key == 0 {

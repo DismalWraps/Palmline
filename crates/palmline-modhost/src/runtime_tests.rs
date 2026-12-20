@@ -734,3 +734,313 @@ fn a_crash_is_blamed_on_a_mod_in_the_stack_or_on_the_callback_of_that_thread_onl
     let held: Vec<String> = quarantine::read(&s.mods()).into_iter().map(|e| e.id).collect();
     assert!(held.contains(&"deep".to_owned()) && held.contains(&"busy".to_owned()), "{held:?}");
 }
+
+// ------------------------------------------------------------------ drawing
+
+thread_local! {
+    /// The layers the host published on this test's thread.
+    static PUBLISHED: RefCell<Vec<palmline_core::moddraw::Layer>> = const { RefCell::new(Vec::new()) };
+}
+
+fn publish(layer: palmline_core::moddraw::Layer) {
+    PUBLISHED.with(|p| p.borrow_mut().push(layer));
+}
+
+fn published() -> Vec<palmline_core::moddraw::Layer> {
+    PUBLISHED.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
+/// A mod that draws in its tick, as `mode` says: 0 one box, 1 nothing,
+/// 2 a list with a bad number, 3 an empty list, 4 one box and a fault.
+#[derive(Default)]
+struct Drawer {
+    got: Mutex<Option<(usize, usize)>>,
+    mode: AtomicUsize,
+    last: Mutex<Option<PlmResult>>,
+}
+
+fn boxes(x: f32) -> [PlmDrawCmd; 2] {
+    [
+        PlmDrawCmd { kind: abi::PLM_DRAW_ANCHOR, x: 1.0, y: 1.0, ..Default::default() },
+        PlmDrawCmd { kind: abi::PLM_DRAW_RECT, rgba: 0xFFFF_FFFF, x, y: -0.1, w: 0.2, h: 0.1, ..Default::default() },
+    ]
+}
+
+unsafe extern "C" fn drawer_tick(user: *mut c_void, _data: *const PlmEventData) {
+    // SAFETY: a leaked Drawer.
+    let d = unsafe { &*user.cast::<Drawer>() };
+    let Some((table, handle)) = *d.got.lock().unwrap() else { return };
+    let got = Got { table: table as *const PlmHostV1, handle: handle as PlmModHandle };
+    let draw = got.t().draw.unwrap();
+    let send = |cmds: &[PlmDrawCmd]| {
+        // SAFETY: the host's entry, our handle and buffers.
+        unsafe { draw(got.handle, cmds.as_ptr(), cmds.len(), std::ptr::null(), 0) }
+    };
+    let r = match d.mode.load(Ordering::SeqCst) {
+        0 => send(&boxes(-0.3)),
+        1 => return,
+        2 => send(&boxes(f32::NAN)),
+        3 => send(&[]),
+        _ => {
+            let r = send(&boxes(-0.3));
+            let text = "panic in tick: boom";
+            // SAFETY: the host's entry and the mod's handle.
+            unsafe { (got.t().report_fault.unwrap())(got.handle, text.as_ptr().cast(), text.len()) };
+            r
+        }
+    };
+    *d.last.lock().unwrap() = Some(r);
+}
+
+/// Starts a mod `id` that draws with `d`; its draw at start is in `d.last`.
+fn drawing(host: &mut Host, spec: &Spec, id: &'static str, d: &'static Drawer) {
+    start_raw(host, spec, move |got| {
+        *d.got.lock().unwrap() = Some((got.table as usize, got.handle as usize));
+        assert!(got.t().has(std::mem::offset_of!(PlmHostV1, draw) + std::mem::size_of::<usize>()), "a 1.2 table");
+        let early = boxes(0.0);
+        // SAFETY: the host's entries, during the entry.
+        unsafe {
+            *d.last.lock().unwrap() = Some((got.t().draw.unwrap())(got.handle, early.as_ptr(), early.len(), std::ptr::null(), 0));
+            let r = (got.t().subscribe.unwrap())(got.handle, abi::PLM_EVENT_TICK, Some(drawer_tick), (d as *const Drawer).cast_mut().cast());
+            assert_eq!(r, abi::PLM_OK);
+        }
+        info(id)
+    })
+    .unwrap();
+}
+
+fn drawer() -> &'static Drawer {
+    Box::leak(Box::default())
+}
+
+#[test]
+fn a_draw_list_from_a_tick_reaches_the_overlay_and_goes_when_the_mod_stops() {
+    let s = Scratch::new("draw");
+    let (mut host, _lines) = host_with(Config { draw: Some(publish), ..Config::default() });
+    published();
+    let d = drawer();
+    drawing(&mut host, &s.spec("dash", Path::new("x.dll")), "dash", d);
+    assert_eq!(*d.last.lock().unwrap(), Some(abi::PLM_E_WRONG_THREAD), "the entry is no game-thread callback");
+
+    host.tick();
+    assert_eq!(*d.last.lock().unwrap(), Some(abi::PLM_OK));
+    let layers = published();
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].len(), 1, "the anchor draws nothing");
+    assert_eq!(layers[0][0].anchor, (1.0, 1.0));
+    assert!(matches!(layers[0][0].shape, palmline_core::moddraw::Shape::Rect { x, .. } if x == -0.3));
+
+    // One tick without a list keeps it; the second takes it away, once.
+    d.mode.store(1, Ordering::SeqCst);
+    host.tick();
+    assert_eq!(published().len(), 1);
+    host.tick();
+    assert_eq!(published(), vec![Vec::new()]);
+    host.tick();
+    assert!(published().is_empty(), "nothing more to say once the layer is empty");
+}
+
+#[test]
+fn a_refused_list_keeps_nothing_and_an_empty_one_clears() {
+    let s = Scratch::new("draw-bad");
+    let (mut host, lines) = host_with(Config { draw: Some(publish), ..Config::default() });
+    published();
+    let d = drawer();
+    drawing(&mut host, &s.spec("bad", Path::new("x.dll")), "bad", d);
+    host.tick();
+    assert_eq!(published()[0].len(), 1);
+    d.mode.store(2, Ordering::SeqCst);
+    host.tick();
+    assert_eq!(*d.last.lock().unwrap(), Some(abi::PLM_E_ARGS));
+    assert!(text_of(&lines).contains("its draw list was refused: shape 1: a number out of its range"), "{}", text_of(&lines));
+    // The last good list stays until it is stale, as if nothing were sent.
+    assert_eq!(published().len(), 1);
+    d.mode.store(0, Ordering::SeqCst);
+    host.tick();
+    published();
+    d.mode.store(3, Ordering::SeqCst);
+    host.tick();
+    assert_eq!(published(), vec![Vec::new()], "an empty list takes the shapes away at once");
+}
+
+#[test]
+fn a_mod_that_is_off_or_unloaded_draws_nothing() {
+    let s = Scratch::new("draw-off");
+    let (mut host, _lines) = host_with(Config { draw: Some(publish), ..Config::default() });
+    published();
+    let (a, b) = (drawer(), drawer());
+    drawing(&mut host, &s.spec("one", Path::new("x.dll")), "one", a);
+    drawing(&mut host, &s.spec("two", Path::new("y.dll")), "two", b);
+    host.tick();
+    assert_eq!(published()[0].len(), 2, "both lists, in load order");
+    a.mode.store(4, Ordering::SeqCst);
+    host.tick();
+    assert!(host.mods()[0].off.is_some());
+    assert_eq!(published()[0].len(), 1, "the list of a mod turned off goes with it");
+    host.unload_all();
+    assert_eq!(published(), vec![Vec::new()]);
+}
+
+#[test]
+fn without_an_overlay_draw_is_unsupported_and_older_mods_still_start() {
+    let s = Scratch::new("draw-none");
+    let (mut host, _lines) = host_with(Config::default());
+    let d = drawer();
+    drawing(&mut host, &s.spec("lone", Path::new("x.dll")), "lone", d);
+    host.tick();
+    assert_eq!(*d.last.lock().unwrap(), Some(abi::PLM_E_UNSUPPORTED));
+
+    for (minor, id) in [(0u16, "old_zero"), (1, "old_one")] {
+        let r = start_raw(&mut host, &s.spec(id, Path::new("z.dll")), move |_| {
+            let info = info(id).cast_mut();
+            // SAFETY: the leaked info just made.
+            unsafe { (*info).abi_minor = minor };
+            info
+        });
+        assert_eq!(r, Ok(()), "a mod built for ABI 1.{minor}");
+    }
+    assert!(host.mods().iter().all(|m| m.off.is_none()));
+}
+
+/// Wheels and the HUD (ABI 1.3): only inside game-thread callbacks; the
+/// caller's reader for the wheels, the proven commands and the caller's
+/// menus for the HUD; a vehicle the reader does not know is gone; a build
+/// without the reader says it is unsupported.
+#[test]
+fn wheels_and_the_hud_answer_inside_callbacks() {
+    extern "C" fn yes(ctx: *mut u64) {
+        // SAFETY: the context `command::call` built: args, results, counts.
+        unsafe { *(*ctx.add(1) as *mut u64) = 1 };
+    }
+    fn wheels(handle: [u64; 2]) -> Result<[abi::PlmWheel; abi::PLM_WHEELS_MAX], PlmResult> {
+        if handle != [5, 6] {
+            return Err(abi::PLM_E_GONE);
+        }
+        let mut out = [abi::PlmWheel::default(); abi::PLM_WHEELS_MAX];
+        out[2] = abi::PlmWheel { flags: abi::PLM_WHEEL_PRESENT | abi::PLM_WHEEL_TYRE, tyre_health: 400.0, tyre_max: 1000.0, damage: 0.0 };
+        Ok(out)
+    }
+    fn menu() -> bool {
+        true
+    }
+    let s = Scratch::new("wheels");
+    let config = Config {
+        commands: vec![(crate::hud::CINEMATIC, yes as *const () as usize), (crate::hud::GAMEPLAY_CAMERA, yes as *const () as usize)],
+        vehicle_wheels: Some(wheels),
+        menu_open: Some(menu),
+        ..Config::default()
+    };
+    let (mut host, _lines) = host_with(config);
+    let got: &'static Mutex<Option<(usize, usize)>> = Box::leak(Box::default());
+    start_raw(&mut host, &s.spec("wheels", Path::new("x.dll")), move |g| {
+        *got.lock().unwrap() = Some((g.table as usize, g.handle as usize));
+        info("wheels")
+    })
+    .unwrap();
+    let (table, handle) = got.lock().unwrap().unwrap();
+    let g = Got { table: table as *const PlmHostV1, handle: handle as PlmModHandle };
+    assert_eq!(g.t().size as usize, abi::HOST_V1_4_SIZE);
+    let read = move |vehicle: [u64; 2]| {
+        let mut out = abi::PlmWheels { size: std::mem::size_of::<abi::PlmWheels>() as u32, ..abi::PlmWheels::default() };
+        // SAFETY: the host's entry, the mod's handle, our buffers.
+        let r = unsafe { (g.t().vehicle_wheels.unwrap())(g.handle, vehicle.as_ptr(), &raw mut out) };
+        (r, out)
+    };
+    let hud = move || {
+        let mut bits = 0u32;
+        // SAFETY: as above.
+        let r = unsafe { (g.t().hud_hidden.unwrap())(g.handle, &raw mut bits) };
+        (r, bits)
+    };
+    assert_eq!(read([5, 6]).0, abi::PLM_E_WRONG_THREAD);
+    assert_eq!(hud().0, abi::PLM_E_WRONG_THREAD);
+    host.tick();
+    let ctx = host.mods.iter().find(|m| m.meta.id == "wheels").unwrap();
+    ctx.call("action", true, || {
+        let (r, out) = read([5, 6]);
+        assert_eq!((r, out.count), (abi::PLM_OK, abi::PLM_WHEELS_MAX as u32));
+        assert_eq!(out.wheel[2].tyre_health, 400.0);
+        assert_eq!(read([5, 7]).0, abi::PLM_E_GONE, "a stale handle");
+        assert_eq!(read([0, 0]).0, abi::PLM_E_GONE, "no vehicle");
+        let mut small = abi::PlmWheels { size: 8, ..abi::PlmWheels::default() };
+        // SAFETY: as above.
+        let r = unsafe { (g.t().vehicle_wheels.unwrap())(g.handle, [5u64, 6].as_ptr(), &raw mut small) };
+        assert_eq!(r, abi::PLM_E_ARGS, "a struct smaller than this ABI's");
+        assert_eq!(hud(), (abi::PLM_OK, abi::PLM_HUD_CINEMATIC | abi::PLM_HUD_MENU));
+    });
+
+    let (mut bare, _lines) = host_with(Config { commands: vec![(crate::hud::CINEMATIC, yes as *const () as usize)], ..Config::default() });
+    let got: &'static Mutex<Option<(usize, usize)>> = Box::leak(Box::default());
+    start_raw(&mut bare, &s.spec("bare", Path::new("y.dll")), move |g| {
+        *got.lock().unwrap() = Some((g.table as usize, g.handle as usize));
+        info("bare")
+    })
+    .unwrap();
+    let (table, handle) = got.lock().unwrap().unwrap();
+    let g = Got { table: table as *const PlmHostV1, handle: handle as PlmModHandle };
+    bare.tick();
+    let ctx = bare.mods.iter().find(|m| m.meta.id == "bare").unwrap();
+    ctx.call("action", true, || {
+        let mut out = abi::PlmWheels { size: std::mem::size_of::<abi::PlmWheels>() as u32, ..abi::PlmWheels::default() };
+        // SAFETY: as above.
+        let r = unsafe { (g.t().vehicle_wheels.unwrap())(g.handle, [5u64, 6].as_ptr(), &raw mut out) };
+        assert_eq!(r, abi::PLM_E_UNSUPPORTED);
+        let mut bits = 0u32;
+        // SAFETY: as above.
+        let r = unsafe { (g.t().hud_hidden.unwrap())(g.handle, &raw mut bits) };
+        assert_eq!((r, bits), (abi::PLM_OK, abi::PLM_HUD_CINEMATIC), "no gameplay camera handler says nothing");
+    });
+}
+
+/// The gear (ABI 1.4): only inside game-thread callbacks; the caller's
+/// reader; the mod's size stays; a vehicle the reader does not know is
+/// gone; a build without the reader says it is unsupported.
+#[test]
+fn the_gear_answers_inside_callbacks() {
+    extern "C" fn yes(ctx: *mut u64) {
+        // SAFETY: the context `command::call` built: args, results, counts.
+        unsafe { *(*ctx.add(1) as *mut u64) = 1 };
+    }
+    fn gears(handle: [u64; 2]) -> Result<abi::PlmGears, PlmResult> {
+        match handle {
+            [5, 6] => Ok(abi::PlmGears { size: 0, gear: 3, next: 4, gears: 6 }),
+            [5, 8] => Err(abi::PLM_E_UNSUPPORTED),
+            _ => Err(abi::PLM_E_GONE),
+        }
+    }
+    let s = Scratch::new("gears");
+    for (reader, id) in [(Some(gears as fn([u64; 2]) -> Result<abi::PlmGears, PlmResult>), "gears"), (None, "nogears")] {
+        // A game API (one proven command), so that only the thread and the reader decide.
+        let commands = vec![(crate::hud::CINEMATIC, yes as *const () as usize)];
+        let (mut host, _lines) = host_with(Config { commands, vehicle_gears: reader, ..Config::default() });
+        let got: &'static Mutex<Option<(usize, usize)>> = Box::leak(Box::default());
+        start_raw(&mut host, &s.spec(id, Path::new("x.dll")), move |g| {
+            *got.lock().unwrap() = Some((g.table as usize, g.handle as usize));
+            info(id)
+        })
+        .unwrap();
+        let (table, handle) = got.lock().unwrap().unwrap();
+        let g = Got { table: table as *const PlmHostV1, handle: handle as PlmModHandle };
+        let read = move |vehicle: [u64; 2], size: u32| {
+            let mut out = abi::PlmGears { size, ..abi::PlmGears::default() };
+            // SAFETY: the host's entry, the mod's handle, our buffers.
+            let r = unsafe { (g.t().vehicle_gears.unwrap())(g.handle, vehicle.as_ptr(), &raw mut out) };
+            (r, out)
+        };
+        let full = std::mem::size_of::<abi::PlmGears>() as u32;
+        assert_eq!(read([5, 6], full).0, abi::PLM_E_WRONG_THREAD);
+        host.tick();
+        let ctx = host.mods.iter().find(|m| m.meta.id == id).unwrap();
+        ctx.call("action", true, || {
+            if reader.is_none() {
+                assert_eq!(read([5, 6], full).0, abi::PLM_E_UNSUPPORTED);
+                return;
+            }
+            assert_eq!(read([5, 6], full), (abi::PLM_OK, abi::PlmGears { size: full, gear: 3, next: 4, gears: 6 }));
+            assert_eq!(read([5, 8], full).0, abi::PLM_E_UNSUPPORTED, "no gearbox");
+            assert_eq!(read([5, 7], full).0, abi::PLM_E_GONE, "a stale handle");
+            assert_eq!(read([0, 0], full).0, abi::PLM_E_GONE, "no vehicle");
+            assert_eq!(read([5, 6], 8).0, abi::PLM_E_ARGS, "a struct smaller than this ABI's");
+        });
+    }
+}

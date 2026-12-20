@@ -1,6 +1,8 @@
 //! The title's depth of field switched while it runs: the settings'
 //! `depth_of_field` (`PALMLINE_DOF`, on the Mod settings page), on by
-//! default.
+//! default, and off whatever that says while the layer's own depth of field
+//! is on (`dof_custom`, `palmline_gpu::custom_dof`; [`ask_ours`]), so that the
+//! two never stack.
 //!
 //! On is the title's own depth of field: its five functions that the hooks
 //! sit in front of (`palmline_game::hooks::DepthOfField`) run as they were,
@@ -24,7 +26,7 @@
 //! tiles itself). `palmline_gpu::dof` lists those programs.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use palmline_game::hooks::DepthOfField;
 
@@ -44,14 +46,46 @@ pub static SWITCH: AtomicU8 = AtomicU8::new(ON);
 /// Where the effect's object keeps its modes, for this build.
 static TABLE: OnceLock<&'static DepthOfField> = OnceLock::new();
 
+/// The title's option (`depth_of_field`) and whether the layer's own depth
+/// of field is on; the switch is on when the first is and the second is not.
+static TITLE_ASKED: AtomicBool = AtomicBool::new(true);
+static OURS: AtomicBool = AtomicBool::new(false);
+
 /// The option's value (`crate::settings`): in effect from the title's next
 /// call of each function.
 pub fn ask(on: bool) {
+    TITLE_ASKED.store(on, Ordering::Release);
+    take_asked();
+}
+
+/// Whether the layer's own depth of field is on (`crate::settings`): while
+/// it is, the title's is off, and the option's value is in effect again
+/// once it is off.
+pub fn ask_ours(on: bool) {
+    if OURS.swap(on, Ordering::AcqRel) != on {
+        tracing::info!(
+            "depth of field: the title's own {} ({})",
+            if on { "off while ours is on" } else { "as its option says" },
+            if on { "dof_custom" } else { "dof_custom off" }
+        );
+    }
+    take_asked();
+}
+
+/// The switch as the title's option and ours ask it.
+fn take_asked() {
+    let on = TITLE_ASKED.load(Ordering::Acquire) && !OURS.load(Ordering::Acquire);
     ask_in(&SWITCH, on);
 }
 
-/// Whether depth of field is asked for.
+/// Whether the title's depth of field is asked for by its option (the
+/// layer's own may keep it off: [`switched_on`]).
 pub fn asked() -> bool {
+    TITLE_ASKED.load(Ordering::Acquire)
+}
+
+/// Whether the title's depth of field is on now.
+pub fn switched_on() -> bool {
     SWITCH.load(Ordering::Acquire) != OFF
 }
 

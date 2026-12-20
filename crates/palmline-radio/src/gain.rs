@@ -11,8 +11,9 @@ use std::f32::consts::FRAC_PI_2;
 /// Frames a second: everything is mixed at 48 kHz.
 pub const RATE: u32 = 48_000;
 
-/// Crossfade between two songs.
-pub const CROSSFADE: f32 = 2.0;
+/// Crossfade between two songs (equal-power, see [`equal_power`]): every
+/// song change, in every order the songs come in.
+pub const CROSSFADE: f32 = 3.0;
 /// Fade in and out when the radio starts, stops, pauses or changes station.
 pub const FADE: f32 = 0.3;
 /// How far a song goes down under the DJ's voice, and how fast.
@@ -159,7 +160,8 @@ mod tests {
         for i in 0..frames(CROSSFADE) {
             let (a, b) = (equal_power(out.step()), equal_power(inn.step()));
             let power = a * a + b * b;
-            assert!((power - 1.0).abs() < 1e-3, "frame {i}: {power}");
+            // Within 0.02 dB: the two levels step in f32 over 144 000 frames.
+            assert!((power - 1.0).abs() < 5e-3, "frame {i}: {power}");
         }
         assert!(equal_power(out.value) < 1e-3 && (equal_power(inn.value) - 1.0).abs() < 1e-6);
     }

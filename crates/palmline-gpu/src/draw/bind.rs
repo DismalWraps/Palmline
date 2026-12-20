@@ -50,6 +50,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     pub(crate) fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Prepare {
+        let _split = super::bindsplit::span(super::bindsplit::PREP);
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return Prepare::Dropped;
         }
@@ -81,7 +82,17 @@ impl State {
         if !self.bind(list, p, false) {
             return Prepare::Dropped;
         }
-        if !self.input_buffers(list, p.slots, indexed) {
+        if crate::rt::hold_marked() {
+            // A held ray-tracing draw is dropped, as it was before its outputs were filled
+            // (only dispatches fill them, `crate::rt::take_fill`).
+            crate::rt::hold_reset();
+            return Prepare::Dropped;
+        }
+        let input = {
+            let _split = super::bindsplit::span(super::bindsplit::INPUT);
+            self.input_buffers(list, p.slots, indexed)
+        };
+        if !input {
             return Prepare::Dropped;
         }
         self.targets_used(list);
@@ -227,6 +238,10 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = palmline_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _split = super::bindsplit::span(super::bindsplit::BIND);
+        let head = super::bindsplit::span(super::bindsplit::HEAD);
+        // No held ray-tracing dispatch yet (`crate::rt::take_fill`).
+        crate::rt::hold_reset();
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -295,6 +310,7 @@ impl State {
                 list.used_pipeline(&p.name);
             }
         }
+        drop(head);
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -333,6 +349,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
+                let _split = super::bindsplit::span(super::bindsplit::LISTS);
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
                     None => {
@@ -346,6 +363,7 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
+                let _split = super::bindsplit::span(super::bindsplit::SAMPLERS);
                 self.sampler_tables(list, &plan.table_used, compute);
                 None
             };
@@ -377,6 +395,7 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let _split = super::bindsplit::span(super::bindsplit::USER);
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
@@ -408,6 +427,7 @@ impl State {
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; palmline_shader::emit::sites::RTAS_VIEWS as usize];
+            let _roots = super::bindsplit::span(super::bindsplit::ROOTS);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == palmline_shader::emit::SLOT_MEMORY {

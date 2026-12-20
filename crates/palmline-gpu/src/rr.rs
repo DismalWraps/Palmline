@@ -37,9 +37,7 @@
 mod convert;
 pub(crate) mod gbuffer;
 
-#[cfg(any(feature = "diagnostics", test))]
 use std::fmt::Write as _;
-#[cfg(any(feature = "diagnostics", test))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
@@ -343,7 +341,7 @@ const RG16F: u32 = DXGI_FORMAT_R16G16_FLOAT.0 as u32;
 ///   `x² (2 - x²)`.
 ///
 /// The decoding (`convert`) is the inverse of the title's encoding, in the
-/// title's arithmetic (`docs/agents/shaders.md`).
+/// title's arithmetic.
 pub(crate) const PASS: PassShape = PassShape {
     formats: [RGBA8_SRGB, RGBA8, RGBA8, RGBA8, RG16F, RGBA8],
     depth: true,
@@ -454,13 +452,9 @@ impl std::fmt::Display for Fallback {
 
 const _: () = assert!(Fallback::COUNT <= u32::BITS as usize);
 
-#[cfg(any(feature = "diagnostics", test))]
 static FELL_BACK: [AtomicU64; Fallback::COUNT] = [const { AtomicU64::new(0) }; Fallback::COUNT];
-#[cfg(any(feature = "diagnostics", test))]
 static USED: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(feature = "diagnostics", test))]
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
-#[cfg(any(feature = "diagnostics", test))]
 static PRELUDES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// The reasons said, a bit each by [`Fallback::index`].
 static WARNED: AtomicU32 = AtomicU32::new(0);
@@ -469,7 +463,6 @@ static WARNED: AtomicU32 = AtomicU32::new(0);
 /// once a reason but for [`Fallback::NoGbuffer`].
 pub(crate) fn fell_back(why: Fallback) {
     let idx = why.index();
-    #[cfg(any(feature = "diagnostics", test))]
     FELL_BACK[idx].fetch_add(1, Relaxed);
     if FALLBACK_STREAK.fetch_add(1, Relaxed).saturating_add(1) >= WAITING_AFTER {
         ACTIVE_RUNNING.store(false, Relaxed);
@@ -484,7 +477,6 @@ pub(crate) fn fell_back(why: Fallback) {
 
 /// A frame was upscaled with ray reconstruction.
 pub(crate) fn note_used() {
-    #[cfg(any(feature = "diagnostics", test))]
     USED.fetch_add(1, Relaxed);
     EVAL_FAIL_STREAK.store(0, Relaxed);
     FALLBACK_STREAK.store(0, Relaxed);
@@ -497,7 +489,6 @@ pub(crate) fn note_used() {
 /// Marks only `history` (the owning RR feature's token) so its next recorded
 /// evaluation restarts history without affecting any other RR context.
 pub(crate) fn prelude_skipped(history: &HistoryToken, why: std::fmt::Arguments<'_>) {
-    #[cfg(any(feature = "diagnostics", test))]
     PRELUDES_SKIPPED.fetch_add(1, Relaxed);
     history.mark_dirty();
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -543,8 +534,33 @@ pub(crate) fn release_targets() {
     convert::release_targets();
 }
 
+/// Ray reconstruction's line in a release build's log, at most once a minute (a diagnostics build
+/// has it on the upscaler's report line, `crate::dlss` `report`): the frames since the last line
+/// with it and without it, by reason, so a log report says whether it ran at all. Nothing while it
+/// is not asked for and nothing was counted; the first line comes a minute after the first call.
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn minute_line() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            Some(at) if now.saturating_duration_since(at) < std::time::Duration::from_secs(60) => return,
+            None => {
+                *last = Some(now);
+                return;
+            }
+            _ => *last = Some(now),
+        }
+    }
+    let mut line = String::new();
+    report_into(&mut line);
+    if !line.is_empty() {
+        tracing::info!("{line} (over the last minute)");
+    }
+}
+
 /// The report's counts since its last line.
-#[cfg(any(feature = "diagnostics", test))]
 struct Counts {
     used: u64,
     fell_back: [u64; Fallback::COUNT],
@@ -555,7 +571,6 @@ struct Counts {
 /// Appends ray reconstruction's part of the report line to `line`, with the
 /// counts since the last call: nothing while it is not asked for and has
 /// nothing to count.
-#[cfg(any(feature = "diagnostics", test))]
 pub(crate) fn report_into(line: &mut String) {
     let counts = Counts {
         used: USED.swap(0, Relaxed),
@@ -566,7 +581,6 @@ pub(crate) fn report_into(line: &mut String) {
     write_report(line, asked(), &counts);
 }
 
-#[cfg(any(feature = "diagnostics", test))]
 fn write_report(line: &mut String, asked: bool, c: &Counts) {
     if !asked
         && c.used == 0
@@ -1041,7 +1055,6 @@ pub(crate) fn gather(
         list.keep(&h.resource);
     }
     let camera = view.as_ref().map(convert::Camera::of);
-    #[cfg(any(feature = "diagnostics", test))]
     if camera.is_none() {
         // (The specular albedo is then made at one view angle for every pixel.)
         NO_CAMERA.fetch_add(1, Relaxed);

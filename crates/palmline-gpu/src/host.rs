@@ -109,12 +109,12 @@ pub use notes::{device_removed, log_removal_context};
 pub(crate) use notes::{let_go_at_null, shown_after_let_go, watch_shown};
 pub(crate) use plane::compile;
 pub(crate) use present::{
-    frames_generated, presented, shown_client_size, shown_dpi, swap_format,
+    back_buffers, frames_generated, presented, shown_client_size, shown_dpi, swap_format,
 };
-pub use present::{is_title_window, on_window_gone, presentation_hwnd, window_destroyed};
+pub use present::{is_title_window, on_window_gone, presentation_hwnd, title_window_made, window_destroyed};
 pub(crate) use retiring::{
     host_ram_ok,
-    finished, reap_now, references, retire, retire_reference, retire_release, retire_title_texture,
+    bury_late_now, finished, late_bytes, reap_now, references, retire, retire_reference, retire_release, retire_title_texture,
     retired_waiting, started,
 };
 pub(crate) use reuse::{FastMap, FastSet, Reuse};
@@ -203,6 +203,19 @@ fn record_host_vendor(vendor: u32) {
     if vendor != 0 {
         HOST_VENDOR.store(vendor, Ordering::Relaxed);
     }
+}
+
+/// Whether the host device is on an AMD card (`Host::is_amd`: AMD's vendor id and an AMD name,
+/// so a card DXVK reports under AMD's id is not one), false before the host device is made.
+static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn record_host_amd(amd: bool) {
+    HOST_AMD.store(amd, Ordering::Relaxed);
+}
+
+/// Whether the host device is on an AMD card ([`HOST_AMD`]): one atomic load.
+pub(crate) fn is_amd_card() -> bool {
+    HOST_AMD.load(Ordering::Relaxed)
 }
 
 pub(crate) fn host_vendor() -> u32 {
@@ -1019,8 +1032,10 @@ impl Host {
         take: impl FnOnce(u64) -> Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
     ) {
         // Most attempts end here, with a submission of the title's running:
-        // asked without the lock first, which submissions want.
-        if started() > finished() {
+        // asked without the lock first, which submissions want. A submitter
+        // that has registered but not advanced STARTED yet (frame
+        // generation's synchronous send) can still read title memory too.
+        if started() > finished() || reg_count(REGISTERING.load(Ordering::SeqCst)) != 0 {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }
@@ -1029,9 +1044,11 @@ impl Host {
             return;
         };
         // The copy queue waiting for graphics here can form a cycle. Leave
-        // writes staged until normal submission if any older reader is live.
+        // writes staged until normal submission if any older reader is live,
+        // asked again under the lock: a synchronous submitter may have
+        // registered since the first check.
         let prior = started();
-        if prior > finished() {
+        if prior > finished() || reg_count(REGISTERING.load(Ordering::SeqCst)) != 0 {
             EARLY_FEED_SKIPS.with(|c| c.live.fetch_add(1, Ordering::Relaxed));
             return;
         }
@@ -1362,9 +1379,60 @@ mod twin_copy_indices_tests {
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in. `PALMLINE_D3D12_DRED=hw` is the lighter mode
 /// ([`dred_hw`]), not this one.
+///
+/// Safe Mode's value ([`DRED_SAFE_MODE`]) asks for it on any card but an
+/// Intel one ([`safe_mode_dred_on`]); the card is the one the host device is
+/// made on ([`adapter::chosen`]), asked here if it was not yet.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !dred_hw() && palmline_core::switch::on("PALMLINE_D3D12_DRED"))
+    *ON.get_or_init(|| {
+        if is_safe_mode_dred(std::env::var("PALMLINE_D3D12_DRED").ok().as_deref()) {
+            let vendor = adapter::chosen().map(|c| c.card().vendor);
+            let on = safe_mode_dred_on(vendor);
+            if !on {
+                tracing::info!(
+                    "device-removed data: off on this Intel card although Safe Mode asks for it (its breadcrumbs made \
+                     the host lists' closes fail far more often on Arc cards); PALMLINE_D3D12_DRED=1 turns it on"
+                );
+            }
+            return on;
+        }
+        !dred_hw() && palmline_core::switch::on("PALMLINE_D3D12_DRED")
+    })
+}
+
+/// The value Safe Mode gives `PALMLINE_D3D12_DRED` where none is set
+/// (`apps/palmline` `safe_mode`): breadcrumbs and page faults as `1` does,
+/// except on an Intel card. Testers' Arc cards failed to close a host list
+/// (`0x8007000E`) in 11 of 17 runs with breadcrumbs and in 3 of 29 without,
+/// and the Safe Mode start after such a failure failed again; there Safe Mode
+/// leaves them off. `1` still turns them on there.
+pub(crate) const DRED_SAFE_MODE: &str = "safe";
+
+/// Whether `PALMLINE_D3D12_DRED`'s `value` is Safe Mode's ([`DRED_SAFE_MODE`]).
+fn is_safe_mode_dred(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case(DRED_SAFE_MODE))
+}
+
+/// Safe Mode's breadcrumbs on the card of `vendor` (`None`: no card could be
+/// chosen): on, except on an Intel card.
+fn safe_mode_dred_on(vendor: Option<u32>) -> bool {
+    vendor != Some(INTEL)
+}
+
+#[cfg(test)]
+#[test]
+fn safe_mode_dred_is_off_on_intel_cards_only() {
+    for value in ["safe", "SAFE", " safe "] {
+        assert!(is_safe_mode_dred(Some(value)), "{value:?}");
+    }
+    for value in [None, Some("1"), Some("on"), Some("hw"), Some("0"), Some("")] {
+        assert!(!is_safe_mode_dred(value), "{value:?}");
+    }
+    assert!(!safe_mode_dred_on(Some(0x8086)));
+    for vendor in [Some(0x10de), Some(0x1002), Some(0x1414), None] {
+        assert!(safe_mode_dred_on(vendor), "{vendor:?}");
+    }
 }
 
 /// `PALMLINE_D3D12_DRED=hw`: the runtime's page-fault data alone (the
@@ -1730,7 +1798,19 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| {
         *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
     };
-    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
+    // A list stopped at a barrier waits for the work recorded before it:
+    // step back over the barriers (and markers) just before `done`, so the
+    // window holds that work and not the barrier alone (stopped at a barrier
+    // right behind another, the window was only the barrier itself).
+    let mut stop = done;
+    if history.get(done).is_some_and(barrier) {
+        while stop > 0
+            && (barrier(&history[stop - 1]) || history[stop - 1] == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        {
+            stop -= 1;
+        }
+    }
+    let from = history[..stop].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
         .position(barrier)
@@ -1740,9 +1820,11 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     // From just before the command the GPU had not finished: the first
     // twelve after the barrier named draws long done when a list of 79
     // mesh draws stopped at its 45th.
-    for i in from.max(done.saturating_sub(4))..to {
+    for i in from.max(stop.saturating_sub(4))..to {
         let op = history[i];
-        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || shown == 12 {
+        // The stopped command itself is always named, even past the cap of
+        // twelve (a long run of back-to-back barriers before it).
+        if op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER || (shown >= 12 && i != done) {
             continue;
         }
         shown += 1;
@@ -2965,5 +3047,35 @@ mod in_flight_tests {
         assert!(text.starts_with(", commands 3..6 between its barriers:"), "{text}");
         assert!(text.contains("command 4 (op 5): second"), "{text}");
         assert!(!text.contains("first") && !text.contains("third"), "{text}");
+    }
+
+    #[test]
+    fn a_stop_at_back_to_back_barriers_shows_the_work_before_them() {
+        let op = D3D12_AUTO_BREADCRUMB_OP;
+        // Barrier, marker, indirect, marker, indirect, barrier, marker,
+        // barrier (stopped), dispatch.
+        let history = [op(15), op(0), op(5), op(0), op(5), op(15), op(0), op(15), op(6)];
+        let markers = [(1, "first".to_owned()), (3, "second".to_owned())];
+        let text = in_flight(&history, &markers, 7);
+        assert!(text.starts_with(", commands 1..8 between its barriers:"), "{text}");
+        assert!(text.contains("; command 2 (op 5): first"), "{text}");
+        assert!(text.contains("; command 4 (op 5): second"), "{text}");
+        assert!(text.contains("; command 7 (op 15)"), "{text}");
+        assert!(!text.contains("command 8"), "{text}");
+        // A stop at work keeps its own window.
+        let text = in_flight(&history, &markers, 4);
+        assert!(text.starts_with(", commands 1..5 between its barriers:"), "{text}");
+    }
+
+    #[test]
+    fn a_stop_after_a_long_barrier_run_still_names_the_stopped_command() {
+        let op = D3D12_AUTO_BREADCRUMB_OP;
+        // Work, then 14 barriers; the list stopped at the last one.
+        let mut history = vec![op(15), op(5), op(5)];
+        history.extend(std::iter::repeat(op(15)).take(14));
+        history.push(op(6));
+        let done = history.len() - 2;
+        let text = in_flight(&history, &[], done);
+        assert!(text.contains(&format!("; command {done} (op 15)")), "{text}");
     }
 }

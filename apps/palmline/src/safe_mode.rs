@@ -432,6 +432,11 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "windowed, so a swap-chain or fullscreen mode is not the cause",
         },
         Override {
+            var: "PALMLINE_DEFER_LISTS",
+            value: "0".to_owned(),
+            why: "list calls translated on the title's threads, not handed to threads of ours",
+        },
+        Override {
             var: PIPELINE_CACHE_VAR,
             value: pipelines_dir(cache_dir).to_string_lossy().into_owned(),
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
@@ -440,12 +445,14 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
     // A lost card in the run before (a hang, 0x887A0006) leaves nothing to go on
     // without the runtime's breadcrumbs; the Safe Mode start after it records them,
     // so a second loss names the command each list stopped at. A value the player
-    // set (`0`, `hw`) stays.
+    // set (`0`, `1`, `hw`) stays. Safe Mode's own value (`palmline-gpu` `host`
+    // `DRED_SAFE_MODE`) is on as `1` except on an Intel card, where the
+    // breadcrumbs made the host lists' closes fail far more often.
     if !given.dred_set {
         overrides.push(Override {
             var: "PALMLINE_D3D12_DRED",
-            value: "1".to_owned(),
-            why: "device-removed data on: a lost card names the command each list stopped at",
+            value: "safe".to_owned(),
+            why: "device-removed data on (not on an Intel card): a lost card names the command each list stopped at",
         });
     }
     if strict {
@@ -663,6 +670,7 @@ mod tests {
         assert_eq!(value(&plan, "PALMLINE_MFG_UNLOCKER_DLL"), Some(""));
         assert_eq!(value(&plan, "PALMLINE_FRAME_GENERATION"), Some("off"));
         assert_eq!(value(&plan, "PALMLINE_DISPLAY_MODE"), Some("windowed"));
+        assert_eq!(value(&plan, "PALMLINE_DEFER_LISTS"), Some("0"));
         assert_eq!(
             value(&plan, "PALMLINE_PIPELINE_CACHE_DIR"),
             Some(cache().join("safe-pipelines").to_string_lossy().as_ref())
@@ -675,7 +683,7 @@ mod tests {
 
     #[test]
     fn safe_records_device_removed_data_unless_it_is_set() {
-        assert_eq!(value(&safe_plan(), "PALMLINE_D3D12_DRED"), Some("1"));
+        assert_eq!(value(&safe_plan(), "PALMLINE_D3D12_DRED"), Some("safe"));
         let set = Given {
             dred_set: true,
             ..Given::default()

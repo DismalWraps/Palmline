@@ -501,21 +501,40 @@ pub(crate) enum Bound {
 }
 
 /// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
+/// ([`bound_split`]): by their writer's arithmetic, or by records read back
+/// from the card, the record can pass [`PART`] groups in x at a render size
+/// the layer gives. Those read back are the most groups in x one record
+/// asked (native render, RTX 4080); the four of the ray-traced lighting at
+/// its highest quality stay under the limit below it, even at 3840x2160,
+/// and are split at every quality all the same. A program whose replacement
+/// declares no group base runs as made whatever the list says
+/// (`crate::draw::indirect`, `group_base`).
 /// By hash, in order.
 const OVER: &[&str] = &[
+    "0873f80dd84a3c5c", // RaytraceShadows_Mixed: 116,177 at 2160p, highest quality (23,393 below)
+    "09a73f5bcb3ee2e8", // RayBudgeting_Fill: 80,172 at 2160p, highest quality (17,142 below)
+    "0b66319d2ec8ee68", // Primary_GenerateShaderBins: 72,480 at 2160p
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: ~77,000 at 5120x2160
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    "27eda70a9b51b1b7", // Primary_SpatialFilter: 72,480 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
+    "2fe078146e7045ff", // Primary_Shade: 72,480 at 2160p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar: 72,480 at 2160p
+    "4031c6c05fa7ec48", // TemporalResolveOpaque_FrameStatistics: 80,172 at 2160p, highest quality
+    "4a1a6cda9de2974b", // Primary_ShadeCopy: up to 88,704 read at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: 129,600 read at 2160p
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "cfd83392ec9ae408", // Primary_GatherCopy: up to 88,416 read at 2160p
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+    "f41afb810c1e29c6", // GenerateShaderBins_Tiled: 160,344 at 2160p, 66,360 at 1440p, highest (34,284 below)
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -1223,6 +1242,52 @@ mod guarded_tests {
     }
 
     #[test]
+    fn over_is_sorted_and_unique() {
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER must be sorted for its binary search");
+    }
+
+    /// The trail map's blur asks for 65,536 groups at every size, and the
+    /// two in-scattering passes pass 65,535 at large ones: run in parts.
+    #[test]
+    fn passes_over_the_group_limit_run_in_parts() {
+        for h in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert_eq!(bounded(h), None, "{h}");
+        }
+    }
+
+    /// Ten more programs whose records were read back over 65,535 groups in x at
+    /// 1440p/2160p (one of them, the heat haze, was in the list already): run in parts,
+    /// and every group of the counts read runs once, in order.
+    #[test]
+    fn records_read_back_over_the_limit_run_in_parts() {
+        for h in [
+            "0873f80dd84a3c5c",
+            "09a73f5bcb3ee2e8",
+            "0b66319d2ec8ee68",
+            "27eda70a9b51b1b7",
+            "2fe078146e7045ff",
+            "3592426e3e9142d8",
+            "4031c6c05fa7ec48",
+            "4a1a6cda9de2974b",
+            "731a39171b568298",
+            "cfd83392ec9ae408",
+            "f41afb810c1e29c6",
+        ] {
+            assert_eq!(bounded(h), None, "{h}");
+        }
+        for groups in [65_535u32, 65_536, 66_360, 72_480, 80_172, 88_704, 116_177, 129_600, 160_344] {
+            assert!(groups <= SPLIT * PART, "{groups}");
+            let mut next = 0;
+            for part in 0..SPLIT {
+                let n = groups.saturating_sub(part * PART).min(PART);
+                assert!(n == 0 || next == part * PART, "{groups}: part {part} starts at {next}");
+                next += n;
+            }
+            assert_eq!(next, groups);
+        }
+    }
+
+    #[test]
     fn every_guarded_program_is_found() {
         for h in GUARDED {
             assert!(guarded(h), "{h}");
@@ -1230,11 +1295,17 @@ mod guarded_tests {
         assert!(!guarded("0000000000000000"));
     }
 
-    /// The guard matters only where `bounded` would run the record as made.
+    /// The guard matters only where `bounded` would run the record as made, and
+    /// for a program in parts whose replacement declares no group base: that runs
+    /// as made (Primary_GatherVBuffer_WithFar, where its replacement is used).
     #[test]
     fn guarded_programs_otherwise_run_unclamped() {
+        const IN_PARTS_TOO: [&str; 1] = ["3592426e3e9142d8"];
         for h in GUARDED {
-            assert!(bounded(h).is_some(), "{h} is already executed in parts");
+            assert!(bounded(h).is_some() || IN_PARTS_TOO.contains(h), "{h} is already executed in parts");
+        }
+        for h in IN_PARTS_TOO {
+            assert!(guarded(h) && bounded(h).is_none(), "{h}");
         }
     }
 }

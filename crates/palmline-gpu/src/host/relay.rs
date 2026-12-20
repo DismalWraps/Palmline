@@ -10,7 +10,7 @@ use windows::core::Interface;
 
 use crate::hostmem::Pool;
 
-use super::{FINISHED, Host, host, last_notes};
+use super::{FINISHED, Host, host};
 use super::landing::{in_flight_changed, settle_late_signal};
 use super::card::{
     CARD_WORK, CardPlan, INFLIGHT_NONE, INFLIGHT_SLOT, inflight_fetch, inflight_gets_slot,
@@ -18,7 +18,7 @@ use super::card::{
 };
 use super::card_clock::{COPY_BACK, SUBMISSION_US, presents_landed, stood, working};
 use super::card_order::{join_copy_ranges, join_ranges};
-use super::failure::{fail, frame_thread};
+use super::failure::{fail, fail_after, frame_thread};
 use super::flights::Flight;
 use super::host_list::{HostList, Prelude};
 use super::landing::{
@@ -701,13 +701,12 @@ impl Host {
                     // first unfinished flight names it, [`wait_card`].)
                     say_flights(&flights, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
+                    let text = format!(
+                        "host GPU device removed after {} submissions sent ahead of {} lists",
                         flights.len(),
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
+                        runs.len()
+                    );
+                    fail_after(text, Some(&runs));
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);

@@ -67,6 +67,12 @@ fn buffers() -> u32 {
     )
 }
 
+/// The swap chain's back buffers as it is made now ([`buffers`]), for how far
+/// the title's frames run ahead of the card (`crate::slotfree`).
+pub(crate) fn back_buffers() -> u32 {
+    buffers()
+}
+
 /// Whether frame generation runs or the settings ask for it.
 pub(crate) fn frame_generation_wanted() -> bool {
     generation_wanted(
@@ -487,25 +493,184 @@ pub(crate) fn window_alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
+///
+/// Native mods run in this process too and can make top-level windows of
+/// their own: a trainer's overlay, or a warning dialog left open while the
+/// swap chain is made, which then got the picture while the title's window
+/// stayed white. The title's top-level windows are the ones its
+/// `CreateWindowEx` made ([`title_window_made`]), and those win. Another
+/// window is taken only while the title has made none at all, and only one
+/// that can be a game's window (not a tool, no-activate or click-through
+/// window, not a standard dialog, at least 320x200). While the title's
+/// window exists but is not shown yet, no other window is taken: the layer
+/// makes its own, as it does without mods.
 fn title_window() -> Option<HWND> {
+    #[derive(Default)]
+    struct Found {
+        title: Option<HWND>,
+        other: Option<HWND>,
+        title_hidden: bool,
+    }
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-            {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+            if process != windows::Win32::System::Threading::GetCurrentProcessId() {
+                return true.into();
+            }
+            let found = &mut *(found.0 as *mut Found);
+            let made = made_by_title(hwnd);
+            if !IsWindowVisible(hwnd).as_bool() {
+                found.title_hidden |= made;
+                return true.into();
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut class = [0u16; 16];
+            let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+            let dialog = is_dialog_class(&class[..len.min(class.len())]);
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            match window_candidate(made, ex_style, dialog, client.right - client.left, client.bottom - client.top) {
+                WindowCandidate::Title => {
+                    found.title = Some(hwnd);
+                    return false.into();
+                }
+                WindowCandidate::Other if found.other.is_none() => found.other = Some(hwnd),
+                _ => {}
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    let mut found = Found::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let chosen = pick_window(found.title, found.other, found.title_hidden);
+    if found.title.is_none() && found.other.is_some() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            if chosen.is_some() {
+                tracing::info!("swap chain: the title made no window yet; using another window of this process");
+            } else {
+                tracing::info!("swap chain: the title's window is not shown yet; not using another window of this process");
+            }
+        });
+    }
+    chosen
+}
+
+/// The top-level windows the title made, by handle, until they are gone.
+static TITLE_MADE: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Called by the title's `CreateWindowEx` for each top-level window it made:
+/// the swap chain goes into such a window before any other of the process.
+pub fn title_window_made(hwnd: *mut std::ffi::c_void) {
+    if hwnd.is_null() {
+        return;
+    }
+    let mut made = TITLE_MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if !made.contains(&(hwnd as usize)) {
+        made.push(hwnd as usize);
+    }
+}
+
+fn made_by_title(hwnd: HWND) -> bool {
+    TITLE_MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&(hwnd.0 as usize))
+}
+
+/// The title's shown window, else another plausible window of this process,
+/// but only while the title has no window at all (`title_hidden`: it has one
+/// that is not shown yet).
+fn pick_window<T>(title: Option<T>, other: Option<T>, title_hidden: bool) -> Option<T> {
+    title.or(if title_hidden { None } else { other })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowCandidate {
+    /// Made by the title.
+    Title,
+    /// Not the title's, but could be a game's window.
+    Other,
+    /// A tool, overlay or dialog window (a mod's): never presented to.
+    No,
+}
+
+/// The smallest client area a window the title did not make must have to be
+/// presented to.
+const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+
+/// The class of a standard Win32 dialog (`MessageBox`, `DialogBox`): `#32770`.
+fn is_dialog_class(class: &[u16]) -> bool {
+    class.iter().copied().eq("#32770".encode_utf16())
+}
+
+fn window_candidate(made: bool, ex_style: u32, dialog: bool, width: i32, height: i32) -> WindowCandidate {
+    if made {
+        WindowCandidate::Title
+    } else if dialog
+        || ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
+        || width < MIN_FOREIGN_WINDOW.0
+        || height < MIN_FOREIGN_WINDOW.1
+    {
+        WindowCandidate::No
+    } else {
+        WindowCandidate::Other
+    }
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::*;
+
+    #[test]
+    fn a_mod_window_is_never_presented_to() {
+        // A trainer's hidden 1x1 menu and 64x64 overlay windows.
+        assert_eq!(window_candidate(false, 0, false, 1, 1), WindowCandidate::No);
+        assert_eq!(window_candidate(false, 0, false, 64, 64), WindowCandidate::No);
+        assert_eq!(window_candidate(false, WS_EX_TOOLWINDOW.0, false, 2560, 1440), WindowCandidate::No);
+        assert_eq!(
+            window_candidate(false, WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0, false, 2560, 1440),
+            WindowCandidate::No
+        );
+        // A mod's 720x420 warning dialog, larger than the size floor.
+        assert_eq!(window_candidate(false, 0, true, 720, 420), WindowCandidate::No);
+        assert_eq!(window_candidate(false, 0, false, 2458, 1353), WindowCandidate::Other);
+    }
+
+    #[test]
+    fn a_mod_window_never_beats_a_title_window_not_shown_yet() {
+        assert_eq!(pick_window(None, Some(2), true), None);
+        assert_eq!(pick_window(None, Some(2), false), Some(2));
+        assert_eq!(pick_window(Some(1), Some(2), true), Some(1));
+        assert_eq!(pick_window::<u8>(None, None, false), None);
+    }
+
+    #[test]
+    fn the_titles_window_wins_whatever_its_shape() {
+        assert_eq!(window_candidate(true, 0, false, 2458, 1353), WindowCandidate::Title);
+        assert_eq!(window_candidate(true, WS_EX_TOOLWINDOW.0, true, 1, 1), WindowCandidate::Title);
+    }
+
+    #[test]
+    fn only_the_dialog_class_counts_as_a_dialog() {
+        let utf16 = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert!(is_dialog_class(&utf16("#32770")));
+        assert!(!is_dialog_class(&utf16("#3277")));
+        assert!(!is_dialog_class(&utf16("#327700")));
+        assert!(!is_dialog_class(&utf16("PalmlineWindow")));
+        assert!(!is_dialog_class(&[]));
+    }
+
+    #[test]
+    fn a_window_the_title_made_is_known_until_it_is_gone() {
+        let hwnd = 0x5eed_0001usize as *mut std::ffi::c_void;
+        assert!(!made_by_title(HWND(hwnd)));
+        title_window_made(hwnd);
+        title_window_made(hwnd);
+        assert!(made_by_title(HWND(hwnd)));
+        window_destroyed(hwnd);
+        assert!(!made_by_title(HWND(hwnd)));
+    }
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
@@ -521,6 +686,7 @@ pub fn presentation_hwnd() -> *mut std::ffi::c_void {
 /// must leave the current presentation window alone.
 pub fn window_destroyed(hwnd: *mut std::ffi::c_void) {
     clear_if_shown(&SHOWN_IN, HWND(hwnd));
+    TITLE_MADE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&made| made != hwnd as usize);
 }
 
 fn clear_if_shown(shown: &std::sync::atomic::AtomicUsize, hwnd: HWND) {
@@ -950,14 +1116,10 @@ mod present_count_tests {
     }
 }
 
-/// The release this executable was built as, for the window's caption and the log: what
-/// `PALMLINE_BUILD` said when it was compiled (a release build sets it, as `v1.2.4-amd`), or
-/// "dev" for any other build.
+/// The release this executable was built as, for the window's caption and the log
+/// (`palmline_core::build`: the repository's `VERSION` file, or `PALMLINE_BUILD` at compile time).
 pub fn build_name() -> &'static str {
-    match option_env!("PALMLINE_BUILD") {
-        Some(name) if !name.trim().is_empty() => name.trim(),
-        _ => "dev",
-    }
+    palmline_core::build::name()
 }
 
 /// Computes the swap-chain back buffer's end-of-present transitions around

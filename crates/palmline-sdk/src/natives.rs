@@ -4308,6 +4308,35 @@ pub mod vehicle {
     ///
     /// Not checked in the game: named and laid out from the executable alone.
     pub const _SET_EMERGENCY_VEHICLE_SIREN_STATE: Command = Command(0x23e82748bcee97b8);
+    /// `float _GET_VEHICLE_ENGINE_RPM(Vehicle vehicle)`
+    ///
+    /// title+0x4A86640, worker +0x4AABE50. The engine's speed in revolutions a minute: the mean over
+    /// the vehicle's engines (in its drivetrain part, the one whose running flag
+    /// _GET_IS_VEHICLE_ENGINE_RUNNING reads) of each engine's turning rate in radians a second times
+    /// 60/(2 pi); -1.0 for a vehicle without that part. The engine's top rate sits beside it but no
+    /// command gives it, so a gauge learns its redline.
+    ///
+    /// Not checked in the game: named and laid out from the executable alone.
+    pub const _GET_VEHICLE_ENGINE_RPM: Command = Command(0xc69fd0ac27ebdcdc);
+    /// `void _GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL(Vehicle vehicle, float* capacity, float* level)`
+    ///
+    /// title+0x4A86FC0, worker +0x213C420. Writes the sums over the vehicle's fuel tanks (in its
+    /// drivetrain part) of their capacity and of what they hold, in the same unit; writes nothing for a
+    /// vehicle without that part, so preset both. The game's own refuelling sets the level
+    /// (SET_PETROL_LEVEL_FRACTION, 0x27af2b2cb362ac7b).
+    ///
+    /// Not checked in the game: named and laid out from the executable alone.
+    pub const _GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL: Command = Command(0x9d3825ff88c2acf0);
+    /// `BOOL _IS_VEHICLE_TYRE_BURST(Vehicle vehicle, int wheel, bool completely)`
+    ///
+    /// title+0x4A8AAF0, worker +0x4AA6B90. Whether the tyre of a wheel is damaged (its health under
+    /// 1000), or with completely set gone flat (health 0). wheel: 0 front left, 1 front right, 2 middle
+    /// left, 3 middle right, 4 rear left, 5 rear right (a bike: 0 front, 4 rear); the game does not
+    /// bound it, pass 0 to 5 only. False for a wheel the vehicle does not have, so it cannot tell a
+    /// missing wheel from a sound one.
+    ///
+    /// Not checked in the game: named and laid out from the executable alone.
+    pub const _IS_VEHICLE_TYRE_BURST: Command = Command(0x0522993d57192214);
 }
 
 /// The `VOLUME` namespace.
@@ -6045,7 +6074,9 @@ pub use vehicle::_GET_TRAIN_CAR;
 pub use vehicle::_GET_TRAIN_CARRIAGE_TRAILER_NUMBER;
 pub use vehicle::_GET_TRAIN_MODEL_FROM_TRAIN_CONFIG_BY_CAR_INDEX;
 pub use vehicle::_GET_VEHICLE_DOOR_ANGLE_RATIO;
+pub use vehicle::_GET_VEHICLE_ENGINE_RPM;
 pub use misc::_GET_VEHICLE_FROM_INDEXED_ITEM;
+pub use vehicle::_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL;
 pub use propset::_GET_VEHICLE_PROP_SET;
 pub use volume::_GET_VOLUME_BOUNDS;
 pub use map::_GET_WAYPOINT_COORDS;
@@ -6126,6 +6157,7 @@ pub use entity::_IS_TRACKED_ENTITY_VISIBLE;
 pub use aitransport::_IS_TRANSPORT_SEAT_OCCUPIED;
 pub use vehicle::_IS_VEHICLE_BROUGHT_TO_HALT;
 pub use vehicle::_IS_VEHICLE_DOOR_BROKEN;
+pub use vehicle::_IS_VEHICLE_TYRE_BURST;
 pub use volume::_IS_VOLUME_LOCK_REQUEST_VALID_2;
 pub use weapon::_IS_WEAPON_BINOCULARS;
 pub use weapon::_IS_WEAPON_KIT;
@@ -8199,6 +8231,9 @@ pub static ALL: &[Native] = &[
     Native { space: "VEHICLE", name: "IS_VEHICLE_SIREN_ON", command: Command(0x2bd8340a7e0612f6), signature: "bool IS_VEHICLE_SIREN_ON(Vehicle vehicle)" },
     Native { space: "VEHICLE", name: "SET_VEHICLE_SIREN", command: Command(0xbf8db1700ae93dc1), signature: "void SET_VEHICLE_SIREN(Vehicle vehicle, bool toggle)" },
     Native { space: "VEHICLE", name: "_SET_EMERGENCY_VEHICLE_SIREN_STATE", command: Command(0x23e82748bcee97b8), signature: "void _SET_EMERGENCY_VEHICLE_SIREN_STATE(Vehicle vehicle, int state, int p2, int p3)" },
+    Native { space: "VEHICLE", name: "_GET_VEHICLE_ENGINE_RPM", command: Command(0xc69fd0ac27ebdcdc), signature: "float _GET_VEHICLE_ENGINE_RPM(Vehicle vehicle)" },
+    Native { space: "VEHICLE", name: "_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL", command: Command(0x9d3825ff88c2acf0), signature: "void _GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL(Vehicle vehicle, float* capacity, float* level)" },
+    Native { space: "VEHICLE", name: "_IS_VEHICLE_TYRE_BURST", command: Command(0x0522993d57192214), signature: "BOOL _IS_VEHICLE_TYRE_BURST(Vehicle vehicle, int wheel, bool completely)" },
     Native { space: "VOLUME", name: "CREATE_VOLUME_AGGREGATE", command: Command(0x2ed60ef9a6090a3e), signature: "int CREATE_VOLUME_AGGREGATE()" },
     Native { space: "VOLUME", name: "DELETE_VOLUME", command: Command(0xa3b9c5acbc079810), signature: "void DELETE_VOLUME(int p0)" },
     Native { space: "VOLUME", name: "DOES_VOLUME_EXIST", command: Command(0x124ccd5c6d5872f4), signature: "bool DOES_VOLUME_EXIST(int p0)" },

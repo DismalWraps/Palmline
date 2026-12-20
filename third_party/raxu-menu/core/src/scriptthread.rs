@@ -253,8 +253,31 @@ pub fn to_v3(r: &[u64]) -> [f32; 3] {
     [f32::from_bits(r[0] as u32), f32::from_bits((r[0] >> 32) as u32), f32::from_bits(r[1] as u32)]
 }
 
+/// The title's code section, for `entity_ok` (found once; `None` if the headers could not be read).
+static TEXT: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+
+/// Whether `ent` still looks like one of the title's objects: its first two virtual functions lie in
+/// the title's code. A pool slot found on the menu's thread can hold something else by the time the
+/// script thread uses it (a car gone while the world loads), and the title's natives call the second
+/// function of what they are given: a slot holding data there ended the run in GET_VEHICLE_BODY_HEALTH.
+/// With the code section unknown, every object passes, as before.
+pub fn entity_ok(base: u64, ent: u64) -> bool {
+    let Some((lo, hi)) = *TEXT.get_or_init(|| crate::natives::text_range(base)) else { return true };
+    let code = |v: u64| (lo..hi).contains(&v);
+    crate::mem::ptr_ok(ent)
+        && read::<u64>(ent)
+            .filter(|&table| crate::mem::ptr_ok(table))
+            .and_then(|table| read::<[u64; 2]>(table))
+            .is_some_and(|[first, second]| code(first) && code(second))
+}
+
+/// The title's handle of the object at `ent`; the null handle (all zero, which the natives answer as
+/// "no such entity") when `ent` is no longer one of its objects (`entity_ok`).
 pub fn handle_of(base: u64, ent: u64) -> [u64; 2] {
     let mut h = [0u64; 2];
+    if !entity_ok(base, ent) {
+        return h;
+    }
     let f: unsafe extern "system" fn(u64, *mut [u64; 2], i32) = unsafe { std::mem::transmute(base + 0x002a_6520) };
     unsafe { f(ent, &mut h, 2) };
     h

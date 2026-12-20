@@ -227,7 +227,14 @@ impl State {
             MESH => self.prepare_for(list, false, true),
             DISPATCH => {
                 if self.bind(list, p, true) {
-                    Prepare::Ready
+                    if crate::rt::take_fill(list) {
+                        // A held ray-tracing dispatch: its outputs filled with fallbacks, it
+                        // does not run.
+                        self.host_compute_lost();
+                        Prepare::Dropped
+                    } else {
+                        Prepare::Ready
+                    }
                 } else {
                     Prepare::Dropped
                 }

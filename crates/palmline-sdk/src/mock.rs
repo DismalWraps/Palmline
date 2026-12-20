@@ -14,7 +14,10 @@
 //! - after a fault (a panic the SDK caught) the mod is off: nothing of it is
 //!   called again;
 //! - setting and storage keys are 1 to 64 of `a-z 0-9 _ - .`; action ids
-//!   1 to 64 of `a-z 0-9 _`, each once.
+//!   1 to 64 of `a-z 0-9 _`, each once;
+//! - a draw list is taken only on the game thread and within the caps, with
+//!   known kinds, finite numbers and texts in their buffer; the last one is
+//!   kept ([`MockHost::drawn`]).
 //!
 //! ```ignore
 //! let mut host = palmline_sdk::mock::MockHost::new();
@@ -29,7 +32,9 @@ use std::ffi::{c_char, c_void};
 use std::sync::Mutex;
 
 use crate::Level;
-use crate::abi::{self, PlmEntity, PlmEventData, PlmHostV1, PlmModEntryV1, PlmModHandle, PlmModV1, PlmResult, PlmVec3};
+use crate::abi::{
+    self, PlmDrawCmd, PlmEntity, PlmEventData, PlmHostV1, PlmModEntryV1, PlmModHandle, PlmModV1, PlmResult, PlmVec3,
+};
 
 type RawFn = unsafe extern "C" fn(*mut c_void);
 type RawEventFn = unsafe extern "C" fn(*mut c_void, *const PlmEventData);
@@ -63,6 +68,15 @@ struct State {
     commands: RefCell<HashMap<u64, CommandFn>>,
     /// Messages for the game's notice; any thread may send them.
     phone: Mutex<Vec<(String, String, Option<u64>)>>,
+    /// The last draw list taken: its commands and text, and how many lists.
+    drawn: RefCell<(Vec<PlmDrawCmd>, Vec<u8>)>,
+    draws: Cell<usize>,
+    /// The wheels `vehicle_wheels` gives, by the vehicle's two slots.
+    wheels: RefCell<HashMap<[u64; 2], [abi::PlmWheel; abi::PLM_WHEELS_MAX]>>,
+    /// What `hud_hidden` gives.
+    hud: Cell<u32>,
+    /// The gears `vehicle_gears` gives, by the vehicle's two slots.
+    gears: RefCell<HashMap<[u64; 2], abi::PlmGears>>,
 }
 
 /// The mock's state behind a handle.
@@ -410,6 +424,109 @@ unsafe extern "C" fn host_phone_message(
     abi::PLM_OK
 }
 
+unsafe extern "C" fn host_draw(this: PlmModHandle, cmds: *const PlmDrawCmd, n: usize, text: *const c_char, text_len: usize) -> PlmResult {
+    // SAFETY: the mock's own handle.
+    let s = unsafe { state(this) };
+    if !s.on_game_thread.get() {
+        return abi::PLM_E_WRONG_THREAD;
+    }
+    if n > abi::PLM_DRAW_MAX_CMDS
+        || text_len > abi::PLM_DRAW_MAX_TEXT
+        || (n > 0 && cmds.is_null())
+        || (text_len > 0 && text.is_null())
+    {
+        return abi::PLM_E_ARGS;
+    }
+    // SAFETY: the mod's buffers of `n` commands and `text_len` bytes.
+    let cmds = if n == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(cmds, n) }.to_vec() };
+    // SAFETY: as above.
+    let text = if text_len == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(text.cast::<u8>(), text_len) }.to_vec() };
+    let good = |c: &PlmDrawCmd| {
+        let numbers = [c.x, c.y, c.w, c.h, c.a, c.b];
+        let in_buffer = c.kind != abi::PLM_DRAW_TEXT
+            || ((1..=abi::PLM_DRAW_MAX_TEXT_LEN).contains(&(c.text_len as usize))
+                && (c.text as usize)
+                    .checked_add(c.text_len as usize)
+                    .and_then(|end| text.get(c.text as usize..end))
+                    .is_some_and(|b| std::str::from_utf8(b).is_ok()));
+        (abi::PLM_DRAW_RECT..=abi::PLM_DRAW_ANCHOR).contains(&c.kind) && numbers.iter().all(|v| v.is_finite()) && in_buffer
+    };
+    if !cmds.iter().all(good) {
+        return abi::PLM_E_ARGS;
+    }
+    let Ok(mut drawn) = s.drawn.try_borrow_mut() else { return abi::PLM_E_BUSY };
+    *drawn = (cmds, text);
+    s.draws.set(s.draws.get() + 1);
+    abi::PLM_OK
+}
+
+unsafe extern "C" fn host_vehicle_wheels(this: PlmModHandle, vehicle: *const u64, out: *mut abi::PlmWheels) -> PlmResult {
+    // SAFETY: the mock's own handle.
+    let s = unsafe { state(this) };
+    if !s.on_game_thread.get() {
+        return abi::PLM_E_WRONG_THREAD;
+    }
+    if !s.game_api.get() {
+        return abi::PLM_E_UNSUPPORTED;
+    }
+    if vehicle.is_null() || out.is_null() {
+        return abi::PLM_E_ARGS;
+    }
+    // SAFETY: the mod's handle of two slots and its struct, whose size it says first.
+    let (handle, size) = unsafe { ([*vehicle, *vehicle.add(1)], (*out).size as usize) };
+    if size < size_of::<abi::PlmWheels>() {
+        return abi::PLM_E_ARGS;
+    }
+    let Some(wheels) = s.wheels.borrow().get(&handle).copied() else { return abi::PLM_E_GONE };
+    // SAFETY: as above.
+    unsafe {
+        (*out).count = abi::PLM_WHEELS_MAX as u32;
+        (*out).wheel = wheels;
+    }
+    abi::PLM_OK
+}
+
+unsafe extern "C" fn host_vehicle_gears(this: PlmModHandle, vehicle: *const u64, out: *mut abi::PlmGears) -> PlmResult {
+    // SAFETY: the mock's own handle.
+    let s = unsafe { state(this) };
+    if !s.on_game_thread.get() {
+        return abi::PLM_E_WRONG_THREAD;
+    }
+    if !s.game_api.get() {
+        return abi::PLM_E_UNSUPPORTED;
+    }
+    if vehicle.is_null() || out.is_null() {
+        return abi::PLM_E_ARGS;
+    }
+    // SAFETY: the mod's handle of two slots and its struct, whose size it says first.
+    let (handle, size) = unsafe { ([*vehicle, *vehicle.add(1)], (*out).size as usize) };
+    if size < size_of::<abi::PlmGears>() {
+        return abi::PLM_E_ARGS;
+    }
+    let Some(gears) = s.gears.borrow().get(&handle).copied() else { return abi::PLM_E_UNSUPPORTED };
+    // SAFETY: as above; the mod's size stays.
+    unsafe {
+        (*out).gear = gears.gear;
+        (*out).next = gears.next;
+        (*out).gears = gears.gears;
+    }
+    abi::PLM_OK
+}
+
+unsafe extern "C" fn host_hud_hidden(this: PlmModHandle, out: *mut u32) -> PlmResult {
+    // SAFETY: the mock's own handle.
+    let s = unsafe { state(this) };
+    if !s.on_game_thread.get() {
+        return abi::PLM_E_WRONG_THREAD;
+    }
+    if out.is_null() {
+        return abi::PLM_E_ARGS;
+    }
+    // SAFETY: the mod's output.
+    unsafe { *out = s.hud.get() };
+    abi::PLM_OK
+}
+
 /// What the mod said about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModInfo {
@@ -443,7 +560,7 @@ impl MockHost {
         state.player.set(1);
         state.positions.borrow_mut().insert(1, PlmVec3::default());
         let table = Box::new(PlmHostV1 {
-            size: abi::HOST_V1_1_SIZE as u32,
+            size: abi::HOST_V1_4_SIZE as u32,
             abi_major: abi::ABI_MAJOR,
             abi_minor: abi::ABI_MINOR,
             flags: abi::PLM_HOST_GAME_API,
@@ -467,6 +584,10 @@ impl MockHost {
             entity_set_position: Some(host_entity_set_position),
             key_down: Some(host_key_down),
             phone_message: Some(host_phone_message),
+            draw: Some(host_draw),
+            vehicle_wheels: Some(host_vehicle_wheels),
+            hud_hidden: Some(host_hud_hidden),
+            vehicle_gears: Some(host_vehicle_gears),
         });
         MockHost { state, table, loaded: None }
     }
@@ -632,6 +753,27 @@ impl MockHost {
         self.state.phone.lock().map(|p| p.clone()).unwrap_or_default()
     }
 
+    /// The commands of the last draw list the mod handed over (empty before
+    /// any, or after an empty one).
+    pub fn drawn(&self) -> Vec<PlmDrawCmd> {
+        self.state.drawn.borrow().0.clone()
+    }
+
+    /// The texts of the last draw list, in order.
+    pub fn drawn_texts(&self) -> Vec<String> {
+        let drawn = self.state.drawn.borrow();
+        let (cmds, text) = &*drawn;
+        cmds.iter()
+            .filter(|c| c.kind == abi::PLM_DRAW_TEXT)
+            .map(|c| String::from_utf8_lossy(&text[c.text as usize..(c.text + c.text_len) as usize]).into_owned())
+            .collect()
+    }
+
+    /// How many draw lists the mod handed over.
+    pub fn draw_count(&self) -> usize {
+        self.state.draws.get()
+    }
+
     /// The faults the mod reported.
     pub fn faults(&self) -> Vec<String> {
         self.state.faults.borrow().clone()
@@ -685,6 +827,34 @@ impl MockHost {
     /// Answers the command `hash` with `run` (arguments in, results out).
     pub fn on_command(&mut self, hash: u64, run: impl FnMut(&[u64]) -> Vec<u64> + 'static) {
         self.state.commands.borrow_mut().insert(hash, Box::new(run));
+    }
+
+    /// The wheels `vehicle_wheels` gives for `vehicle` from now on; any
+    /// other handle is gone.
+    pub fn set_wheels(&mut self, vehicle: [u64; 2], wheels: [abi::PlmWheel; abi::PLM_WHEELS_MAX]) {
+        self.state.wheels.borrow_mut().insert(vehicle, wheels);
+    }
+
+    /// `vehicle` names no vehicle from now on.
+    pub fn remove_wheels(&mut self, vehicle: [u64; 2]) {
+        self.state.wheels.borrow_mut().remove(&vehicle);
+    }
+
+    /// The gear `vehicle_gears` gives for `vehicle` from now on (`gear`,
+    /// `next`, `gears`); a vehicle without one has no gearbox
+    /// (`PLM_E_UNSUPPORTED`).
+    pub fn set_gears(&mut self, vehicle: [u64; 2], gear: i32, next: i32, gears: u32) {
+        self.state.gears.borrow_mut().insert(vehicle, abi::PlmGears { size: 0, gear, next, gears });
+    }
+
+    /// `vehicle` has no gearbox from now on.
+    pub fn remove_gears(&mut self, vehicle: [u64; 2]) {
+        self.state.gears.borrow_mut().remove(&vehicle);
+    }
+
+    /// What `hud_hidden` gives from now on (`PLM_HUD_*`).
+    pub fn set_hud_hidden(&mut self, bits: u32) {
+        self.state.hud.set(bits);
     }
 
     /// Unloads the mod: its unload handler runs, and nothing of it after.

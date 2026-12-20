@@ -1175,6 +1175,7 @@ pub(super) fn create() -> windows::core::Result<Host> {
         // pixels leaving at the kill): on an AMD card only.
         let is_amd = desc.as_ref().is_some_and(desc_amd);
         palmline_shader::emit::set_host_amd(is_amd);
+        super::record_host_amd(is_amd);
         if !is_amd && vendor == 0x1002 {
             tracing::info!(
                 "host device: the adapter reports AMD's vendor id but names another maker's card (DXVK hides it); the AMD workarounds stay off"
@@ -1247,6 +1248,11 @@ pub(super) fn create() -> windows::core::Result<Host> {
             tracing::warn!(
                 ?unread,
                 "PALMLINE_KILLS_GO_ON: entries that are no 16-digit shader hash (nor all, nor 0); the value is read as unset unless all is in it"
+            );
+        }
+        if palmline_shader::emit::unused_barycentrics_dropped() {
+            tracing::info!(
+                "shader translation: pixel programs leave out the SV_Barycentrics no code reads (PALMLINE_UNUSED_BARYCENTRICS; 0 keeps them)"
             );
         }
         // The card's kind for the Arc guards (`crate::arc`), which say which are on.
@@ -1603,13 +1609,14 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it, with nothing reserved
+        // and the swap chain made once, at the start. A small card now
+        // reserves its memory, `crate::cardmem` `reserve_look`.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
-            tracing::debug!(
+            tracing::info!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
                  the card's and {} MB of the PC's shared memory were in use",
                 last[0] >> 20,
@@ -1749,7 +1756,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (on a small card, `crate::cardmem` `reserve_look`).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -1767,6 +1774,17 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Asks the system to keep `bytes` of the card's own memory for this process
+    /// (`IDXGIAdapter3::SetVideoMemoryReservation`; `crate::cardmem` `reserve_look`): the least it
+    /// holds the process's budget at, and what it moves to the PC's memory last. 0 gives it back.
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+        };
+        // SAFETY: a live adapter, its first node and the card's own memory group.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.

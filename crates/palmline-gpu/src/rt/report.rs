@@ -43,9 +43,9 @@ use super::pool::{
     X_WITH, X_WITHOUT, X_WRITTEN, ranges,
 };
 #[cfg(feature = "diagnostics")]
-use super::slabs::slab_counts;
+use super::slabs::{slab_counts, slab_size_now};
 #[cfg(feature = "diagnostics")]
-use super::structures::{Refusal, map_read};
+use super::structures::{EARLIER_BOUND, Refusal, UNSEEN, map_read};
 #[cfg(feature = "diagnostics")]
 use super::views::{UNBUILT, heap_counts};
 
@@ -213,18 +213,29 @@ pub(crate) fn report(frames: f64) {
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         tracing::debug!(
             "  host ray tracing, prebuilt structures (rehydrated, ended with their memory): ranges held {leases} ({:.1} MB) \
-             in {slabs} buffers of the layer's ({:.1} MB; of them {own} of one structure); per frame: buffers made \
+             in {slabs} buffers of the layer's ({:.1} MB; of them {own} of one structure, a shared one made now {} MiB); per frame: buffers made \
              {:.2}, released {:.2}; structures ended with their memory {:.2} (of them in no such buffer {:.2}); \
              rehydrates at an address where a structure stands {:.2}; instances of top-level builds naming a \
              structure ended with its memory {:.2} (must be 0)",
             mb(leased),
             mb(slab_bytes),
+            slab_size_now() >> 20,
             per(C_SLABS_MADE),
             per(C_SLABS_RELEASED),
             per(C_ENDED_WITH_MEMORY),
             per(C_ENDED_UNLEASED),
             per(C_REHYDRATE_OVER),
             per(C_NAMED_ENDED),
+        );
+    }
+    {
+        let (earlier, unseen) = (EARLIER_BOUND.swap(0, Ordering::Relaxed), UNSEEN.swap(0, Ordering::Relaxed));
+        tracing::debug!(
+            "  host ray tracing, per frame: traces bound to a top level's earlier build (its newest on a list not \
+             submitted yet) {:.2}, traces that found no build submitted or of their own list {:.2} \
+             (PALMLINE_RT_LIST_VISIBILITY)",
+            earlier as f64 / frames,
+            unseen as f64 / frames,
         );
     }
     {

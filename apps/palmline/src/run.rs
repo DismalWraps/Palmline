@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+pub mod not_the_game;
 mod switches;
 
 pub fn run(
@@ -21,7 +22,14 @@ pub fn run(
     use palmline_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     let cfg = palmline_core::Config::load()?;
-    let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let original = match std::fs::read(exe) {
+        Ok(original) => original,
+        // Another program's guarded folder (`os error 5`): a wrong file, not a cache fault.
+        Err(e) => match not_the_game::judge_read(exe, &e) {
+            Some(not) => return Err(not.into()),
+            None => return Err(e).with_context(|| format!("reading {}", exe.display())),
+        },
+    };
     let prepared = palmline_loader::prepare(&original)?;
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
@@ -32,6 +40,15 @@ pub fn run(
     }
 
     let title_dir = title_dir(exe);
+    // The launcher's exe, palmline.exe or another PC game's: stop before anything is set up for it.
+    if let Some(not) = not_the_game::judge(
+        exe,
+        build.is_some(),
+        title_dir.join("MicrosoftGame.config").is_file(),
+        prepared.info.imports.iter().map(|m| m.dll.as_str()),
+    ) {
+        return Err(not.into());
+    }
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -299,6 +316,7 @@ pub fn run(
     switches::render_scale(&hash, image.base());
     switches::title_upscaler(&hash, image.base(), matches!(console, Console::SeriesS));
     switches::title_frame_rate(&hash, image.base());
+    switches::title_clock(&hash, image.base());
     drop(original);
     palmline_loader::report_crashes();
     parachute_guard(&hash, image.base());
@@ -317,6 +335,12 @@ pub fn run(
     crate::hooks::world_unload(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::ground_check(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::child_guard(&hash, image.base(), image.info().size_of_image as usize);
+    // The frame flip skips deleting an object already torn down (fast
+    // teleports; `PALMLINE_FLIP_GUARD=0` leaves it out).
+    crate::hooks::frame_flip(&hash, image.base(), image.info().size_of_image as usize);
+    // A title job whose object was destroyed while queued is skipped
+    // before its lock (`PALMLINE_STALE_JOB_GUARD=0` leaves it out).
+    crate::hooks::stale_jobs(&hash, image.base(), image.info().size_of_image as usize);
     // A full element pool gives nothing instead of breaking, and motion
     // vectors follow fast camera turns (`PALMLINE_FULL_POOL_GUARD=0`,
     // `PALMLINE_FAST_TURNS=0` leave them out).
@@ -328,6 +352,10 @@ pub fn run(
     // A person or vehicle deleted while the title already takes it away is
     // let go (`PALMLINE_LEAVING_GUARD=0` leaves it out).
     crate::hooks::leaving(&hash, image.base(), image.info().size_of_image as usize);
+    // A request the title's constant heap has no room for is given from an
+    // overflow behind its graphics regions (`PALMLINE_CONSTANT_HEAP_GUARD=0`
+    // leaves it out); its free units are said at each new low either way.
+    crate::hooks::constant_heap(&hash, image.base(), image.info().size_of_image as usize);
     // A close through the console names itself in the log and crashes.log.
     palmline_hle::outside_close::watch();
     palmline_hle::modules::kernel::report_host_aborts();
@@ -337,6 +365,9 @@ pub fn run(
     palmline_hle::modules::d3d12x::stacks_at_stall(palmline_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // The scene queue moved out of `.data` with room behind it, before any hook for the same reason as the
+    // recording threads' arrays (`PALMLINE_SCENE_QUEUE_ROOM=0` leaves it).
+    crate::hooks::scene_queue(&hash, image.base(), image.info().size_of_image as usize);
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
     bvh_builder(&image, &hash)?;
@@ -365,6 +396,10 @@ pub fn run(
     // The title's three worker-object pools at twice the size their configuration asks
     // (`PALMLINE_POOL_ROOM=0` keeps the asked sizes), and their line.
     crate::hooks::worker_pools(&hash, image.base(), image.info().size_of_image as usize);
+    // The title's pool of draw records twice its size where its first arena
+    // has room (`PALMLINE_RECORD_POOL_ROOM=0` keeps the asked size), a full
+    // pool's record the none record instead of a null, and its line.
+    crate::hooks::record_pool(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::frame_batch_take(&hash, image.base());
     // A frame pool asked at the start before its set-up wrote it waits for
     // the set-up instead of stopping the start.
@@ -395,11 +430,11 @@ pub fn run(
     // of their own once the world is there; after the trainer, whose check
     // of the title code it takes.
     crate::raxu_data::start(&hash, image.base(), image.info().size_of_image as usize, title_dir, &cfg.cache_dir);
-    // The title's camera for the gps route on the road (`palmline_gpu::gps_line`),
-    // whatever upscaler runs (frame generation sets the same source).
-    if palmline_gpu::gps_line::wanted() {
-        crate::hooks::camera_source(&hash, image.base());
-    }
+    // The title's camera for the gps route on the road (`palmline_gpu::gps_line`)
+    // and for the distances of our depth of field (`palmline_gpu::custom_dof`,
+    // which the menu may switch on while the game runs), whatever upscaler runs
+    // (frame generation sets the same source).
+    crate::hooks::camera_source(&hash, image.base());
     // Multiplayer (`PALMLINE_MP`, `PALMLINE_MP_GHOST`, `PALMLINE_MP_PROBE`;
     // off by default): after the trainer, whose check of the title code it takes.
     crate::mp::start(&hash, image.base(), image.info().size_of_image as usize);

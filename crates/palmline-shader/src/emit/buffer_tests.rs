@@ -720,7 +720,7 @@ pub(super) mod gpu {
         }
     }
 
-    fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(in crate::emit) fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -744,7 +744,7 @@ pub(super) mod gpu {
         r.expect("a buffer")
     }
 
-    fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    pub(in crate::emit) fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1085,6 +1085,43 @@ pub(super) mod gpu {
             Ok(())
         })
         .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    /// The upper half of a 32 x 32-bit product, from per-lane factors (`v_mul_hi_*` of
+    /// `v1`, `v2`), from factors the whole group shares (`v_mul_hi_*` of `s0`, `s1`), and
+    /// scalar (`s_mul_hi_*`): DXIL's two-result product, which needs no 64-bit integers.
+    /// The shared factors are the case where a 64-bit product shifted down gave the lower
+    /// half on NVIDIA in the division's `select(high + 1, high)`.
+    #[test]
+    fn mul_hi_takes_the_upper_half_of_the_product() {
+        const V_MUL_HI_U32: u16 = 0x16A;
+        const V_MUL_HI_I32: u16 = 0x16C;
+        const S_MUL_HI_U32: u8 = 0x35;
+        const S_MUL_HI_I32: u8 = 0x36;
+        let values = [0, 1, 7, 8, 0xAAAA_AAAB, 0x1234_5678, 0x7FFF_FFFF, 0x8000_0000, 0xDEAD_BEEF, u32::MAX];
+        let cases: Vec<[u32; 4]> = values.iter().flat_map(|&a| values.iter().map(move |&b| [a, b, 0, 0])).collect();
+        for signed in [false, true] {
+            let v_op = if signed { V_MUL_HI_I32 } else { V_MUL_HI_U32 };
+            let s_op = if signed { S_MUL_HI_I32 } else { S_MUL_HI_U32 };
+            let lanes = vop3(v_op, 0, vgpr(1), vgpr(2), 0).to_vec();
+            let shared = vop3(v_op, 0, sgpr(0), sgpr(1), 0).to_vec();
+            let scalar = vec![sop2(s_op, 12, 0, 1), vop1(0x001, 0, sgpr(12))];
+            for (what, body) in [("lanes", lanes), ("shared", shared), ("scalar", scalar)] {
+                let shader = build_valu_cs(&body);
+                let parsed = crate::dxbc::Container::parse(&shader.dxil).expect("parse DXBC");
+                let sfi0 = parsed.part(crate::dxbc::FourCC::SFI0).expect("SFI0 part");
+                let features = u64::from_le_bytes(sfi0.data.try_into().expect("SFI0 length"));
+                assert_eq!(features & 0x8000, 0, "{what} signed={signed}: no 64-bit integers");
+                run_cases(&shader, &cases, |backend, [a, b, _, _], got| {
+                    let want = if signed {
+                        ((i64::from(a as i32) * i64::from(b as i32)) >> 32) as u32
+                    } else {
+                        ((u64::from(a) * u64::from(b)) >> 32) as u32
+                    };
+                    assert_eq!(got, want, "{backend} {what} signed={signed} {a:#x} * {b:#x}");
+                });
+            }
+        }
     }
 
     fn integer_median_words(signed: bool, sources: [u16; 3]) -> [u32; 2] {

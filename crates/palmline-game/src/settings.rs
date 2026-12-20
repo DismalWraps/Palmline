@@ -79,6 +79,9 @@ pub enum Target {
     GpsLineColour,
     /// The title's depth of field (`palmline_hle::dof`): 0 off, 1 on.
     DepthOfField,
+    /// The layer's own depth of field (`palmline_gpu::custom_dof`), one of
+    /// its four options.
+    CustomDof(DofPart),
     /// Fewer people and cars (`palmline_hle::population`): 0 off (the
     /// game's own), 1 less, 2 least.
     FpsMode,
@@ -137,6 +140,10 @@ impl Target {
             Target::GpsLineStrength => Some("35%"),
             Target::GpsLineColour => Some("turquoise"),
             Target::DepthOfField => Some("on"),
+            Target::CustomDof(DofPart::On) => Some("off"),
+            Target::CustomDof(DofPart::Distance) => Some("auto"),
+            Target::CustomDof(DofPart::Strength) => Some("0.5"),
+            Target::CustomDof(DofPart::Roughness) => Some("20%"),
             Target::FpsMode => Some("off"),
             Target::WeatherFix => Some("on"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
@@ -171,6 +178,7 @@ impl Target {
             | Target::GpsLineStrength
             | Target::GpsLineColour
             | Target::DepthOfField
+            | Target::CustomDof(_)
             | Target::FpsMode
             | Target::Vignette
             | Target::FilmGrain
@@ -180,6 +188,78 @@ impl Target {
         }
     }
 }
+
+/// The four options of the layer's own depth of field
+/// (`palmline_gpu::custom_dof`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DofPart {
+    /// 0 off, 1 on (then the title's own is off).
+    On,
+    /// The focus distance in metres; 0 is Auto (what sits in the middle of
+    /// the screen).
+    Distance,
+    /// The largest blur's radius, in per mille of the picture's height.
+    Strength,
+    /// How abruptly things leave focus, 0 to 1.
+    Roughness,
+}
+
+/// The focus distances offered, in metres: 1 to 500 about evenly on a
+/// logarithmic scale (each at most 1.5 times the one before), after Auto.
+pub const DOF_DISTANCES: &[Choice] = &[
+    c("auto", 0.0),
+    c("1 m", 1.0),
+    c("1.5 m", 1.5),
+    c("2 m", 2.0),
+    c("3 m", 3.0),
+    c("4 m", 4.0),
+    c("5 m", 5.0),
+    c("7 m", 7.0),
+    c("10 m", 10.0),
+    c("15 m", 15.0),
+    c("20 m", 20.0),
+    c("30 m", 30.0),
+    c("40 m", 40.0),
+    c("50 m", 50.0),
+    c("75 m", 75.0),
+    c("100 m", 100.0),
+    c("150 m", 150.0),
+    c("200 m", 200.0),
+    c("300 m", 300.0),
+    c("400 m", 400.0),
+    c("500 m", 500.0),
+];
+
+/// The strengths offered, per mille of the picture's height.
+pub const DOF_STRENGTHS: &[Choice] = &[
+    c("0.5", 0.5),
+    c("1", 1.0),
+    c("1.5", 1.5),
+    c("2", 2.0),
+    c("3", 3.0),
+    c("4", 4.0),
+    c("5", 5.0),
+    c("6", 6.0),
+    c("8", 8.0),
+    c("10", 10.0),
+    c("12", 12.0),
+    c("15", 15.0),
+];
+
+/// The roughnesses offered.
+pub const DOF_ROUGHNESSES: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.1),
+    c("20%", 0.2),
+    c("30%", 0.3),
+    c("40%", 0.4),
+    c("50%", 0.5),
+    c("60%", 0.6),
+    c("70%", 0.7),
+    c("80%", 0.8),
+    c("90%", 0.9),
+    c("100%", 1.0),
+];
 
 /// The gameplay views that each have a field of view of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,11 +669,51 @@ pub const SETTINGS: &[Setting] = &[
         key: "depth_of_field",
         page: Page::Picture,
         label: "Depth of field",
-        about: "The game's depth-of-field blur, which leaves the background or foreground out of focus (when aiming, in cutscenes). Off draws the picture sharp at every distance. Applies at once.",
+        about: "The game's depth-of-field blur, which leaves the background or foreground out of focus (when aiming, in cutscenes). Off draws the picture sharp at every distance. Applies at once. While the custom depth of field is on, the game's own is off.",
         target: Target::DepthOfField,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("PALMLINE_DOF"),
+    },
+    Setting {
+        key: "dof_custom",
+        page: Page::Picture,
+        label: "Custom depth of field",
+        about: "A depth of field of Palmline's own that you tune with the three settings below, over the whole picture but never over the HUD, menus, map or phone. While it is on, the game's own depth of field is off. It backs off as the view zooms in: aiming, binoculars, scopes, the phone's camera. Applies at once.",
+        target: Target::CustomDof(DofPart::On),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("PALMLINE_DOF_CUSTOM"),
+    },
+    Setting {
+        key: "dof_distance",
+        page: Page::Picture,
+        label: "Focus distance",
+        about: "How far away the custom depth of field is sharp, in metres. Auto focuses on what sits in the middle of the screen and follows it smoothly.",
+        target: Target::CustomDof(DofPart::Distance),
+        choices: DOF_DISTANCES,
+        when: When::Now,
+        env: Some("PALMLINE_DOF_DISTANCE"),
+    },
+    Setting {
+        key: "dof_strength",
+        page: Page::Picture,
+        label: "Blur strength",
+        about: "How strongly the custom depth of field blurs what is out of focus: the largest blur in thousandths of the picture's height, the same at every resolution. Things nearer than the focus blur about a fifth as much as things behind it.",
+        target: Target::CustomDof(DofPart::Strength),
+        choices: DOF_STRENGTHS,
+        when: When::Now,
+        env: Some("PALMLINE_DOF_STRENGTH"),
+    },
+    Setting {
+        key: "dof_roughness",
+        page: Page::Picture,
+        label: "Focus roughness",
+        about: "How abruptly things leave focus. Low keeps a wide sharp zone around the focus with a soft, gradual fall-off; high makes the sharp zone narrow and the fall-off hard, like a lens wide open.",
+        target: Target::CustomDof(DofPart::Roughness),
+        choices: DOF_ROUGHNESSES,
+        when: When::Now,
+        env: Some("PALMLINE_DOF_ROUGHNESS"),
     },
     Setting {
         key: "fps_mode",
@@ -681,7 +801,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one; Intel XeSS, asked for the run by PALMLINE_XESS_FG, makes 2x to 4x, 3x and 4x off Intel cards only with libxess_fg.dll 1.3.1.78, else 2x). Needs DLSS, FSR or DittoSR upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
@@ -1059,6 +1179,44 @@ mod picture_effect_tests {
         assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
         for s in [hdr, white, peak] {
             assert!(!s.target.in_block());
+        }
+    }
+}
+
+#[cfg(test)]
+mod custom_dof_tests {
+    use super::{DOF_DISTANCES, DofPart, Page, SETTINGS, Target, When};
+
+    #[test]
+    fn the_custom_depth_of_field_is_four_options_of_the_layer_taken_at_once() {
+        let keys = [
+            ("dof_custom", DofPart::On, "PALMLINE_DOF_CUSTOM", "off"),
+            ("dof_distance", DofPart::Distance, "PALMLINE_DOF_DISTANCE", "auto"),
+            ("dof_strength", DofPart::Strength, "PALMLINE_DOF_STRENGTH", "0.5"),
+            ("dof_roughness", DofPart::Roughness, "PALMLINE_DOF_ROUGHNESS", "20%"),
+        ];
+        for (key, part, var, default) in keys {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key}"));
+            assert_eq!((s.target, s.env, s.when, s.page), (Target::CustomDof(part), Some(var), When::Now, Page::Picture));
+            assert!(!s.target.in_block());
+            assert_eq!(s.target.layer_default(), Some(default));
+            // The default is one of the choices.
+            assert!(s.choices.iter().any(|c| c.text == default), "{key}");
+        }
+    }
+
+    /// The distances: Auto first, then 1 m to 500 m rising, no step more than
+    /// 1.5 times the one before (a logarithmic slider).
+    #[test]
+    fn the_focus_distances_are_log_spaced_from_1_to_500_m() {
+        assert_eq!((DOF_DISTANCES[0].text, DOF_DISTANCES[0].value), ("auto", 0.0));
+        let metres: Vec<f64> = DOF_DISTANCES[1..].iter().map(|c| c.value).collect();
+        assert_eq!((metres[0], *metres.last().unwrap()), (1.0, 500.0));
+        for w in metres.windows(2) {
+            assert!(w[1] > w[0] && w[1] / w[0] <= 1.5 + 1e-9, "{w:?}");
+        }
+        for c in &DOF_DISTANCES[1..] {
+            assert_eq!(c.text, format!("{} m", c.value), "{}", c.text);
         }
     }
 }

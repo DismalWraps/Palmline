@@ -55,6 +55,10 @@
 //!   the title then streams by its own level choice;
 //! - the rest is required and is never refused.
 //!
+//! Past the budget itself, on every card, the card guard (`crate::cardguard`)
+//! frees the title textures' let-go copies early and holds the streaming
+//! pressure at a floor; it steps by time as well as by frames.
+//!
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
@@ -436,6 +440,17 @@ pub(crate) fn small_card_of(physical: u64, uma: bool, budget: u64) -> bool {
 
 /// The adapter's dedicated memory, asked once ([`small_card_of`]).
 static PHYSICAL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Whether the last look found a small card ([`small_card_of`]), for a
+/// caller that must not take a look ([`small_card_seen`]).
+static SMALL_LOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card was a small one ([`small_card_of`]) at the last look;
+/// false before one. Takes no look: for a caller under a lock of the
+/// title's, as [`room`].
+pub(crate) fn small_card_seen() -> bool {
+    SMALL_LOOK.load(Relaxed)
+}
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -608,6 +623,7 @@ fn locked_look() -> Option<std::sync::MutexGuard<'static, Look>> {
     l.figures = host.video_memory().map(|[system, used, shared_budget, shared_used]| {
         let smoothed = budgets.smoothed(system, budget_mean_looks());
         let small = small_card_of(physical, uma, system);
+        SMALL_LOOK.store(small, Relaxed);
         note_card_for_auto(physical, uma, system);
         let budget = if asked == 0 { smoothed } else { smoothed.min(asked) };
         // What the card really holds, where less than the system says
@@ -630,7 +646,157 @@ fn locked_look() -> Option<std::sync::MutexGuard<'static, Look>> {
     let figures = l.figures;
     drop(guard);
     crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+    reserve_look(host, figures);
+    crate::cardguard::see(figures);
     Some(LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// `PALMLINE_VRAM_RESERVE` ([`reserve_for`]: on for a card under 10 GiB, `0` off, `1` on for any
+/// card with memory of its own): the process asks the system to keep the card's memory it uses,
+/// up to the layer's budget, as its own (`IDXGIAdapter3::SetVideoMemoryReservation`,
+/// `Host::reserve_video_memory`). Memory under the reservation is the last the system moves to
+/// the PC's memory when others want the card. On an 8 GB card a spike past the budget left the
+/// frames 30-50% slower until the title was started again, with the use back under the budget:
+/// the system had moved memory of the process to the PC's and did not bring it back.
+///
+/// Looked at, at most once every [`RESERVE_EVERY`], after the frame's look ([`locked_look`]),
+/// never waiting for another thread; set again when the target moved by [`RESERVE_STEP`] or
+/// the system holds less ([`reserve_due`]). Nothing of the picture or the pipelines changes.
+fn reserve_on(host: &crate::host::Host) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let memory = card_memory_of(*PHYSICAL.get_or_init(|| host.adapter_memory()), ASKED.load(Relaxed));
+        let set = std::env::var("PALMLINE_VRAM_RESERVE").ok();
+        let uma = host.uma_classification();
+        let on = reserve_for(set.as_deref(), uma, memory);
+        tracing::info!(
+            on,
+            card_mb = memory >> 20,
+            integrated = ?uma,
+            "card memory: the card's memory reserved for this process on cards under {} MB of their own or of \
+             --card-budget (PALMLINE_VRAM_RESERVE={})",
+            SMALL_UNDER >> 20,
+            set.as_deref().map_or("unset", str::trim)
+        );
+        on
+    })
+}
+
+/// Whether the reservation is made ([`reserve_on`]) with `PALMLINE_VRAM_RESERVE` `asked`, on a
+/// card whose memory is the PC's (`uma`: `Some(true)`, never; `None`, not known, only when
+/// asked) and with `memory` bytes of its own (or the launch's lower budget, [`card_memory_of`];
+/// 0: not known). An off word off, an on word on; else (unset, `auto`) on a card under
+/// [`SMALL_UNDER`]: 4, 6 and 8 GB cards and a `--card-budget` under 10 GiB.
+fn reserve_for(asked: Option<&str>, uma: Option<bool>, memory: u64) -> bool {
+    let asked = asked.map(|v| v.trim().to_ascii_lowercase());
+    match asked.as_deref() {
+        _ if uma == Some(true) => false,
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => uma == Some(false) && memory != 0 && memory < SMALL_UNDER,
+    }
+}
+
+/// The card's memory a small card is told by: its own (`adapter`), or the launch's budget
+/// (`named`, 0 for none) where that is lower or the card's is not known (0).
+fn card_memory_of(adapter: u64, named: u64) -> u64 {
+    if named != 0 && (adapter == 0 || named < adapter) { named } else { adapter }
+}
+
+/// How often the reservation is looked at ([`reserve_look`]).
+const RESERVE_EVERY: Duration = Duration::from_secs(1);
+/// The change that sets the reservation again ([`reserve_due`]).
+const RESERVE_STEP: u64 = 32 << 20;
+/// A change of the reservation said at info; smaller ones at debug.
+const RESERVE_SAID: u64 = 256 << 20;
+/// Refusals in a row after which the reservation is not asked again.
+const RESERVE_TRIES: u32 = 5;
+
+/// What to reserve: the layer's `budget` (the system's, or the launch's where lower), at most
+/// what the system says it can reserve (`available`). What it holds for the process already
+/// (`current`) counts as can be reserved, should the system count its room net of it.
+fn reserve_target(available: u64, current: u64, budget: u64) -> u64 {
+    available.max(current).min(budget)
+}
+
+/// Whether the reservation is set again for `target`: none set yet (`set`), the target moved by
+/// [`RESERVE_STEP`] since, or the system holds less than the target by that much (`current`).
+/// A target of 0 leaves what is held.
+fn reserve_due(target: u64, set: Option<u64>, current: u64) -> bool {
+    target != 0
+        && set.is_none_or(|s| s.abs_diff(target) >= RESERVE_STEP || current.saturating_add(RESERVE_STEP) < target)
+}
+
+/// The line of a reservation of `target` bytes set: what the system then holds (`now`), what it
+/// could reserve, the layer's and the system's budgets, and what was held before.
+fn reserve_line(target: u64, now: u64, available: u64, budget: u64, system: u64, before: u64) -> String {
+    format!(
+        "card memory: {} MB of the card's own reserved for this process (PALMLINE_VRAM_RESERVE): asked {} MB, the \
+         system could reserve {} MB, budget {} MB (the system's {} MB), held before {} MB",
+        now >> 20,
+        target >> 20,
+        available >> 20,
+        budget >> 20,
+        system >> 20,
+        before >> 20
+    )
+}
+
+/// The reservation's state ([`reserve_look`]): the last look, what was last set, refusals in a row.
+struct Reservation {
+    at: Option<Instant>,
+    set: Option<u64>,
+    refused: u32,
+}
+
+static RESERVATION: Mutex<Reservation> = Mutex::new(Reservation { at: None, set: None, refused: 0 });
+
+/// The reservation's look ([`reserve_on`]) after a look with `figures`, outside its lock; a
+/// caller that finds another in it goes on.
+fn reserve_look(host: &crate::host::Host, figures: Option<Figures>) {
+    let Some(f) = figures else { return };
+    if !reserve_on(host) {
+        return;
+    }
+    let mut r = match RESERVATION.try_lock() {
+        Ok(r) => r,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if r.refused >= RESERVE_TRIES || r.at.is_some_and(|at| at.elapsed() < RESERVE_EVERY) {
+        return;
+    }
+    r.at = Some(Instant::now());
+    let Some([[_, _, available, current], _]) = host.video_memory_groups() else { return };
+    let target = reserve_target(available, current, f.budget);
+    if !reserve_due(target, r.set, current) {
+        return;
+    }
+    match host.reserve_video_memory(target) {
+        Ok(()) => {
+            let now = host.video_memory_groups().map_or(target, |[own, _]| own[3]);
+            let line = reserve_line(target, now, available, f.budget, f.system, current);
+            if r.set.is_none_or(|s| s.abs_diff(target) >= RESERVE_SAID) {
+                tracing::info!("{line}");
+            } else {
+                tracing::debug!("{line}");
+            }
+            (r.set, r.refused) = (Some(target), 0);
+        }
+        Err(e) => {
+            r.refused += 1;
+            if r.refused == 1 || r.refused == RESERVE_TRIES {
+                tracing::warn!(
+                    "card memory: the system refused to reserve {} MB of the card's own ({e}; it could reserve {} MB, \
+                     {} MB held){}",
+                    target >> 20,
+                    available >> 20,
+                    current >> 20,
+                    if r.refused == RESERVE_TRIES { "; not asked again" } else { "" }
+                );
+            }
+        }
+    }
 }
 
 /// The most bytes of empty heaps the streamed textures' pools keep
@@ -774,9 +940,11 @@ pub fn texture_drop() -> u32 {
 /// detail, or the streaming pressure's where that asks for more
 /// ([`Pressure`]). Called at every band the title chooses; the pressure is
 /// stepped by the frame ([`pressure_tick`]), not here: the title chooses
-/// bands only when it looks at a texture again, which may be seldom.
+/// bands only when it looks at a texture again, which may be seldom. Past the
+/// card's budget the card guard holds the level at its floor on every card
+/// (`crate::cardguard::pressure_floor`).
 pub fn band_drop(band: u32) -> u32 {
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    texture_drop().max(adaptive_drop(pressure_level(), band))
 }
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
@@ -825,7 +993,9 @@ fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// up to [`MOST_BOUNCES`] doublings. The card past its target alone raises
 /// to [`CARD_OVER_MOST`] at most. A card with room stays at level 0; cards
 /// of 10 GiB and more are never stepped. `PALMLINE_STREAM_PRESSURE=0` turns
-/// it off; `PALMLINE_CARD_SETTLE=1` steps it more gently ([`SETTLE_PACE`]).
+/// it off; `PALMLINE_CARD_SETTLE=1` steps it more gently ([`SETTLE_PACE`]);
+/// `PALMLINE_PRESSURE_UNWIND=1` halves the calm asked for again each time a
+/// lowering holds ([`unwind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Pressure {
     level: u32,
@@ -834,7 +1004,8 @@ struct Pressure {
     calm: u32,
     /// Lowerings undone soon after, which lengthen the calm asked for.
     bounces: u32,
-    /// Frames since the last lowering (saturating).
+    /// Frames since the last lowering (saturating); with [`Pace::unwind`],
+    /// `u32::MAX` once that lowering was undone.
     since_lower: u32,
 }
 
@@ -861,17 +1032,23 @@ const LOWER_FRAMES: u32 = 450;
 struct Pace {
     over_most: u32,
     raise: u32,
+    /// A lowering that holds for [`Pace::bounce`] frames halves the calm
+    /// asked for again ([`unwind`]).
+    unwind: bool,
+    /// How soon a raise after a lowering counts as undoing it, and how long a
+    /// lowering must last to count as held, in frames ([`bounce_frames`]).
+    bounce: u32,
 }
 
 /// The usual pace: [`CARD_OVER_MOST`], [`RAISE_FRAMES`].
-const PACE: Pace = Pace { over_most: CARD_OVER_MOST, raise: RAISE_FRAMES };
+const PACE: Pace = Pace { over_most: CARD_OVER_MOST, raise: RAISE_FRAMES, unwind: false, bounce: BOUNCE_FRAMES };
 
 /// The pace with `PALMLINE_CARD_SETTLE=1` ([`settle`]): the card past its
 /// target alone thins only the farthest bands, by one level, and a level is
 /// taken after about a second at 30 fps, one at a time, so the cache and the
 /// heaps settle between two instead of every band thinning at once. Said to
 /// end a stutter late in long sessions on 12 GB cards; not measured here.
-const SETTLE_PACE: Pace = Pace { over_most: 1, raise: 30 };
+const SETTLE_PACE: Pace = Pace { over_most: 1, raise: 30, unwind: false, bounce: BOUNCE_FRAMES };
 
 /// Whether `PALMLINE_CARD_SETTLE=1` asks for [`SETTLE_PACE`] and
 /// [`SETTLE_SHARE_UNDER`]. Off unless set.
@@ -889,12 +1066,62 @@ fn settle() -> bool {
     })
 }
 
+/// Whether `PALMLINE_PRESSURE_UNWIND=1` asks for [`Pace::unwind`]: each
+/// lowering that holds for [`Pace::bounce`] frames halves the calm the next one
+/// asks for, where before only reaching level 0 did. After a few lowerings
+/// undone soon after (the card past its budget for a frame now and then) an
+/// 8 GB card otherwise waited [`LOWER_FRAMES`] eight times over for every
+/// level, about two minutes a level at 30 fps, with the textures thinned and
+/// the card back under its target: the levels now come down in about half
+/// the time. Changes the picture on cards under 10 GiB: off unless set.
+fn unwind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::on("PALMLINE_PRESSURE_UNWIND");
+        if on {
+            tracing::info!(
+                "card memory: each lowering of the streaming pressure that holds halves the calm the next one asks for \
+                 (PALMLINE_PRESSURE_UNWIND=1)"
+            );
+        }
+        on
+    })
+}
+
 /// The pace [`Pressure::step`] goes by.
 fn pace() -> Pace {
-    if settle() { SETTLE_PACE } else { PACE }
+    let pace = if settle() { SETTLE_PACE } else { PACE };
+    Pace { unwind: unwind(), bounce: bounce_frames(), ..pace }
 }
-const BOUNCE_FRAMES: u32 = 300;
+
+/// [`Pace::bounce`] unless `PALMLINE_PRESSURE_BOUNCE_FRAMES` says otherwise.
+/// On an 8 GB card near its target the title's refill after a lowering took
+/// 10 to 60 s to push the card past it again: with a window of 300 frames
+/// (10 s at 30 fps) only a third of such raises counted as undoing the
+/// lowering, the calm asked for did not grow, and the level changed hundreds
+/// of times in a session of a few hours (each change thins or brings back
+/// textures). 1200 frames (40 s) count them.
+const BOUNCE_FRAMES: u32 = 1200;
 const MOST_BOUNCES: u32 = 3;
+
+/// `PALMLINE_PRESSURE_BOUNCE_FRAMES`: a number of frames above 0 (`300` was
+/// the window before); unset or anything else, [`BOUNCE_FRAMES`].
+fn bounce_frames() -> u32 {
+    static FRAMES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let set = std::env::var("PALMLINE_PRESSURE_BOUNCE_FRAMES").ok();
+        let frames = bounce_frames_of(set.as_deref());
+        if set.is_some() {
+            tracing::info!(frames, "card memory: a raise this soon after a lowering undoes it (PALMLINE_PRESSURE_BOUNCE_FRAMES)");
+        }
+        frames
+    })
+}
+
+/// [`bounce_frames`] of the variable's value `set`.
+fn bounce_frames_of(set: Option<&str>) -> u32 {
+    set.and_then(|v| v.trim().parse().ok()).filter(|&n: &u32| n > 0).unwrap_or(BOUNCE_FRAMES)
+}
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -914,14 +1141,23 @@ impl Pressure {
     /// [`Pressure::step`] at the pace `pace`.
     fn step_by(&mut self, s: Sample, pace: Pace) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        // A lowering that held: the calm asked for halves again (otherwise
+        // only reaching level 0 halves it).
+        if pace.unwind && self.since_lower == pace.bounce.saturating_add(1) {
+            self.bounces = self.bounces.saturating_sub(1);
+        }
         let card_pressed = s.card_over && self.level < pace.over_most;
         if s.refused > 0 || card_pressed {
             self.calm = 0;
             self.hot += 1;
             if self.hot >= pace.raise && self.level < MOST_PRESSURE {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower <= pace.bounce {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                    if pace.unwind {
+                        // Undone: it did not hold.
+                        self.since_lower = u32::MAX;
+                    }
                 }
                 self.level += 1;
                 return Some(self.level);
@@ -1001,9 +1237,10 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
 }
 
-/// The streaming pressure's level now, for the menu and the panel.
+/// The streaming pressure's level now, for the menu and the panel: its own,
+/// or the card guard's floor where that is higher.
 pub fn pressure_level() -> u32 {
-    PRESSURE_LEVEL.load(Relaxed) as u32
+    (PRESSURE_LEVEL.load(Relaxed) as u32).max(crate::cardguard::pressure_floor(crate::cardguard::level()))
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -1011,10 +1248,12 @@ pub fn texture_drop_placed() {
     TEXTURE_DROP_PLACED.store(true, Relaxed);
 }
 
-/// The texture detail's line for the menu: empty when it takes effect.
+/// The texture detail's line for the menu: empty when it takes effect and
+/// the card is within its budget; past it, the card guard's line
+/// (`crate::cardguard::status`).
 pub fn texture_drop_status() -> String {
     if TEXTURE_DROP_PLACED.load(Relaxed) {
-        String::new()
+        crate::cardguard::status()
     } else {
         palmline_core::i18n::text("status.texture_drop_inactive").to_owned()
     }
@@ -1878,6 +2117,89 @@ mod tests {
         assert!(p.bounces <= MOST_BOUNCES);
     }
 
+    /// With [`Pace::unwind`]: three lowerings undone at once ask for eight
+    /// times the calm; once the card has room each lowering that holds
+    /// halves the next calm, so the levels come down in 6,750 frames (about
+    /// four minutes at 30 fps) instead of 14,400 with the window of 300
+    /// frames, in 8,100 (four and a half minutes) with [`BOUNCE_FRAMES`].
+    #[test]
+    fn a_lowering_that_holds_halves_the_calm_asked_for_again() {
+        let before = Pace { bounce: 300, ..PACE };
+        let unwinding = Pace { unwind: true, ..before };
+        let unwinding_now = Pace { unwind: true, ..PACE };
+        for (pace, frames, levels) in [
+            (unwinding, 6_750, vec![3, 2, 1, 0]),
+            (before, 6_750, vec![3]),
+            (before, 14_400, vec![3, 2, 1, 0]),
+            (unwinding_now, 8_100, vec![3, 2, 1, 0]),
+            (PACE, 14_400, vec![3, 2, 1, 0]),
+        ] {
+            let mut p = Pressure::NEW;
+            let mut run_by = |p: &mut Pressure, s: Sample, frames: u32| -> Vec<u32> {
+                (0..frames).filter_map(|_| p.step_by(s, pace)).collect()
+            };
+            run_by(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE);
+            for _ in 0..MOST_BOUNCES {
+                while run_by(&mut p, CALM, 1).is_empty() {}
+                assert_eq!(run_by(&mut p, PRESSED, RAISE_FRAMES), [MOST_PRESSURE]);
+            }
+            assert_eq!((p.level, p.bounces), (MOST_PRESSURE, MOST_BOUNCES));
+            assert_eq!(run_by(&mut p, CALM, frames), levels, "{pace:?}");
+        }
+    }
+
+    /// With [`Pace::unwind`] a lowering undone soon after does not count as
+    /// one that held: the calm asked for stays doubled.
+    #[test]
+    fn a_lowering_undone_does_not_halve_the_calm_later() {
+        let pace = Pace { unwind: true, bounce: 300, ..PACE };
+        let mut p = Pressure::NEW;
+        let mut run_by = |p: &mut Pressure, s: Sample, frames: u32| -> Vec<u32> {
+            (0..frames).filter_map(|_| p.step_by(s, pace)).collect()
+        };
+        run_by(&mut p, PRESSED, RAISE_FRAMES * 2);
+        assert_eq!(run_by(&mut p, CALM, LOWER_FRAMES), [1]);
+        assert_eq!(run_by(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 1);
+        assert!(run_by(&mut p, CALM, pace.bounce * 2).is_empty());
+        assert_eq!(p.bounces, 1);
+        assert_eq!(run_by(&mut p, CALM, LOWER_FRAMES * 2 - pace.bounce * 2), [1]);
+        // That one held: halved.
+        assert!(run_by(&mut p, CALM, pace.bounce + 1).is_empty());
+        assert_eq!(p.bounces, 0);
+    }
+
+    /// A refill that pushes the card past its target 20 s after a lowering
+    /// undoes it with [`BOUNCE_FRAMES`] (the calm asked for grows), not with
+    /// the window of 300 frames before.
+    #[test]
+    fn a_refill_twenty_seconds_after_a_lowering_is_a_bounce() {
+        for (bounce, bounced) in [(BOUNCE_FRAMES, 1), (300, 0)] {
+            let pace = Pace { bounce, ..PACE };
+            let mut p = Pressure::NEW;
+            let run_by = |p: &mut Pressure, s: Sample, frames: u32| -> Vec<u32> {
+                (0..frames).filter_map(|_| p.step_by(s, pace)).collect()
+            };
+            run_by(&mut p, PRESSED, RAISE_FRAMES * 2);
+            assert_eq!(run_by(&mut p, CALM, LOWER_FRAMES), [1]);
+            // The title streams detail back in (a refusal now and then keeps the next
+            // lowering away), and 20 s after the lowering the card is pressed again.
+            assert!(run_by(&mut p, CALM, 300).is_empty());
+            assert!(run_by(&mut p, PRESSED, 1).is_empty());
+            assert!(run_by(&mut p, CALM, 600 - 300 - 1 - RAISE_FRAMES).is_empty());
+            assert_eq!(run_by(&mut p, PRESSED, RAISE_FRAMES), [2]);
+            assert_eq!(p.bounces, bounced, "{bounce}");
+        }
+    }
+
+    #[test]
+    fn the_bounce_window_variable() {
+        assert_eq!(bounce_frames_of(None), 1200);
+        assert_eq!(bounce_frames_of(Some(" 300 ")), 300);
+        assert_eq!(bounce_frames_of(Some("0")), BOUNCE_FRAMES);
+        assert_eq!(bounce_frames_of(Some("x")), BOUNCE_FRAMES);
+    }
+
     #[test]
     fn the_reserve_is_an_eighth_of_the_limit_and_at_least_four_gb() {
         assert_eq!(room_of(10 * GB, 16 * GB, None), 6 * GB);
@@ -2124,5 +2446,85 @@ mod spare_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+    const GB: u64 = 1 << 30;
+
+    #[test]
+    fn small_discrete_cards_reserve_by_default_and_larger_ones_do_not() {
+        // 4, 6 and 8 GB cards as DXGI gives them, a 10 GB card a little under 10 GiB, and an
+        // 8 GB budget asked on a 16 GB card.
+        for memory in [4 * GB, 6 * GB, 8176 * MB, 8 * GB, 10_067 * MB, card_memory_of(16 * GB, 7178 * MB)] {
+            assert!(reserve_for(None, Some(false), memory), "{} MB", memory >> 20);
+            assert!(reserve_for(Some(" "), Some(false), memory), "{} MB", memory >> 20);
+        }
+        // 10 GiB and over, and a --card-budget over the card's.
+        for memory in [10 * GB, 12 * GB, 16 * GB, 24 * GB, card_memory_of(16 * GB, 20 * GB)] {
+            assert!(!reserve_for(None, Some(false), memory), "{} MB", memory >> 20);
+        }
+        // A card whose memory is not known, or not known to be its own: none by default.
+        assert!(!reserve_for(None, Some(false), 0));
+        assert!(!reserve_for(None, None, 8 * GB));
+    }
+
+    #[test]
+    fn the_switch_turns_it_off_on_a_small_card_and_on_on_a_large_one_never_on_an_integrated_gpu() {
+        assert!(!reserve_for(Some("0"), Some(false), 8 * GB));
+        assert!(!reserve_for(Some(" off "), Some(false), card_memory_of(16 * GB, 7178 * MB)));
+        assert!(reserve_for(Some("1"), Some(false), 16 * GB));
+        assert!(reserve_for(Some("1"), None, 16 * GB));
+        assert!(!reserve_for(None, Some(true), 512 * MB));
+        assert!(!reserve_for(Some("1"), Some(true), 512 * MB));
+        assert!(reserve_for(Some("auto"), Some(false), 8 * GB));
+        assert!(!reserve_for(Some("auto"), Some(false), 16 * GB));
+    }
+
+    #[test]
+    fn the_card_memory_is_the_launchs_budget_where_lower() {
+        assert_eq!(card_memory_of(16 * GB, 0), 16 * GB);
+        assert_eq!(card_memory_of(16 * GB, 7178 * MB), 7178 * MB);
+        assert_eq!(card_memory_of(8 * GB, 12 * GB), 8 * GB);
+        assert_eq!(card_memory_of(0, 7178 * MB), 7178 * MB);
+        assert_eq!(card_memory_of(0, 0), 0);
+    }
+
+    #[test]
+    fn the_reservation_is_the_layers_budget_at_most_what_the_system_can_reserve() {
+        assert_eq!(reserve_target(7300 * MB, 0, 7300 * MB), 7300 * MB);
+        assert_eq!(reserve_target(3900 * MB, 0, 7300 * MB), 3900 * MB);
+        assert_eq!(reserve_target(15_000 * MB, 0, 7178 * MB), 7178 * MB);
+        // Room counted net of what is held does not take it down; never over the budget.
+        assert_eq!(reserve_target(100 * MB, 3900 * MB, 7300 * MB), 3900 * MB);
+        assert_eq!(reserve_target(100 * MB, 7300 * MB, 7000 * MB), 7000 * MB);
+        assert_eq!(reserve_target(0, 0, 7300 * MB), 0);
+    }
+
+    #[test]
+    fn the_reservation_is_set_again_on_a_change_of_32_mb_or_when_the_system_holds_less() {
+        assert!(reserve_due(7178 * MB, None, 0));
+        assert!(!reserve_due(0, None, 0));
+        assert!(!reserve_due(0, Some(7178 * MB), 7178 * MB));
+        assert!(!reserve_due(7178 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(!reserve_due(7200 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(!reserve_due(7150 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(reserve_due(7210 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(reserve_due(7146 * MB, Some(7178 * MB), 7178 * MB));
+        assert!(reserve_due(7178 * MB, Some(7178 * MB), 7146 * MB - 1));
+        assert!(!reserve_due(7178 * MB, Some(7178 * MB), 7146 * MB));
+    }
+
+    #[test]
+    fn the_reservations_line_says_what_was_asked_and_what_the_system_holds() {
+        assert_eq!(
+            reserve_line(7178 * MB, 7178 * MB, 8100 * MB, 7178 * MB, 15_800 * MB, 0),
+            "card memory: 7178 MB of the card's own reserved for this process (PALMLINE_VRAM_RESERVE): asked 7178 MB, \
+             the system could reserve 8100 MB, budget 7178 MB (the system's 15800 MB), held before 0 MB"
+        );
     }
 }

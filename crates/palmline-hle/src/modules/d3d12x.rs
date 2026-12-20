@@ -46,8 +46,8 @@ pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) 
 }
 
 pub use palmline_gpu::pipeline::{
-    begin_render_phases, configure_graphics_pipeline_residency, configure_preload_threads, render_phases_hooked, save_pipeline_cache,
-    stacks_at_stall, wait_until_all_made,
+    begin_render_phases, configure_graphics_pipeline_residency, configure_preload_threads, render_phases_begin,
+    render_phases_hooked, save_pipeline_cache, stacks_at_stall, wait_until_all_made,
 };
 /// The preparation before a start: the translations into the cache by
 /// container (`palmline shaders`), and the host pipelines a start makes

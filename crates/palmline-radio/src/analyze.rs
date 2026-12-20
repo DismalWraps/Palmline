@@ -84,7 +84,7 @@ fn lock(gains: &Mutex<Gains>) -> std::sync::MutexGuard<'_, Gains> {
 }
 
 #[cfg(windows)]
-fn lowest_priority() {
+pub(crate) fn lowest_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
     // SAFETY: the calling thread's own priority.
     unsafe {
@@ -93,4 +93,4 @@ fn lowest_priority() {
 }
 
 #[cfg(not(windows))]
-fn lowest_priority() {}
+pub(crate) fn lowest_priority() {}

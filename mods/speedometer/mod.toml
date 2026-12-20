@@ -1,0 +1,161 @@
+# A built-in mod of the Palmline package (mods\speedometer\, with its source in src\).
+# On by default; F1 > Mod settings changes its look (the colours as hex values in its
+# settings.toml or the launcher).
+
+[mod]
+id = "speedometer"
+name = "Dashboard"
+version = "0.1.0"
+description = "A small instrument cluster while driving: speed, engine speed and gear, fuel, the vehicle's condition and its tyres, in three looks."
+authors = ["The Palmline contributors"]
+license = "GPL-3.0-or-later"
+source = "https://github.com/DismalWraps/Palmline/tree/main/mods/speedometer"
+kind = "native"
+entry = "speedometer.dll"
+abi = "1.4"
+game = ["1.0.2.1"]
+
+[settings.enabled]
+type = "bool"
+default = true
+label = "Dashboard while driving"
+
+[settings.style]
+type = "choice"
+choices = ["analogue", "digital", "bar"]
+default = "analogue"
+label = "Look: a round dial, large figures or a low strip"
+
+[settings.position]
+type = "choice"
+choices = ["bottom right", "bottom left", "bottom middle", "top right", "top left"]
+default = "bottom right"
+label = "Where it stands"
+
+[settings.offset_x]
+type = "float"
+default = 0.0
+min = -0.5
+max = 0.5
+label = "Moved across (screen heights, + right)"
+
+[settings.offset_y]
+type = "float"
+default = 0.0
+min = -0.5
+max = 0.5
+label = "Moved up or down (screen heights, + down)"
+
+[settings.size]
+type = "float"
+default = 1.0
+min = 0.5
+max = 2.0
+label = "Size"
+
+[settings.opacity]
+type = "float"
+default = 0.9
+min = 0.2
+max = 1.0
+label = "Opacity"
+
+[settings.units]
+type = "choice"
+choices = ["km/h", "mph"]
+default = "km/h"
+label = "Speed in"
+
+[settings.show_rpm]
+type = "bool"
+default = true
+label = "Engine speed (the game's; its scale's top is learned per vehicle)"
+
+[settings.show_gear]
+type = "bool"
+default = true
+label = "Gear from the gearbox (marked EST when it can only be estimated)"
+
+[settings.show_fuel]
+type = "bool"
+default = true
+label = "Fuel left"
+
+[settings.show_condition]
+type = "bool"
+default = true
+label = "Engine, body and fuel tank, with a warning before the engine fails"
+
+[settings.show_tyres]
+type = "bool"
+default = true
+label = "Tyres: green sound, yellow damaged, red flat or gone"
+
+[settings.passenger]
+type = "bool"
+default = false
+label = "Also when riding along"
+
+[settings.text_size]
+type = "float"
+default = 1.0
+min = 0.7
+max = 1.5
+label = "Text size"
+
+[settings.theme]
+type = "choice"
+choices = ["night", "palm", "sport", "mono", "daylight"]
+default = "night"
+label = "Colours"
+
+[settings.accent]
+type = "choice"
+choices = ["theme", "blue", "pink", "red", "orange", "yellow", "green", "teal", "purple", "white"]
+default = "theme"
+label = "Accent colour (theme: the colours' own)"
+
+[settings.accent_color]
+type = "string"
+default = ""
+label = "Accent as #RRGGBB or #RRGGBBAA (empty: as above)"
+
+[settings.needle_color]
+type = "string"
+default = ""
+label = "Needle as #RRGGBB (empty: the colours')"
+
+[settings.background_color]
+type = "string"
+default = ""
+label = "Background as #RRGGBBAA (empty: the colours')"
+
+[settings.text_color]
+type = "string"
+default = ""
+label = "Text as #RRGGBB (empty: the colours')"
+
+[settings.warning_color]
+type = "string"
+default = ""
+label = "Warnings as #RRGGBB (empty: the colours')"
+
+[settings.redzone_color]
+type = "string"
+default = ""
+label = "Red zone as #RRGGBB (empty: the colours')"
+
+[settings.tyre_ok_color]
+type = "string"
+default = ""
+label = "A sound tyre (green) as #RRGGBB (empty: the colours')"
+
+[settings.tyre_damaged_color]
+type = "string"
+default = ""
+label = "A damaged tyre or a bent or hit wheel, any damage (yellow) as #RRGGBB (empty: the colours')"
+
+[settings.tyre_flat_color]
+type = "string"
+default = ""
+label = "A flat tyre on the rim or a wheel gone (red) as #RRGGBB (empty: the colours')"

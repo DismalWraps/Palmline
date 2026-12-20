@@ -1,9 +1,11 @@
 //! Failures of the device: hooks the program sets for reports, and the text of a failure
 //! with what DRED and vkd3d found.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use super::{dred_any, host, host_if_initialized};
+use super::{Host, HostList, dred_any, host, host_if_initialized, last_notes};
+use super::moments::thread_id;
 use super::notes::log_removal_context;
 
 /// What the runtime does when the host GPU fails for good: report it like a
@@ -163,22 +165,125 @@ pub(crate) fn graphics_fence_look() -> Option<(u64, u64)> {
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`PALMLINE_D3D12_DEBUG=1` names
-/// the command, on a D3D12 that has the layer).
+/// the command, on a D3D12 that has the layer). On a removed device DRED
+/// names the lists still in the line ([`fail_after`]).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let mut text = what.to_string();
-    let mut removed = false;
-    if let Some(host) = host() {
-        if let Err(e) = removed_reason(&host.device) {
-            removed = true;
-            text.push_str(&format!("; device removed: {e}"));
-            // A copy/upload/view thread can discover the removal before a
-            // submitting thread does. Collect DRED here too, or that first
-            // failure loses the fault address and command-list breadcrumbs.
-            if dred_any() && !has_dred_report(&text) {
-                text.push_str(&host.removal_data_in_line());
+    fail_after(what.to_string(), None)
+}
+
+/// [`fail`] for a failure found on the submission of `runs`; `None` for one
+/// found outside a submission (a copy, upload or view thread can see the
+/// removal first), whose DRED report, with device-removed data on, names the
+/// lists still in the line ([`Host::removal_data_in_line`]). On a removed
+/// device the text says what failed, DRED, the lists' last notes and then the
+/// removal reason, last before the debug layer's messages, for the launcher
+/// to find. Only one failing thread walks DRED ([`DredGate`]).
+pub(super) fn fail_after(text: String, runs: Option<&[&HostList]>) -> ! {
+    // Never start, nor wait for, the device's creation from a failure.
+    let Some(host) = host_if_initialized() else {
+        report_failure(None, text, false)
+    };
+    let Err(reason) = removed_reason(&host.device) else {
+        // A submission that failed on a live device (its fence never came)
+        // keeps its lists' account.
+        let text = match runs {
+            Some(runs) => format!("{text}{}{}", host.removal_data(runs), last_notes(runs)),
+            None => text,
+        };
+        report_failure(Some(host), text, false)
+    };
+    // Said first: long dumps or secondary failures on the suspended device
+    // follow.
+    tracing::error!(reason = %reason, "D3D12 device removal reason");
+    static DRED: DredGate = DredGate::new();
+    let collect = || match runs {
+        Some(runs) => host.removal_data(runs),
+        None if dred_any() => host.removal_data_in_line(),
+        None => String::new(),
+    };
+    DRED.report(DRED_WAIT, collect, |data| {
+        let notes = runs.map_or_else(String::new, last_notes);
+        let text = removal_text(text, &data, &notes, &reason.to_string());
+        log_removal_context();
+        report_failure(Some(host), text, true)
+    })
+}
+
+/// One process-wide host, and only one thread walks DRED. A removed device
+/// usually fails several threads at once; each walked DRED on its own, and a
+/// second failing thread could go on to the failure report, which writes the
+/// crash log and ends the process, before the first was done: the crash log
+/// lost its breadcrumbs and page fault. The first failing thread now walks
+/// DRED and keeps the gate through the failure report; another waits for
+/// that (bounded, [`DRED_WAIT`]) instead of ending the process with the walk
+/// half done. Unwinding releases the others too.
+struct DredGate {
+    owner: AtomicU32,
+    finished: AtomicBool,
+}
+
+/// How long a second failing thread waits for the one that walks DRED.
+const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+impl DredGate {
+    const fn new() -> Self {
+        Self { owner: AtomicU32::new(0), finished: AtomicBool::new(false) }
+    }
+
+    /// `finish` with what `collect` found (on the first thread here), or
+    /// with a note of why another thread's report stands for it.
+    fn report<T>(
+        &self,
+        timeout: std::time::Duration,
+        collect: impl FnOnce() -> String,
+        finish: impl FnOnce(String) -> T,
+    ) -> T {
+        let thread = thread_id();
+        // Claimed with one atomic operation: no lock on the failure path.
+        let Err(owner) = self.owner.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) else {
+            struct Writer<'a>(&'a AtomicBool);
+            impl Drop for Writer<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
             }
-            log_removal_context();
+            let _writer = Writer(&self.finished);
+            let data = collect();
+            // Said before other diagnostics or waits for driver dumps.
+            if !data.is_empty() {
+                tracing::error!("device removal: DRED{data}");
+            }
+            return finish(data);
+        };
+        // A failing thread may hold a lock the driver's query needs: never
+        // wait without end, nor on this thread's own report.
+        let start = std::time::Instant::now();
+        while !self.finished.load(Ordering::Acquire) {
+            if owner == thread {
+                return finish("; DRED already in progress on this thread".into());
+            }
+            if start.elapsed() >= timeout {
+                return finish("; timed out waiting for DRED on another thread".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        finish("; another thread handled DRED".into())
+    }
+}
+
+/// A removal's text: what failed, DRED, the lists' notes, then the reason,
+/// last before the debug layer's messages, for the launcher to find.
+fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> String {
+    text.push_str(data);
+    text.push_str(notes);
+    text.push_str(&format!("; device removed: {reason}"));
+    text
+}
+
+/// Writes the failure and ends the run: the debug layer's first message, the
+/// card driver's dump and vkd3d-proton's fault report are waited for first.
+fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
+    if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -210,30 +315,109 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
-/// Whether the failure text already includes a DRED report from a submission path.
-fn has_dred_report(text: &str) -> bool {
-    [
-        "; page fault",
-        "; breadcrumbs",
-        "; no device-removed data",
-        "; no breadcrumbs",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker))
-}
-
 #[cfg(test)]
-#[test]
-fn failure_text_detects_existing_dred_report() {
-    for report in [
-        "; page fault at 0x1234",
-        "; breadcrumbs (done/count, list) []",
-        "; no device-removed data from this D3D12",
-        "; no breadcrumbs (0x887A0004)",
-    ] {
-        assert!(has_dred_report(report), "{report}");
+mod dred_gate_tests {
+    use super::*;
+
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_removal_reason_follows_dred_and_notes_for_first_and_second_thread() {
+        let gate = DredGate::new();
+        let report = |reason: &str, collect: fn() -> String| {
+            gate.report(DRED_WAIT, collect, |data| {
+                removal_text("signal failed".into(), &data, "; list 0 notes unavailable", reason)
+            })
+        };
+        let first = report("Hung (0x887A0006)", || "; breadcrumbs".into());
+        assert_eq!(first, "signal failed; breadcrumbs; list 0 notes unavailable; device removed: Hung (0x887A0006)");
+        let second = report("Reset (0x887A0007)", || panic!("collected twice"));
+        assert_eq!(
+            second,
+            "signal failed; another thread handled DRED; list 0 notes unavailable; device removed: Reset (0x887A0007)"
+        );
     }
-    assert!(!has_dred_report("host GPU device removed after a submission"));
+
+    #[test]
+    fn a_second_thread_waits_through_the_crash_log_write() {
+        let gate = DredGate::new();
+        let written = AtomicBool::new(false);
+        let (started, entering) = mpsc::sync_channel(0);
+        let (exit, exiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            gate.report(DRED_WAIT, || "; breadcrumbs".into(), |data| {
+                assert_eq!(data, "; breadcrumbs");
+                scope.spawn(|| {
+                    started.send(()).unwrap();
+                    gate.report(DRED_WAIT, || panic!("collected twice"), |note| {
+                        exit.send((written.load(Ordering::Relaxed), note)).unwrap();
+                    });
+                });
+                entering.recv().unwrap();
+                // The DRED walk is over, but the crash callback is still writing.
+                assert_eq!(exiting.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
+                written.store(true, Ordering::Relaxed);
+            });
+            let (logged, note) = exiting.recv_timeout(DRED_WAIT).unwrap();
+            assert!(logged);
+            assert!(note.contains("another thread"));
+        });
+    }
+
+    #[test]
+    fn a_second_thread_can_end_while_the_driver_is_stalled() {
+        let gate = DredGate::new();
+        let (exit, exiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            gate.report(
+                DRED_WAIT,
+                || {
+                    scope.spawn(|| {
+                        let timeout = Duration::from_millis(50);
+                        let start = Instant::now();
+                        gate.report(timeout, || panic!("collected twice"), |note| {
+                            assert!(start.elapsed() >= timeout);
+                            exit.send(note).unwrap();
+                        });
+                    });
+                    // A driver call waiting for a lock the second thread holds.
+                    assert!(exiting.recv_timeout(Duration::from_secs(2)).unwrap().contains("timed out"));
+                    "; breadcrumbs".into()
+                },
+                |_| {},
+            );
+        });
+    }
+
+    #[test]
+    fn a_report_inside_its_own_walk_never_waits_on_itself() {
+        let gate = DredGate::new();
+        gate.report(
+            DRED_WAIT,
+            || {
+                let start = Instant::now();
+                let note = gate.report(DRED_WAIT, || panic!("collected twice"), |note| note);
+                assert!(note.contains("this thread"));
+                assert!(start.elapsed() < DRED_WAIT);
+                "; breadcrumbs".into()
+            },
+            |_| {},
+        );
+    }
+
+    #[test]
+    fn unwinding_releases_the_other_reporters() {
+        let gate = DredGate::new();
+        let result = std::panic::catch_unwind(|| {
+            gate.report(DRED_WAIT, String::new, |_| panic!("crash logger failed"));
+        });
+        assert!(result.is_err());
+        std::thread::scope(|scope| {
+            let note = scope.spawn(|| gate.report(Duration::ZERO, || panic!("collected twice"), |note| note));
+            assert!(note.join().unwrap().contains("another thread"));
+        });
+    }
 }
 
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its

@@ -46,6 +46,24 @@ pub const CODE: usize = usize::MAX;
 /// 64-bit address from the instruction's operands.
 pub const MEMORY: usize = usize::MAX - 1;
 
+thread_local! {
+    /// For tests on this thread: [`movrel_waterfalls`] as this, whatever the
+    /// variable says.
+    #[cfg(test)]
+    pub(crate) static TEST_MOVREL_WATERFALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether waterfall loops over an M0 register index are proven and run
+/// once per lane (`PALMLINE_MOVREL_WATERFALL`, on unless `0`).
+fn movrel_waterfalls() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MOVREL_WATERFALL.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::asked("PALMLINE_MOVREL_WATERFALL") != Some(false))
+}
+
 /// The reasons an address traces to no root parameter for which the
 /// address is then taken as it stands ([`MEMORY`]).
 const RAW: [&str; 5] = [
@@ -190,6 +208,10 @@ pub struct Waterfall {
     /// Descriptor loads at a table offset among `reads` (the console
     /// compiler's form): each lane loads its own entry.
     pub loads: Vec<Site>,
+    /// The blocks of loops over an M0 register index (`v_movrels_b32`,
+    /// `v_movreld_b32` with a first-lane M0) proven so: each lane's M0 is
+    /// its own.
+    pub movrel: Vec<usize>,
 }
 
 /// Traces every descriptor and scalar address of `p`, which runs as
@@ -370,6 +392,45 @@ pub fn track(
                 out.waterfall.compares.extend(proof.compares);
                 out.waterfall.reads.extend(proof.reads);
                 out.waterfall.loads.extend(loads);
+            }
+        }
+    }
+    // Waterfall loops over an M0 register index: the compiler loops
+    // `v_readfirstlane_b32 sX, vI; v_cmp_eq vcc, sX, vI; s_and_saveexec;
+    // s_mov m0, sX; v_movreld/v_movrels; exec ^= vcc` until every lane wrote
+    // (or read) its own register. Lowered per lane, M0 can be each lane's own
+    // index: proven like a descriptor's loop, one pass serves every lane
+    // instead of one pass per distinct index, each pass a select over the
+    // whole register range. Unproven, the loop is lowered as it stands.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none() || t.defs[x.0 as usize].is_none_or(|at| at.0 != b) {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+                out.waterfall.movrel.push(block);
             }
         }
     }

@@ -1199,6 +1199,16 @@ impl Module {
                     break;
                 }
             }
+            // Once more after the rounds: where they stopped at the eighth with changes left,
+            // the last merges can have left a branch on a fresh negation (AMD only, as in the
+            // rounds); made plain before the dead code goes, so the negation goes with it.
+            if passes & FOLD != 0
+                && crate::emit::plain_branches()
+                && !self.blocks.is_empty()
+                && self.branch_on_plain_conditions()
+            {
+                dead_clean = false;
+            }
         }
         if passes & DEAD != 0 {
             if !dead_clean {
@@ -2145,7 +2155,10 @@ impl Module {
                 continue;
             }
             let mut peeled = false;
-            while let Some(x) = self.bool_not(c) {
+            // At most 64 steps: a block nothing reaches can define a value by itself
+            // (`x = xor x, true`), which would be peeled for ever.
+            for _ in 0..64 {
+                let Some(x) = self.bool_not(c) else { break };
                 c = x;
                 std::mem::swap(&mut t, &mut f);
                 peeled = true;
@@ -6116,6 +6129,39 @@ impl Module {
         true
     }
 
+    /// Whether a call of the blocks reached from the entry reads pixel input element `id`:
+    /// `dx.op.loadInput`, `dx.op.attributeAtVertex` or a `dx.op.eval*` call naming it (their
+    /// operand after the opcode). One whose element is not a constant counts as reading it.
+    pub(crate) fn reads_input(&self, id: u32) -> bool {
+        let reached = self.reached();
+        let reads: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                let name = f.name.as_str();
+                ["dx.op.loadInput", "dx.op.attributeAtVertex", "dx.op.eval"].iter().any(|p| name.starts_with(p))
+            })
+            .collect();
+        self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).any(|(_, blk)| {
+            blk.phis.iter().chain(&blk.body).any(|&i| {
+                let Op::Call(f, args) = &self.insts[i as usize].op else { return false };
+                reads[*f as usize]
+                    && args.get(1).is_none_or(|&a| self.int_k(a).is_none_or(|(_, k)| k == u64::from(id)))
+            })
+        })
+    }
+
+    /// Whether a call of the blocks reached from the entry calls a function whose name begins
+    /// with `prefix`.
+    pub(crate) fn calls(&self, prefix: &str) -> bool {
+        let reached = self.reached();
+        self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]).any(|(_, blk)| {
+            blk.phis.iter().chain(&blk.body).any(|&i| {
+                matches!(&self.insts[i as usize].op, Op::Call(f, _) if self.funcs[*f as usize].name.starts_with(prefix))
+            })
+        })
+    }
+
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();
@@ -6287,7 +6333,7 @@ impl Module {
         // reads them again.
         for inst in &mut self.insts {
             if let Op::Call(f, _) = &mut inst.op
-                && used[*f as usize]
+                && used.get(*f as usize) == Some(&true)
             {
                 *f = new[*f as usize];
             }
@@ -13775,6 +13821,22 @@ mod thread_tests {
         // Both ways the same: left for `simplify_cfg`.
         m.blocks[entry].term = Some(Term::CondBr(not_c, then, then));
         assert!(!m.branch_on_plain_conditions());
+    }
+
+    #[test]
+    fn a_negation_of_itself_is_peeled_a_bounded_number_of_times() {
+        let (mut m, _, not_c, [entry, then, other]) = negated_branch(false);
+        // `x = xor x, true`, as a block nothing reaches can hold: peeled for ever without a
+        // bound. After the 64 steps (an even count) the branch is where it was.
+        let V::Inst(x) = not_c else { panic!("an instruction") };
+        let i1t = m.int(1);
+        let yes = m.int_const(i1t, 1);
+        m.insts[x as usize].op = Op::Bin(Bin::Xor, not_c, yes);
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(
+            m.blocks[entry].term,
+            Some(Term::CondBr(k, t, f)) if k == not_c && t == then && f == other
+        ));
     }
 
     #[test]

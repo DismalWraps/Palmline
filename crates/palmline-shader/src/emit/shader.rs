@@ -1082,10 +1082,18 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
-        self.finish_with_exits(None).0
+        self.finish_with_exits(None, false).expect("finished without the mesh link").0
     }
 
-    fn finish_with_exits(mut self, exits: Option<(bool, bool)>) -> (Vec<u8>, usize) {
+    /// [`Shader::finish`] of a lowered pixel or mesh program: what this
+    /// thread's mesh link asks of its signature is done before they are
+    /// written (`super::mesh_link`); without a request, the same container.
+    pub fn finish_stage(self) -> Result<Vec<u8>, &'static str> {
+        let link = self.pixel || self.mesh.is_some();
+        self.finish_with_exits(None, link).map(|(dxil, _)| dxil)
+    }
+
+    fn finish_with_exits(mut self, exits: Option<(bool, bool)>, link: bool) -> Result<(Vec<u8>, usize), &'static str> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1122,12 +1130,37 @@ impl Shader {
         // pass acts only while two or more blocks return, which joining the
         // returns (under Wine) ends.
         let pixel = self.program_kind().1 == 0;
+        // An `SV_Barycentrics` no code reads after the clean-up leaves the input signature on an
+        // AMD card, and with the last of them the barycentrics feature, where no input is read
+        // per vertex ([`super::unused_barycentrics_dropped`]). Only from the end of the
+        // signature, where the lowering puts them, so no other element's id moves; before the
+        // metadata, `ISG1` and `PSV0`, which all take the inputs from here.
+        if pixel && super::unused_barycentrics_dropped() {
+            let mut dropped = false;
+            while let Some(last) = self.inputs.last()
+                && last.kind == 28
+                && !self.m.reads_input(self.inputs.len() as u32 - 1)
+            {
+                self.inputs.pop();
+                dropped = true;
+            }
+            if dropped && !self.inputs.iter().any(|e| e.kind == 28) && !self.m.calls("dx.op.attributeAtVertex") {
+                self.flags &= !flags::BARYCENTRICS;
+            }
+        }
         // Tests can exercise both exit policies without changing process-wide switches.
         let (defer, single) =
             exits.unwrap_or_else(|| (pixel && super::defer_pixel_discards(), single_return()));
         let moved = self.m.join_exits(pixel && defer, single);
         if moved != 0 {
             palmline_tracy::message!("PALMLINE_DEFER_DISCARDS moved {} discard calls", moved);
+        }
+        // The signatures the mesh link keeps (`super::mesh_link`), before the
+        // metadata, `ISG1`, `OSG1` and `PSV0` take them from here, and before
+        // the fold below (a compute writer of `bitcode::mesh_compute` is no
+        // longer a mesh program to fold).
+        if link {
+            super::mesh_link::apply(&mut self)?;
         }
         // After the clean-up passes and before the metadata and PSV0, which
         // name the group size the fold may change. The fold removes the last
@@ -1531,7 +1564,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        (container::build(&parts), moved)
+        Ok((container::build(&parts), moved))
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
@@ -1808,9 +1841,9 @@ mod tests {
         }
 
         for single in [false, true] {
-            let (off, off_moved) = shader().finish_with_exits(Some((false, single)));
-            let (again, _) = shader().finish_with_exits(Some((false, single)));
-            let (on, on_moved) = shader().finish_with_exits(Some((true, single)));
+            let (off, off_moved) = shader().finish_with_exits(Some((false, single)), false).unwrap();
+            let (again, _) = shader().finish_with_exits(Some((false, single)), false).unwrap();
+            let (on, on_moved) = shader().finish_with_exits(Some((true, single)), false).unwrap();
             assert_eq!(off_moved, 0);
             assert_eq!(off, again, "disabled output changed, single={single}");
             assert_eq!(on_moved, 1, "single={single}");

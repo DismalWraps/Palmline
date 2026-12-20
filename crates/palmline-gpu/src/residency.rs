@@ -26,6 +26,11 @@
 //! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):
 //!   system-memory upload, read-back, and shared staging heaps/buffers.
 //!
+//! And below them [`Priority::Lowest`] (`D3D12_RESIDENCY_PRIORITY_MINIMUM`,
+//! `0x2800_0000`): heaps the title has let go of that the host still keeps
+//! alive for a while (`crate::poolheap`, a replaced layout of the alias pool),
+//! so the system moves them off the card before anything still in use.
+//!
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
@@ -38,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW,
-    ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY_MINIMUM, ID3D12Device, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -58,6 +63,9 @@ pub(crate) enum Priority {
     /// System-memory upload, read-back, and shared staging allocations
     /// (`D3D12_RESIDENCY_PRIORITY_LOW`).
     Low,
+    /// Heaps the title has let go of, alive only until what may still read
+    /// them is done (`D3D12_RESIDENCY_PRIORITY_MINIMUM`).
+    Lowest,
 }
 
 impl Priority {
@@ -67,6 +75,7 @@ impl Priority {
             Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Elevated => PRIORITY_ELEVATED,
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
+            Self::Lowest => D3D12_RESIDENCY_PRIORITY_MINIMUM,
         }
     }
 
@@ -76,12 +85,16 @@ impl Priority {
             Self::Critical => 0,
             Self::Elevated => 1,
             Self::Low => 2,
+            Self::Lowest => 3,
         }
     }
 }
 
-/// Applied residency priority calls by tier (`[Critical, Elevated, Low]`) plus failures.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Where [`COUNTS`] counts the calls that failed.
+const FAILED: usize = 4;
+
+/// Applied residency priority calls by tier (`[Critical, Elevated, Low, Lowest]`) plus failures.
+static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Cleared once if the runtime reports `ID3D12Device1` / `SetResidencyPriority` unsupported.
 static SUPPORTED: AtomicBool = AtomicBool::new(true);
@@ -242,7 +255,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
             }
         }
         Err(e) => {
-            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            COUNTS[FAILED].fetch_add(1, Ordering::Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
@@ -252,13 +265,8 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
 }
 
 #[cfg(test)]
-pub(crate) fn counts() -> [u64; 4] {
-    [
-        COUNTS[0].load(Ordering::Relaxed),
-        COUNTS[1].load(Ordering::Relaxed),
-        COUNTS[2].load(Ordering::Relaxed),
-        COUNTS[3].load(Ordering::Relaxed),
-    ]
+pub(crate) fn counts() -> [u64; 5] {
+    std::array::from_fn(|i| COUNTS[i].load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -326,15 +334,17 @@ mod tests {
     #[test]
     fn priority_ordering_stays_within_d3d12_guaranteed_range() {
         let min = D3D12_RESIDENCY_PRIORITY_MINIMUM.0 as u32;
+        let lowest = Priority::Lowest.raw().0 as u32;
         let low = Priority::Low.raw().0 as u32;
         let normal = D3D12_RESIDENCY_PRIORITY_NORMAL.0 as u32;
         let elevated = Priority::Elevated.raw().0 as u32;
         let critical = Priority::Critical.raw().0 as u32;
         let max = D3D12_RESIDENCY_PRIORITY_MAXIMUM.0 as u32;
 
+        assert_eq!(lowest, min);
         assert_eq!(low, D3D12_RESIDENCY_PRIORITY_LOW.0 as u32);
         assert_eq!(critical, D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
-        assert!(min < low);
+        assert!(lowest < low);
         assert!(low < normal);
         assert!(normal < elevated);
         assert!(elevated < critical);
@@ -432,6 +442,6 @@ mod tests {
         assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
         assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
         assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
-        assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
+        assert_eq!(after[super::FAILED] - before[super::FAILED], 0, "no SetResidencyPriority errors expected");
     }
 }

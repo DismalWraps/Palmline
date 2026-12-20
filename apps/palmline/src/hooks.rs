@@ -10,7 +10,8 @@
 //!   ultrawide output
 //! - memory: [`heaps`] (the write-combined heap, the alias pool, the range
 //!   allocator, ray-tracing structure memory), [`record_set`] (the record
-//!   sets' overflow guard), [`pager`] (the streaming pager replaced),
+//!   sets' overflow guard), [`record_pool`] (the draw records' pool four
+//!   times its size), [`pager`] (the streaming pager replaced),
 //!   [`wcheap`] (the write-combined heap's write windows)
 //! - the frame: [`phases`] (render phases, the in-game tick, Reflex, the
 //!   frame wait), [`tables`] (global and transient descriptor tables, the
@@ -22,13 +23,18 @@
 //! - the world: [`world`] (streamed textures' bands, settings, rain, LOD,
 //!   first person), [`streaming`] (mip streaming's decisions, video planes)
 //! - the picture: [`dof`] (the depth of field, switched while the title runs)
+//! - the title's own limits: [`scene_queue`] (the scene queue moved out of
+//!   `.data` with room behind it), [`constant_heap`] (an overflow for the
+//!   shader constants' heap when it is full)
 //! - the title's own faults: [`title_guards`] (a pool scan's null bounds,
 //!   a load phase's racing workers, a watchdog's break, an object already
-//!   gone at the world's teardown, a ground check with no contacts list)
+//!   gone at the world's teardown, a ground check with no contacts list,
+//!   a job whose object was destroyed while queued)
 //! - the streets: [`population`] (fewer people and cars, switched while the
 //!   title runs)
 
 mod audio;
+mod constant_heap;
 mod dof;
 mod fence_wait;
 mod files;
@@ -39,7 +45,9 @@ mod mod_tick;
 mod pager;
 mod phases;
 mod population;
+mod record_pool;
 mod record_set;
+mod scene_queue;
 mod streaming;
 mod tables;
 mod title_fixes;
@@ -50,6 +58,7 @@ mod world;
 
 // What the rest of the crate takes from here (`crate::hooks::...`).
 pub use audio::{audio_mix_unlock, spatial_audio_init};
+pub use constant_heap::constant_heap;
 #[cfg(feature = "diagnostics")]
 pub use audio::speech;
 pub use dof::depth_of_field;
@@ -64,14 +73,17 @@ pub(crate) use phases::ingame_tick_hooked;
 pub use pager::{stream_pager, streamed_final};
 pub use phases::{frame_wait, phase_queue_wait, reflex, render_phases, render_phases_create};
 pub use population::population;
+pub use record_pool::record_pool;
 pub use record_set::record_set_guard;
+pub use scene_queue::scene_queue;
 pub use streaming::video_planes;
 #[cfg(feature = "diagnostics")]
 pub use streaming::mip_counts;
 pub use tables::{descriptor_tables, global_tables, view_pool_free};
 pub use title_fixes::{fast_turns, full_pool, leaving, model_info};
 pub use title_guards::{
-    child_guard, frame_batch_take, frame_pool_wait, fw_pool_worker, ground_check, pool_bounds, stall_break, worker_pools, world_unload,
+    child_guard, frame_batch_take, frame_flip, frame_pool_wait, fw_pool_worker, ground_check, pool_bounds, stale_jobs, stall_break,
+    worker_pools, world_unload,
 };
 pub use upscaler::{camera_source, frame_reset_for_hud, own_upscaler_sizes, upscaler_mode, upscaler_mode_pick_only};
 pub(crate) use upscaler::title_tls_block;

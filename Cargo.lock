@@ -655,6 +655,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "palmline-mod-speedometer"
+version = "0.1.0"
+dependencies = [
+ "palmline-sdk",
+]
+
+[[package]]
 name = "palmline-modhost"
 version = "0.1.0"
 dependencies = [

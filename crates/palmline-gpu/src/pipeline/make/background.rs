@@ -223,10 +223,43 @@ fn keep_on() -> bool {
 pub(super) const KEEP_FLOOR: u64 = 8 << 30;
 
 /// Whether the background keeps the next one it makes: asked for (`on`),
-/// the memory `left` known and over [`KEEP_FLOOR`], and the drawn
-/// pipelines' guard on the commit headroom not tripped (`commit_low`).
-pub(super) fn may_keep(on: bool, left: Option<u64>, commit_low: bool) -> bool {
-    on && !commit_low && left.is_some_and(|left| left > KEEP_FLOOR)
+/// the memory `left` known and over [`KEEP_FLOOR`], the drawn pipelines'
+/// guard on the commit headroom not tripped (`commit_low`), and the card
+/// not short of room (`card_low`, [`card_low`]).
+pub(super) fn may_keep(on: bool, left: Option<u64>, commit_low: bool, card_low: bool) -> bool {
+    on && !commit_low && !card_low && left.is_some_and(|left| left > KEEP_FLOOR)
+}
+
+/// The card's room under its target (`crate::cardmem::headroom`) below which
+/// the background keeps no more pipelines resident: a kept pipeline's code
+/// lies in the card's memory outside the layer's pools (`residency`), some
+/// 55 to 95 KB each, so tens of thousands of them fill a card whose budget
+/// is already reached (seen on an Arc B580 under Linux, where the budget
+/// fell from 9.5 to 7.3 GB while the kept count grew). Default 1 GiB;
+/// `PALMLINE_PIPELINE_KEEP_CARD_MB=<MB>` sets it, `0` turns the check off.
+pub(super) const KEEP_CARD_FLOOR_MB: u64 = 1024;
+
+/// `PALMLINE_PIPELINE_KEEP_CARD_MB`: a number of MB (`0`: no check); unset
+/// or not a number: [`KEEP_CARD_FLOOR_MB`].
+pub(super) fn parse_card_floor(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(KEEP_CARD_FLOOR_MB) << 20
+}
+
+fn card_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| parse_card_floor(std::env::var("PALMLINE_PIPELINE_KEEP_CARD_MB").ok().as_deref()))
+}
+
+/// Whether the card's room under its target is known and below `floor` (a
+/// `floor` of 0: never). Unknown room (no figures from the system) is no
+/// sign of a full card, as for the layer's other users of it.
+pub(super) fn card_short(floor: u64, headroom: Option<u64>) -> bool {
+    floor != 0 && headroom.is_some_and(|h| h < floor)
+}
+
+fn card_low() -> bool {
+    let floor = card_floor();
+    floor != 0 && card_short(floor, crate::cardmem::headroom())
 }
 
 thread_local! {
@@ -243,9 +276,19 @@ pub(super) fn keeps_here() -> bool {
 /// Decides, on a background worker, whether the graphics pipeline it makes
 /// next is kept resident ([`may_keep`]), with the memory `left`.
 pub(super) fn keep_next(computes: bool, left: Option<u64>) {
+    let card = !computes && keep_on() && card_low();
     let keep = !computes
-        && may_keep(keep_on(), left, super::residency::DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-    if !keep && !computes && keep_on() && !STOPPED_KEEPING.swap(true, Ordering::Relaxed) {
+        && may_keep(keep_on(), left, super::residency::DRAWN_COMMIT_LOW.load(Ordering::Relaxed), card);
+    if card {
+        if !STOPPED_FOR_CARD.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                kept = KEPT.load(Ordering::Relaxed),
+                floor_mb = card_floor() >> 20,
+                "pipelines: the background keeps no more resident while the card's memory is short of room \
+                 (PALMLINE_PIPELINE_KEEP_CARD_MB; those made meanwhile are released to their blobs)"
+            );
+        }
+    } else if !keep && !computes && keep_on() && !STOPPED_KEEPING.swap(true, Ordering::Relaxed) {
         tracing::info!(
             kept = KEPT.load(Ordering::Relaxed),
             left_mb = left.map(|l| l >> 20),
@@ -258,6 +301,10 @@ pub(super) fn keep_next(computes: bool, left: Option<u64>) {
 
 /// The background stopped keeping pipelines for memory once (said once).
 static STOPPED_KEEPING: AtomicBool = AtomicBool::new(false);
+
+/// The background passed over keeping pipelines for the card's room once
+/// (said once; it keeps again when the card has room).
+static STOPPED_FOR_CARD: AtomicBool = AtomicBool::new(false);
 
 /// Graphics pipelines the background made and kept resident.
 pub(super) static KEPT: AtomicU64 = AtomicU64::new(0);
@@ -461,8 +508,8 @@ pub(super) fn set_own_io_priority(low: bool) {
 #[cfg(test)]
 mod tests {
     use super::{
-        COLD_FROM, KEEP_FLOOR, cold_world_load, compiled_mostly, lane, may_keep, parse_background, parse_cold,
-        parse_keep, workers_for,
+        COLD_FROM, KEEP_CARD_FLOOR_MB, KEEP_FLOOR, card_short, cold_world_load, compiled_mostly, lane, may_keep,
+        parse_background, parse_card_floor, parse_cold, parse_keep, workers_for,
     };
     use crate::pipeline::make::workers::{BACKGROUND, QUEUED};
 
@@ -482,11 +529,26 @@ mod tests {
     #[test]
     fn the_background_keeps_while_the_memory_left_is_over_its_floor() {
         assert!(parse_keep(None) && parse_keep(Some("1")) && !parse_keep(Some(" OFF ")) && !parse_keep(Some("0")));
-        assert!(may_keep(true, Some(KEEP_FLOOR + 1), false));
-        assert!(!may_keep(true, Some(KEEP_FLOOR), false));
-        assert!(!may_keep(true, None, false), "unknown: released");
-        assert!(!may_keep(true, Some(64 << 30), true), "the commit guard tripped");
-        assert!(!may_keep(false, Some(64 << 30), false));
+        assert!(may_keep(true, Some(KEEP_FLOOR + 1), false, false));
+        assert!(!may_keep(true, Some(KEEP_FLOOR), false, false));
+        assert!(!may_keep(true, None, false, false), "unknown: released");
+        assert!(!may_keep(true, Some(64 << 30), true, false), "the commit guard tripped");
+        assert!(!may_keep(false, Some(64 << 30), false, false));
+        assert!(!may_keep(true, Some(64 << 30), false, true), "the card is short of room");
+    }
+
+    #[test]
+    fn the_card_floor_reads_its_switch_and_holds_unknown_room_as_room() {
+        assert_eq!(parse_card_floor(None), KEEP_CARD_FLOOR_MB << 20);
+        assert_eq!(parse_card_floor(Some("512")), 512 << 20);
+        assert_eq!(parse_card_floor(Some(" 0 ")), 0);
+        assert_eq!(parse_card_floor(Some("lots")), KEEP_CARD_FLOOR_MB << 20);
+        let floor = 1 << 30;
+        assert!(card_short(floor, Some(0)), "a card at its target");
+        assert!(card_short(floor, Some(floor - 1)));
+        assert!(!card_short(floor, Some(floor)));
+        assert!(!card_short(floor, None), "no figures: no sign of a full card");
+        assert!(!card_short(0, Some(0)), "0: the check is off");
     }
 
     #[test]

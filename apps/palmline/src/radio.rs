@@ -38,6 +38,14 @@
 //!   that station plays. When that cannot go in, the radio plays on
 //!   Palmline's own output as without the switch. Its row shows our own
 //!   icon there unless `PALMLINE_RADIO_WHEEL_ICON=0` (`radio_menu::icon`).
+//! - The spoken DJ (`palmline_radio::speech`): off for every station unless
+//!   F1 > Mod settings turns it on for one (`radio_dj.<station>` in the
+//!   menu's file, or `PALMLINE_RADIO_DJ_VOICE` for all); Piper and the voices
+//!   where `PALMLINE_RADIO_PIPER` / `PALMLINE_RADIO_VOICES` (or the menu
+//!   file's `radio_piper` / `radio_voices`) say, else in the radio folder's
+//!   `_voice`. The language "auto" is Palmline's language (the one the game
+//!   is given). While a station's DJ speaks, the game's clock is read every
+//!   half minute for its time of day ([`CLOCK`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -45,6 +53,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use palmline_gpu::overlay::{self, look::card::Card};
 use palmline_hle::modules::gameinput;
+use palmline_radio::lines::{Kind, Lang};
+use palmline_radio::speech::{self, Choice};
 use palmline_radio::{Notice, Output, Radio, Settings};
 
 /// The key unless `PALMLINE_RADIO_KEY` names another: `.`, which neither
@@ -58,8 +68,54 @@ pub(crate) const VOLUME: (&str, &str) = ("PALMLINE_RADIO_VOLUME", "radio_volume"
 pub(crate) const DJ_EVERY: (&str, &str) = ("PALMLINE_RADIO_DJ_EVERY", "radio_dj_every");
 pub(crate) const KEY: (&str, &str) = ("PALMLINE_RADIO_KEY", "radio_key");
 pub(crate) const GAME_RADIO: (&str, &str) = ("PALMLINE_RADIO_GAME_RADIO", "radio_game_radio");
-const SWITCHES: [(&str, &str); 7] =
-    [ON, VOLUME, DJ_EVERY, KEY, GAME_RADIO, crate::radio_menu::IN_MENU, crate::radio_menu::icon::SWITCH];
+pub(crate) const PIPER: (&str, &str) = ("PALMLINE_RADIO_PIPER", "radio_piper");
+pub(crate) const VOICES: (&str, &str) = ("PALMLINE_RADIO_VOICES", "radio_voices");
+pub(crate) const VOICE_EN: (&str, &str) = ("PALMLINE_RADIO_VOICE_EN", "radio_voice_en");
+pub(crate) const VOICE_DE: (&str, &str) = ("PALMLINE_RADIO_VOICE_DE", "radio_voice_de");
+pub(crate) const DUCK: (&str, &str) = ("PALMLINE_RADIO_DUCK_DB", "radio_duck_db");
+/// The broadcast sound over the DJ's lines (on unless `0`).
+pub(crate) const DJ_FX: (&str, &str) = ("PALMLINE_RADIO_DJ_FX", "radio_dj_fx");
+/// The speaker of a voice of many people (`de_DE-mls-medium`), by its number.
+pub(crate) const DJ_SPEAKER: (&str, &str) = ("PALMLINE_RADIO_DJ_SPEAKER", "radio_dj_speaker");
+/// The spoken DJ for every station alike; each station's own is the menu file's
+/// [`DJ_STATION`]`<station>`.
+pub(crate) const DJ_VOICE: (&str, &str) = ("PALMLINE_RADIO_DJ_VOICE", "radio_dj_voice");
+pub(crate) const DJ_STATION: &str = "radio_dj.";
+const SWITCHES: [(&str, &str); 15] = [
+    ON,
+    VOLUME,
+    DJ_EVERY,
+    KEY,
+    GAME_RADIO,
+    crate::radio_menu::IN_MENU,
+    crate::radio_menu::icon::SWITCH,
+    PIPER,
+    VOICES,
+    VOICE_EN,
+    VOICE_DE,
+    DUCK,
+    DJ_VOICE,
+    DJ_FX,
+    DJ_SPEAKER,
+];
+
+/// The menu file's key of a station's spoken DJ (`=` would end the key: `_` instead).
+pub(crate) fn dj_key(station: &str) -> String {
+    format!("{DJ_STATION}{}", station.replace(['=', '\r', '\n'], "_"))
+}
+
+/// A station's spoken DJ as set: `PALMLINE_RADIO_DJ_VOICE` for all, else its own in the menu file; off.
+pub(crate) fn station_choice(station: &str) -> Choice {
+    if let Some(c) = switch(DJ_VOICE.0).and_then(|v| Choice::parse(&v)) {
+        return c;
+    }
+    palmline_hle::settings::kept(&dj_key(station)).and_then(|v| Choice::parse(&v)).unwrap_or_default()
+}
+
+/// The language "auto" speaks: Palmline's, where the DJ speaks it, else English.
+fn auto_lang() -> Lang {
+    Lang::from_tag(palmline_core::i18n::language()).unwrap_or(Lang::En)
+}
 
 /// The radio object's place in this build, made absolute.
 struct Reader {
@@ -77,6 +133,8 @@ struct Setup {
     root: Option<PathBuf>,
     /// Why the radio cannot play in this run (no data folder, a build it does not know).
     why_not: Option<String>,
+    /// Where the spoken DJ's Piper and voices are (none without a data folder).
+    speech: Option<speech::Config>,
 }
 
 /// What the radio runs with now (the menu changes it).
@@ -87,12 +145,19 @@ pub(crate) struct Wanted {
     pub dj_every: u32,
     pub key: u8,
     pub any: bool,
+    /// How far the songs go down under the DJ, in dB.
+    pub duck_db: u32,
+    /// The DJ's lines made with the broadcast sound.
+    pub dj_fx: bool,
 }
 
 static SETUP: OnceLock<Setup> = OnceLock::new();
 static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
 static RADIO: Mutex<Option<Arc<Radio>>> = Mutex::new(None);
 static READER: OnceLock<Reader> = OnceLock::new();
+/// The game's command that answers the hour of its clock (`GET_CLOCK_HOURS`), checked against
+/// this build's image; read while a station's DJ speaks, for its time of day.
+static CLOCK: OnceLock<usize> = OnceLock::new();
 /// Why the radio does not run in this build, for the key's notice.
 static UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 /// The last state logged (bits: vehicle, on, station; 0xFF none yet, 0xFE the check failed).
@@ -132,20 +197,41 @@ pub fn start(blake3_hex: &str, base: usize, size: usize, data_dir: &Path) {
     let settings = Settings::read(|name| if name == ON.0 { None } else { switch(name) }, Some(data_dir));
     let on = !palmline_radio::off_asked(switch(ON.0).as_deref());
     let key = key_of(switch(KEY.0));
-    let mut wanted = Wanted { on, volume: palmline_radio::VOLUME, dj_every: palmline_radio::DJ_EVERY, key, any: false };
+    let mut wanted = Wanted {
+        on,
+        volume: palmline_radio::VOLUME,
+        dj_every: palmline_radio::DJ_EVERY,
+        key,
+        any: false,
+        duck_db: palmline_radio::DUCK_DB,
+        dj_fx: true,
+    };
     let settings = match settings {
-        Ok(s) => {
-            wanted = Wanted { volume: s.volume, dj_every: s.dj_every, any: s.ignore_game_radio, ..wanted };
+        Ok(mut s) => {
+            wanted = Wanted {
+                volume: s.volume,
+                dj_every: s.dj_every,
+                any: s.ignore_game_radio,
+                duck_db: s.duck_db,
+                dj_fx: s.speech.fx,
+                ..wanted
+            };
+            s.speech.auto_lang = auto_lang();
             s
         }
         Err(why) => {
             tracing::info!("radio: {why}");
-            let _ = SETUP.set(Setup { root: None, why_not: Some(why) });
+            let _ = SETUP.set(Setup { root: None, why_not: Some(why), speech: None });
             *lock(&WANTED) = Some(wanted);
             return;
         }
     };
     *lock(&WANTED) = Some(wanted);
+    if let Ok(list) = crate::hooks::verified_commands(blake3_hex, base, size)
+        && let Some(v) = list.iter().find(|v| v.hash == palmline_game::commands::GET_CLOCK_HOURS)
+    {
+        let _ = CLOCK.set(v.address);
+    }
     let state = palmline_game::hooks::hooks(blake3_hex)
         .and_then(|h| h.radio_state)
         .filter(|r| r.object % 8 == 0 && r.object + 8 <= size && r.vtable + 8 <= size);
@@ -154,7 +240,11 @@ pub fn start(blake3_hex: &str, base: usize, size: usize, data_dir: &Path) {
         (_, false) => Some("the in-game tick is not hooked for this build"),
         _ => None,
     };
-    let _ = SETUP.set(Setup { root: Some(settings.root.clone()), why_not: why_not.map(str::to_owned) });
+    let _ = SETUP.set(Setup {
+        root: Some(settings.root.clone()),
+        why_not: why_not.map(str::to_owned),
+        speech: Some(settings.speech.clone()),
+    });
     if let Some(r) = state.filter(|_| why_not.is_none()) {
         let _ = READER.set(Reader {
             base,
@@ -198,6 +288,7 @@ pub fn start(blake3_hex: &str, base: usize, size: usize, data_dir: &Path) {
 /// Starts the radio's threads with `settings`, gives it the key `key` and logs what plays.
 fn launch(settings: Settings, key: u8) -> Result<(), String> {
     let (dir, dj_every, volume, any) = (settings.root.clone(), settings.dj_every, settings.volume, settings.ignore_game_radio);
+    let speech_config = settings.speech.clone();
     let output = crate::radio_menu::feed().map_or(Output::System, Output::Game);
     let radio = Radio::start_with(settings, notify, output)?;
     let heard = if radio.in_game() {
@@ -215,6 +306,22 @@ fn launch(settings: Settings, key: u8) -> Result<(), String> {
         radio.picked().map_or_else(|| "off".to_owned(), |n| format!("\"{n}\"")),
         if dj_every == 0 { "never".to_owned() } else { dj_every.to_string() },
     );
+    let mut speaking = Vec::new();
+    for name in radio.names() {
+        let choice = station_choice(name);
+        radio.set_dj_voice(name, choice);
+        if choice != Choice::Off {
+            speaking.push(format!("\"{name}\" ({})", choice.as_text()));
+        }
+    }
+    if !speaking.is_empty() {
+        tracing::info!(
+            "radio: the DJ speaks on {}; its lines are made in the background (Piper {}, voices in {})",
+            speaking.join(", "),
+            speech_config.piper.display(),
+            speech_config.voices.display()
+        );
+    }
     *lock(&RADIO) = Some(Arc::new(radio));
     gameinput::set_app_key_vk(key);
     Ok(())
@@ -261,9 +368,14 @@ pub(crate) fn tick() {
         }
     }
     let Some(radio) = radio else { return };
+    game_hour(&radio);
     let (vehicle, on, _) = state.unwrap_or((0, false, false));
     if in_game {
-        radio.game(crate::radio_menu::tick(Some(&*radio)).unwrap_or(false), false);
+        // Heard while the game plays our station; the DJ's turns wait while
+        // that is only a car in the world (the player on foot beside it).
+        let (heard, players) = crate::radio_menu::tick(Some(&*radio)).unwrap_or((false, false));
+        radio.game(heard, false);
+        radio.set_listening(players && vehicle != 0);
     } else {
         radio.game(vehicle != 0, on);
     }
@@ -289,6 +401,33 @@ pub(crate) fn tick() {
             ),
         }
     }
+}
+
+/// How often the game's clock is read while a station's DJ speaks.
+const CLOCK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// On the update thread after the tick: the hour of the game's clock for the
+/// DJ's time of day, every [`CLOCK_EVERY`] while a station's DJ speaks and the
+/// build's command is checked; an answer out of 0 to 23 is not taken.
+fn game_hour(radio: &Radio) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let Some(&handler) = CLOCK.get() else { return };
+    if !radio.dj_speaks() {
+        return;
+    }
+    {
+        let mut last = lock(&LAST);
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < CLOCK_EVERY) {
+            return;
+        }
+        *last = Some(now);
+    }
+    // SAFETY: a handler of `GET_CLOCK_HOURS` (no slots, one int answer) the
+    // running image proved at the start, on the title's update thread right
+    // after its in-game tick, as the multiplayer world's clock reads it.
+    let hour = unsafe { palmline_modhost::command::call(handler, &[], 1) }.ok().map(|r| r[0] as u32 as i32);
+    radio.set_game_hour(hour.filter(|h| (0..24).contains(h)).map(|h| h as u8));
 }
 
 // ------------------------------------------------------------------ the menu
@@ -355,7 +494,12 @@ pub(crate) fn set_on(on: bool) -> Option<String> {
         gameinput::set_app_key_vk(w.key);
         return Some(palmline_core::i18n::text("radio.unavailable").to_owned());
     }
-    let settings = Settings { root, dj_every: w.dj_every, volume: w.volume, ignore_game_radio: w.any };
+    let mut speech = setup.speech.clone().unwrap_or_else(|| speech::Config::in_root(&root));
+    speech.auto_lang = auto_lang();
+    speech.voice_en = switch(VOICE_EN.0);
+    speech.voice_de = switch(VOICE_DE.0);
+    speech.fx = w.dj_fx;
+    let settings = Settings { root, dj_every: w.dj_every, volume: w.volume, ignore_game_radio: w.any, duck_db: w.duck_db, speech };
     let spawned = std::thread::Builder::new().name("radio: start".into()).spawn(move || {
         // Turned off again meanwhile: nothing starts.
         if !lock(&WANTED).is_some_and(|w| w.on) {
@@ -441,6 +585,109 @@ pub(crate) fn set_key(vk: u8) {
     let name = gameinput::key_name(vk);
     palmline_hle::settings::ask_kept(KEY.1, (vk != DEFAULT_KEY).then_some(name.as_str()));
     tracing::info!("radio: {name} picks the next station (F1 > Mods)");
+}
+
+/// The spoken DJ as F1 > Mod settings shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DjStatus {
+    /// Each station and whether its DJ speaks (the running radio's stations, else the folder's).
+    pub stations: Vec<(String, Choice)>,
+    /// `PALMLINE_RADIO_DJ_VOICE` (or its key in the menu's file) sets all.
+    pub fixed_all: bool,
+    pub piper: PathBuf,
+    pub piper_found: bool,
+    pub voices_dir: PathBuf,
+    /// The voices found of English and of German, and the one each speaks with.
+    pub voices: [(Vec<String>, Option<String>); 2],
+    /// How far the lines are, while the radio runs.
+    pub progress: Option<speech::Status>,
+}
+
+/// What the menu shows of the spoken DJ; none before [`start`] or without a radio folder.
+pub(crate) fn dj_status() -> Option<DjStatus> {
+    let setup = SETUP.get()?;
+    let root = setup.root.as_ref()?;
+    let config = setup.speech.clone().unwrap_or_else(|| speech::Config::in_root(root));
+    let radio = running();
+    let names: Vec<String> = match &radio {
+        Some(r) => r.names().to_vec(),
+        None => palmline_radio::scan::stations(root).into_iter().map(|s| s.name).collect(),
+    };
+    let stations = names.into_iter().map(|n| (n.clone(), station_choice(&n))).collect();
+    let found = speech::voices(&config.voices);
+    let mut now = config.clone();
+    now.voice_en = switch(VOICE_EN.0);
+    now.voice_de = switch(VOICE_DE.0);
+    let of = |lang: Lang| {
+        let names: Vec<String> = found.iter().filter(|v| v.lang == lang).map(|v| v.name.clone()).collect();
+        (names, speech::voice_for(&now, &found, lang).map(|v| v.name.clone()))
+    };
+    Some(DjStatus {
+        stations,
+        fixed_all: switch(DJ_VOICE.0).is_some(),
+        piper_found: speech::program(&config.piper).is_some(),
+        piper: config.piper.clone(),
+        voices_dir: config.voices.clone(),
+        voices: [of(Lang::En), of(Lang::De)],
+        progress: radio.map(|r| r.speech_status()),
+    })
+}
+
+/// Whether the DJ of `station` speaks, and in which language, at once; kept.
+pub(crate) fn set_dj_voice(station: &str, choice: Choice) {
+    palmline_hle::settings::ask_kept(&dj_key(station), (choice != Choice::Off).then_some(choice.as_text()));
+    if let Some(r) = running() {
+        r.set_dj_voice(station, choice);
+    }
+    tracing::info!("radio: \"{station}\": the DJ speaks {} (F1 > Mods)", choice.as_text());
+}
+
+/// The voice the DJ speaks `lang` with (a voice file's name), at once; kept.
+pub(crate) fn set_voice(lang: Lang, name: &str) {
+    let key = if lang == Lang::En { VOICE_EN.1 } else { VOICE_DE.1 };
+    palmline_hle::settings::ask_kept(key, Some(name));
+    if let Some(r) = running() {
+        r.set_voice(lang, Some(name));
+    }
+    tracing::info!("radio: the DJ speaks {} with {name} (F1 > Mods)", lang.tag());
+}
+
+/// How far the songs go down under the DJ, in dB, from the next line on; kept.
+pub(crate) fn set_duck(db: u32) {
+    let db = db.clamp(palmline_radio::DUCK_LEAST, palmline_radio::DUCK_MOST);
+    if change(|w| w.duck_db = db).is_none() {
+        return;
+    }
+    if let Some(r) = running() {
+        r.set_duck_db(db);
+    }
+    let text = db.to_string();
+    palmline_hle::settings::ask_kept(DUCK.1, (db != palmline_radio::DUCK_DB).then_some(text.as_str()));
+    tracing::info!("radio: the songs go down {db} dB under the DJ (F1 > Mods)");
+}
+
+/// Whether the DJ's lines get the broadcast sound, from the next lines made on; kept.
+pub(crate) fn set_dj_fx(on: bool) {
+    if change(|w| w.dj_fx = on).is_none() {
+        return;
+    }
+    if let Some(r) = running() {
+        r.set_dj_fx(on);
+    }
+    palmline_hle::settings::ask_kept(DJ_FX.1, (!on).then_some("0"));
+    tracing::info!("radio: the DJ's broadcast sound {} (F1 > Mods)", if on { "on" } else { "off" });
+}
+
+/// Plays a DJ line of `kind` now, for the menu; the note it shows.
+pub(crate) fn preview(kind: Kind) -> String {
+    let Some(radio) = running() else { return palmline_core::i18n::text("modmenu.radio.preview.off").to_owned() };
+    match radio.preview(kind) {
+        Ok(text) => {
+            tracing::info!("radio: DJ line heard from the menu: {text}");
+            palmline_core::i18n::format("modmenu.radio.preview.playing", &[&text])
+        }
+        Err(why) => palmline_core::i18n::format("modmenu.radio.preview.none", &[&why]),
+    }
 }
 
 /// The player's vehicle (its address, 0 on foot), the radio-on byte and

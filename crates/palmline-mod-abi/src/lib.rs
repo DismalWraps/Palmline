@@ -14,6 +14,14 @@
 //! Versioning: [`ABI_MAJOR`].[`ABI_MINOR`]. A minor version only appends
 //! entries to [`PlmHostV1`]; a mod checks [`PlmHostV1::has`] before it
 //! calls one its host may lack. A major version is a new export name.
+//!
+//! 1.1 appended [`PlmHostV1::phone_message`], 1.2 [`PlmHostV1::draw`] (a
+//! mod's shapes over the game, [`PlmDrawCmd`]), 1.3
+//! [`PlmHostV1::vehicle_wheels`] (a vehicle's wheels as the title holds
+//! them, [`PlmWheels`]) and [`PlmHostV1::hud_hidden`] (why the game's HUD is
+//! away now, `PLM_HUD_*`), 1.4 [`PlmHostV1::vehicle_gears`] (a vehicle's gear
+//! as its gearbox holds it, [`PlmGears`]) and each wheel's own damage
+//! ([`PlmWheel::damage`], [`PLM_WHEEL_DAMAGE`]).
 #![cfg_attr(not(test), no_std)]
 
 use core::ffi::{c_char, c_void};
@@ -21,7 +29,7 @@ use core::ffi::{c_char, c_void};
 /// The major version of this ABI. A change here is a new export name.
 pub const ABI_MAJOR: u16 = 1;
 /// The minor version of this ABI. Only appended host entries change it.
-pub const ABI_MINOR: u16 = 1;
+pub const ABI_MINOR: u16 = 4;
 
 /// The name of the one export, for `GetProcAddress`.
 pub const ENTRY_V1: &str = "palmline_mod_v1";
@@ -113,6 +121,138 @@ pub struct PlmEventData {
     pub a: u64,
     /// Event-specific.
     pub b: u64,
+}
+
+/// [`PlmDrawCmd::kind`]: a box, maybe with round corners or as an outline.
+pub const PLM_DRAW_RECT: u32 = 1;
+/// A ring, a part of one, a disc or a pie.
+pub const PLM_DRAW_ARC: u32 = 2;
+pub const PLM_DRAW_LINE: u32 = 3;
+pub const PLM_DRAW_TRIANGLE: u32 = 4;
+pub const PLM_DRAW_TEXT: u32 = 5;
+/// Not a shape: `x`, `y` (fractions of the safe area, 0 to 1) become the
+/// anchor of the shapes after it.
+pub const PLM_DRAW_ANCHOR: u32 = 6;
+
+/// [`PlmDrawCmd::flags`]: text: `x` is its left edge.
+pub const PLM_DRAW_ALIGN_LEFT: u32 = 0x0;
+/// Text: `x` is its middle.
+pub const PLM_DRAW_ALIGN_CENTER: u32 = 0x1;
+/// Text: `x` is its right edge.
+pub const PLM_DRAW_ALIGN_RIGHT: u32 = 0x2;
+/// Text: the narrow heavy face of the game's headings.
+pub const PLM_DRAW_BOLD: u32 = 0x4;
+/// Arcs and lines: round ends.
+pub const PLM_DRAW_ROUND: u32 = 0x8;
+/// Text: `y` is its top (else its middle).
+pub const PLM_DRAW_TOP: u32 = 0x10;
+/// Text: `y` is its bottom.
+pub const PLM_DRAW_BOTTOM: u32 = 0x20;
+
+/// The most shapes in one list.
+pub const PLM_DRAW_MAX_CMDS: usize = 256;
+/// The most bytes of text in one list.
+pub const PLM_DRAW_MAX_TEXT: usize = 4096;
+/// The most bytes of one text.
+pub const PLM_DRAW_MAX_TEXT_LEN: usize = 128;
+
+/// The wheels [`PlmWheels`] has room for, by `_IS_VEHICLE_TYRE_BURST`'s
+/// numbers: front left, front right, middle left, middle right, rear left,
+/// rear right.
+pub const PLM_WHEELS_MAX: usize = 6;
+/// [`PlmWheel::flags`]: the title's wheel lookup finds the wheel (it is on
+/// the vehicle).
+pub const PLM_WHEEL_PRESENT: u32 = 0x1;
+/// [`PlmWheel::flags`]: [`PlmWheel::tyre_health`] and [`PlmWheel::tyre_max`]
+/// were read.
+pub const PLM_WHEEL_TYRE: u32 = 0x2;
+/// [`PlmWheel::flags`]: [`PlmWheel::damage`] was read (a 1.4 host; a 1.3
+/// host leaves the flag and the field 0).
+pub const PLM_WHEEL_DAMAGE: u32 = 0x4;
+
+/// One wheel of [`PlmWheels`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlmWheel {
+    /// `PLM_WHEEL_*`.
+    pub flags: u32,
+    /// The tyre's health now: 0 flat, [`PlmWheel::tyre_max`] sound.
+    pub tyre_health: f32,
+    /// The tyre's health when sound.
+    pub tyre_max: f32,
+    /// The wheel's own damage, 0 sound to 1 worst: the larger of how bent it
+    /// is and how much of its health it lost (1.4; 0 before).
+    pub damage: f32,
+}
+
+/// A vehicle's wheels ([`PlmHostV1::vehicle_wheels`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlmWheels {
+    /// `size_of::<PlmWheels>()` as the mod built it (in).
+    pub size: u32,
+    /// How many of [`PlmWheels::wheel`] the host filled (out).
+    pub count: u32,
+    pub wheel: [PlmWheel; PLM_WHEELS_MAX],
+}
+
+/// A vehicle's gear as its gearbox holds it ([`PlmHostV1::vehicle_gears`]).
+/// A gear is numbered as a driver counts it: -1 reverse, 0 neither (no
+/// gear of the gearbox's own drives), 1 to [`PlmGears::gears`] forward.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlmGears {
+    /// `size_of::<PlmGears>()` as the mod built it (in).
+    pub size: u32,
+    /// The gear now (out).
+    pub gear: i32,
+    /// The gear it shifts to; the gear now when it does not shift (out).
+    pub next: i32,
+    /// How many forward gears the gearbox has (out).
+    pub gears: u32,
+}
+
+/// [`PlmHostV1::hud_hidden`]: a menu of Palmline's (F1, F2, F8) is open.
+pub const PLM_HUD_MENU: u32 = 0x1;
+/// The game's clock stands while the game ticks: its pause menu, its map.
+pub const PLM_HUD_PAUSED: u32 = 0x2;
+/// The cinematic camera renders.
+pub const PLM_HUD_CINEMATIC: u32 = 0x4;
+/// The gameplay camera does not render: a cut scene, a scripted camera.
+pub const PLM_HUD_CAMERA: u32 = 0x8;
+/// The screen is faded out or fading out.
+pub const PLM_HUD_FADED: u32 = 0x10;
+/// A switch between characters is in progress.
+pub const PLM_HUD_SWITCH: u32 = 0x20;
+/// A loading screen is up.
+pub const PLM_HUD_LOADING: u32 = 0x40;
+
+/// One shape of a mod's list ([`PlmHostV1::draw`]). The place is the game's
+/// picture inset by 4 % at each edge (the safe area); every length is in its
+/// heights ("u"); a point `x`, `y` is in u from the anchor (a point of the
+/// safe area in fractions of it, set by [`PLM_DRAW_ANCHOR`], at first its
+/// top left); angles are degrees from straight up, clockwise. What `w`, `h`,
+/// `a`, `b` are depends on the kind; the C header says it per kind.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlmDrawCmd {
+    /// `PLM_DRAW_RECT` .. `PLM_DRAW_ANCHOR`.
+    pub kind: u32,
+    /// 0xRRGGBBAA.
+    pub rgba: u32,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub a: f32,
+    pub b: f32,
+    /// Text: the offset of its bytes in the list's text.
+    pub text: u32,
+    /// Text: how many bytes.
+    pub text_len: u32,
+    /// `PLM_DRAW_*` flags.
+    pub flags: u32,
+    pub reserved: u32,
 }
 
 pub type PlmEventFn = Option<unsafe extern "C" fn(user: *mut c_void, data: *const PlmEventData)>;
@@ -218,6 +358,39 @@ pub struct PlmHostV1 {
             picture: u64,
         ) -> PlmResult,
     >,
+
+    // 1.2
+    /// The mod's shapes over the game from now on, in place of those it sent
+    /// before: `n_cmds` of [`PlmDrawCmd`] and the text they name. The host
+    /// copies both and checks every value. Game-thread callbacks only.
+    pub draw: Option<
+        unsafe extern "C" fn(
+            this: PlmModHandle,
+            cmds: *const PlmDrawCmd,
+            n_cmds: usize,
+            text: *const c_char,
+            text_len: usize,
+        ) -> PlmResult,
+    >,
+
+    // 1.3
+    /// The wheels of `vehicle` (the game's two-slot handle, as `cmd_call`
+    /// takes it) as the title holds them, read where the title's own
+    /// commands read them. `PLM_E_GONE` when the handle names no vehicle
+    /// now; `PLM_E_UNSUPPORTED` on a game build where the reads are not
+    /// verified. Game-thread callbacks only.
+    pub vehicle_wheels: Option<unsafe extern "C" fn(this: PlmModHandle, vehicle: *const u64, out: *mut PlmWheels) -> PlmResult>,
+    /// Why the game's HUD is away now (`PLM_HUD_*`; 0: it is shown).
+    /// Game-thread callbacks only.
+    pub hud_hidden: Option<unsafe extern "C" fn(this: PlmModHandle, out: *mut u32) -> PlmResult>,
+
+    // 1.4
+    /// The gear of `vehicle` (as [`PlmHostV1::vehicle_wheels`] takes it) as
+    /// its gearbox holds it. `PLM_E_GONE` when the handle names no vehicle
+    /// now; `PLM_E_UNSUPPORTED` on a game build where the read is not
+    /// verified, for a vehicle without a gearbox, or when the gearbox's
+    /// numbers are not a gearbox's. Game-thread callbacks only.
+    pub vehicle_gears: Option<unsafe extern "C" fn(this: PlmModHandle, vehicle: *const u64, out: *mut PlmGears) -> PlmResult>,
 }
 
 /// The most arguments [`PlmHostV1::cmd_call`] takes.
@@ -237,7 +410,14 @@ impl PlmHostV1 {
 /// Every entry a host of version 1.0 has: the size its table is at least.
 pub const HOST_V1_0_SIZE: usize = 184;
 /// Every entry a host of version 1.1 has ([`PlmHostV1::phone_message`] appended).
-pub const HOST_V1_1_SIZE: usize = core::mem::size_of::<PlmHostV1>();
+pub const HOST_V1_1_SIZE: usize = 192;
+/// Every entry a host of version 1.2 has ([`PlmHostV1::draw`] appended).
+pub const HOST_V1_2_SIZE: usize = 200;
+/// Every entry a host of version 1.3 has ([`PlmHostV1::vehicle_wheels`] and
+/// [`PlmHostV1::hud_hidden`] appended).
+pub const HOST_V1_3_SIZE: usize = 216;
+/// Every entry a host of version 1.4 has ([`PlmHostV1::vehicle_gears`] appended).
+pub const HOST_V1_4_SIZE: usize = core::mem::size_of::<PlmHostV1>();
 
 /// What the mod returns. It stays valid until `on_unload` returns.
 #[repr(C)]
@@ -274,7 +454,15 @@ const _: () = {
     assert!(offset_of!(PlmHostV1, log) == 64);
     assert!(offset_of!(PlmHostV1, key_down) == 176);
     assert!(offset_of!(PlmHostV1, phone_message) == HOST_V1_0_SIZE);
-    assert!(size_of::<PlmHostV1>() == 192);
+    assert!(offset_of!(PlmHostV1, draw) == HOST_V1_1_SIZE);
+    assert!(offset_of!(PlmHostV1, vehicle_wheels) == HOST_V1_2_SIZE);
+    assert!(offset_of!(PlmHostV1, vehicle_gears) == HOST_V1_3_SIZE);
+    assert!(size_of::<PlmHostV1>() == 224);
+    assert!(size_of::<PlmGears>() == 16);
+    assert!(size_of::<PlmWheel>() == 16);
+    assert!(size_of::<PlmWheels>() == 8 + 16 * PLM_WHEELS_MAX);
+    assert!(size_of::<PlmDrawCmd>() == 48);
+    assert!(offset_of!(PlmDrawCmd, text) == 32);
 };
 
 #[cfg(test)]

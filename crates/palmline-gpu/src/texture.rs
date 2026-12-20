@@ -86,6 +86,46 @@ unsafe impl Sync for Through {}
 /// The copy buffers of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 
+/// Brackets an alias copy's `write` of the placed view's texture with two
+/// barriers `record` takes. The copy can follow a shader read of the
+/// texture in an earlier list of the same submission: those reads are
+/// ordered before the write (write after read), and the write is made
+/// visible to the shader reads that follow (read after write), out of the
+/// copy's caches (on AMD it can stay in L2, and later reads see old
+/// texels). Over every subresource, in the common layout the texture rests
+/// in, which they leave as it is.
+fn alias_writes(mut record: impl FnMut(D3D12_TEXTURE_BARRIER), write: impl FnOnce()) {
+    let barrier = |sync_before, sync_after, access_before, access_after| D3D12_TEXTURE_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+        LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+        Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE { IndexOrFirstMipLevel: u32::MAX, ..Default::default() },
+        Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        ..Default::default()
+    };
+    let (shading, copy) = (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY);
+    let (read, dest) = (D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
+    record(barrier(shading, copy, read, dest));
+    write();
+    record(barrier(copy, shading, dest, read));
+}
+
+/// Whether [`alias`] brackets its copies into the placed view's texture
+/// ([`alias_writes`]): unless `PALMLINE_ALIAS_COPY_BARRIERS` is `0`. Read once.
+fn alias_copy_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::asked("PALMLINE_ALIAS_COPY_BARRIERS").unwrap_or(true);
+        if !on {
+            tracing::info!("alias copies: no barriers around the copies into a placed view (PALMLINE_ALIAS_COPY_BARRIERS=0)");
+        }
+        on
+    })
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
@@ -284,15 +324,67 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+        let copies = || {
+            for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
+        };
+        if alias_copy_barriers() {
+            let record = |mut barrier: D3D12_TEXTURE_BARRIER| {
+                // SAFETY: a borrowed pointer: the barrier's ManuallyDrop field
+                // never releases it, and `to` lives through the call.
+                barrier.pResource = std::mem::transmute_copy(to);
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: &barrier },
+                };
+                // SAFETY: an open list, the group and its barrier live for the call.
+                list.list7.Barrier(&[group]);
+            };
+            alias_writes(record, copies);
+        } else {
+            copies();
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
     list.keep(buffer);
     true
+}
+
+#[cfg(test)]
+mod alias_write_tests {
+    use super::alias_writes;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn the_copies_into_a_placed_view_are_ordered_after_reads_and_before_them() {
+        use std::cell::Cell;
+        // One part or several, bracketed once.
+        for parts in [1, 6] {
+            let writes = Cell::new(0);
+            let mut seen = Vec::new();
+            alias_writes(
+                |b| {
+                    assert_eq!([b.LayoutBefore, b.LayoutAfter], [D3D12_BARRIER_LAYOUT_COMMON; 2]);
+                    assert_eq!(b.Subresources.IndexOrFirstMipLevel, u32::MAX);
+                    assert_eq!(b.Subresources.NumMipLevels, 0);
+                    assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
+                    seen.push((writes.get(), b.SyncBefore, b.SyncAfter, b.AccessBefore, b.AccessAfter));
+                },
+                || {
+                    for _ in 0..parts {
+                        writes.set(writes.get() + 1);
+                    }
+                },
+            );
+            let (shading, copy) = (D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COPY);
+            let (read, dest) = (D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_COPY_DEST);
+            assert_eq!(seen, [(0, shading, copy, read, dest), (parts, copy, shading, dest, read)]);
+        }
+    }
 }
 
 #[cfg(test)]

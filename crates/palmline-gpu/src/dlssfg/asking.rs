@@ -118,6 +118,10 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    // Intel's frame generation, asked for the run, stands in for the others.
+    if let Some(said) = crate::xefg::status() {
+        return said;
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -194,7 +198,7 @@ const ANY_RATE: &str = "PALMLINE_FG_ANY_RATE";
 /// 5070 Ti: 45 shown, 15 played, against 43 played without generation). At
 /// least 1 (2x, when asked). For every generator that picks a count: NGX's,
 /// AMD's, the layer's own and DittoSR's here, Streamline's in
-/// `crate::slfg`; XeSS's makes 2x only, which the hold never takes away.
+/// `crate::slfg`, Intel's XeSS in `crate::xefg`.
 /// `PALMLINE_FG_ANY_RATE=1`, or a refresh Windows does not say, leaves the
 /// count as asked.
 pub(crate) fn display_most() -> u32 {

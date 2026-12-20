@@ -20,7 +20,7 @@ Stock `palmline` only supported keyboard-as-gamepad buttons with no mouse input.
 | Action | Default Key / Mouse Button | Xbox Equivalent |
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
-| **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L` by default; rebindable in F1 → Controls)* | Right Stick |
+| **Camera Look / Aim** | **Mouse Movement** *(no key by default; keys can be bound in F1 → Controls or as `right_stick_*` in `controls.ini`)* | Right Stick |
 | **Mouse as Right Stick (minigames)** | Hold `Alt` | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
@@ -37,7 +37,7 @@ Stock `palmline` only supported keyboard-as-gamepad buttons with no mouse input.
 | **Cycle Weapons / D-Pad Left-Right** | **Mouse Scroll Wheel** | D-Pad Left / Right |
 | **Look Behind** | `C` | Right Stick Click (`R3`) |
 | **Focus / Special** | `CapsLock` *(default; configurable as `focus` in `controls.ini`)* | Left + Right Stick Click (`LS+RS`) |
-| **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
+| **Phone / D-Pad** | `T` (Classic PC), `Up` or `1` for phone; the arrow keys and `1` `2` `3` `4` for D-pad Up / Down / Left / Right | D-Pad Up / Down / Left / Right |
 | **Map** | `M` or `V` | View |
 | **Pause** | `Esc` or `P` | Menu |
 | **Palmline Settings Menu** ([f1-menu.md](f1-menu.md)) | **`F1`** | `View` + `Menu` |
@@ -76,7 +76,7 @@ In **F1 → Controls**, mouse sensitivity, invert Y, wheel direction and vehicle
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights. While the weapon / item wheel key (`Tab`) is held they keep their on-foot action, so `Tab` + `Q` switches the wheel's panel (RB) on a bike or in a car as it does on foot. For NOS in a boost-equipped vehicle, try the horn key (`G` by default in Classic PC). It sends left-stick click (`LS`) at the wheel; rebind `horn` in `controls.ini` to change it.
 
-- **Pilot-seat flight keys** (Classic PC, configurable with the flight bindings in `controls.ini`). Hold `W` to accelerate or climb in a helicopter and `S` to brake or descend. `A` / `D` work the rudder. To take off in a plane, build speed with `W` and keep it held while pulling the nose up with `Num5` or `K`. `Num8` / `I` lower the nose. `Num4` / `J` and `Num6` / `L` roll left and right. `Num+` / `Num-` are alternate throttle keys and `Num7` / `Num9` are alternate rudder keys. `Space` / `Num0` fire and `G` toggles the landing gear. Turn NumLock on to use the numpad. Mouse buttons keep their trigger inputs unless a flight binding claims them. Set `flight_mouse = 1` (or `PALMLINE_FLIGHT_MOUSE=1`) to control pitch and roll with the mouse in the pilot seat.
+- **Pilot-seat flight keys** (Classic PC, configurable with the flight bindings in `controls.ini`). Hold `W` to accelerate or climb in a helicopter and `S` to brake or descend. `A` / `D` work the rudder. To take off in a plane, build speed with `W` and keep it held while pulling the nose up with `Num5` or `Down`. `Num8` / `Up` lower the nose. `Num4` / `Left` and `Num6` / `Right` roll left and right (only in the pilot seat: while a menu, the map, the weapon or radio wheel or the phone is open there, the arrows are the D-pad, as everywhere else). `Num+` / `Num-` are alternate throttle keys and `Num7` / `Num9` are alternate rudder keys. `Space` / `Num0` fire and `G` toggles the landing gear. Turn NumLock on to use the numpad. Mouse buttons keep their trigger inputs unless a flight binding claims them. Set `flight_mouse = 1` (or `PALMLINE_FLIGHT_MOUSE=1`) to control pitch and roll with the mouse in the pilot seat.
 
 These need build 1.0.2.1 (checked at start) and change nothing when left off.
 
@@ -104,7 +104,7 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Palmline\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings can also be changed live in **F1 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `PALMLINE_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L`).
+2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings (no key by default: the mouse turns the camera) can also be changed live in **F1 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `PALMLINE_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L` for the camera and the arrows for the D-pad). A file whose four camera lines are exactly the old defaults `I` `K` `J` `L` has them taken out on its next load, so the camera is the mouse's alone; the same file's four old Classic PC pitch / roll lines (`NUM8, I` ...) become the arrows (`NUM8, UP` ...). Other lines of yours stay as written.
 
 F1 saves `controls.ini` as UTF-8. It reads UTF-16 files with a byte order mark and converts them to UTF-8 on the first save. Editing a setting or binding preserves an existing UTF-8 byte order mark. **Reset controls** (F1 → Controls → Keys) writes a fresh UTF-8 file without one.
 

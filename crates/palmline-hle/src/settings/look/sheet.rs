@@ -190,7 +190,7 @@ pub(super) fn view_sized(sheet: &Sheet, style: Style, size: Size, pad: bool) -> 
         foot: Vec::new(),
         note: sheet.note.clone(),
         legend: sheet.legend.clone(),
-        version: format!("Palmline {}", env!("CARGO_PKG_VERSION")),
+        version: format!("Palmline {}", palmline_core::build::name()),
         ask_reset: None,
         style,
         scroll: None,

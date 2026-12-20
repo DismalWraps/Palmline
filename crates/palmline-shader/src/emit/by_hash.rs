@@ -67,11 +67,55 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 
 /// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
 fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
-    let wave32 = super::host_uses_wave32();
+    code_rules_with(len, fnv, super::host_uses_wave32(), sun_tile_pack())
+}
+
+/// [`code_rules_for_key`] on a host of 32-lane waves or not (`wave32`), with the
+/// [`SUN_TILE_PACK`] rules or without (`sun_pack`).
+fn code_rules_with(len: usize, fnv: u64, wave32: bool, sun_pack: bool) -> impl Iterator<Item = &'static Code> {
+    let sun: &'static [Code] = if sun_pack { SUN_TILE_PACK } else { &[] };
     CODE.iter()
+        .chain(sun)
         .filter(move |r| r.every_host || wave32)
         .filter(move |r| r.len == len && r.fnv == fnv)
         .filter(|r| switched_on(r.len, r.fnv))
+}
+
+/// `deferred_tiled:CS_DepthProcessingHBO` (`#2f03a2df10503cef`, [`DEPTH_HBO`]), by the
+/// length and FNV-1a of its code: two edits keep the low nibble of the OR reduction it packs
+/// into its tile flags, which its packing lost, leaving black squares in sunlight. `s20` holds
+/// the reduction read at 0xbe8: its low nibble is kept in `s9` before the load at 0x1334
+/// replaces `s20` (nothing else uses `s9` before the pack). `s8` comes from `s21 & 15` or 2
+/// through `readfirstlane`, so the shift and add cannot carry between the fields; neither SCC
+/// result is read before the next shift at 0x1390. `s46` feeds `v23..v26` for the
+/// `image_store` at 0x13e4. On every host, unless `PALMLINE_SUN_TILE_PACK` is `0`
+/// ([`sun_tile_pack`]). From nerofrizzy/Whiskey v0.1.1 (GPL-3.0) by way of skuza-oss/vodka and
+/// VGLALALA/vodka-rdna 08c8d04.
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
+/// Whether the [`SUN_TILE_PACK`] edits hold: unless `PALMLINE_SUN_TILE_PACK` is `0`, `off` or
+/// `false` (read once). Only that program's cache key takes them ([`rules_for`]), so the switch
+/// changes its key and no other.
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_reflect_fix_asked(std::env::var("PALMLINE_SUN_TILE_PACK").ok().as_deref()))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -523,6 +567,21 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code
+/// works out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array
+/// view there. Taken as a 2D array such a read gets nothing, and the far street lamps lose
+/// their light. Each entry: the program's hash and the byte offset of that sample, which the
+/// lowering takes as a cube array (`lower::array_kind`). On unless `PALMLINE_CUBE_ARRAYS` is
+/// `0`, `off` or `false` ([`cube_arrays_on`]).
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+/// Whether [`CUBE_ARRAYS`] holds (read once). Only those programs' cache keys take it
+/// ([`rules_for`]).
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_reflect_fix_asked(std::env::var("PALMLINE_CUBE_ARRAYS").ok().as_deref()))
+}
+
 /// Compute programs that scan a group-wide histogram after loops each lane leaves on its own
 /// (`lower`): their wave reductions and prefix sums in the blocks behind such a loop go through
 /// LDS over the console's wave (`Lower::lds_reduction`), a loop with one exit test takes its
@@ -573,6 +632,8 @@ pub(super) struct Lowering {
     pub group_scans: bool,
     /// [`SHARED_TEXTURE_SIZES`].
     pub shared_texture_sizes: bool,
+    /// [`CUBE_ARRAYS`]: the byte offset of the program's cube array sample.
+    pub cube_array_sample: Option<usize>,
 }
 
 #[cfg(test)]
@@ -609,6 +670,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
             .then_some((4, 480)),
         group_scans: GROUP_SCANS.contains(&h),
         shared_texture_sizes: SHARED_TEXTURE_SIZES.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).filter(|_| cube_arrays_on()).map(|e| e.1),
     }
 }
 
@@ -629,6 +691,7 @@ thread_local! {
             uint_buffer: None,
             group_scans: false,
             shared_texture_sizes: false,
+            cube_array_sample: None,
         }) };
 }
 
@@ -766,6 +829,7 @@ pub fn rules_for_program(c: &Container, h: u64, program: Option<&crate::native::
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, rounded_points, uint_buffer, group_scans, shared_texture_sizes,
+            cube_array_sample,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -802,6 +866,11 @@ pub fn rules_for_program(c: &Container, h: u64, program: Option<&crate::native::
         // (likewise)
         if shared_texture_sizes {
             f.u64(12);
+        }
+        // (likewise; tag 13 is the group memory's, above)
+        if let Some(offset) = cube_array_sample {
+            f.u64(14);
+            f.usize(offset);
         }
         any = true;
     }
@@ -870,6 +939,35 @@ impl Feed {
 mod tests {
     use super::*;
 
+    /// The six far lamp programs take their cube array sample at its offset, while the switch
+    /// is on, and no other program does.
+    #[test]
+    fn far_lamp_programs_sample_a_cube_array_at_their_offset() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            let on = Lowering { cube_array_sample: cube_arrays_on().then_some(offset), ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
+    }
+
+    /// The two sun tile edits hold for their program alone, on every host, and only with the
+    /// switch on.
+    #[test]
+    fn the_sun_tile_pack_holds_for_its_program_alone() {
+        const LEN: usize = 7424;
+        const FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
+        for wave32 in [false, true] {
+            let edits: Vec<_> = code_rules_with(LEN, FNV, wave32, true).map(|r| (r.from, r.to, r.words.to_vec())).collect();
+            assert_eq!(edits, [(0x1330, 0x1334, vec![0x8709_8F14]), (0x1354, 0x1358, vec![0x98AE_0809])]);
+            assert_eq!(code_rules_with(LEN, FNV, wave32, false).count(), 0);
+            assert_eq!(code_rules_with(LEN + 4, FNV, wave32, true).count(), 0);
+            assert_eq!(code_rules_with(LEN, FNV ^ 1, wave32, true).count(), 0);
+        }
+        // No rule of the table is for that program: the edits are its only ones.
+        assert!(!CODE.iter().any(|r| r.len == LEN && r.fnv == FNV));
+    }
+
     /// Each program [`ROUNDED_POINT_SAMPLES`] names gets the move in its lowering details, and
     /// a program it does not name does not.
     #[test]
@@ -888,7 +986,8 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 16] = [
+        let tables: [(&str, Vec<u64>); 17] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),

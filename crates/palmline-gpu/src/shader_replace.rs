@@ -52,6 +52,10 @@
 //! their ray queries' hit-only getters behind a branch on a hit, and the group
 //! memory of a barrierless wave of 32 fenced (`apps/palmline`
 //! `build_support/intel_xe2.rs`).
+//!
+//! An AMD card leaves the seven ray-walk replacements ([`RAY_WALKS`]) to the
+//! translation, whose own host ray queries take the walks' place, unless
+//! `PALMLINE_RT_WALK_REPLACE=1`; other cards use them.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -231,6 +235,8 @@ static INTEL_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
+    // Whether this card leaves the ray-walk replacements to the translation ([`ray_walk_left_out`]).
+    hash.update(&[u8::from(crate::host::is_amd_card() && !walk_replace())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("PALMLINE_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -324,16 +330,44 @@ struct Interface {
 /// and shared-CBV slots. Use the translation on a wider heap unless a
 /// replacement compiled for that layout is available.
 fn needs_wide_lighting_variant(hash: &str) -> bool {
-    matches!(
-        hash,
-        "0873f80dd84a3c5c"
-            | "32ed072b9f845048"
-            | "3592426e3e9142d8"
-            | "36f04a4ed0ad1d9b"
-            | "b58eb3ca6ee46427"
-            | "f22a76fcb967ee59"
-            | "f607780aa8e502d0"
-    )
+    RAY_WALKS.contains(&hash)
+}
+
+/// The seven replacements that walk structures with ray queries, made from an earlier
+/// translation of their program: the lighting gathers, the irradiance cache's gather and shadow
+/// rays, the screen probes' rays and two traced shadows. The translator substitutes the same
+/// walks itself (`palmline_shader::emit::sites`' table lists these seven), so without the file
+/// the program runs the translation's own host ray queries, which keep every clamp and stop
+/// their candidate loops at the translator's loop limit.
+const RAY_WALKS: [&str; 7] = [
+    "0873f80dd84a3c5c",
+    "32ed072b9f845048",
+    "3592426e3e9142d8",
+    "36f04a4ed0ad1d9b",
+    "b58eb3ca6ee46427",
+    "f22a76fcb967ee59",
+    "f607780aa8e502d0",
+];
+
+/// `PALMLINE_RT_WALK_REPLACE`, read once: on, AMD cards use the [`RAY_WALKS`] replacements as
+/// other cards do. Off (unset), an AMD card runs those programs' translations.
+fn walk_replace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::on("PALMLINE_RT_WALK_REPLACE");
+        if on {
+            tracing::info!("PALMLINE_RT_WALK_REPLACE: AMD cards use the ray-walk replacements as other cards do");
+        }
+        on
+    })
+}
+
+/// Whether the replacement of program `hash` of `stage` is one of the [`RAY_WALKS`] an AMD card
+/// (`amd`) leaves to the translation: every AMD generation, since the device removals in these
+/// passes were seen on RX 6000, 7000 and 9000 cards alike, unless `PALMLINE_RT_WALK_REPLACE`
+/// asks for them (`replace`). Other cards keep them.
+fn ray_walk_left_out(hash: &str, stage: &str, amd: bool, replace: bool) -> bool {
+    amd && !replace && stage == "compute" && RAY_WALKS.contains(&hash)
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
@@ -1348,6 +1382,15 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    if ray_walk_left_out(hash, stage, crate::host::is_amd_card(), walk_replace()) {
+        tracing::info!(
+            hash,
+            stage,
+            "shader replacement left out on this AMD card: the translation's own ray queries are used \
+             (PALMLINE_RT_WALK_REPLACE=1 uses the replacement)"
+        );
+        return None;
+    }
     let o3_variant = pick_variant(hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("PALMLINE_NVIDIA_SHADOW_REPLACE").ok();
@@ -1633,10 +1676,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
     }
     for &(words, compare) in &f.samplers {
-        let mut s = StaticSampler::from_words(words);
-        if compare {
-            s.filter |= 0x80;
-        }
+        let s = StaticSampler::from_words_for(words, compare);
         host.samplers.push(words);
         host.static_samplers.push(s);
     }
@@ -1687,7 +1727,32 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{NvidiaShadowPolicy, RAY_WALKS, nvidia_shadow_policy, ray_walk_left_out};
+
+    #[test]
+    fn the_ray_walks_are_left_to_the_translation_on_amd_unless_asked() {
+        for hash in RAY_WALKS {
+            assert!(ray_walk_left_out(hash, "compute", true, false), "{hash}");
+            assert!(!ray_walk_left_out(hash, "compute", true, true), "{hash} asked for");
+            assert!(!ray_walk_left_out(hash, "compute", false, false), "{hash} not on AMD");
+            assert!(!ray_walk_left_out(hash, "pixel", true, false), "{hash} of another stage");
+            assert!(super::needs_wide_lighting_variant(hash), "{hash}");
+        }
+        // Other replacements stay, whatever the card.
+        assert!(!ray_walk_left_out("191ecaed66eea3b1", "compute", true, false));
+        assert!(!ray_walk_left_out("a1bf269d5b19f025", "compute", true, false));
+    }
+
+    /// Each one left out has its walks substituted by the translator: an entry in the sites
+    /// table. One left out without an entry would run the console's own walk.
+    #[test]
+    fn the_ray_walks_are_in_the_translators_sites_table() {
+        use palmline_shader::emit::sites::listed;
+        for hash in RAY_WALKS {
+            let h = u64::from_str_radix(hash, 16).expect("16 hex digits");
+            assert!(listed(h), "{hash} has no entry in the sites table");
+        }
+    }
 
     #[test]
     fn corrupt_bundled_shader_is_rejected_without_rewriting_its_digest() {

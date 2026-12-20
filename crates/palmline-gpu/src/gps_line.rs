@@ -658,7 +658,7 @@ fn painted_buffer(list: &HostList, host: &crate::host::Host, width: u32, height:
 /// again).
 /// Where the resolve's view constants are named: root parameter 1, dword
 /// 216 of its table (a constant buffer view).
-const VIEW_CONSTANTS: (u8, u32) = (1, 216);
+pub(crate) const VIEW_CONSTANTS: (u8, u32) = (1, 216);
 
 /// The projection the title drew this frame's depth with, from the resolve's
 /// view constants (`words`: 64 floats from their start): the view's axes
@@ -668,7 +668,7 @@ const VIEW_CONSTANTS: (u8, u32) = (1, 216);
 /// projection has the shape expected (reversed depth, `w = -z`): x and y
 /// scales, the sub-pixel jitter in x and y (NDC), the depth terms `a` and
 /// `b` (`d = b / away - a`) and the place the depth was drawn from.
-fn drawn_projection(words: &[f32; 64], m: &[[f32; 4]; 4]) -> Option<Projection> {
+pub(crate) fn drawn_projection(words: &[f32; 64], m: &[[f32; 4]; 4]) -> Option<Projection> {
     // The axes the depth was drawn with, as rows (right, up, back). While the
     // camera turns the record may already hold another frame's: the axes are
     // taken from the constants, only checked to be a rotation.
@@ -694,18 +694,18 @@ fn drawn_projection(words: &[f32; 64], m: &[[f32; 4]; 4]) -> Option<Projection> 
 
 /// A projection as [`drawn_projection`] gives it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Projection {
+pub(crate) struct Projection {
     /// The view's axes as rows: right, up, back.
-    rows: [[f32; 3]; 3],
-    scale: [f32; 2],
-    jitter: [f32; 2],
-    a: f32,
-    b: f32,
-    place: [f32; 3],
+    pub(crate) rows: [[f32; 3]; 3],
+    pub(crate) scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) a: f32,
+    pub(crate) b: f32,
+    pub(crate) place: [f32; 3],
 }
 
 /// The resolve's view constants as [`drawn_projection`] reads them, from title memory.
-fn view_constants(view: &impl Fn((u8, u32)) -> Option<View>) -> Option<[f32; 64]> {
+pub(crate) fn view_constants(view: &impl Fn((u8, u32)) -> Option<View>) -> Option<[f32; 64]> {
     let Some(View::Constant(address, size)) = view(VIEW_CONSTANTS) else { return None };
     if address == 0 || size < 256 {
         return None;
@@ -903,7 +903,7 @@ pub(crate) fn pending() -> bool {
 }
 
 /// The target formats the blend takes, and the colour form each wants.
-fn blend_format(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, bool)> {
+pub(crate) fn blend_format(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, bool)> {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => Some((format, false)),
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_R16G16B16A16_FLOAT => {

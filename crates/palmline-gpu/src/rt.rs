@@ -148,6 +148,7 @@ mod views;
 // What the rest of the crate takes from here (`crate::rt::...`).
 pub(crate) use blocks::{block, freed, window_opened};
 pub(crate) use calls::{built, copied, rehydrated};
+pub(crate) use hold::{hold_marked, hold_record, hold_reset, take_fill};
 pub(crate) use inputs::prebuild;
 pub(crate) use pool::{SLOT_INSTANCES, SLOT_POOL, instances_view, is_positions_slot};
 #[cfg(feature = "diagnostics")]

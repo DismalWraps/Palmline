@@ -1,20 +1,24 @@
 //! Shared plumbing for every palmline crate and tool.
 //!
+//! * [`build`]: the release this program was built as.
 //! * [`commit`]: Windows' commit limit: refusals recorded for the crash
 //!   report, and the messages that say them.
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`moddraw`]: the shapes mods draw over the game, as the mod host checked them.
 //! * [`out`]: console lines that do not panic when they cannot be written.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 //! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 //! * [`wine`]: whether the process runs under Wine.
 
+pub mod build;
 pub mod commit;
 pub mod config;
 pub mod i18n;
 pub mod logging;
+pub mod moddraw;
 pub mod out;
 pub mod pad;
 #[cfg(test)]

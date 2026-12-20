@@ -49,7 +49,7 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use palmline_game::hooks::SettingsManager;
-use palmline_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+use palmline_game::settings::{BLOCK_SIZE, DofPart, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, MENU_KEYS, NEXT_PAGE, PREV_PAGE, QUIT, RESET, RESET_ALL, RESTART, RIGHT, TOGGLE,
@@ -214,8 +214,19 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 /// The options shown on the mod menu's Mod settings page (F1 > Mods) and not
 /// in the settings menu's own categories: the GPS line's, which works like a
-/// mod of Palmline's own.
-pub const ON_MOD_PAGE: [&str; 5] = ["gps_line", "gps_line_strength", "gps_line_colour", "depth_of_field", "fps_mode"];
+/// mod of Palmline's own, and the depth of field's, the title's switch beside
+/// the four of our own.
+pub const ON_MOD_PAGE: [&str; 9] = [
+    "gps_line",
+    "gps_line_strength",
+    "gps_line_colour",
+    "depth_of_field",
+    "dof_custom",
+    "dof_distance",
+    "dof_strength",
+    "dof_roughness",
+    "fps_mode",
+];
 
 /// One of [`ON_MOD_PAGE`]'s options as that page shows it, in the player's language.
 #[derive(Debug, Clone, PartialEq)]
@@ -241,6 +252,15 @@ pub fn offered(key: &str) -> Option<Offered> {
         Target::GpsLineStrength => f64::from(strength),
         Target::GpsLineColour => f64::from(colour),
         Target::DepthOfField => f64::from(u8::from(crate::dof::asked())),
+        Target::CustomDof(part) => {
+            let a = palmline_gpu::custom_dof::asked();
+            match part {
+                DofPart::On => f64::from(u8::from(a.on)),
+                DofPart::Distance => f64::from(a.distance),
+                DofPart::Strength => f64::from(a.strength),
+                DofPart::Roughness => f64::from(a.roughness),
+            }
+        }
         Target::FpsMode => f64::from(crate::population::asked()),
         _ => return None,
     };
@@ -653,6 +673,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         },
         Target::NvapiCvv
         | Target::DepthOfField
+        | Target::CustomDof(DofPart::On)
         | Target::HdrOutput
         | Target::Vignette
         | Target::FilmGrain
@@ -660,6 +681,27 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         | Target::WeatherFix
         | Target::RayReconstruction
         | Target::AntiLag2 => switch_value(text),
+        // Auto (or 0), or metres from 1 to 500, `m` after the number or not.
+        Target::CustomDof(DofPart::Distance) => {
+            let t = text.trim();
+            if t.eq_ignore_ascii_case("auto") {
+                return Some(0.0);
+            }
+            let t = t.strip_suffix(['m', 'M']).unwrap_or(t).trim();
+            t.parse::<f64>().ok().filter(|v| *v == 0.0 || (1.0..=500.0).contains(v))
+        }
+        // Per mille of the picture's height, 0 to 15.
+        Target::CustomDof(DofPart::Strength) => {
+            let t = text.trim();
+            let t = t.strip_suffix('\u{2030}').unwrap_or(t).trim();
+            t.parse::<f64>().ok().filter(|v| (0.0..=15.0).contains(v))
+        }
+        // Per cent, 0 to 100, `%` after the number or not.
+        Target::CustomDof(DofPart::Roughness) => {
+            let t = text.trim();
+            let t = t.strip_suffix('%').unwrap_or(t).trim();
+            t.parse::<f64>().ok().filter(|v| (0.0..=100.0).contains(v)).map(|v| v / 100.0)
+        }
         // Nits, any number of the variable's range (`palmline_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
@@ -742,6 +784,7 @@ fn env_values(s: &Setting) -> String {
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv
         | Target::DepthOfField
+        | Target::CustomDof(DofPart::On)
         | Target::HdrOutput
         | Target::Vignette
         | Target::FilmGrain
@@ -749,6 +792,9 @@ fn env_values(s: &Setting) -> String {
         | Target::WeatherFix
         | Target::RayReconstruction
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::CustomDof(DofPart::Distance) => "auto, or metres from 1 to 500".to_owned(),
+        Target::CustomDof(DofPart::Strength) => "a number from 0 to 15 (per mille of the picture's height)".to_owned(),
+        Target::CustomDof(DofPart::Roughness) => "a per cent from 0 to 100".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
@@ -799,6 +845,19 @@ fn ours(target: Target, value: Option<f64>) {
         Target::GpsLineStrength => palmline_gpu::gps_line::ask_strength(value.map_or(0.35, |v| v as f32)),
         Target::GpsLineColour => palmline_gpu::gps_line::ask_colour(value.map_or(0, |v| v as u32)),
         Target::DepthOfField => crate::dof::ask(value.is_none_or(|v| v >= 0.5)),
+        Target::CustomDof(part) => {
+            use palmline_gpu::custom_dof as ours;
+            match part {
+                DofPart::On => {
+                    let on = value.is_some_and(|v| v >= 0.5);
+                    ours::ask_on(on);
+                    crate::dof::ask_ours(on);
+                }
+                DofPart::Distance => ours::ask_distance(value.map_or(0.0, |v| v as f32)),
+                DofPart::Strength => ours::ask_strength(value.map_or(ours::DEFAULT_STRENGTH, |v| v as f32)),
+                DofPart::Roughness => ours::ask_roughness(value.map_or(ours::DEFAULT_ROUGHNESS, |v| v as f32)),
+            }
+        }
         Target::FpsMode => crate::population::ask(value.map_or(0, |v| v.round().clamp(0.0, 2.0) as u8)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
@@ -884,6 +943,7 @@ fn ours_status(target: Target) -> String {
         | Target::GpsLineStrength
         | Target::GpsLineColour
         | Target::DepthOfField
+        | Target::CustomDof(_)
         | Target::FpsMode
         | Target::Vignette
         | Target::FilmGrain
@@ -1609,6 +1669,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::GpsLineStrength
             | Target::GpsLineColour
             | Target::DepthOfField
+            | Target::CustomDof(_)
             | Target::FpsMode
             | Target::Vignette
             | Target::FilmGrain
@@ -1670,6 +1731,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::GpsLineStrength
             | Target::GpsLineColour
             | Target::DepthOfField
+            | Target::CustomDof(_)
             | Target::FpsMode
             | Target::Vignette
             | Target::FilmGrain
@@ -1973,7 +2035,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use palmline_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use palmline_game::settings::{BLOCK_SIZE, DofPart, SETTINGS, Setting, Target, size_of};
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
@@ -2563,10 +2625,12 @@ mod tests {
     }
 
     /// The depth of field option goes to its switch at once, both ways, and
-    /// the Mod settings page shows what the switch holds. The only test
-    /// that touches the switch.
+    /// the Mod settings page shows what the switch holds. One of the two
+    /// tests that touch the switch (the custom depth of field's is the other).
     #[test]
     fn depth_of_field_reaches_its_switch_at_once() {
+        // The switch is the process's: held against the custom depth of field's test.
+        let _held = super::test_globals();
         let s = SETTINGS.iter().find(|s| s.key == "depth_of_field").expect("the depth of field option");
         assert_eq!(s.when, palmline_game::settings::When::Now);
         assert!(!s.target.in_block());
@@ -2585,6 +2649,86 @@ mod tests {
         for (text, value) in [("off", Some(0.0)), ("0", Some(0.0)), ("On", Some(1.0)), ("yes", Some(1.0)), ("half", None)] {
             assert_eq!(super::env_value(s, text), value, "PALMLINE_DOF={text}");
         }
+    }
+
+    /// Our depth of field: its four options go to the filter at once, the
+    /// switch turns the title's own off while it is on and gives it back
+    /// after, the Mod settings page shows what is in force, and every choice
+    /// and the variables' forms read back as the value they name. The only
+    /// test that touches the filter's settings; it and the title's switch test
+    /// hold the test lock.
+    #[test]
+    fn the_custom_depth_of_field_reaches_the_filter_and_turns_the_titles_off() {
+        // The switches are the process's: held against the title's switch test.
+        let _held = super::test_globals();
+        use palmline_gpu::custom_dof as ours;
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key}"));
+        let (on, distance, strength, roughness) = (find("dof_custom"), find("dof_distance"), find("dof_strength"), find("dof_roughness"));
+        for s in [on, distance, strength, roughness] {
+            assert!(super::ON_MOD_PAGE.contains(&s.key), "{} is on the Mod settings page", s.key);
+            // Every choice reads back from the file as itself, by its text and by its number.
+            for (i, c) in s.choices.iter().enumerate() {
+                assert_eq!(super::parse(s, c.text), Some(Some(i)), "{} = {}", s.key, c.text);
+                assert_eq!(super::parse(s, &c.value.to_string()), Some(Some(i)), "{} = {}", s.key, c.value);
+            }
+            assert_eq!(super::parse(s, "default"), Some(None));
+            // Written into the file and read again.
+            let mut file = super::file::File::parse("");
+            let last = s.choices.last().unwrap();
+            file.set(s.key, last.text, s.page);
+            let again = super::file::File::parse(&file.text());
+            let read: Vec<(String, String)> = again.entries().map(|e| (e.key.to_owned(), e.value.to_owned())).collect();
+            assert!(read.iter().any(|(k, v)| k == s.key && super::parse(s, v) == Some(Some(s.choices.len() - 1))), "{read:?}");
+        }
+        // The variables' forms.
+        for (text, value) in [("auto", Some(0.0)), ("0", Some(0.0)), ("12", Some(12.0)), (" 40 m ", Some(40.0)), ("500", Some(500.0)), ("0.5", None), ("900", None), ("near", None)] {
+            assert_eq!(super::env_value(distance, text), value, "PALMLINE_DOF_DISTANCE={text}");
+        }
+        for (text, value) in [("4", Some(4.0)), ("0.5", Some(0.5)), ("15", Some(15.0)), ("16", None), ("-1", None)] {
+            assert_eq!(super::env_value(strength, text), value, "PALMLINE_DOF_STRENGTH={text}");
+        }
+        for (text, value) in [("40%", Some(0.4)), ("70", Some(0.7)), ("100 %", Some(1.0)), ("101", None), ("rough", None)] {
+            assert_eq!(super::env_value(roughness, text), value, "PALMLINE_DOF_ROUGHNESS={text}");
+        }
+        assert_eq!(super::env_value(on, "yes"), Some(1.0));
+
+        // The sliders reach the filter and the page.
+        let chosen = |key: &str| super::offered(key).map(|o| o.chosen);
+        super::ours(Target::CustomDof(DofPart::Distance), Some(20.0));
+        super::ours(Target::CustomDof(DofPart::Strength), Some(8.0));
+        super::ours(Target::CustomDof(DofPart::Roughness), Some(0.7));
+        let a = ours::asked();
+        assert_eq!((a.distance, a.strength, a.roughness), (20.0, 8.0, 0.7));
+        assert_eq!(chosen("dof_distance"), distance.choices.iter().position(|c| c.text == "20 m"));
+        assert_eq!(chosen("dof_strength"), strength.choices.iter().position(|c| c.text == "8"));
+        assert_eq!(chosen("dof_roughness"), roughness.choices.iter().position(|c| c.text == "70%"));
+        // Defaults: Auto, 4, 40 %, off.
+        for part in [DofPart::On, DofPart::Distance, DofPart::Strength, DofPart::Roughness] {
+            super::ours(Target::CustomDof(part), None);
+        }
+        let a = ours::asked();
+        assert_eq!((a.on, a.distance, a.strength, a.roughness), (false, 0.0, ours::DEFAULT_STRENGTH, ours::DEFAULT_ROUGHNESS));
+        assert_eq!(chosen("dof_custom"), Some(0));
+        assert_eq!(chosen("dof_distance"), Some(0));
+
+        // On: the title's own is off whatever its option says, and the option is kept.
+        super::ours(Target::DepthOfField, Some(1.0));
+        assert!(crate::dof::switched_on());
+        super::ours(Target::CustomDof(DofPart::On), Some(1.0));
+        assert!(ours::asked().on);
+        assert!(!crate::dof::switched_on());
+        assert!(crate::dof::asked(), "the title's option is still on");
+        assert_eq!(chosen("dof_custom"), Some(1));
+        // Off again: the title's own is back.
+        super::ours(Target::CustomDof(DofPart::On), Some(0.0));
+        assert!(crate::dof::switched_on());
+        // With the title's option off, ours off leaves it off.
+        super::ours(Target::DepthOfField, Some(0.0));
+        super::ours(Target::CustomDof(DofPart::On), Some(1.0));
+        super::ours(Target::CustomDof(DofPart::On), Some(0.0));
+        assert!(!crate::dof::switched_on());
+        super::ours(Target::DepthOfField, None);
+        assert!(crate::dof::switched_on());
     }
 
     /// The FPS mode goes to the population's factors at once, each level,
@@ -2870,7 +3014,10 @@ mod tests {
                 );
                 let named = !matches!(
                     def.target,
-                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                    Target::Field { .. }
+                        | Target::Sharpening
+                        | Target::Exposure
+                        | Target::CustomDof(DofPart::Distance | DofPart::Strength | DofPart::Roughness)
                 );
                 if named {
                     assert!(

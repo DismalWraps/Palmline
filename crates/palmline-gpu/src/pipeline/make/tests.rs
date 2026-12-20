@@ -246,17 +246,79 @@ fn a_warmed_pipeline_is_queued_again_only_for_the_world_load() {
 fn world_load_window_needs_the_detour_and_closes() {
     let ended = 10_000;
     // Open: detour placed, hold over, phases not built, within the window.
-    assert!(in_world_load(true, false, false, ended, ended + 5_000));
+    assert!(in_world_load(true, false, false, false, ended, ended + 5_000));
     // No detour (no hook for this build, or not placed): never opens.
-    assert!(!in_world_load(false, false, false, ended, ended + 5_000));
-    // Still at the menu's hold, or the hold never ended.
-    assert!(!in_world_load(true, true, false, ended, ended + 5_000));
-    assert!(!in_world_load(true, false, false, 0, 5_000));
+    assert!(!in_world_load(false, false, false, false, ended, ended + 5_000));
+    assert!(!in_world_load(false, true, true, false, ended, ended + 5_000));
+    // Still at the menu's hold, or the hold never ended (phases not begun).
+    assert!(!in_world_load(true, true, false, false, ended, ended + 5_000));
+    assert!(!in_world_load(true, false, false, false, 0, 5_000));
     // The render phases are built: closed.
-    assert!(!in_world_load(true, false, true, ended, ended + 5_000));
-    // Past the time limit: closed.
-    assert!(in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS - 1));
-    assert!(!in_world_load(true, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
+    assert!(!in_world_load(true, false, false, true, ended, ended + 5_000));
+    assert!(!in_world_load(true, true, true, true, ended, ended + 5_000));
+    // Past the time limit at the menu: closed.
+    assert!(in_world_load(true, false, false, false, ended, ended + WORLD_LOAD_WINDOW_MS - 1));
+    assert!(!in_world_load(true, false, false, false, ended, ended + WORLD_LOAD_WINDOW_MS));
+}
+
+/// The render phases' build opens the window during the hold and after a
+/// long stay at the menu, and its end closes it.
+#[test]
+fn phases_create_opens_world_load_window_during_hold_and_after_menu_timeout() {
+    let opened = 10_000;
+    // Creations of the warm-up (held, phases not begun) take no place.
+    assert!(!in_world_load(true, true, false, false, 0, opened));
+    // Still held and the phases not begun: closed, even with the time noted.
+    assert!(!in_world_load(true, true, false, false, opened, opened + 1_000));
+    // The phases' build begun: open while held.
+    assert!(in_world_load(true, true, true, false, opened, opened + 1_000));
+    // Begun after longer than the window at the menu: open.
+    assert!(in_world_load(true, false, true, false, opened, opened + WORLD_LOAD_WINDOW_MS));
+    // The phases built: closed.
+    assert!(!in_world_load(true, true, false, true, opened, opened + 1_000));
+    assert!(!in_world_load(true, false, true, true, opened, opened + WORLD_LOAD_WINDOW_MS));
+}
+
+/// The world-load window in order, in a child of this test binary (the
+/// window's state is the process's and opens once): closed during the hold,
+/// opened by the render phases' build, the cap and the time written once,
+/// closed once the phases are built.
+#[test]
+fn the_phase_build_opens_the_world_load_during_the_hold_once() {
+    use crate::pipeline::make::world_load::{HOLD_ENDED_MS, PHASES_HOOKED, WORLD_LOAD_CAP, note_hold_ended, render_phases_begin, world_load_now};
+    const CHILD: &str = "PALMLINE_TEST_WORLD_LOAD_CHILD";
+    const NAME: &str = "pipeline::make::tests::the_phase_build_opens_the_world_load_during_the_hold_once";
+    if std::env::var(CHILD).as_deref() != Ok(NAME) {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--test-threads", "1"])
+            .env(CHILD, NAME)
+            .env("PALMLINE_KEEP_WORLD_LOAD", "1")
+            .output()
+            .expect("the test binary started again");
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && report.contains("test result: ok. 1 passed;"),
+            "{report}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    PHASES_HOOKED.store(true, Ordering::Relaxed);
+    super::hold::HOLD.store(true, Ordering::Relaxed);
+    assert!(!world_load_now(false), "closed during the hold before the phase build");
+    assert_eq!(HOLD_ENDED_MS.load(Ordering::Acquire), 0);
+    render_phases_begin();
+    assert!(world_load_now(false), "open inside the phase build, hold or not");
+    assert!(!world_load_now(true), "compute pipelines are never kept");
+    let opened = HOLD_ENDED_MS.load(Ordering::Acquire);
+    assert_ne!(opened, 0);
+    assert!(WORLD_LOAD_CAP.load(Ordering::Relaxed) > 0);
+    // The hold ends later: the cap and the time stay as written.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    note_hold_ended();
+    assert_eq!(HOLD_ENDED_MS.load(Ordering::Acquire), opened);
+    super::hold::PHASES_DONE.store(true, Ordering::Relaxed);
+    assert!(!world_load_now(false), "closed once the phases are built");
 }
 
     #[test]
@@ -1485,6 +1547,33 @@ fn a_first_compiler_crash_is_a_strike_that_leaves_nothing_out() {
     assert_eq!(parse_bad_keys(&both, fp), HashSet::from([key.to_owned()]));
 }
 
+/// A device removal after the driver faulted making a pipeline: a strike for that one first, an
+/// entry when it was struck before under the same fingerprint (a fault or a compiler crash).
+#[test]
+fn a_pipeline_the_driver_faulted_making_is_struck_then_left_out() {
+    let key = "4bcf1876a1e6ad513b11de8b495e6abc";
+    let fp = "8899aabbccddeeff";
+    let at = "igc-default64.dll+0x79341f";
+    let what = "4bcf1876a1e6ad51 [vertex 0260409b066ffdbe, pixel 3035313d3adefa69]";
+    let first = fault_note("", key, fp, at, what);
+    assert!(first.starts_with('#'), "{first}");
+    assert!(first.contains("the driver faulted making it at igc-default64.dll+0x79341f"), "{first}");
+    assert!(parse_bad_keys(&first, fp).is_empty());
+    assert!(has_strike(&first, key, fp));
+    // The second, in a later run: an entry.
+    let second = fault_note(&first, key, fp, at, what);
+    assert!(!second.starts_with('#'), "{second}");
+    let both = format!("{first}\n{second}\n");
+    assert_eq!(parse_bad_keys(&both, fp), HashSet::from([key.to_owned()]));
+    // A translator or driver update tries it again.
+    assert!(parse_bad_keys(&both, "0011223344556677").is_empty());
+    // A compiler crash's strike counts as one too.
+    let crashed = strike_line(key, fp, "[\"aa\"]");
+    assert!(!fault_note(&crashed, key, fp, at, what).starts_with('#'));
+    // Another pipeline's strike does not.
+    assert!(fault_note(&strike_line("ffffffffffffffffffffffffffffffff", fp, "[]"), key, fp, at, what).starts_with('#'));
+}
+
     /// The host code is let go as the guard pauses, and again at each of
     /// the progress thread's samples while it stays paused; a pipeline's own
     /// refresh while paused asks nothing more, and a resume asks nothing.
@@ -1586,6 +1675,18 @@ fn a_first_compiler_crash_is_a_strike_that_leaves_nothing_out() {
         assert_eq!(budgeted_wait(false, false, 11, 10, b, true), BudgetedWait::SkipInFlight);
         assert_eq!(budgeted_wait(false, false, 10, 11, b, true), BudgetedWait::DefaultPath);
     }
+
+/// The drawn pipelines and the hold's quad mask variants share one rule:
+/// kept only under the commit guard and while the card has room, the card
+/// asked only when the rest holds.
+#[test]
+fn startup_groups_stop_together_at_the_card_ceiling() {
+    use crate::pipeline::make::residency::kept_at_start;
+    assert!(kept_at_start(true, false, || true));
+    assert!(!kept_at_start(true, false, || false), "the card's ceiling stops it");
+    assert!(!kept_at_start(true, true, || panic!("the commit guard decides first")));
+    assert!(!kept_at_start(false, false, || panic!("not wanted: the card is not asked")));
+}
 
 #[test]
 fn quad_mask_variants_stay_resident_only_while_commit_headroom_holds() {

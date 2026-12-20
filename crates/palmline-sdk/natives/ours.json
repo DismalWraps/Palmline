@@ -719,6 +719,61 @@
    ],
    "comment": "title+0x4A8F360 -> worker +0x4AA26A0 (IDA on 1.0.2.1). Sets the emergency light and siren pattern, state 0 (off) to 5. GotTwoApples calls the worker with (state, 0, 0); a lightbar fitted after the state was set can reset it.",
    "tested": false
+  },
+  {
+   "name": "_GET_VEHICLE_ENGINE_RPM",
+   "hash": "0xc69fd0ac27ebdcdc",
+   "return_type": "float",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    }
+   ],
+   "comment": "title+0x4A86640, worker +0x4AABE50. The engine's speed in revolutions a minute: the mean over the vehicle's engines (in its drivetrain part, the one whose running flag _GET_IS_VEHICLE_ENGINE_RUNNING reads) of each engine's turning rate in radians a second times 60/(2 pi); -1.0 for a vehicle without that part. The engine's top rate sits beside it but no command gives it, so a gauge learns its redline.",
+   "tested": false
+  },
+  {
+   "name": "_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL",
+   "hash": "0x9d3825ff88c2acf0",
+   "return_type": "void",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    },
+    {
+     "type": "float*",
+     "name": "capacity"
+    },
+    {
+     "type": "float*",
+     "name": "level"
+    }
+   ],
+   "comment": "title+0x4A86FC0, worker +0x213C420. Writes the sums over the vehicle's fuel tanks (in its drivetrain part) of their capacity and of what they hold, in the same unit; writes nothing for a vehicle without that part, so preset both. The game's own refuelling sets the level (SET_PETROL_LEVEL_FRACTION, 0x27af2b2cb362ac7b).",
+   "tested": false
+  },
+  {
+   "name": "_IS_VEHICLE_TYRE_BURST",
+   "hash": "0x0522993d57192214",
+   "return_type": "BOOL",
+   "params": [
+    {
+     "type": "Vehicle",
+     "name": "vehicle"
+    },
+    {
+     "type": "int",
+     "name": "wheel"
+    },
+    {
+     "type": "bool",
+     "name": "completely"
+    }
+   ],
+   "comment": "title+0x4A8AAF0, worker +0x4AA6B90. Whether the tyre of a wheel is damaged (its health under 1000), or with completely set gone flat (health 0). wheel: 0 front left, 1 front right, 2 middle left, 3 middle right, 4 rear left, 5 rear right (a bike: 0 front, 4 rear); the game does not bound it, pass 0 to 5 only. False for a wheel the vehicle does not have, so it cannot tell a missing wheel from a sound one.",
+   "tested": false
   }
  ],
  "OBJECT": [

@@ -331,3 +331,94 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         }
     }
 }
+
+/// A raw view can start up to 12 bytes before the console's buffer, so every access through
+/// one adds its own slot's shift: the calls on `heap_srv_raw` and `heap_uav_raw`, and those on
+/// a variable made from them (`ByteAddressBuffer h = heap_srv_raw(s_x);`, its shift in `sh_x`).
+/// A read without it fetches a few bytes before its data.
+#[test]
+fn every_heap_raw_access_applies_its_own_slot_shift() {
+    /// `text` from after an opening parenthesis, cut at its closing one.
+    fn argument(text: &str) -> Option<(&str, &str)> {
+        let mut depth = 1;
+        for (i, c) in text.char_indices() {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            if depth == 0 {
+                return Some((&text[..i], &text[i + 1..]));
+            }
+        }
+        None
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let (mut calls, mut unshifted) = (0, Vec::new());
+    for path in shader_sources::source_files(&dir).unwrap() {
+        if !path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let source = std::fs::read_to_string(&path).unwrap();
+        let source: String = source.lines().flat_map(|l| [l.split("//").next().unwrap(), "\n"]).collect();
+        let line = |rest: &str| source[..source.len() - rest.len()].matches('\n').count() + 1;
+        for helper in ["heap_srv_raw", "heap_uav_raw"] {
+            for (at, _) in source.match_indices(helper) {
+                let after = &source[at + helper.len()..];
+                let Some(after) = after.strip_prefix('(').or_else(|| after.strip_prefix("_nu(")) else {
+                    continue;
+                };
+                let (slot, rest) = argument(after).unwrap();
+                if slot.starts_with("uint ") {
+                    continue; // the helper itself
+                }
+                let slot = slot.strip_prefix("NonUniformResourceIndex(").map_or(slot, |s| argument(s).unwrap().0);
+                if let Some(call) = rest.strip_prefix('.') {
+                    calls += 1;
+                    let args = call.split_once('(').unwrap().1;
+                    if !args.starts_with(&format!("shifted({slot}, ")) {
+                        unshifted.push(format!("{name}:{} {slot}", line(after)));
+                    }
+                    continue;
+                }
+                let view = source[..at].trim_end().strip_suffix('=').expect("a call or a variable").trim_end();
+                let view = view.rsplit(char::is_whitespace).next().unwrap();
+                let shift = format!("shifted_by({}, ", slot.replacen("s_", "sh_", 1));
+                for (at, dotted) in source.match_indices(&format!("{view}.")) {
+                    calls += 1;
+                    let args = source[at + dotted.len()..].split_once('(').unwrap().1;
+                    if !args.starts_with(&shift) {
+                        unshifted.push(format!("{name}:{} {slot}", line(args)));
+                    }
+                }
+            }
+        }
+    }
+    assert!(calls > 1000, "only {calls} raw accesses found");
+    assert!(
+        unshifted.is_empty(),
+        "{} raw accesses without their slot's shift:\n{}",
+        unshifted.len(),
+        unshifted.join("\n")
+    );
+}
+
+/// A product's upper half comes from `high_product` (`high_product.hlsli`, which says why):
+/// no replacement multiplies in 64 bits.
+#[test]
+fn no_replacement_multiplies_in_64_bits() {
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let mut helped = 0;
+    for entry in std::fs::read_dir(&sources).expect("replacement sources") {
+        let path = entry.expect("a listed source").path();
+        if !path.extension().is_some_and(|e| e == "hlsl" || e == "hlsli") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("a readable source");
+        helped += usize::from(text.contains("#include \"high_product.hlsli\""));
+        for (number, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or_default();
+            let literal = code.match_indices("ull").any(|(at, _)| code[..at].ends_with(|c: char| c.is_ascii_digit()));
+            let wide = code.contains("int64_t") || literal;
+            assert!(!(wide && code.contains(" * ")), "{}:{}: {line}", path.display(), number + 1);
+        }
+    }
+    assert!(helped >= 48, "only {helped} programs use high_product");
+}

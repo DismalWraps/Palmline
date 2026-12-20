@@ -603,6 +603,63 @@ fn lost(slot: usize) {
     }
 }
 
+/// How long before a removal is found a creation call the driver's code faulted in may have
+/// ended and still be taken for its cause ([`removed_after_driver_fault`]): Intel's compiler
+/// faulted some 60 ms before its driver removed the device.
+const FAULT_BEFORE_REMOVAL_US: u64 = 5_000_000;
+
+/// At a device removal (`crate::host::log_removal_context`, once): a title pipeline whose
+/// creation call the driver's code faulted in (an access violation outside our image on the
+/// thread inside the call, `crate::pipeline::blobs::driver_faults`), still running or ended
+/// within [`FAULT_BEFORE_REMOVAL_US`], gets a strike in `warm-bad.txt`, and an entry (left out
+/// from the next run on) when it has a strike under the same fingerprint already, as a crash of
+/// the compiler on a worker does ([`lost`]). Only that pipeline: the others in the making with
+/// it are not struck. An Intel Arc B580's compiler (`igc-default64.dll`) faulted on one of four
+/// threads making pipelines, and its driver removed the device 60 ms later.
+/// `PALMLINE_COMPILER_GUARD=0` notes no fault; `PALMLINE_WARM_BAD=0` writes nothing.
+pub(crate) fn removed_after_driver_fault() {
+    if warm_bad_disabled() || !guard_on() {
+        return;
+    }
+    let faults = crate::pipeline::blobs::driver_faults(FAULT_BEFORE_REMOVAL_US);
+    if faults.is_empty() {
+        return;
+    }
+    let fingerprint = warm_fingerprint();
+    let path = crate::pipeline::blobs::dir().map(|d| d.join(WARM_BAD_FILE));
+    for f in &faults {
+        tracing::error!(
+            thread = f.thread,
+            at = %f.at,
+            pipeline = %f.key,
+            creation = %f.name,
+            "pipelines: the driver faulted inside this pipeline's creation call before the device was removed; it is \
+             struck in {WARM_BAD_FILE}, the others in the making are not (PALMLINE_COMPILER_GUARD=0: not noted)"
+        );
+        if f.key.is_empty() || bad_keys(|keys| !keys.insert(f.key.clone())) {
+            continue;
+        }
+        let Some(path) = &path else { continue };
+        let listed = std::fs::read_to_string(path).unwrap_or_default();
+        if let Err(e) = append_line(path, &fault_note(&listed, &f.key, &fingerprint, &f.at, &f.name)) {
+            tracing::warn!(error = %e, path = %path.display(), "pipelines: the fault could not be noted for later runs");
+        }
+    }
+}
+
+/// The `warm-bad.txt` line for `key`'s pipeline, whose creation the driver faulted in (`at`,
+/// module+offset; `what`: its blob's name and shaders) before the device was removed: an entry
+/// when `listed` holds a strike for it under `fingerprint` (a crash or fault in an earlier run),
+/// else a strike ([`has_strike`]).
+pub(super) fn fault_note(listed: &str, key: &str, fingerprint: &str, at: &str, what: &str) -> String {
+    let why = format!("the driver faulted making it at {at} before the device was removed: {what}");
+    if has_strike(listed, key, fingerprint) {
+        format_bad_entry(key, fingerprint, &format!("{why} (struck before)"))
+    } else {
+        format!("# strike {key} fp={fingerprint} {why}")
+    }
+}
+
 /// Workers [`lost`] replaces in one run before the run is ended.
 const MAX_GUARD_REPLACEMENTS: u64 = 4;
 

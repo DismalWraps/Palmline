@@ -759,7 +759,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
     let moved: Vec<palmline_loader::Moved> = s
         .tables
         .iter()
-        .map(|t| palmline_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .map(|t| palmline_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields, negated: &[] })
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.

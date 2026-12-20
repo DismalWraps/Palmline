@@ -412,6 +412,7 @@ pub fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    crate::pipeline::note_driver_faults_at_removal();
     let reason = host_if_initialized()
         .and_then(|host| crate::host::removed_reason(&host.device).err())
         .map(|e| e.code().0 as u32);

@@ -1088,6 +1088,30 @@ impl UniformJoins {
     }
 }
 
+/// A packed pixel input register has one interpolation mode in DXIL, but each
+/// input of the console's signature in it keeps its own: an unused float input
+/// sharing a register with live ones whose mode differs gives the register two,
+/// and the pixel stage's signature then does not match the stage before it at
+/// pipeline creation. Once lowering has recorded every read, an unused float
+/// input takes the mode of the live inputs of its register, where they are all
+/// floats of one defined mode; a register with live inputs of more than one
+/// mode, an integer or system-value input, or an input without a register keeps
+/// what it has. No read changes: the unused input is never evaluated.
+pub(super) fn match_unused_interpolation(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        let e = &inputs[i];
+        if e.usage != 0 || e.kind != 0 || e.comp != 9 || e.row.is_none() || e.interp == 0 {
+            continue;
+        }
+        let mut live = inputs.iter().filter(|v| v.row == e.row && v.usage != 0);
+        let Some(first) = live.next() else { continue };
+        let mode = first.interp;
+        if first.kind == 0 && first.comp == 9 && mode != 0 && live.all(|v| v.kind == 0 && v.comp == 9 && v.interp == mode) {
+            inputs[i].interp = mode;
+        }
+    }
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = palmline_tracy::zone!("shader: lower");
     // (the loop budget held back for this program's lowering alone, once it is: below)

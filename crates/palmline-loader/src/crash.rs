@@ -478,12 +478,17 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // a script's fault through a null object in a call the game made: that
     // call ends as a return of 0 (`crate::script_vm`); the entity test's read
     // of a model the title does not know: that entity is no match
-    // (`crate::entity_test`). Each checks the title's code first.
+    // (`crate::entity_test`); a job worker's call on a subject destroyed
+    // after the stale-job guard's check takes the title's skip branch
+    // (`crate::stale_job`). Each checks the title's code first.
     if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION {
         // SAFETY: the faulting thread's context, non-null (checked above), for
         // the exception being dispatched.
         let context = unsafe { &mut *pointers.ContextRecord };
-        if crate::script_vm::past_null_object(fault, context) || crate::entity_test::past_unknown_model(fault, context) {
+        if crate::script_vm::past_null_object(fault, context)
+            || crate::entity_test::past_unknown_model(fault, context)
+            || crate::stale_job::past_destroyed_subject(fault, context)
+        {
             return -1; // EXCEPTION_CONTINUE_EXECUTION
         }
     }
@@ -562,15 +567,18 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
 /// crash log ([`log_crashes_to`]), which lies in the data folder, never in
 /// the game's; the file stays on this PC, as `zip-logs` does not take it.
 ///
+/// Written by a helper process ([`crate::crash_dump`]), so that a thread the
+/// dump stops cannot hold a lock the dump needs and freeze the game; inside
+/// this process with `PALMLINE_CRASH_DUMP_INSIDE=1`, under Wine, or when the
+/// helper does not start.
+///
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 unsafe fn write_dump(info: *const EXCEPTION_POINTERS) {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        MINIDUMP_EXCEPTION_INFORMATION, MiniDumpNormal, MiniDumpWithThreadInfo, MiniDumpWithUnloadedModules,
-        MiniDumpWriteDump,
-    };
+    use windows_sys::Win32::System::Diagnostics::Debug::{MINIDUMP_EXCEPTION_INFORMATION, MiniDumpWriteDump};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId};
+    use crate::crash_dump::Outside;
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(dir) = LOG.get().and_then(|f| f.parent()) else { return };
     if info.is_null() || DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -578,6 +586,22 @@ unsafe fn write_dump(info: *const EXCEPTION_POINTERS) {
     }
     prune_dumps(dir, DUMPS_KEPT - 1);
     let path = dir.join(format!("crash-{}.dmp", std::process::id()));
+    if !crate::crash_dump::inside() {
+        // SAFETY: as the caller says; once a run (`DONE`).
+        match unsafe { crate::crash_dump::from_helper(info, &path) } {
+            Outside::Written => {
+                append_to_log(&format!("minidump: {}", path.display()));
+                return;
+            }
+            Outside::Failed(why) => {
+                append_to_log(&format!("minidump: none written: {why}"));
+                return;
+            }
+            Outside::NotStarted(why) => {
+                append_to_log(&format!("minidump: the helper process did not start ({why}); written by this process"));
+            }
+        }
+    }
     let Ok(file) = std::fs::File::create(&path) else { return };
     // SAFETY: our own process and thread, an open file, and the exception the
     // caller passes on.
@@ -591,7 +615,7 @@ unsafe fn write_dump(info: *const EXCEPTION_POINTERS) {
             GetCurrentProcess(),
             GetCurrentProcessId(),
             file.as_raw_handle(),
-            MiniDumpNormal | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules,
+            crate::crash_dump::FLAGS,
             &raw const exception,
             std::ptr::null(),
             std::ptr::null(),

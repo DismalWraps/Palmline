@@ -28,6 +28,7 @@ use windows_sys::Win32::System::Threading::CreateEventW;
 use super::{
     CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
+        TriggerHold,
         parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
         serial_mac, sync_active_hooks, triggers,
 };
@@ -547,6 +548,7 @@ fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
     };
     let touchpad_mode = super::super::touchpad::mode();
     let mut touchpad = super::super::touchpad::TouchpadTracker::new();
+    let mut trigger_hold = TriggerHold::default();
     // SAFETY: unnamed manual-reset events; no security attributes.
     let (event, wrote) = unsafe {
         (
@@ -683,6 +685,7 @@ fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
             parse(kind, report, bluetooth).map(|mut state| {
                     if kind == Sony::DualSense {
                         full_press_short_of_end(&mut state);
+                        trigger_hold.apply(&mut state);
                     }
                 if touchpad_mode != super::super::touchpad::TouchpadMode::Off {
                     let packets =

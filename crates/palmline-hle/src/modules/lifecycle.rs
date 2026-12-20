@@ -183,6 +183,7 @@ pub extern "system" fn CreateWindowExW(
     };
     hook(hwnd);
     if parent.is_null() {
+        palmline_gpu::title_window_made(hwnd);
         dress(hwnd);
     }
     hwnd
@@ -214,6 +215,7 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     if parent.is_null() {
+        palmline_gpu::title_window_made(hwnd);
         dress(hwnd);
     }
     hwnd

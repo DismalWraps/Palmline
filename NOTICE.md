@@ -471,7 +471,7 @@ database's licence:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-Further changes ported on 2026-12-12 (all GPL-3.0 or GPL-3.0-or-later; each
+Further credits of 2026-12-12 (all GPL-3.0 or GPL-3.0-or-later; each
 fitted to Palmline's code; switches off by default unless said):
 - larp (larpcity, https://github.com/larpcity/larp): readback copies bracketed
   by COPY_SOURCE (2447376c, #2259, Juliano Laranjeira); the upscaled render
@@ -517,7 +517,10 @@ The built-in mods under `mods/` are ports, each with a NOTICE.md of its own:
 `mods/lightbar` of lightbar by keiranross (GPL-3.0),
 `mods/open-interiors` of open-all-interiors by AvixWinner (GPL-3.0; the location
 hashes only), `mods/flying-cars` of FlyingCars by iMex6K (MIT, its licence
-text in `mods/flying-cars/NOTICE.md`).
+text in `mods/flying-cars/NOTICE.md`). `mods/speedometer` (the dashboard) is
+our own; the name and argument layout of the fuel command it reads
+(`GET_PETROL_CAPACITY_AND_LEVEL`) were first seen in worldsmith by worldsmithh
+(GPL-3.0-or-later).
 
 The multiplayer transport (`crates/palmline-net`) uses renet and
 renet_netcode (Lucas Poffo and contributors, MIT OR Apache-2.0, used under
@@ -763,7 +766,7 @@ fitted to Palmline's code; switches as said):
   (`shaders/replace/191ecaed66eea3b1.compute.hlsl`), taken at `-O3` on
   Blackwell with the 616 to 620 drivers too, by a first-line marker.
 
-Ports of 2026-12-13, part k (AMD first; all GPL-3.0 or GPL-3.0-or-later;
+Credits of 2026-12-13, part k (AMD first; all GPL-3.0 or GPL-3.0-or-later;
 each fitted to Palmline's code; switches as said):
 - larp-amd-rdna2 (trinityforever15/larp-amd-rdna2, GPL-3.0; 8d0b95e2, a
   cherry-pick of a8ce2083, TrinityForever15; the hang it fixes also seen in
@@ -811,7 +814,7 @@ each fitted to Palmline's code; switches as said):
   counted among the instructions that need the console's wave size and lane
   order, with its two tests (`crates/palmline-shader/src/emit/lower/setup.rs`).
 
-Ports of 2026-12-13, part l (all GPL-3.0 or GPL-3.0-or-later; each fitted
+Credits of 2026-12-13, part l (all GPL-3.0 or GPL-3.0-or-later; each fitted
 to Palmline's code; switches as said):
 - Flint-VI (VexFlint/Flint-VI, GPL-3.0; 57aaa3f6 and 66330d53, Vex): the
   upscaler's frame reset is asked for only once the title's render phases
@@ -885,7 +888,7 @@ to Palmline's code; switches as said):
   its tests (`crates/palmline-gpu/src/formatviews.rs` `casts_for`,
   `PALMLINE_AMD_SRGB_CASTS`, on for AMD cards only).
 
-Ports of 2026-12-13, part m (pipelines and frame pacing; all GPL-3.0 or
+Credits of 2026-12-13, part m (pipelines and frame pacing; all GPL-3.0 or
 GPL-3.0-or-later, read in Amelo32/larp, which merges larpcity/larp; each
 fitted to Palmline's code; switches as said):
 - larp (larpcity/larp, GPL-3.0; #5928 63302cab and #5926 c01b04f3,
@@ -966,7 +969,7 @@ fitted to Palmline's code; switches as said):
   `sound_vectors_scale`, `sound_frame_ms`; with a test; NVIDIA's DLSS
   only, no switch).
 
-Ports of 2026-12-13, part v (from skuza-oss/vodka, GPL-3.0-or-later; each
+Credits of 2026-12-13, part v (from skuza-oss/vodka, GPL-3.0-or-later; each
 fitted to Palmline's code; switches as said):
 - vodka (skuza-oss/vodka, GPL-3.0-or-later; 7e28100 and its test 8e08d4f,
   VGLALALA, after iceboerg00/larp-amd 5414ec2): a branch on the negation of
@@ -991,10 +994,12 @@ fitted to Palmline's code; switches as said):
   translated by threads of ours, with the objects a recording names held
   until it is translated and the global tables' rewrite locks
   (`crates/palmline-gpu/src/list/thin.rs`, `list/thin/adapt.rs`,
-  `PALMLINE_DEFER_LISTS`, off by default; with tests).
+  `PALMLINE_DEFER_LISTS`, on by default since 2026-12-20; with tests).
 
-Ports of 2026-12-15 (crash, hang and flicker fixes; each fitted to
-Palmline's code; switches as said):
+Further credits (crash, hang and flicker fixes, ray-tracing hangs on AMD
+cards, the world's load and a lock, memory, audio, saves, pad rumble, the
+HUD on ultrawide screens and frame generation; each fitted to Palmline's
+code; switches as said):
 - JLVI (Alekesiii/JLVI, GPL-3.0-or-later; 0.5.2 and 0.6.1, f2c707c,
   `crates/larp-gpu/src/sparse.rs`): idle chunks of ray tracing's reserved
   buffers are no longer mapped to NULL while their buffer lives, and an
@@ -1028,10 +1033,6 @@ Palmline's code; switches as said):
   branch it has for a missing object
   (`crates/palmline-loader/src/parachute_guard.rs`,
   `PALMLINE_PARACHUTE_GUARD`, off by default; with its test).
-
-Ports of 2026-12-15, second batch (ray-tracing hangs on AMD cards,
-the world's load and a lock; each fitted to Palmline's code;
-switches as said):
 - clancy-larp (ka1qux/clancy-larp, GPL-3.0-or-later; 14b3133,
   `crates/clancy-gpu/src/rt.rs`): a top level rebuilt in place, or replaced
   by a build or copy, keeps the bottom levels and the span it held until
@@ -1081,9 +1082,6 @@ switches as said):
   through a per-section index of views, and the copy steps' thread-local
   notes are kept only in diagnostics builds (`crates/palmline-gpu/src/
   titleviews.rs`, `safecopy.rs`; with tests).
-
-Credits of 2026-12-15, evening (each fitted to Palmline's code; switches as
-said):
 - neovi (Dracu0/neovi, GPL-3.0-or-later; 8a7160c by Dracu0, the
   card-copy barrier coalescing of `crates/larp-gpu/src/host.rs`,
   `barriers.rs`): the copies of a bind's constants into a list's buffer on
@@ -1231,6 +1229,18 @@ Credits of 2026-12-16 (each fitted to Palmline's code; switches as said):
   their configuration asks, below their free lists' limit, with a pool line
   (`crates/palmline-game/src/hooks.rs`, `apps/palmline/src/hooks/
   title_guards.rs`, `run.rs`; `PALMLINE_POOL_ROOM`, on; with tests).
+- Ravana (iamsandakelum/ravana, Sandakelum Senevirathna, GPL-3.0-or-later;
+  b14062c): the idea of hashing a placed view's words in four lanes of
+  eight bytes at once in place of one chain of multiplies, written anew for
+  the shapes' hash (`crates/palmline-gpu/src/descriptor.rs`;
+  `PALMLINE_SHAPES_HASH_WIDE`, on; with tests).
+- Ravana (iamsandakelum/ravana, Sandakelum Senevirathna, GPL-3.0-or-later;
+  8166e52): the idea of taking the fed heap's small announcements on each
+  thread's own lane, every copy numbered from one counter and a send
+  waiting for the lanes still reading below its number, written anew
+  around Palmline's pending small writes
+  (`crates/palmline-gpu/src/heapfeed.rs`, `heapfeed/lanes.rs`;
+  `PALMLINE_HEAP_LANES`, on; with tests).
 - VODKA (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0-or-later;
   a40d8cf, and 19c68e6 from PR #2619 by Elijah-J), as back-ported in
   Omega-VI (NitricAcidDev/Omega-VI, GPL-3.0; eb1da12 by NitricAcidDev):
@@ -1365,7 +1375,9 @@ Credits of 2026-12-17 (each fitted to Palmline's code; switches as said in
     `crates/palmline-gpu/src/rt/setup.rs`, `shader_replace.rs`; no switch,
     by the card's tier; with tests). Palmline keeps its shadow traces
     dropped there and changes nothing on cards with the tier.
-Credits of 2026-12-17 (fitted to Palmline's code; switches as said):
+
+Credits of 2026-12-17, second part (fitted to Palmline's code; switches as
+said):
 - larp-more-better (larp-more-better/larp-more-better, GPL-3.0-or-later;
   5c6340c, v0.6.3): the two radix sorts of the ray tracing tile list
   scan their histogram through LDS behind the loops each lane leaves on
@@ -1409,6 +1421,7 @@ Credits of 2026-12-17 (fitted to Palmline's code; switches as said):
   (`crates/palmline-hle/src/modules/dstorage.rs`;
   `PALMLINE_DSTORAGE_PRIORITY=below` gives the old priority back; with
   a test).
+
 Credits of 2026-12-17, evening (fitted to Palmline's code; switches as said):
 - ka1qux (ka1qux/clancy-larp, GPL-3.0-or-later; 9481859, 220be5e,
   b5137d1, after funk-larp 3589d1c by finn): on AMD a texture's size
@@ -1467,6 +1480,7 @@ Credits of 2026-12-17, evening (fitted to Palmline's code; switches as said):
   interface picture for the overlay when the HUD planes are empty
   (`crates/palmline-gpu/src/dlssfg/presenting.rs`; no switch; with a
   test).
+
 Credits of 2026-12-17, night (fitted to Palmline's code; switches as said):
 - Voidopcode (voidopcode0x/vilocity, GPL-3.0-or-later; 85e8db9): a
   full element pool gives nothing instead of breaking, and motion
@@ -1811,6 +1825,450 @@ emitted code is off by default):
   structurisation's table, so a block's condition under one more test is a
   node or two (`PALMLINE_LANE_ORDER=newest`; `crates/palmline-shader/src/
   structure.rs`, `emit/threading.rs`; with their tests).
+
+Credits of 2026-12-18, evening (fitted to Palmline's code; switches as said):
+- larp (larpcity/larp, GPL-3.0-or-later; b9311cb97, #275 by Sergey
+  Aksenov with vanya890): the present's copy and frame generation's
+  synchronous and ahead sends go behind the copy queue's work sent so far,
+  and an early heap feed waits while a synchronous submitter is
+  registered, so staging an early feed stamped with a submission's number
+  is not reused before the copy queue has read it
+  (`crates/palmline-gpu/src/host.rs`, `host/submit.rs`; no switch; with
+  tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 5c252054e, #313 by Sophia,
+  TaylorIsBlue): a group barrier after the shared tile store in five
+  shadow-ray replacement shaders (002e93a6cc2aa355, 0e64f14fae060d04,
+  559d9f0184e15fe3, 96ccb14ef981fd85, dbdbf36298727135), the last one's
+  tail moved behind the barrier so every lane reaches it
+  (`shaders/replace/`, `crates/palmline-shader/tests/
+  shadow_ray_tile_sync.rs`; no switch; with its test).
+- moscow-squirrel (kasetex/moscow-squirrel, GPL-3.0-or-later; f8641c7 by
+  kasetex with CoverRat, group counts by mirjomi): the trail map's blur
+  and the two in-scattering passes, whose indirect dispatches ask for more
+  than 65,535 groups, run in parts (`crates/palmline-gpu/src/indirect.rs`;
+  no switch; with tests).
+- sixm (traidy2222/sixm, GPL-3.0-or-later; b913366d with 1d6e7420 by
+  traidy2222): the frame flip's delete of an object already torn down
+  (its first vtable entry the title's stop) is skipped instead of ending
+  the game; the title's own call stays for every other object
+  (`apps/palmline/src/hooks/title_guards.rs`; `PALMLINE_FLIP_GUARD`, on
+  for build 1.0.2.1; with tests).
+- vodka-slim (pitxyqq/vodka-slim, GPL-3.0-or-later; caaf737 by
+  pitxyqq, adapted from skuza-oss/vodka #2669): each lowering of the
+  streaming pressure that holds halves the calm the next one asks for,
+  and a lowering undone does not count as one that held
+  (`crates/palmline-gpu/src/cardmem.rs`; behind
+  `PALMLINE_PRESSURE_UNWIND=1`, off by default; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 065d6774b, #308 by
+  ExzoTikStyle): the full shadow-ray trace replacement (07c93bfb77fecebb)
+  joins the ballots, first-lane reads, minimums and sums of its two
+  32-lane waves through unused group memory behind group barriers
+  (`shaders/replace/`, `crates/palmline-shader/tests/
+  shadow_tile_count.rs`; no switch; with its test).
+- VDL-FSR (HJY-hajiyang/VDL-FSR, GPL-3.0-or-later; 7420a89 by HJYang):
+  the ray-tracing hold starts again only after a loading screen (a gap
+  without traces in which at least 256 bottom levels were built or
+  rehydrated), and a held dispatch fills the outputs bound to it as root
+  views with fallbacks (1.0 for eight shadow programs, all ones for every
+  other) through a small pass instead of being dropped whole
+  (`crates/palmline-gpu/src/rt/hold.rs`, `rt/structures.rs`,
+  `rt/views.rs`, `rt/record.rs`, `draw/`; `PALMLINE_RT_HOLD_FILL`, on by
+  default; with tests).
+- vodka-slim (pitxyqq/vodka-slim, GPL-3.0-or-later; 4aaca06 by
+  pitxyqq): a raise of the streaming pressure within 1200 frames of a
+  lowering, not 300, counts as undoing it, and a lowering must last as
+  long to count as held (`crates/palmline-gpu/src/cardmem.rs`;
+  `PALMLINE_PRESSURE_BOUNCE_FRAMES`, 1200 by default, 300 the window
+  before; with tests).
+- larp (larpcity/larp, GPL-3.0-or-later; f917e45e1, #312 by Logan with
+  vanya890): an unused float pixel input packed into a register with
+  live ones takes their interpolation mode, where they agree, so the
+  register has one (`crates/palmline-shader/src/emit/lower.rs`,
+  `lower/setup.rs`, `emit/lower_tests.rs`; no switch; with its tests).
+- larp (larpcity/larp, GPL-3.0-or-later; 234f7c9ce, #311 by Sergey
+  Aksenov with RussianSanta12 and vanya890): the numeric keypad's keys
+  keep their fixed Set 1 scan codes when the layout lookup gives none, as
+  under Wine (`crates/palmline-hle/src/modules/gameinput.rs`; no switch;
+  with its test).
+
+Changes of 2026-12-19 after PengVIn (Radicle project
+`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`, GPL-3.0-or-later; each fitted to this
+runtime's code, its offsets checked against build 1.0.2.1):
+
+- PengVIn patch 973e0a6 (revision 57bb32f) by alien: the title's scene
+  queue moved out of its `.data` into a block of 4,194,304 entries, with
+  the references that reach it from the pool before it moved along
+  (`apps/palmline/src/hooks/scene_queue.rs`, the loader's named fields
+  that go back in `crates/palmline-loader/src/relocate.rs`;
+  `PALMLINE_SCENE_QUEUE_ROOM`, on by default; with tests).
+
+- PengVIn 0.3.0 (main 9293224), `crates/pengvin-loader/src/constant_heap.rs`:
+  an overflow for the title's heap of shader constants when it has no
+  room, in a tail added to the title's reservation for its graphics
+  regions, and a log of the heap's free units
+  (`apps/palmline/src/hooks/constant_heap.rs`; tail of 64 MiB instead of
+  256 MiB, the title's own answer instead of a stop when the tail is
+  spent; `PALMLINE_CONSTANT_HEAP_GUARD`, on by default; with tests).
+
+- PengVIn 0.3.0 (main 9293224), `script_heap.rs`: the script heap's two
+  regions and where a pointer lies in them, said in the crash report of a
+  fault in the script interpreter (`crates/palmline-loader/src/script_vm.rs`;
+  no switch, report only; with tests).
+
+- PengVIn patch 78d41f3 by th3: each trigger's pressure set on its own
+  with the mouse wheel while its bind is held, for screens that want the
+  two triggers at different strengths; here with the `soft_trigger`
+  modifier held (`crates/palmline-hle/src/modules/gameinput/mouse.rs`,
+  `docs/controls.example.ini`; no switch, the modifier is unbound by
+  default; with tests).
+
+- vodka-rdna (VGLALALA, https://github.com/VGLALALA/vodka-rdna, GPL-3.0-or-later,
+  commits 5eb2c10 and 95e2535 by hombx, after VODKA (skuza-oss) #3996): the
+  swap chain goes into the title's own window, not a mod's dialog or
+  overlay; here the title's windows are known by its `CreateWindowEx`
+  instead of a window property (`crates/palmline-gpu/src/host/present.rs`,
+  `crates/palmline-hle/src/modules/lifecycle.rs`; no switch; with tests).
+
+- vodka-rdna (VGLALALA, https://github.com/VGLALALA/vodka-rdna, GPL-3.0-or-later,
+  commit bee70e6, after larp-more-better v0.6.3): a comparing sampler takes
+  the place of the reduction type instead of adding the comparison bit, so a
+  minimum sampler no longer becomes a maximum one in shadow filtering
+  (`crates/palmline-shader/src/emit/sampler.rs`, `emit/mod.rs`,
+  `crates/palmline-gpu/src/shader_replace.rs`; no switch; with a test).
+
+- clancy-larp (ka1qux, https://github.com/ka1qux/clancy-larp, GPL-3.0-or-later,
+  commit 30603f8 by Vladyslav Kashtelyanov, with 8dbcd46 checked against
+  our build of 3592426e3e9142d8, which already stops each candidate loop at
+  4095): on AMD cards the seven ray-walk replacements are left to the
+  translation's own host ray queries (`crates/palmline-gpu/src/shader_replace.rs`,
+  `host.rs`, `host/device.rs`, `pipeline/manifest.rs`;
+  `PALMLINE_RT_WALK_REPLACE=1` uses them there as before, off by default;
+  NVIDIA and Intel unchanged; with tests).
+
+- clancy-larp (ka1qux, https://github.com/ka1qux/clancy-larp, GPL-3.0-or-later,
+  commit 34b4b6b by Giancarlo Pereira): a small card's memory is reserved
+  for the process (`IDXGIAdapter3::SetVideoMemoryReservation`), up to what
+  the system can reserve and never over the layer's budget, looked at once
+  a second at most without waiting on another thread
+  (`crates/palmline-gpu/src/cardmem.rs`, `host/device.rs`,
+  `host/card_clock.rs`, `pipeline/manifest.rs`; `PALMLINE_VRAM_RESERVE`,
+  on under 10 GiB, `0` off, `1` on for any card; with tests).
+
+- clancy-larp (ka1qux, https://github.com/ka1qux/clancy-larp, GPL-3.0-or-later,
+  commit 83c0cd8 by ka1qux; 7037068 and 05d7bbe read, not needed here, as
+  no pipeline is struck for a removal alone): an access violation of the
+  driver's code on a thread inside a pipeline creation call, followed by a
+  device removal within 5 s, strikes that pipeline alone in `warm-bad.txt`
+  (an entry when struck before), not the others in the making
+  (`crates/palmline-gpu/src/pipeline/blobs/faults.rs`, `pipeline/blobs.rs`,
+  `pipeline/make.rs`, `pipeline/make/guard.rs`, `pipeline.rs`,
+  `host/notes.rs`; `PALMLINE_COMPILER_GUARD=0` off, on by default; with
+  tests).
+
+- liveleek (vashle-da-best, https://github.com/vashle-da-best/liveleek, GPL-3.0-or-later,
+  1.3.43, 19a24d2): ray tracing's position copies read nothing for a geometry with
+  no vertices, where the clamp of its indices is gone; and the barrier between
+  those copies and the structure builds offered on any host for tests
+  (`crates/palmline-gpu/src/rt/shaders.rs`, `rt/record.rs`;
+  `PALMLINE_RT_COPY_BARRIER`, unset as before).
+
+- VDL-FSR (HJYang, https://github.com/HJY-hajiyang/VDL-FSR, GPL-3.0-or-later,
+  0.4.0, 08a111b) as carried by vodka-rdna (VGLALALA,
+  https://github.com/VGLALALA/vodka-rdna, GPL-3.0-or-later, a757f2b), after
+  the XeFGUnlock research and the XeFGPacing engine of OptiScaler / AMD-NR
+  (OptiScaler and contributors, https://github.com/optiscaler/OptiScaler;
+  AMD-NR---OptiScaler by 3zwr1; Coldwood1026; GPL-3.0 as VDL-FSR credits
+  them): XeSS frame generation 3x and 4x off Intel cards. The five places of
+  `libxess_fg.dll` 1.3.1.78 that hold its one-frame cap, its time stamp and
+  size, written anew around checks of every byte before and after a write
+  (`crates/palmline-gpu/src/xeunlock.rs`), and the pacing of its generated
+  pictures through its present, scheduler and deadline thunks
+  (`crates/palmline-gpu/src/xepacing.rs`, fitted to Palmline, with checks of
+  the functions it calls and their callers); the multiplier asked, held and
+  said (`crates/palmline-gpu/src/xefg.rs`, `dlssfg/asking.rs`;
+  `PALMLINE_XESS_FG=3`/`4`, `PALMLINE_XESS_FG_PACING`; with tests). Intel's
+  library is not part of Palmline and its file is never changed.
+
+- larp (larpcity, https://git.larpcity.xyz/larpcity/larp, GPL-3.0-or-later):
+  the host view heap's slot guards (commit d8c0d10, #336, ExzoTikStyle): the
+  idle value of the slot made ahead neither waits nor is reserved, a failed
+  reservation leaves the one held, and slots outside the heap are refused
+  where a texture's slot is made null, where a record is written and where a
+  slot is described (`crates/palmline-gpu/src/descriptor/host/ahead.rs`,
+  `host/mirror.rs`, `host/describe.rs`; with tests).
+
+- larp (larpcity, https://git.larpcity.xyz/larpcity/larp, GPL-3.0-or-later):
+  the world-load window opened as the render phases' build begins (commit
+  4f0dd24, #323, DanteP, with Jesse Casco and vanya890): open until the
+  build's pipelines are made, during the menu's hold and after a long stay
+  at the menu alike, its cap and time written once
+  (`crates/palmline-gpu/src/pipeline/make/world_load.rs`, `make/creation.rs`,
+  `make/hold.rs`, `pipeline.rs`, `apps/palmline/src/hooks/phases.rs`; with
+  tests).
+
+- vodka (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0-or-later,
+  commit b9378de by skuzadev, after Tequila v0.3.0 by recompdev, 49973e7,
+  GPL-3.0) as carried by vodka-rdna (VGLALALA,
+  https://github.com/VGLALALA/vodka-rdna, GPL-3.0-or-later, 3f0ab43): a
+  DualSense's or DualShock 4's centred stick reads exactly 0, 128 steps
+  below the centre and 127 above, the ends still -1 and 1
+  (`crates/palmline-hle/src/modules/gameinput/playstation.rs`; with tests).
+
+- vodka (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0-or-later,
+  commits 03bb7da and 2839869 by skuzadev) as carried by vodka-rdna
+  (VGLALALA, https://github.com/VGLALALA/vodka-rdna, GPL-3.0-or-later,
+  502b252): DRED walked once when several threads fail on a removed device,
+  the first keeping the gate through the failure report and the others
+  waiting 2.5 s at most, never on their own report; an empty page fault and
+  breadcrumbs pair asked for again after 25 ms; the removal reason last
+  before the debug layer's messages; no device made by a failure
+  (`crates/palmline-gpu/src/host/failure.rs`, `host/submit.rs`,
+  `host/relay.rs`; with tests).
+
+- vodka (skuza-oss, https://github.com/skuza-oss/vodka, GPL-3.0-or-later,
+  commit 8df4d24 by skuzadev, after Tequila's two-phase slot retirement) as
+  carried by vodka-rdna (VGLALALA, https://github.com/VGLALALA/vodka-rdna,
+  GPL-3.0-or-later, e8b3277): freed view slots retired in two phases, past
+  the presents' queue: stamped only by the submitting thread, with its next
+  submission, once one frame past the swap chain's back buffers (one more
+  while frame generation runs) has begun; pressure past the limit warned of
+  and counted, never pushed early (`crates/palmline-gpu/src/slotfree.rs`,
+  `host/present.rs`, `host.rs`, `pipeline/manifest.rs`;
+  `PALMLINE_SLOTFREE_TWO_PHASE`, on by default, `0` off; with tests).
+
+- Legend (fixafail, https://github.com/fixafail/Legend, GPL-3.0-or-later,
+  commit a5b916a): raw buffer reads in the replacement programs
+  002e93a6cc2aa355, 07c93bfb77fecebb, 0e64f14fae060d04, 96ccb14ef981fd85
+  and 6d7fe7745ab9c6d8 apply their own slot's byte shift, and a test names
+  every raw access without it (`shaders/replace/`,
+  `apps/palmline/tests/shader_sources.rs`); the same shift in
+  559d9f0184e15fe3, which the test found.
+
+- Legend (fixafail, https://github.com/fixafail/Legend, GPL-3.0-or-later,
+  commit f02a1fd): mesh primitive corners read as a 9-bit vertex index
+  plus an edge flag by default, so a primitive with an edge flag set is no
+  longer culled (`crates/palmline-shader/src/emit/mod.rs`;
+  `PALMLINE_MESH_EDGE_FLAGS`, on by default, `0` off; with tests).
+
+- Legend (fixafail, https://github.com/fixafail/Legend, GPL-3.0-or-later,
+  commits 73ef2be and 1fcedc3): ten more programs whose indirect records
+  were read back over 65,535 groups in x at 1440p/2160p run in parts, the
+  four of the ray-traced lighting's highest quality at every quality
+  (`crates/palmline-gpu/src/indirect.rs`; with tests).
+
+- Fireball (zinpod, https://github.com/zinpod/Fireball, GPL-3.0-or-later,
+  commit 10ae0b9): the heaps of an alias-pool layout the
+  title replaced go to the lowest residency priority while the host keeps
+  them alive (`crates/palmline-gpu/src/poolheap.rs`, `residency.rs`;
+  `PALMLINE_ALIAS_RETIRED_LOW`, on by default, `0` off; with tests).
+
+- Legend (fixafail, https://github.com/fixafail/Legend, GPL-3.0-or-later,
+  commits fc9bb4c and bccb2f0 by fixafail; after larp pull request 3386 by
+  Xyzstk and LowBacon/NonbigR 13c8a6b1, the offline pair after
+  Neo-AzTeK/Causeway ea57b9f5): a mesh program whose outputs pass the D3D12
+  limit of 32 KiB linked to each pixel program it is drawn with, both
+  translated again with only the fields the other uses, as shader cache
+  entries of their own, and the whole interface again where the link does
+  not hold or the driver refuses it; the offline check of such a program as
+  a compute writer and a vertex reader (`crates/palmline-shader/src/emit/mesh_link.rs`,
+  `emit/bitcode/mesh_compute.rs` and its GPU test, `emit/bitcode.rs`,
+  `emit/shader.rs`; `crates/palmline-gpu/src/pipeline/host.rs`,
+  `shader_cache.rs`, `pipeline.rs`; `apps/palmline/src/translate.rs`;
+  `PALMLINE_MESH_LINK=0` off, on by default; with tests).
+
+- vodka (skuza-oss/vodka, GPL-3.0-or-later; c21b51c, v8816, after vodka pull
+  request 4232, 64aa40e605; the same change in apxllxz/Aetos 1e85539): a slot
+  of a shared small page that a storage read still writes rests when it is
+  freed and is given out again only once the read is over, asked about once
+  per mapping and only when its class would need a new page
+  (`crates/palmline-gpu/src/pager.rs`, with tests).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 9cd83d07b, VGLALALA; the
+  same change in triadwoozie/uniVIed f69eb33): on a card under 10 GiB the
+  heaps of owned copies keep a slack of 16 MiB instead of 64, and no new one
+  is made once the card's use is at or past the target
+  (`crates/palmline-gpu/src/ownedslab.rs`, `cardmem.rs`,
+  `PALMLINE_SMALL_CARD_SLAB=0` off, on by default; with tests).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 48db7fe, VGLALALA, after
+  skuza-oss/vodka 60e4ffd and 07bf934 by skuzadev): a switch that scopes the
+  wait after a call's ray-tracing structure builds to the buffers it knows,
+  with the positions' pool and counts where the call wrote them, for
+  measuring what the global wait costs (`crates/palmline-gpu/src/rt/record.rs`,
+  `PALMLINE_RT_SCOPED_BARRIERS=1`, off by default; with tests).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 56eaa08, VGLALALA, after
+  skuza-oss/vodka 0585b40 and 613d1d9 by skuzadev, which names neon-agi/tequila
+  for the charge of the kept-apart bytes alone): while the alias pool shares
+  memory, its R11G11B10_FLOAT members (the previous frame's scene colour that
+  water samples) keep memory of their own where the card has room for their
+  bytes with the streamed textures' reserve kept, and the pool is laid out as
+  before where it has not; switches for the formats kept apart, the formats
+  that share only whole, and the least shared fraction
+  (`crates/palmline-gpu/src/poolheap.rs`, `PALMLINE_ALIAS_OWN`,
+  `PALMLINE_ALIAS_WHOLE`, `PALMLINE_ALIAS_SHARE_MIN`; with tests).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; e57832c, VGLALALA, after
+  skuza-oss/vodka 613d1d9 by skuzadev): the copy into a view the title placed
+  in another format's memory is bracketed by a write-after-read and a
+  read-after-write texture barrier over all its subresources, in the common
+  layout it rests in (`crates/palmline-gpu/src/texture.rs`,
+  `PALMLINE_ALIAS_COPY_BARRIERS=0` off, on by default; with a test).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 08c8d04, VGLALALA, after
+  skuza-oss/vodka 0.7.8 by skuzadev, who adapted it from nerofrizzy/Whiskey
+  v0.1.1 by frizzynero, GPL-3.0): two code edits of
+  `deferred_tiled:CS_DepthProcessingHBO` keep the low nibble of the OR
+  reduction it packs into its tile flags (black squares in sunlight)
+  (`crates/palmline-shader/src/emit/by_hash.rs`, `PALMLINE_SUN_TILE_PACK=0`
+  off, on by default; with a test).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 08c8d04, VGLALALA, after
+  skuza-oss/vodka 0.7.8 by skuzadev and the table of PandaChanMan#1221,
+  GPL-3.0): six point and capsule light programs sample the far street lamps'
+  light profiles as cube arrays, the face and slice taken apart from the
+  console's face coordinate (`crates/palmline-shader/src/emit/by_hash.rs`,
+  `emit/by_hash/cube_arrays.rs`, `emit/lower/image.rs`,
+  `emit/lower/descriptors.rs`, `PALMLINE_CUBE_ARRAYS=0` off, on by default;
+  with tests).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 08c8d04, VGLALALA, after
+  skuza-oss/vodka 0.8.x by skuzadev, vodka #3969): the walk that branches on
+  plain conditions stops after 64 steps (a value defined by itself in a block
+  nothing reaches was peeled for ever), and on AMD runs once more after the
+  clean-up rounds (`crates/palmline-shader/src/emit/bitcode/opt.rs`, under
+  `PALMLINE_PLAIN_BRANCHES`; with a test).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 09c65b1, VGLALALA, after
+  skuza-oss/vodka 07bf934 and 82200c5 by skuzadev): on a card under 10 GiB a
+  shared buffer of ray tracing's prebuilt structures is 2 MiB instead of
+  4 MiB, a structure over half of it still has one of its own
+  (`crate::cardmem::small_card_seen`; `crates/palmline-gpu/src/rt/slabs.rs`,
+  `PALMLINE_RT_SLAB_MB=1|2|4`; with tests).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 802c39c, VGLALALA, after
+  skuza-oss/vodka a9d7e41 and the geometry tile heaps of 7132b81 (#3521) by
+  skuzadev): on a card under 10 GiB streamed geometry's reserved buffers are
+  mapped in 2 MiB chunks from 8 MiB heaps of their own, and the opt-in
+  placement in the fullest chunk first (`crates/palmline-gpu/src/pieces.rs`,
+  `heaps.rs`, `sparse.rs`; `PALMLINE_SMALL_CARD_GEOMETRY=0` off, on by
+  default; `PALMLINE_GEOMETRY_FULLEST_FIRST=1`, off by default; with tests).
+
+- vodka-rdna (VGLALALA/vodka-rdna, GPL-3.0-or-later; 5544554, VGLALALA, after
+  the top-level visibility rule of skuza-oss/vodka 07bf934 (#3295) by
+  skuzadev): a trace binds only a build of its top level that its own list
+  recorded or that has been submitted, a top level keeps the earlier builds a
+  trace on another list may still bind, and with none the trace counts as over
+  a top level not built yet (`crates/palmline-gpu/src/rt/structures.rs`,
+  `PALMLINE_RT_LIST_VISIBILITY=0` off, on by default; with tests).
+
+- moscow-squirrel (kasetex/moscow-squirrel, GPL-3.0-or-later; 1fcba03 and
+  0c154a5 by hombx): a device-removed report of a list stopped at a barrier
+  right behind other barriers steps back over them and lists the work they
+  wait for, and always names the stopped command, also past the cap of
+  twelve (`crates/palmline-gpu/src/host.rs`; with tests).
+
+- moscow-squirrel (kasetex/moscow-squirrel, GPL-3.0-or-later; 82eeaab by
+  Alessandro Maria Calista, skuza-oss/vodka PR #4483): a title job whose
+  object was destroyed while it was queued is skipped before its lock is
+  taken, and a job on an object destroyed right after that check takes the
+  title's own skip branch in the crash handler, written anew as a jump stub
+  beside the other title guards (`apps/palmline/src/hooks/title_guards.rs`,
+  `crates/palmline-loader/src/stale_job.rs`, `crash.rs`;
+  `PALMLINE_STALE_JOB_GUARD`, on; with tests).
+
+- Ravana (iamsandakelum/ravana, Sandakelum Senevirathna, GPL-3.0-or-later;
+  25b37c2): the title's pool of 48-byte draw records made four times its
+  size where its first arena has room, the configuration's size kept where
+  it has not, with a pool line, its guard over the arena's check a jump stub
+  (`apps/palmline/src/hooks/record_pool.rs`, `run.rs`;
+  `PALMLINE_RECORD_POOL_ROOM`, on; with tests).
+
+- Ravana (iamsandakelum/ravana, Sandakelum Senevirathna, GPL-3.0-or-later;
+  2dc9e8d on 54878f4): the constant heap's overflow as a tail behind the
+  title's last graphics arena, the last arena's size passed to the
+  reservation larger while the title's record keeps the configured one, so
+  the title reserves, pages and maps the tail with the arena
+  (`apps/palmline/src/hooks/constant_heap.rs`;
+  `PALMLINE_CONSTANT_HEAP_GUARD`, on by default; with tests).
+
+- Legend (fixafail, https://github.com/fixafail/Legend, GPL-3.0-or-later,
+  commit 9a93a04): the upper half of a 32 x 32-bit product (`s_mul_hi_*`,
+  `v_mul_hi_*`) is DXIL's two-result product, not a 64-bit product shifted
+  down, which NVIDIA's compiler read as the lower half where the factors are
+  the same for the whole group (bright areas in lighting and GI); the
+  replacement programs take it from `high_product.hlsli`, and a test keeps
+  64-bit products out of them (`crates/palmline-shader/src/emit/lower/operands.rs`,
+  `shaders/replace/`, `apps/palmline/tests/shader_sources.rs`; with tests).
+
+- moscow-squirrel (kasetex/moscow-squirrel, GPL-3.0-or-later; 5dcce49e by
+  Masimar, cherry-picked from 6f4918cf): `tex_release` of a texture with
+  description flag 0x40 that still names memory is said once and goes on as
+  the title does after its assert, instead of stopping the game (a mod's
+  script picture given back) (`apps/palmline/src/mips.rs`; with tests).
+
+- larp (larpcity, https://git.larpcity.xyz/larpcity/larp, GPL-3.0-or-later):
+  the crash dump written from outside the crashing process (commit 61d2396,
+  #6904, gamingwithhomie): a hidden second palmline.exe, which serves only
+  the process that started it, writes the minidump from a copy of the
+  exception that is never freed, ends the crashed game past its limit, and
+  leaves no half file; inside the process under Wine, with
+  `PALMLINE_CRASH_DUMP_INSIDE=1` or when the helper does not start
+  (`crates/palmline-loader/src/crash_dump.rs`, `crash.rs`,
+  `apps/palmline/src/main.rs`; with tests).
+
+- Darner (trustno1-coder, TrustNo1's version, git.gtahub.st/TrustNo1/Darner,
+  GPL-3.0-or-later; 91f07f8f by GCSC666, merged as 7c6b8147, #1149): a full
+  pool of the title's 48-byte draw records caught in its allocator, which
+  then hands out the title's none record and a 64-byte scratch record of the
+  thread's instead of a null, with the test that runs the stub on eight
+  threads at once; and the 40,000-slot return list the pool may not outgrow
+  (`apps/palmline/src/hooks/record_pool.rs`, `heap_events.rs`, `run.rs`;
+  on, also with `PALMLINE_RECORD_POOL_ROOM=0`; with tests).
+
+- Darner (trustno1-coder, TrustNo1's version, git.gtahub.st/TrustNo1/Darner,
+  GPL-3.0-or-later; 969bdf54 by Jesper-Andersson, merged as affb8d24, #926):
+  waterfall loops over an M0 register index (`v_movrels_b32`,
+  `v_movreld_b32` with a first-lane M0) proven like a descriptor's loop and
+  run once per lane (`crates/palmline-shader/src/resource.rs`, `lib.rs`;
+  `PALMLINE_MOVREL_WATERFALL`, on; with tests).
+
+- Darner (trustno1-coder, TrustNo1's version, git.gtahub.st/TrustNo1/Darner,
+  GPL-3.0-or-later; bb4df555 by andrewpozdnakov7-jpg, after Darner #659 by
+  Nyutt and #538 by holoslicer): a frame wait with a zero time-out returns
+  without `sleep(0)`, which gives the thread's turn away on Windows
+  (`crates/palmline-gpu/src/frame.rs`; no switch; with a test).
+
+- Darner (trustno1-coder, TrustNo1's version, git.gtahub.st/TrustNo1/Darner,
+  GPL-3.0-or-later; ae6d50b3 by Jesper-Andersson and a73884f1 by
+  andrewpozdnakov7-jpg, merged as fbfdb5f0, #949): the DLSS jitter phase
+  count rounded up in whole numbers instead of cut off, 24 for Balanced
+  (`crates/palmline-gpu/src/dlss.rs`; no switch; with a test).
+
+- Darner (trustno1-coder, TrustNo1's version, git.gtahub.st/TrustNo1/Darner,
+  GPL-3.0-or-later; 01760cfa by Jesper-Andersson, merged as 422be6db, #953):
+  the SDR range (0, 100 and 100 nits) written to the title's HDR mode
+  structure when HDR is declined (`crates/palmline-hle/src/modules/
+  display.rs`; no switch; with a test).
+
+- vodka-amd (masyaprogg1488-oss/vodka-amd, GPL-3.0-or-later; 8cc98be by
+  CblH_IIIJ1IOXN, 0.8.4, after recompdev/tequila 23e524a5): DirectStorage
+  reads whose classes stand at equal virtual times start from the most
+  urgent class (`crates/palmline-hle/src/modules/dstorage.rs`; no switch;
+  with a test).
+
+- Cal (JamesCicada/Cal, GPL-3.0-or-later; a51e136 by JamesCicada, after
+  VODKA #4617): the card's ceiling on the warm start stops the quad mask
+  variants made while the title is held together with the pipelines drawn
+  in earlier runs (`crates/palmline-gpu/src/pipeline/make.rs`,
+  `make/residency.rs`; `PALMLINE_PRELOAD_CARD_TENTHS`, 6; with a test).
+
+- vodka-shot (zbigniewstefaniuk/vodka-shot, zayn, GPL-3.0-or-later; commit
+  0662c691): the kept views a table's entries name are asked for ahead of
+  their lookups with a prefetch, a hint that reads nothing and makes no page
+  (`crates/palmline-gpu/src/descriptor/stage.rs` `load_ahead`,
+  `descriptor.rs`, `draw/stand.rs`; `PALMLINE_TABLE_PREFETCH`, off by
+  default; with a test).
 
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

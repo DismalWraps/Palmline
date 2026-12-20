@@ -1675,7 +1675,11 @@ impl<'a> Lower<'a> {
         let blocks_and_phis = self.s.m.blocks_and_phis();
         let dxil = {
             let _zone = palmline_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            // (every read known: unused packed inputs follow their register's live mode)
+            if self.x.native.stage == HwStage::Ps {
+                super::match_unused_interpolation(&mut self.s.inputs);
+            }
+            self.s.finish_stage().map_err(|why| unsupported(0, why))?
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]

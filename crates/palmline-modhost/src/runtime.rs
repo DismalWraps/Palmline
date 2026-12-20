@@ -31,6 +31,13 @@
 //!   callback the host runs on the game thread; elsewhere they return
 //!   `PLM_E_WRONG_THREAD`, as the ABI says.
 //!
+//! Drawing (1.2): a mod's `draw` in a game-thread callback hands its shapes
+//! over, checked ([`crate::draw`]); after the tick callbacks [`Host::tick`]
+//! gives the shapes of every mod that drew at this tick or the one before to
+//! [`Config::draw`], in load order, and an empty list once none does (a mod
+//! that stops sending, that is turned off or unloaded is taken away within
+//! two ticks). Nothing is called while no mod draws.
+//!
 //! The game API of v1.0 here is `cmd_call` over the commands the caller
 //! verified against the image ([`Config::commands`]), `player_ped`,
 //! `entity_position` and `entity_set_position` through the commands
@@ -52,8 +59,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use palmline_core::moddraw::{Layer, Placed};
 use palmline_mod_abi as abi;
-use palmline_mod_abi::{PlmEntity, PlmEventData, PlmHostV1, PlmModEntryV1, PlmModHandle, PlmModV1, PlmResult, PlmVec3};
+use palmline_mod_abi::{PlmDrawCmd, PlmEntity, PlmEventData, PlmHostV1, PlmModEntryV1, PlmModHandle, PlmModV1, PlmResult, PlmVec3};
 
 use crate::quarantine;
 
@@ -110,6 +118,24 @@ pub struct Config {
     /// A message for the game's own notice (who from, the text, the game's
     /// picture hash): queued by the caller, an ABI result.
     pub phone_message: Option<fn(&str, &str, Option<u64>) -> abi::PlmResult>,
+    /// Where the mods' shapes go after each tick that has any, and an empty
+    /// list once none has ([`Host::tick`]). `None`: nothing can be drawn,
+    /// and `draw` answers `PLM_E_UNSUPPORTED`.
+    pub draw: Option<fn(Layer)>,
+    /// A vehicle's wheels as the title holds them (ABI 1.3 `vehicle_wheels`):
+    /// the game's two-slot handle in, `Err(PLM_E_GONE)` when it names no
+    /// vehicle now. Called on the game thread inside a mod's callback.
+    /// `None`: not verified on this build (`PLM_E_UNSUPPORTED`).
+    pub vehicle_wheels: Option<fn([u64; 2]) -> Result<[abi::PlmWheel; abi::PLM_WHEELS_MAX], abi::PlmResult>>,
+    /// A vehicle's gear as its gearbox holds it (ABI 1.4 `vehicle_gears`):
+    /// the game's two-slot handle in, `gear`, `next` and `gears` of
+    /// [`abi::PlmGears`] out (its `size` is the host's), `Err(PLM_E_GONE)`
+    /// when it names no vehicle now. On the game thread inside a mod's
+    /// callback. `None`: not verified on this build (`PLM_E_UNSUPPORTED`).
+    pub vehicle_gears: Option<fn([u64; 2]) -> Result<abi::PlmGears, abi::PlmResult>>,
+    /// Whether a menu of Palmline's is open over the game (ABI 1.3
+    /// `hud_hidden`, `PLM_HUD_MENU`).
+    pub menu_open: Option<fn() -> bool>,
     /// A call into a mod longer than this is logged.
     pub slow: Duration,
     /// A call into a mod longer than this turns it off and quarantines it.
@@ -125,6 +151,10 @@ impl Default for Config {
             roles: Roles::default(),
             key_down: None,
             phone_message: None,
+            draw: None,
+            vehicle_wheels: None,
+            vehicle_gears: None,
+            menu_open: None,
             slow: Duration::from_millis(2),
             hang: Duration::from_secs(5),
         }
@@ -249,6 +279,10 @@ struct ModCtx {
     /// The mod's module in memory: base and size, to name it in a crash.
     module: Option<(usize, usize)>,
     slow_said: AtomicU32,
+    /// The shapes it drew last ([`PlmHostV1::draw`]) and the host's frame then.
+    drawn: Mutex<Option<(u64, Arc<Vec<Placed>>)>>,
+    /// Refused lists already said in the log.
+    draw_said: AtomicU32,
 }
 
 /// The call into a mod in progress, for the watchdog.
@@ -275,6 +309,10 @@ struct Shared {
     busy: Mutex<Option<Busy>>,
     /// Actions and events for the next tick, from any thread.
     pending: Mutex<Vec<Pending>>,
+    /// The host's in-game frame, for the mods' draw lists.
+    frame: std::sync::atomic::AtomicU64,
+    /// What the HUD's commands gave this frame ([`crate::hud`]).
+    hud: Mutex<crate::hud::Cache>,
 }
 
 impl Shared {
@@ -342,6 +380,8 @@ pub struct Host {
     last_tick: Option<Instant>,
     /// `PLM_EVENT_GAME_READY` was sent.
     ready: bool,
+    /// The last tick gave [`Config::draw`] shapes.
+    drew: bool,
 }
 
 /// What other threads may do with a running host without holding it: see
@@ -824,6 +864,104 @@ unsafe extern "C" fn host_cmd_call(this: PlmModHandle, hash: u64, args: *const u
     })
 }
 
+unsafe extern "C" fn host_vehicle_wheels(this: PlmModHandle, vehicle: *const u64, out: *mut abi::PlmWheels) -> PlmResult {
+    guarded(abi::PLM_E_BUSY, || {
+        // SAFETY: the host's own handle.
+        let Some(m) = (unsafe { ctx(this) }) else { return abi::PLM_E_ARGS };
+        if let Err(code) = game_call(m) {
+            return code;
+        }
+        let Some(read) = m.shared.config.vehicle_wheels else { return abi::PLM_E_UNSUPPORTED };
+        if vehicle.is_null() || out.is_null() {
+            return abi::PLM_E_ARGS;
+        }
+        // SAFETY: the mod's handle of two slots and its struct, whose size it gives first.
+        let (handle, size) = unsafe { ([vehicle.read_unaligned(), vehicle.add(1).read_unaligned()], (*out).size as usize) };
+        if size < size_of::<abi::PlmWheels>() {
+            return abi::PLM_E_ARGS;
+        }
+        if handle == [0, 0] {
+            return abi::PLM_E_GONE;
+        }
+        match read(handle) {
+            Ok(wheels) => {
+                // SAFETY: as above.
+                unsafe {
+                    (*out).count = abi::PLM_WHEELS_MAX as u32;
+                    (*out).wheel = wheels;
+                }
+                abi::PLM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+unsafe extern "C" fn host_vehicle_gears(this: PlmModHandle, vehicle: *const u64, out: *mut abi::PlmGears) -> PlmResult {
+    guarded(abi::PLM_E_BUSY, || {
+        // SAFETY: the host's own handle.
+        let Some(m) = (unsafe { ctx(this) }) else { return abi::PLM_E_ARGS };
+        if let Err(code) = game_call(m) {
+            return code;
+        }
+        let Some(read) = m.shared.config.vehicle_gears else { return abi::PLM_E_UNSUPPORTED };
+        if vehicle.is_null() || out.is_null() {
+            return abi::PLM_E_ARGS;
+        }
+        // SAFETY: the mod's handle of two slots and its struct, whose size it gives first.
+        let (handle, size) = unsafe { ([vehicle.read_unaligned(), vehicle.add(1).read_unaligned()], (*out).size) };
+        if (size as usize) < size_of::<abi::PlmGears>() {
+            return abi::PLM_E_ARGS;
+        }
+        if handle == [0, 0] {
+            return abi::PLM_E_GONE;
+        }
+        match read(handle) {
+            Ok(gears) => {
+                // SAFETY: as above; the mod's size stays.
+                unsafe {
+                    (*out).gear = gears.gear;
+                    (*out).next = gears.next;
+                    (*out).gears = gears.gears;
+                }
+                abi::PLM_OK
+            }
+            Err(code) => code,
+        }
+    })
+}
+
+unsafe extern "C" fn host_hud_hidden(this: PlmModHandle, out: *mut u32) -> PlmResult {
+    guarded(abi::PLM_E_BUSY, || {
+        // SAFETY: the host's own handle.
+        let Some(m) = (unsafe { ctx(this) }) else { return abi::PLM_E_ARGS };
+        if !GAME_CALLBACK.with(Cell::get) {
+            return abi::PLM_E_WRONG_THREAD;
+        }
+        if out.is_null() {
+            return abi::PLM_E_ARGS;
+        }
+        let commands = &m.shared.commands;
+        let mut ask = |hash: u64| {
+            let handler = *commands.get(&hash)?;
+            // SAFETY: a handler the image proves, of a command without
+            // arguments that answers in its first slot; on the game thread
+            // inside a callback.
+            unsafe { crate::command::call(handler, &[], 1) }.ok().map(|r| r[0])
+        };
+        let frame = m.shared.frame.load(Ordering::Acquire);
+        let Ok(mut cache) = m.shared.hud.lock() else { return abi::PLM_E_BUSY };
+        let mut bits = cache.at(frame, &mut ask);
+        drop(cache);
+        if m.shared.config.menu_open.is_some_and(|open| open()) {
+            bits |= abi::PLM_HUD_MENU;
+        }
+        // SAFETY: the mod's output.
+        unsafe { out.write_unaligned(bits) };
+        abi::PLM_OK
+    })
+}
+
 /// The player's ped as the game names it: `None` while there is none.
 ///
 /// # Safety
@@ -948,6 +1086,64 @@ unsafe extern "C" fn host_phone_message(
     })
 }
 
+/// How many refused draw lists of one mod are said in the log.
+const DRAW_SAID: u32 = 3;
+
+unsafe extern "C" fn host_draw(this: PlmModHandle, cmds: *const PlmDrawCmd, n: usize, text: *const c_char, text_len: usize) -> PlmResult {
+    guarded(abi::PLM_E_BUSY, || {
+        // SAFETY: the host's own handle.
+        let Some(m) = (unsafe { ctx(this) }) else { return abi::PLM_E_ARGS };
+        if m.shared.config.draw.is_none() {
+            return abi::PLM_E_UNSUPPORTED;
+        }
+        if !GAME_CALLBACK.with(Cell::get) {
+            return abi::PLM_E_WRONG_THREAD;
+        }
+        if n > abi::PLM_DRAW_MAX_CMDS || text_len > abi::PLM_DRAW_MAX_TEXT {
+            m.said_draw(&format!("{n} shapes and {text_len} bytes of text, more than a list may have"));
+            return abi::PLM_E_ARGS;
+        }
+        if (n > 0 && cmds.is_null()) || (text_len > 0 && text.is_null()) {
+            return abi::PLM_E_ARGS;
+        }
+        let cmds: &[PlmDrawCmd] = if n == 0 {
+            &[]
+        } else {
+            // SAFETY: the mod's buffer of `n` commands (at most PLM_DRAW_MAX_CMDS).
+            unsafe { std::slice::from_raw_parts(cmds, n) }
+        };
+        let text: &[u8] = if text_len == 0 {
+            &[]
+        } else {
+            // SAFETY: the mod's buffer of `text_len` bytes (at most PLM_DRAW_MAX_TEXT).
+            unsafe { std::slice::from_raw_parts(text.cast::<u8>(), text_len) }
+        };
+        match crate::draw::read(cmds, text) {
+            Ok(shapes) => {
+                let frame = m.shared.frame.load(Ordering::Acquire);
+                let Ok(mut drawn) = m.drawn.lock() else { return abi::PLM_E_BUSY };
+                *drawn = (!shapes.is_empty()).then(|| (frame, Arc::new(shapes)));
+                abi::PLM_OK
+            }
+            Err(why) => {
+                m.said_draw(&why.to_string());
+                abi::PLM_E_ARGS
+            }
+        }
+    })
+}
+
+impl ModCtx {
+    /// A refused draw list, in the log the first few times.
+    fn said_draw(&self, why: &str) {
+        let n = self.draw_said.fetch_add(1, Ordering::Relaxed);
+        if n < DRAW_SAID {
+            let more = if n + 1 == DRAW_SAID { " (said no more for this mod)" } else { "" };
+            self.say(Level::Warn, &format!("its draw list was refused: {why}{more}"));
+        }
+    }
+}
+
 // ------------------------------------------------------------------ loading
 
 /// Loads a DLL and finds its entry. The module stays loaded for the
@@ -992,7 +1188,7 @@ impl Host {
             flags |= abi::PLM_HOST_GAME_API;
         }
         let table = Box::new(PlmHostV1 {
-            size: abi::HOST_V1_1_SIZE as u32,
+            size: abi::HOST_V1_4_SIZE as u32,
             abi_major: abi::ABI_MAJOR,
             abi_minor: abi::ABI_MINOR,
             flags,
@@ -1016,6 +1212,10 @@ impl Host {
             entity_set_position: Some(host_entity_set_position),
             key_down: Some(host_key_down),
             phone_message: Some(host_phone_message),
+            draw: Some(host_draw),
+            vehicle_wheels: Some(host_vehicle_wheels),
+            hud_hidden: Some(host_hud_hidden),
+            vehicle_gears: Some(host_vehicle_gears),
         });
         let role = |hash: Option<u64>| hash.and_then(|h| commands.get(&h).copied());
         let (player_ped, entity_coords) = (role(config.roles.player_ped), role(config.roles.entity_coords));
@@ -1030,8 +1230,18 @@ impl Host {
             entities: Mutex::new(Entities::default()),
             busy: Mutex::new(None),
             pending: Mutex::new(Vec::new()),
+            frame: std::sync::atomic::AtomicU64::new(0),
+            hud: Mutex::new(crate::hud::Cache::default()),
         });
-        Host { shared, table: Table { table, _version: version }, mods: Vec::new(), frame: 0, last_tick: None, ready: false }
+        Host {
+            shared,
+            table: Table { table, _version: version },
+            mods: Vec::new(),
+            frame: 0,
+            last_tick: None,
+            ready: false,
+            drew: false,
+        }
     }
 
     /// Loads the mod's DLL and starts it. Call on the game thread or before
@@ -1061,6 +1271,8 @@ impl Host {
             unload: Mutex::new(None),
             module,
             slow_said: AtomicU32::new(0),
+            drawn: Mutex::new(None),
+            draw_said: AtomicU32::new(0),
         });
         let handle: PlmModHandle = Arc::as_ptr(&ctx).cast_mut().cast();
         let table: *const PlmHostV1 = &*self.table.table;
@@ -1119,12 +1331,14 @@ impl Host {
     /// `PLM_EVENT_GAME_READY` once, at the first tick with a player ped;
     /// then what other threads queued ([`Remote::queue_action`],
     /// [`Remote::queue_event`]) in the order they queued it; then the mods'
-    /// queued tasks; then the tick callbacks, mod by mod in load order.
+    /// queued tasks; then the tick callbacks, mod by mod in load order; then
+    /// the mods' shapes to [`Config::draw`].
     pub fn tick(&mut self) {
         let now = Instant::now();
         let dt = self.last_tick.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
         self.last_tick = Some(now);
         self.frame += 1;
+        self.shared.frame.store(self.frame, Ordering::Release);
         if !self.ready
             && let Some(handler) = self.shared.player_ped
             // SAFETY: the verified handler, on the game thread in its tick
@@ -1153,6 +1367,30 @@ impl Host {
             }
         }
         self.send(abi::PLM_EVENT_TICK, dt, 0, 0);
+        self.publish_drawn();
+    }
+
+    /// The shapes of the mods that run and drew at this tick or the one
+    /// before, in load order, to [`Config::draw`]; an empty list once, when
+    /// none did after some had. Nothing while no mod draws.
+    fn publish_drawn(&mut self) {
+        let Some(draw) = self.shared.config.draw else { return };
+        let mut layer: Layer = Vec::new();
+        for m in &self.mods {
+            let Ok(mut drawn) = m.drawn.lock() else { continue };
+            let fresh = drawn.as_ref().is_some_and(|(frame, _)| frame + 1 >= self.frame);
+            if m.off.load(Ordering::Acquire) || !fresh {
+                *drawn = None;
+                continue;
+            }
+            if let Some((_, shapes)) = drawn.as_ref() {
+                layer.extend(shapes.iter().cloned());
+            }
+        }
+        if !layer.is_empty() || self.drew {
+            self.drew = !layer.is_empty();
+            draw(layer);
+        }
     }
 
     /// A [`Remote`] over the mods started so far: call once they all are.
@@ -1216,6 +1454,12 @@ impl Host {
             if let Ok(mut r) = m.off_reason.lock() {
                 r.get_or_insert_with(|| "unloaded".into());
             }
+        }
+        // Their shapes go with them.
+        if std::mem::take(&mut self.drew)
+            && let Some(draw) = self.shared.config.draw
+        {
+            draw(Vec::new());
         }
     }
 

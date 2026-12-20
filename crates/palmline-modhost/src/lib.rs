@@ -16,7 +16,9 @@
 
 pub mod bbc;
 pub mod command;
+pub mod draw;
 pub mod hotkeys;
+pub mod hud;
 pub mod json;
 pub mod license;
 pub mod manifest;

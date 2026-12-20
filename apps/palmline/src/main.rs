@@ -71,6 +71,7 @@ mod subrender;
 mod tdr_cmd;
 mod trainer;
 mod translate;
+mod wheels;
 mod ziplogs;
 
 use std::path::{Path, PathBuf};
@@ -495,6 +496,14 @@ fn prepare_relaunch(
 }
 
 fn main() -> Result<()> {
+    // The crash dump's helper (`palmline crash-dump ...`, started hidden by a
+    // crashing palmline to write its dump from outside it) loads nothing else:
+    // no console, no log, no Direct3D 12 choice. The crashed process waits for
+    // its exit code.
+    if std::env::args_os().nth(1).is_some_and(|word| word == palmline_loader::CRASH_DUMP_SUBCOMMAND) {
+        let words: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(palmline_loader::crash_dump_helper(&words));
+    }
     // (Every command but `run` answers in the console it was started from.)
     console::place_output(!std::env::args().skip(1).any(|a| a == "run"));
     // Before anything else runs: a processor without what this build uses
@@ -703,6 +712,7 @@ fn main() -> Result<()> {
             if let Some(marker) = &marker {
                 marker.clear();
             }
+            run::not_the_game::exit_if_not_the_game(&result);
             result
         }
         Command::Recommend { exe, apply } => {

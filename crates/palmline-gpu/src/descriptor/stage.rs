@@ -930,6 +930,40 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
+/// Asks the processor for the kept-view entry a record names (its words
+/// `i`, `generation`, and the first and fourth it carries), if the entry's
+/// page is made: a hint, which reads nothing the program sees and makes no
+/// page ([`super::load_ahead`]).
+#[inline]
+pub(crate) fn load_ahead(i: u32, generation: u32, carried0: u32, carried3: u32) {
+    let entry = match generation >> KIND_SHIFT {
+        0 => TABLE.made(i),
+        PLACED | MIP if carried3 == ENTRY => PLACED_TABLE.made(carried0),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        prefetch(std::ptr::from_ref(entry).cast());
+    }
+}
+
+/// A prefetch of the cache line at `at` into every level; nothing on
+/// processors without the instruction in stable Rust.
+#[inline(always)]
+fn prefetch(at: *const i8) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    // SAFETY: a prefetch is a hint: it reads nothing the program sees and
+    // never faults.
+    unsafe {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::{_MM_HINT_T0, _mm_prefetch};
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(at);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    let _ = at;
+}
+
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
@@ -2948,5 +2982,25 @@ mod sweep_tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+}
+
+#[cfg(test)]
+mod load_ahead_tests {
+    use super::{ENTRY, KIND_SHIFT, MIP, PAGE, PAGES, PLACED, PLACED_TABLE, TABLE, load_ahead};
+
+    /// A hint for any record words, of a page not made, past the table, of
+    /// any kind: nothing made, nothing read.
+    #[test]
+    fn loading_ahead_takes_any_words_and_makes_no_page() {
+        let last = (PAGE * PAGES) as u32 - 1;
+        load_ahead(last, 1, 0, 0);
+        load_ahead(u32::MAX, 1, 0, 0);
+        load_ahead(0, PLACED << KIND_SHIFT, last, ENTRY);
+        load_ahead(0, MIP << KIND_SHIFT, u32::MAX, ENTRY);
+        load_ahead(0, PLACED << KIND_SHIFT, last, 0);
+        load_ahead(u32::MAX, u32::MAX, u32::MAX, u32::MAX);
+        assert!(TABLE.0[PAGES - 1].get().is_none());
+        assert!(PLACED_TABLE.0[PAGES - 1].get().is_none());
     }
 }

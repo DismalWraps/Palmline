@@ -176,6 +176,9 @@ impl HostHeap {
     /// then: the decision and the null are one step to every making.
     pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
         use windows::core::Interface;
+        if index >= self.count {
+            return false;
+        }
         let _stripe = self.lock_stripe(index);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
             k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
@@ -279,6 +282,10 @@ impl HostHeap {
     /// holds over its read of the record and its judgement
     /// (`crate::descriptor::event_record`).
     pub(crate) fn apart<R>(&self, index: u32, f: impl FnOnce() -> R) -> R {
+        if index >= self.count {
+            // No host slot is made there, but the title's write still runs.
+            return f();
+        }
         let lock = &self.made_locks[self.stripes.at(index)].0;
         let _made = loop {
             let guard = match lock.try_lock() {

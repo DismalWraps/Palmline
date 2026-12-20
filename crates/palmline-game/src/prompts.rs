@@ -2664,7 +2664,7 @@ mod tests {
             "icon 29 All-direction arrows surround mouse: {all:?}"
         );
 
-        // Explicit Right Stick bindings (including default I/K/J/L) keep keycaps.
+        // Explicit Right Stick bindings (a player's I/K/J/L, say; none by default) keep keycaps.
         let custom = vec![
             (PadControl::RightStickUp, vec![b'I']),
             (PadControl::RightStickDown, vec![b'K']),

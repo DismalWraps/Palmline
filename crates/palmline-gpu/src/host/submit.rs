@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::Interface;
 
-use super::{FINISHED, Host, dred_any, dred_hw, dred_on, fault_in, in_flight, last_notes};
+use super::{FINISHED, Host, dred_any, dred_hw, dred_on, fault_in, in_flight};
 use super::{enter_submit_guard, sign_extended_fault};
 use super::scopes;
 use super::copies::{PRE_SENDS, PreSend, groups_from, joins_lists};
@@ -33,7 +33,7 @@ use super::card_order::{
     plan_card_order, recheck_plan, stale_under_flights, touches,
 };
 use super::deferred::Step;
-use super::failure::fail;
+use super::failure::{fail, fail_after};
 use super::flights::{Flight, FlightTouch, PreludeNotes, Sent, TexUse, Touch, across};
 use super::host_list::HostList;
 use super::send::sweep_settle;
@@ -817,11 +817,22 @@ impl Host {
         if !ahead {
             // SAFETY: private auto-reset event, closed after the wait.
             let event = unsafe { CreateEventW(None, false, false, None) }?;
-            // SAFETY: closed list and live caller fence on this graphics queue.
-            let signal = self.with_queue(graphics, |queue| unsafe {
+            // Behind any early heap feed sent before this registration
+            // ([`Host::try_feed_early`]); later ones see the registration
+            // and wait until the caller's fence has completed. The turn is
+            // reserved under the submission lock, as on the path ahead.
+            let submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            self.behind_copies(graphics);
+            let turn = self.graphics_turn.reserve();
+            drop(submitted);
+            let queue = &self.queues[graphics];
+            // SAFETY: closed list and live caller fence on this graphics
+            // queue, sent during our turn.
+            let signal = unsafe {
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 queue.Signal(fence, value)
-            });
+            };
+            drop(turn);
             // SAFETY: both the event and caller fence stay live through the wait.
             let completion = signal.and_then(|()| unsafe { fence.SetEventOnCompletion(value, event) });
             if completion.is_ok() {
@@ -841,6 +852,8 @@ impl Host {
         // below, even when an earlier flight or later compute finishes first.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let number = active.advance_started();
+        // As in `execute_own`; before the turn, which `behind_copies` takes.
+        self.behind_copies(graphics);
         submitted[graphics] += 1;
         let mark = submitted[graphics];
         let turn = self.graphics_turn.reserve();
@@ -894,6 +907,10 @@ impl Host {
         // The alias pool's textures placed since the last submission are
         // initialised ahead of it (`crate::poolheap::init_on`).
         self.pool_init_send(number);
+        // An early heap feed may have stamped its staging with this number
+        // (`Host::try_feed_early`), which is reused once this submission
+        // finishes: the present's copy goes behind the copy queue's work.
+        self.behind_copies(crate::queues::GRAPHICS);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
@@ -1800,12 +1817,7 @@ impl Host {
                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
+            fail_after(format!("host GPU device removed after a submission of {} lists", runs.len()), Some(runs));
         }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
@@ -1920,7 +1932,20 @@ impl Host {
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
+            // A failed operation or a fence at its maximum can come before
+            // both the removal reason and the runtime's DRED outputs: an
+            // empty pair is asked for once more.
+            let mut fault = dred.GetPageFaultAllocationOutput1();
+            let mut crumbs = dred.GetAutoBreadcrumbsOutput();
+            let has_fault = fault.as_ref().is_ok_and(|f| f.PageFaultVA != 0);
+            let has_lists = crumbs.as_ref().is_ok_and(|c| !c.pHeadAutoBreadcrumbNode.is_null());
+            if dred_any() && !has_fault && !has_lists {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                fault = dred.GetPageFaultAllocationOutput1();
+                crumbs = dred.GetAutoBreadcrumbsOutput();
+                text.push_str("; DRED retried after empty initial results");
+            }
+            if let Ok(fault) = fault
                 && fault.PageFaultVA != 0
             {
                 let raw = fault.PageFaultVA;
@@ -1960,7 +1985,7 @@ impl Host {
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            let crumbs = match crumbs {
                 Ok(crumbs) => crumbs,
                 // Without the settings the runtime answers DXGI_ERROR_UNSUPPORTED
                 // (0x887A0004), which reads like the removal's reason: it is not.

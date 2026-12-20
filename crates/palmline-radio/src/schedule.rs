@@ -41,21 +41,43 @@ impl Rng {
     }
 }
 
-/// Every song of a station once, shuffled, then again in a new order.
+/// Every song of a station once, shuffled, then again in a new order. The
+/// songs coming next can be decided ahead ([`Deck::upcoming`]), so that the
+/// DJ's lines for them are made first.
 #[derive(Debug, Clone)]
 pub struct Deck {
     len: usize,
     order: Vec<usize>,
     last: Option<usize>,
+    /// The songs decided ahead, the next first.
+    ahead: std::collections::VecDeque<usize>,
 }
 
 impl Deck {
     pub fn new(len: usize) -> Deck {
-        Deck { len, order: Vec::new(), last: None }
+        Deck { len, order: Vec::new(), last: None, ahead: Default::default() }
     }
 
     /// The next song; `None` only for a station without songs.
     pub fn next(&mut self, rng: &mut Rng) -> Option<usize> {
+        match self.ahead.pop_front() {
+            Some(song) => Some(song),
+            None => self.draw(rng),
+        }
+    }
+
+    /// The next `n` songs, decided now: [`Deck::next`] gives them in this order.
+    pub fn upcoming(&mut self, n: usize, rng: &mut Rng) -> Vec<usize> {
+        while self.ahead.len() < n {
+            match self.draw(rng) {
+                Some(song) => self.ahead.push_back(song),
+                None => break,
+            }
+        }
+        self.ahead.iter().copied().take(n).collect()
+    }
+
+    fn draw(&mut self, rng: &mut Rng) -> Option<usize> {
         if self.len == 0 {
             return None;
         }
@@ -76,9 +98,9 @@ impl Deck {
         Some(song)
     }
 
-    /// The songs left before a new order.
+    /// The songs left before a new order (those decided ahead included).
     pub fn left(&self) -> usize {
-        self.order.len()
+        self.order.len() + self.ahead.len()
     }
 }
 
@@ -101,11 +123,15 @@ pub struct Turns {
     since: u32,
     /// With both kinds, whether a jingle comes next.
     jingle_next: bool,
+    /// A turn that came while nobody heard the station, or that could not
+    /// be used: the next change has it (`Some(Nothing)`: of whichever kind
+    /// is next).
+    owed: Option<Between>,
 }
 
 impl Turns {
     pub fn new(every: u32) -> Turns {
-        Turns { every, since: 0, jingle_next: false }
+        Turns { every, since: 0, jingle_next: false, owed: None }
     }
 
     /// After this many songs from now on (0 never); the songs since the last turn still count.
@@ -114,16 +140,56 @@ impl Turns {
     }
 
     /// A song ended: what comes before the next one, for a station with or
-    /// without announcements and jingles.
+    /// without announcements and jingles. A turn owed comes now.
     pub fn after_song(&mut self, has_dj: bool, has_jingles: bool) -> Between {
         if self.every == 0 {
+            self.owed = None;
             return Between::Nothing;
+        }
+        if let Some(owed) = self.owed.take() {
+            self.since = 0;
+            return match (owed, has_dj, has_jingles) {
+                (Between::Dj, true, _) => Between::Dj,
+                (Between::Jingle, _, true) => Between::Jingle,
+                _ => self.kind(has_dj, has_jingles),
+            };
         }
         self.since += 1;
         if self.since < self.every {
             return Between::Nothing;
         }
         self.since = 0;
+        self.kind(has_dj, has_jingles)
+    }
+
+    /// A song ended while nobody heard the station: it counts, and a turn
+    /// that comes now is owed to the next change that is heard.
+    pub fn unheard_song(&mut self) {
+        if self.every == 0 || self.owed.is_some() {
+            return;
+        }
+        self.since += 1;
+        if self.since >= self.every {
+            self.since = 0;
+            self.owed = Some(Between::Nothing);
+        }
+    }
+
+    /// A turn of `kind` given that could not be used (nothing ready to say,
+    /// nobody listening as it came): the next change has it.
+    pub fn owe(&mut self, kind: Between) {
+        if self.every != 0 {
+            self.owed = Some(kind);
+        }
+    }
+
+    /// Whether a turn is owed to the next change.
+    pub fn owes(&self) -> bool {
+        self.owed.is_some()
+    }
+
+    /// The kind of a turn that comes.
+    fn kind(&mut self, has_dj: bool, has_jingles: bool) -> Between {
         match (has_dj, has_jingles) {
             (true, true) => {
                 self.jingle_next = !self.jingle_next;
@@ -201,8 +267,9 @@ impl Clock {
             left -= (span - self.pos).max(0.0);
             self.pos = 0.0;
             self.song = self.deck.next(rng).unwrap_or(0);
-            // The turns go on too, so the DJ's rhythm does not start over.
-            let _ = self.turns.after_song(false, false);
+            // The turns go on too, so the DJ's rhythm does not start over; a
+            // turn that came meanwhile waits for the first change heard.
+            self.turns.unheard_song();
             ended += 1;
             guard -= 1;
         }
@@ -243,6 +310,27 @@ mod tests {
                 last = Some(s);
             }
         }
+    }
+
+    #[test]
+    fn the_songs_decided_ahead_come_in_that_order() {
+        let mut rng = Rng::new(11);
+        let mut deck = Deck::new(5);
+        let first = deck.next(&mut rng).unwrap();
+        // Across a new order too: 5 songs, 8 decided ahead.
+        let ahead = deck.upcoming(8, &mut rng);
+        assert_eq!(ahead.len(), 8);
+        assert_ne!(ahead[0], first);
+        // Asked again: the same ones, more only when asked for more.
+        assert_eq!(deck.upcoming(3, &mut rng), ahead[..3]);
+        let played: Vec<usize> = (0..8).map(|_| deck.next(&mut rng).unwrap()).collect();
+        assert_eq!(played, ahead, "played as decided");
+        // Each round still has every song once.
+        let mut round: Vec<usize> = std::iter::once(first).chain(played[..4].iter().copied()).collect();
+        round.sort();
+        assert_eq!(round, (0..5).collect::<Vec<_>>());
+        assert!(Deck::new(0).upcoming(3, &mut rng).is_empty());
+        assert_eq!(Deck::new(1).upcoming(2, &mut rng), [0, 0]);
     }
 
     #[test]
@@ -313,6 +401,43 @@ mod tests {
         assert!((0..4).all(|_| changed.after_song(true, false) == Nothing));
         changed.set_every(1);
         assert_eq!(changed.after_song(true, false), Dj);
+    }
+
+    /// A turn that comes while nobody hears the station is not used up: the
+    /// first change heard has it, and the rhythm goes on from there. A turn
+    /// given back (nothing ready) comes again at the next change.
+    #[test]
+    fn a_turn_unheard_waits_for_the_next_change_heard() {
+        use Between::*;
+        let mut t = Turns::new(2);
+        t.unheard_song();
+        assert!(!t.owes());
+        t.unheard_song();
+        assert!(t.owes(), "the second song's end was a turn");
+        // More songs unheard: still one turn owed, no more.
+        t.unheard_song();
+        t.unheard_song();
+        let got: Vec<Between> = (0..5).map(|_| t.after_song(true, false)).collect();
+        assert_eq!(got, [Dj, Nothing, Dj, Nothing, Dj]);
+        // Nothing ready at a turn: the next change has it, of the same kind.
+        let mut both = Turns::new(1);
+        assert_eq!(both.after_song(true, true), Dj);
+        both.owe(Dj);
+        assert_eq!(both.after_song(true, true), Dj, "the owed DJ, not the jingle");
+        assert_eq!(both.after_song(true, true), Jingle);
+        // A station whose DJ went quiet takes what it has.
+        both.owe(Dj);
+        assert_eq!(both.after_song(false, true), Jingle);
+        // Never: nothing owed either.
+        let mut never = Turns::new(0);
+        never.unheard_song();
+        never.owe(Dj);
+        assert!(!never.owes());
+        // The clock passing songs unheard owes the turn too.
+        let mut rng = Rng::new(2);
+        let mut c = Clock { deck: Deck::new(3), turns: Turns::new(1), song: 0, pos: 0.0, at: 0.0 };
+        assert_eq!(c.advance(500.0, 2.0, &mut rng, |_| 100.0), 5);
+        assert!(c.turns.owes());
     }
 
     #[test]

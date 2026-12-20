@@ -114,9 +114,10 @@ impl<'a> Lower<'a> {
         if !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
+            // Outputs past the cap even at the lane count are still
+            // emitted with the lower maxima and the whole interface; the
+            // host links such a program to the pixel program it is drawn
+            // with (`crate::emit::mesh_link`, `PALMLINE_MESH_LINK`).
             self.s.mesh = Some(mesh);
         }
         Ok(mesh)

@@ -11,6 +11,8 @@
 //! are written in; each place's bytes are compared first and a place that
 //! holds others is left as it is, said in the log.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::hooks::RETAIL_BUILD;
 
 // ------------------------------------------------------------ safe mode
@@ -274,6 +276,96 @@ pub fn title_frame_rate(hash: &str, base: usize) {
         Err(e) => tracing::warn!(
             "frame rate: the game clock's rate at title+{SIM_RATE_AT:#x} not patched ({e}); frames quicker than the cap run the game fast"
         ),
+    }
+}
+
+// ------------------------------------------------- the game clock's step
+
+/// Where the game clock reads the time, once a tick (`+0x22264d0`, called
+/// from the in-game tick): under its lock it takes the time-stamp counter
+/// through its import of `QueryPerformanceCounter` ([`CLOCK_COUNTER`]),
+/// takes away the count it kept at the tick before ([`CLOCK_LAST`]), turns
+/// the difference into seconds by its factor ([`CLOCK_SECONDS`]) and keeps
+/// a second reading as the next tick's start. This is the call that lets go
+/// of the lock, before the first reading.
+const CLOCK_LOCK_LEFT_AT: usize = 0x222_65be;
+/// `call +0x4d9dab0` (the lock's release).
+const CLOCK_LOCK_LEFT: [u8; 5] = [0xe8, 0xed, 0x74, 0xb7, 0x02];
+const CLOCK_LOCK_RELEASE: usize = 0x4d9_dab0;
+/// The clock's code after it, compared with the image so the places below
+/// are known to be the ones it reads: `mov rdi, [counter import]`, `mov
+/// rcx, [last count]`, `vmulss xmm7, xmm0, [seconds a count]` and `mov
+/// [last count], rax`.
+const CLOCK_READS: [(usize, &[u8]); 4] = [
+    (0x222_66a1, &[0x48, 0x8b, 0x3d, 0xa8, 0xce, 0x56, 0x04]),
+    (0x222_66bd, &[0x48, 0x8b, 0x0d, 0xac, 0xfb, 0x21, 0x05]),
+    (0x222_66d4, &[0xc5, 0xfa, 0x59, 0x3d, 0xe4, 0x8e, 0xc2, 0x07]),
+    (0x222_66e1, &[0x48, 0x89, 0x05, 0x88, 0xfb, 0x21, 0x05]),
+];
+/// The import's slot, the count kept at the last tick (`i64`) and the
+/// seconds a count (`f32`, made at the title's start).
+const CLOCK_COUNTER: usize = 0x679_3550;
+const CLOCK_LAST: usize = 0x744_6270;
+const CLOCK_SECONDS: usize = 0x9e4_f5c0;
+
+static CLOCK_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the lock's release in the game clock: the release, then the
+/// count kept at the last tick moved so that the clock's reading right
+/// after it gives the step [`palmline_gpu::gameclock::step`] gives for the
+/// tick's real time. Nothing is moved before the title made its factor,
+/// for a count of none, or where the step is the tick's own time.
+extern "system" fn clock_lock_left(lock: usize) -> usize {
+    let base = CLOCK_BASE.load(Ordering::Acquire);
+    // SAFETY: the title's release ([`title_clock`] checked the call's bytes),
+    // with the call's own argument.
+    let release: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + CLOCK_LOCK_RELEASE) };
+    let released = release(lock);
+    // SAFETY: the places of build 1.0.2.1's data (its hash, and the reads
+    // compared in `title_clock`); the import's slot holds the function the
+    // clock calls next, with its signature; only this thread, in the
+    // clock, reads or writes the last count.
+    unsafe {
+        let seconds = f64::from(((base + CLOCK_SECONDS) as *const f32).read());
+        let last_at = (base + CLOCK_LAST) as *mut i64;
+        let last = last_at.read();
+        let counter: extern "system" fn(*mut i64) -> i32 = std::mem::transmute(((base + CLOCK_COUNTER) as *const usize).read());
+        let mut now = 0i64;
+        if seconds > 0.0 && seconds.is_finite() && last > 0 && counter(&mut now) != 0 && now > last {
+            let real = (now - last) as f64 * seconds;
+            let given = palmline_gpu::gameclock::step(real);
+            if given.is_finite() && given > 0.0 && given != real {
+                last_at.write(now - (given / seconds).round() as i64);
+            }
+        }
+    }
+    released
+}
+
+/// Each game tick's step from the game clock's smoothing
+/// (`palmline_gpu::gameclock`), in the image at `base`; the steps are
+/// measured for the meter with `PALMLINE_SMOOTH_CLOCK=0` too. Call before
+/// the title runs.
+pub fn title_clock(hash: &str, base: usize) {
+    if hash != RETAIL_BUILD {
+        tracing::debug!("game clock: not build 1.0.2.1, each tick keeps its own time and nothing is measured");
+        return;
+    }
+    // SAFETY: build 1.0.2.1's image (its hash), mapped at `base`; read only.
+    let reads_ok = CLOCK_READS.iter().all(|&(rva, bytes)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } == bytes);
+    if !reads_ok {
+        tracing::warn!("game clock: its reads are not those of the table; each tick keeps its own time");
+        return;
+    }
+    CLOCK_BASE.store(base, Ordering::Release);
+    palmline_gpu::gameclock::wanted();
+    // SAFETY: the bytes are the retail build's (its hash), compared before
+    // they are written; `clock_lock_left` has the release's signature and
+    // keeps the registers the clock reads after the call (callee-saved);
+    // no title code runs yet.
+    match unsafe { palmline_loader::call_site(base + CLOCK_LOCK_LEFT_AT, &CLOCK_LOCK_LEFT, clock_lock_left as *const () as usize) } {
+        Ok(()) => tracing::info!("game clock: its step goes through the layer (title+{CLOCK_LOCK_LEFT_AT:#x})"),
+        Err(e) => tracing::warn!("game clock: not placed at title+{CLOCK_LOCK_LEFT_AT:#x} ({e}); each tick keeps its own time"),
     }
 }
 

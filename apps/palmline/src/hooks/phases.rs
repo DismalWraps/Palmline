@@ -67,13 +67,15 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_render_phases_create()`: the function, which ends
-/// with the title's own wait for all its pipeline jobs, then the layer's
-/// wait for the host pipelines of what it created
+/// In place of `frame_render_phases_create()`: opens the world's load
+/// for the pipelines it creates (`make::render_phases_begin`), runs the
+/// function, which ends with the title's own wait for all its pipeline
+/// jobs, then the layer's wait for the host pipelines of what it created
 /// (`palmline_gpu::pipeline`, `make::wait_until_all_made`).
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    palmline_hle::modules::d3d12x::render_phases_begin();
     palmline_hle::modules::d3d12x::begin_render_phases();
     let result = original();
     palmline_hle::modules::d3d12x::wait_until_all_made();

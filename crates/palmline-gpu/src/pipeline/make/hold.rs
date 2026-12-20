@@ -210,6 +210,7 @@ pub fn wait_until_all_made() {
              (said by the progress thread, PALMLINE_HOLD_STUCK_S); the title goes on without them"
         );
     }
+    super::world_load::IN_PHASES_CREATE.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
     super::waits::GAMEPLAY.finish_load();
     super::contention::world_began();

@@ -167,6 +167,7 @@ impl State {
         lists: &mut StageListsScratch<'_>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let StageListsScratch { words, starts, selected, viewed, twins, kinds } = lists;
+        let start_split = super::bindsplit::span(super::bindsplit::START);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -202,6 +203,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        drop(start_split);
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -306,6 +308,7 @@ impl State {
             if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
+                let _split = super::bindsplit::span(super::bindsplit::OWN);
                 if reach > built.count {
                     once!(
                         slot,
@@ -395,6 +398,7 @@ impl State {
         // is the bind's and the rest follow: three rounds at most, the
         // lists in the first chunk, then those in the second.
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
+        let place_split = super::bindsplit::span(super::bindsplit::PLACE);
         for _ in 0..3 {
             let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
             if away == 0 {
@@ -423,6 +427,7 @@ impl State {
             }
             target = chunk;
         }
+        drop(place_split);
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
         #[cfg(feature = "diagnostics")]
@@ -507,6 +512,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        let _split = super::bindsplit::span(super::bindsplit::PUT);
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.

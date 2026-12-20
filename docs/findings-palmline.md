@@ -498,7 +498,7 @@ de0d9bc; Darner sets it in its launcher, Palmline in `cardmem`; `PALMLINE_WINE_C
 Already here: larp-amd 434ceb0 and LaLarp 410bb0c, c641928, e77a9af.
 
 **For the F1 menu, not taken:** vanya890's 15 and 20 fps caps in the F10 menu (c3c5b57,
-agent/frame-cap-15-20): a choice for weak PCs, to be built into the new F1 menu.
+frame-cap-15-20): a choice for weak PCs, to be built into the new F1 menu.
 
 **Needs a run:** e60de8a's fence cost; the rcp correction (SSR squares gone, no cost); the rayQuery bound
 and the record-set guard in a long session; `PALMLINE_HEAP_NONUNIFORM` on an RDNA 2 card and

@@ -201,7 +201,11 @@ fn look() -> Vec<Seen> {
                 let wine_apu = super::mapped::on_wine()
                     && super::device::wine_apu_guess(d.VendorId, d.DedicatedVideoMemory as u64, d.SharedSystemMemory as u64);
                 card.integrated = uma.map(|u| u || wine_apu).or(wine_apu.then_some(true));
-                card.unfit = super::device::enhanced_barriers(&device).err().map(|e| refusal(&e));
+                card.unfit = if microsoft_renderer(d.VendorId) && !software_allowed() {
+                    Some("Microsoft's software renderer (Basic Render Driver), far too slow for the title; PALMLINE_ALLOW_SOFTWARE_HOST=1 takes it".to_owned())
+                } else {
+                    super::device::enhanced_barriers(&device).err().map(|e| refusal(&e))
+                };
             }
             (Ok(()), None) => card.unfit = Some("no D3D12 device at feature level 12_0".to_owned()),
             (Err(e), _) => card.unfit = Some(format!("no D3D12 device at feature level 12_0: {}", refusal(&e))),
@@ -209,6 +213,20 @@ fn look() -> Vec<Seen> {
         seen.push(card);
     }
     seen
+}
+
+/// Microsoft's vendor id: its Basic Render Driver (WARP behind a display adapter when a card's own
+/// driver is missing or cannot serve) is listed like a card, without the software flag.
+const MICROSOFT_VENDOR: u32 = 0x1414;
+
+/// Whether a card is Microsoft's own renderer rather than a graphics card.
+fn microsoft_renderer(vendor: u32) -> bool {
+    vendor == MICROSOFT_VENDOR
+}
+
+/// Whether `PALMLINE_ALLOW_SOFTWARE_HOST=1` lets Microsoft's renderer be the host (for tests only).
+fn software_allowed() -> bool {
+    std::env::var("PALMLINE_ALLOW_SOFTWARE_HOST").is_ok_and(|v| v.trim() == "1")
 }
 
 /// An error as the log says a card's refusal: its text and its HRESULT.
@@ -289,6 +307,14 @@ pub(crate) fn made() -> Option<&'static Choice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microsofts_renderer_is_not_a_card() {
+        assert!(microsoft_renderer(0x1414));
+        for vendor in [0x10de, 0x1002, 0x8086] {
+            assert!(!microsoft_renderer(vendor));
+        }
+    }
 
     fn card(name: &str, mb: u64, integrated: Option<bool>, unfit: bool) -> Seen {
         Seen {

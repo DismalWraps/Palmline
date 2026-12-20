@@ -37,8 +37,12 @@ pub struct Options {
     pub limit: Option<usize>,
     /// Every pipeline is made anew, its entry replaced, whether it has one or not.
     pub again: bool,
-    /// Threads that make pipelines ([`default_threads`]).
+    /// Threads that make pipelines ([`default_threads`]); with `adaptive`
+    /// the most of them.
     pub threads: usize,
+    /// As many of `threads` take pipelines as the PC's free memory lets
+    /// (`super::memory_gate`), from a safe count on; else all of them.
+    pub adaptive: bool,
     /// So many of those to make are passed over first (for measuring a
     /// slice further on).
     pub skip: usize,
@@ -56,7 +60,8 @@ pub enum Said {
     /// left out by a switch (`PALMLINE_LEAVE_OUT`, `PALMLINE_SKIP_PIPELINES`
     /// or a driver's known crash), those the host cannot have, those whose
     /// blob is another's (made once, [`Found::Shared`]), and those to make
-    /// now.
+    /// now; the threads they are made on to begin with, and the most where
+    /// the free memory decides (`up_to`).
     Known {
         known: usize,
         with_blob: usize,
@@ -65,6 +70,8 @@ pub enum Said {
         cannot: usize,
         shared: usize,
         to_make: usize,
+        threads: usize,
+        up_to: Option<usize>,
     },
     /// `done` of `of` made (or found refused) after `secs` seconds.
     Progress { done: usize, of: usize, secs: f64 },
@@ -83,13 +90,121 @@ pub struct Summary {
     pub busy: Vec<f64>,
     /// How the time is spread over the pipelines ([`slowest`]).
     pub slowest: String,
+    /// The fewest and the most threads that were let take pipelines.
+    pub threads: (usize, usize),
 }
 
-/// Every logical processor but one, as many as the memory lets compile at
-/// once (`super::make::memory_cap`).
+/// Every logical processor but one: the most threads a warm makes
+/// pipelines on, as the free memory lets ([`Options::adaptive`]).
+pub fn most_threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1)
+}
+
+/// Every logical processor but one, as many as the table of the PC's
+/// memory in all lets compile at once (`super::make::memory_cap`): a warm's
+/// count where the free memory cannot be read.
 pub fn default_threads() -> usize {
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-    logical.saturating_sub(1).min(super::make::memory_cap(super::make::total_ram_gib())).max(1)
+    most_threads().min(super::make::memory_cap(super::make::total_ram_gib())).max(1)
+}
+
+/// The gate of a warm on at most `most` threads (`super::memory_gate`),
+/// from a count within the table's (`super::make::memory_cap`) and the
+/// free memory; `None` if the memory cannot be read. Intel's integrated
+/// GPUs stay at 2 (their compiler crashed with more, `super::make`'s
+/// `intel_workers_for`).
+fn gate_for(most: usize, readings: &mut super::memory_gate::Readings) -> Option<super::memory_gate::Gate> {
+    use super::memory_gate::{Gate, per_thread_for};
+    let reading = readings.read()?;
+    let vendor = crate::host::host_vendor();
+    let most = if vendor == crate::host::INTEL && crate::host::is_uma_if_ready() { most.min(2) } else { most };
+    let first = most.min(super::make::memory_cap(Some(reading.total >> 30)));
+    let gate = Gate::new(most, first, per_thread_for(vendor), &reading);
+    tracing::info!(
+        threads = gate.allowed(),
+        most,
+        total_mib = reading.total >> 20,
+        available_mib = reading.available >> 20,
+        commit_free_mib = reading.commit_free >> 20,
+        keep_free_mib = gate.keep_free() >> 20,
+        keep_commit_mib = gate.keep_commit() >> 20,
+        per_thread_mib = gate.per_thread() >> 20,
+        "warm: {} threads to begin with, up to {most} while the free memory lets",
+        gate.allowed()
+    );
+    Some(gate)
+}
+
+/// Looks at the memory every [`super::memory_gate::LOOK_EVERY`] until
+/// `finished`, and keeps `allowed` to what `gate` says; a change is said
+/// in the log. `making`: the threads making a pipeline now, for what a
+/// thread takes (`Gate::learn`, from the process's private bytes since
+/// the making began). The fewest and the most allowed.
+fn watch(
+    mut gate: super::memory_gate::Gate,
+    mut readings: super::memory_gate::Readings,
+    allowed: &AtomicUsize,
+    making: &AtomicUsize,
+    finished: &AtomicBool,
+) -> (usize, usize) {
+    use super::memory_gate::{Change, LOOK_EVERY};
+    let base = crate::host::private_bytes();
+    let mut range = (gate.allowed(), gate.allowed());
+    let mut last = Instant::now();
+    while !finished.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+        if last.elapsed() < LOOK_EVERY {
+            continue;
+        }
+        last = Instant::now();
+        let busy = making.load(Ordering::Relaxed);
+        if busy > 0 && busy >= gate.allowed() {
+            gate.learn(crate::host::private_bytes().saturating_sub(base), busy);
+        }
+        let Some(reading) = readings.read() else { continue };
+        let was = gate.allowed();
+        let Some(change) = gate.step(&reading) else { continue };
+        let now = gate.allowed();
+        allowed.store(now, Ordering::Relaxed);
+        range = (range.0.min(now), range.1.max(now));
+        let why = match change {
+            Change::Added => "room in memory",
+            Change::Shed => "memory short: the threads past the count finish their pipeline and take no other",
+        };
+        tracing::info!(
+            threads = now,
+            was,
+            available_mib = reading.available >> 20,
+            commit_free_mib = reading.commit_free >> 20,
+            per_thread_mib = gate.per_thread() >> 20,
+            "warm: {now} threads (was {was}): {why}"
+        );
+    }
+    range
+}
+
+/// How long a thread past the allowed count waits before it looks again.
+const WAIT_FOR_ROOM: Duration = Duration::from_millis(250);
+
+/// The physical memory to be had now without paging, in bytes (as the
+/// warm's gate reads it, `PALMLINE_WARM_MEMORY_AS` not taken); `None` if
+/// the system does not say.
+pub fn available_memory() -> Option<u64> {
+    super::memory_gate::read_real().map(|(r, _)| r.available)
+}
+
+/// Threads that translate shaders (`palmline shaders`): every logical
+/// processor but one, fewer only where the free memory is short, never
+/// fewer than the table of the PC's memory gave ([`default_threads`]). A
+/// translating thread takes little: 15 of them translated 19,064 kept
+/// containers with 2.5 GB private at most, the file read included; the
+/// memory is reckoned at 256 MiB a thread beside 6 GiB for two of the
+/// game's files (up to 2 GiB each) read at once and the margin.
+pub fn shader_threads() -> usize {
+    let most = most_threads();
+    match available_memory() {
+        Some(free) => most.min((free.saturating_sub(6 << 30) / (256 << 20)) as usize).max(default_threads()),
+        None => default_threads(),
+    }
 }
 
 /// A pipeline a start makes: a creation of a list or of the map, or its
@@ -228,12 +343,31 @@ fn look_up(sources: &Sources, job: &Job, names: &Mutex<HashSet<String>>) -> Foun
 /// Runs `each` over `jobs` on `threads` threads, until `stop` is set; it
 /// is given the thread's number and the job's.
 fn spread(jobs: &[Job], threads: usize, stop: &AtomicBool, each: impl Fn(usize, usize, &Job) + Sync) {
+    spread_within(jobs, threads, stop, None, each);
+}
+
+/// [`spread`], where only the threads numbered under `allowed` (if given)
+/// take a job: one past it finishes the job it has and waits.
+fn spread_within(
+    jobs: &[Job],
+    threads: usize,
+    stop: &AtomicBool,
+    allowed: Option<&AtomicUsize>,
+    each: impl Fn(usize, usize, &Job) + Sync,
+) {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for i in 0..threads.min(jobs.len()).max(1) {
             let (next, each) = (&next, &each);
             let spawned = std::thread::Builder::new().name(format!("palmline-warm-{i}")).spawn_scoped(s, move || {
                 while !stop.load(Ordering::Relaxed) {
+                    if allowed.is_some_and(|a| i >= a.load(Ordering::Relaxed)) {
+                        if next.load(Ordering::Relaxed) >= jobs.len() {
+                            break;
+                        }
+                        std::thread::sleep(WAIT_FOR_ROOM);
+                        continue;
+                    }
                     let n = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = jobs.get(n) else { break };
                     each(i, n, job);
@@ -293,7 +427,26 @@ pub fn run(options: &Options, say: &(dyn Fn(Said) + Sync)) -> Result<Summary, St
         make = make.into_iter().step_by(options.every).collect();
     }
     let [without_shader, left_out, cannot, with_blob, shared, _] = counts.map(AtomicUsize::into_inner);
-    say(Said::Known { known: jobs.len(), with_blob, without_shader, left_out, cannot, shared, to_make: make.len() });
+    // The threads by the free memory, where asked and where it can be read;
+    // else as many as the table of the PC's memory lets.
+    let mut readings = super::memory_gate::Readings::from_env();
+    let gate = if options.adaptive && !make.is_empty() { gate_for(threads, &mut readings) } else { None };
+    let first = match &gate {
+        Some(gate) => gate.allowed(),
+        None if options.adaptive => threads.min(default_threads()),
+        None => threads,
+    };
+    say(Said::Known {
+        known: jobs.len(),
+        with_blob,
+        without_shader,
+        left_out,
+        cannot,
+        shared,
+        to_make: make.len(),
+        threads: first,
+        up_to: gate.as_ref().map(super::memory_gate::Gate::most),
+    });
     if options.again {
         super::blobs::remake_all();
     }
@@ -305,20 +458,36 @@ pub fn run(options: &Options, say: &(dyn Fn(Said) + Sync)) -> Result<Summary, St
     let busy: Vec<AtomicU64> = (0..threads).map(|_| AtomicU64::new(0)).collect();
     let make_jobs: Vec<Job> = make.iter().map(|j| Job { listed: j.listed.clone(), quad: j.quad }).collect();
     let took: Vec<AtomicU64> = make_jobs.iter().map(|_| AtomicU64::new(0)).collect();
-    spread(&make_jobs, threads, &AtomicBool::new(false), |thread, n, job| {
-        let began = Instant::now();
-        let host = sources.shaders(job).and_then(|shaders| {
-            let graphics = job.listed.graphics();
-            HostPipeline::new(&shaders, graphics.as_deref(), job.quad)
+    let allowed = AtomicUsize::new(first);
+    let making_now = AtomicUsize::new(0);
+    let finished = AtomicBool::new(false);
+    let mut range = (first, first);
+    std::thread::scope(|s| {
+        let watcher = gate.map(|gate| {
+            let (allowed, making_now, finished) = (&allowed, &making_now, &finished);
+            s.spawn(move || watch(gate, readings, allowed, making_now, finished))
         });
-        if host.is_some() { &made } else { &refused }.fetch_add(1, Ordering::Relaxed);
-        drop(host);
-        let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
-        busy[thread].fetch_add(us, Ordering::Relaxed);
-        took[n].store(us, Ordering::Relaxed);
-        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_multiple_of(PROGRESS_EVERY) || n == make_jobs.len() {
-            say(Said::Progress { done: n, of: make_jobs.len(), secs: making.elapsed().as_secs_f64() });
+        spread_within(&make_jobs, threads, &AtomicBool::new(false), Some(&allowed), |thread, n, job| {
+            making_now.fetch_add(1, Ordering::Relaxed);
+            let began = Instant::now();
+            let host = sources.shaders(job).and_then(|shaders| {
+                let graphics = job.listed.graphics();
+                HostPipeline::new(&shaders, graphics.as_deref(), job.quad)
+            });
+            if host.is_some() { &made } else { &refused }.fetch_add(1, Ordering::Relaxed);
+            drop(host);
+            making_now.fetch_sub(1, Ordering::Relaxed);
+            let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+            busy[thread].fetch_add(us, Ordering::Relaxed);
+            took[n].store(us, Ordering::Relaxed);
+            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_multiple_of(PROGRESS_EVERY) || n == make_jobs.len() {
+                say(Said::Progress { done: n, of: make_jobs.len(), secs: making.elapsed().as_secs_f64() });
+            }
+        });
+        finished.store(true, Ordering::Relaxed);
+        if let Some(seen) = watcher.and_then(|w| w.join().ok()) {
+            range = seen;
         }
     });
     let busy: Vec<u64> = busy.into_iter().map(AtomicU64::into_inner).collect();
@@ -334,6 +503,7 @@ pub fn run(options: &Options, say: &(dyn Fn(Said) + Sync)) -> Result<Summary, St
         phases,
         busy: busy.iter().map(|&us| us as f64 / 1e6).collect(),
         slowest,
+        threads: range,
     })
 }
 
@@ -421,5 +591,34 @@ mod tests {
             }
         });
         assert_eq!(visited.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn only_the_threads_allowed_take_jobs_and_every_job_is_still_done() {
+        let jobs: Vec<Job> = (0..200)
+            .map(|_| Job { listed: Arc::new(Listed::compute_of("0000000000000001")), quad: false })
+            .collect();
+        let seen: Vec<AtomicUsize> = (0..200).map(|_| AtomicUsize::new(0)).collect();
+        let allowed = AtomicUsize::new(2);
+        spread_within(&jobs, 8, &AtomicBool::new(false), Some(&allowed), |thread, n, _| {
+            assert!(thread < 2, "thread {thread} past the 2 allowed");
+            seen[n].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == 1));
+        // The count lowered while they run: the threads past it stop taking jobs, the rest go on.
+        let allowed = AtomicUsize::new(6);
+        let after: Vec<AtomicUsize> = (0..8).map(|_| AtomicUsize::new(0)).collect();
+        let done = AtomicUsize::new(0);
+        spread_within(&jobs, 8, &AtomicBool::new(false), Some(&allowed), |thread, _, _| {
+            if done.fetch_add(1, Ordering::Relaxed) == 20 {
+                allowed.store(1, Ordering::Relaxed);
+            } else if done.load(Ordering::Relaxed) > 120 {
+                after[thread].fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        });
+        assert_eq!(done.load(Ordering::Relaxed), 200);
+        assert!(after.iter().skip(1).all(|n| n.load(Ordering::Relaxed) == 0), "only thread 0 after the shed");
+        assert!(after[6].load(Ordering::Relaxed) == 0 && after[7].load(Ordering::Relaxed) == 0);
     }
 }

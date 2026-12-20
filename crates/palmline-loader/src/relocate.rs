@@ -53,6 +53,10 @@ pub struct Moved {
     /// outside it (`[object + index * n + disp]`, the object staying where
     /// it is): the offset in the image of each 32-bit field, and its value.
     pub fields: &'static [(u32, i32)],
+    /// As [`Moved::fields`], for a 32-bit field that carries the distance
+    /// the other way (`[pointer - disp]` back to an index, `add reg, -imm`):
+    /// it moves by the opposite of the range's move.
+    pub negated: &'static [(u32, i32)],
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -213,6 +217,8 @@ fn holder(ranges: &[(u32, u32, usize)], rva: u32) -> Option<usize> {
 pub struct Site {
     pub field: u32,
     pub range: usize,
+    /// The field moves by the opposite of the range's move ([`Moved::negated`]).
+    pub negate: bool,
 }
 
 /// Decodes `[begin, end)` of the image and calls `each` with every
@@ -330,7 +336,7 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
                     if let Some(range) = u32::try_from(to).ok().and_then(|to| holder(&ranges, to))
                         && offsets.displacement_size() == 4
                     {
-                        sites.push(Site { field: rva + offsets.displacement_offset() as u32, range });
+                        sites.push(Site { field: rva + offsets.displacement_offset() as u32, range, negate: false });
                         counts[range] += 1;
                     }
                 } else if ins.memory_base() != Register::None || ins.memory_index() != Register::None {
@@ -372,14 +378,15 @@ pub unsafe fn search(base: usize, moved: &[Moved]) -> Result<(Vec<Site>, u32, u3
                     field = Some(at + offsets.displacement_offset() as u32);
                 }
             }
-            outside.push(Site { field: field.ok_or(MoveError::Extra(at, range))?, range });
+            outside.push(Site { field: field.ok_or(MoveError::Extra(at, range))?, range, negate: false });
         }
-        for &(field, value) in m.fields {
+        let fields = m.fields.iter().map(|&f| (f, false)).chain(m.negated.iter().map(|&f| (f, true)));
+        for ((field, value), negate) in fields {
             // SAFETY: four bytes of the mapped image, by the table.
             if unsafe { ((base + field as usize) as *const i32).read_unaligned() } != value {
                 return Err(MoveError::Extra(field, range));
             }
-            outside.push(Site { field, range });
+            outside.push(Site { field, range, negate });
         }
     }
     sites.append(&mut outside);
@@ -418,7 +425,8 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
     let aimed: Vec<(u32, i32)> = sites
         .iter()
         .map(|s| {
-            let delta = homes[s.range] as i64 - (base + moved[s.range].rva as usize) as i64;
+            let moved_by = homes[s.range] as i64 - (base + moved[s.range].rva as usize) as i64;
+            let delta = if s.negate { -moved_by } else { moved_by };
             // SAFETY: a displacement field of the image's code, found above.
             let old = unsafe { ((base + s.field as usize) as *const i32).read_unaligned() };
             i32::try_from(old as i64 + delta).map(|new| (s.field, new)).map_err(|_| MoveError::Reach(s.field))
@@ -557,6 +565,7 @@ mod tests {
             sites: 0,
             extra: &[],
             fields: &[],
+            negated: &[],
         }];
         // SAFETY: the buffer holds the minimal PE32+ image above, and the
         // walk reads only inside it once the block-size bound holds.
@@ -774,12 +783,30 @@ mod tests {
             sites: 1,
             extra: &[],
             fields: &[],
+            negated: &[],
         }];
         // SAFETY: `bytes` holds a valid minimal PE32+ image with executable bytes at 0x1000.
         let (sites, lowest, highest, _) = unsafe { search(base, &moved) }.expect("search");
         assert_eq!((lowest, highest), (0x2000, 0x2100));
         assert_eq!(sites.len(), 1);
         assert_eq!((sites[0].field, sites[0].range), (0x1003, 0));
+    }
+
+    #[test]
+    fn search_takes_named_fields_both_ways() {
+        // `lea rax, [rcx + rdx + 0x10]; add rax, -0x10; ret`: a field that
+        // reaches the range from an object before it, and one that goes back.
+        let bytes = code_image(&[0x48, 0x8D, 0x44, 0x11, 0x10, 0x48, 0x05, 0xF0, 0xFF, 0xFF, 0xFF, 0xC3]);
+        let base = bytes.as_ptr() as usize;
+        let moved = [Moved { rva: 0x2000, len: 0x100, room: 0x100, sites: 0, extra: &[], fields: &[], negated: &[(0x1007, -0x10)] }];
+        // SAFETY: `bytes` holds a valid minimal PE32+ image with executable bytes at 0x1000.
+        let (sites, ..) = unsafe { search(base, &moved) }.expect("search");
+        assert_eq!(sites.len(), 1);
+        assert_eq!((sites[0].field, sites[0].negate), (0x1007, true));
+        // A value that is not the image's is refused.
+        let wrong = [Moved { negated: &[(0x1007, -0x20)], ..moved[0] }];
+        // SAFETY: as above.
+        assert!(matches!(unsafe { search(base, &wrong) }, Err(MoveError::Extra(0x1007, 0))));
     }
 
     #[test]
@@ -794,6 +821,7 @@ mod tests {
             sites: 0,
             extra: &[],
             fields: &[],
+            negated: &[],
         }];
         // SAFETY: `bytes` holds a valid minimal PE32+ image with executable bytes at 0x1000.
         let result = unsafe { search(base, &moved) };

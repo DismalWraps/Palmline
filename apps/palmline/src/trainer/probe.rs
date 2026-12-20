@@ -149,10 +149,16 @@
 //! - p26 `drive`: every [`DRIVE_EVERY`] for `PALMLINE_TRAINER_PROBE_DRIVE_S`
 //!   seconds (1 to 600, else 60) one line: the player's speed
 //!   (`GET_ENTITY_SPEED`), place, the seat the input layer reads
-//!   (`palmline_hle::vehicle::seat`), the camera director shown, and what
+//!   (`palmline_hle::vehicle::seat`), the camera director shown, what
 //!   the keyboard pressed on the pad (gas RT, brake LT, the left stick's
-//!   y). Keys held by the input script (`PALMLINE_INPUT_SCRIPT`'s `key`
-//!   steps) or by hand show in the speed.
+//!   y, the handbrake A), and in a vehicle what the title makes of it: its
+//!   gas, brake and handbrake inputs (`GET_CONTROL_NORMAL`, 0 where a
+//!   script disabled one) and whether the vehicle's handbrake is on
+//!   (`IS_VEHICLE_HANDBRAKE_ON`, also set by a script). Keys held by the
+//!   input script (`PALMLINE_INPUT_SCRIPT`'s `key` steps) or by hand show
+//!   in the speed. A car that stands while the keys give gas and no A, and
+//!   the title's gas input reads 0 or its handbrake reads on, is held by
+//!   the title, not by the keys.
 
 mod gps;
 
@@ -576,13 +582,44 @@ fn drive(phase: u32, ped: [u64; 2], s: &mut Say) -> Flow {
     let seat = palmline_hle::vehicle::seat();
     let camera = palmline_hle::vehicle::camera_director();
     let (rt, lt, ly) = palmline_hle::modules::gameinput::keyboard_pad();
+    let a = if palmline_hle::modules::gameinput::keyboard_pad_a() { "down" } else { "up" };
+    let held = vehicle_hold(s, ped);
     let speed = speed.map_or_else(|| "not checked".to_owned(), |v| format!("{v:.2} m/s"));
     let at = at.map_or_else(|| "not checked".to_owned(), |p| format!("{:.1}, {:.1}, {:.1}", p[0], p[1], p[2]));
     s.line(format!(
-        "read {}/{reads}: speed {speed}, at {at}, seat {seat:?}, camera {camera}, keys on the pad: RT {rt:.1} LT {lt:.1} left y {ly:.1}",
+        "read {}/{reads}: speed {speed}, at {at}, seat {seat:?}, camera {camera}, keys on the pad: RT {rt:.1} LT {lt:.1} left y {ly:.1} A {a}; {held}",
         phase + 1
     ));
     if phase + 1 >= reads { Flow::Done } else { Flow::Wait(DRIVE_EVERY) }
+}
+
+/// The title's inputs p26 reads for the player's controls: gas, brake, handbrake.
+const DRIVE_INPUTS: [(&str, u32); 3] = [
+    ("gas", palmline_hle::inputrules::joaat("INPUT_VEH_ACCELERATE")),
+    ("brake", palmline_hle::inputrules::joaat("INPUT_VEH_BRAKE")),
+    ("handbrake", palmline_hle::inputrules::joaat("INPUT_VEH_HANDBRAKE")),
+];
+
+/// p26 in a vehicle: what the title makes of the input (its gas, brake and
+/// handbrake inputs) and whether the vehicle's handbrake is on; reads only.
+fn vehicle_hold(s: &mut Say, ped: [u64; 2]) -> String {
+    let vehicle = s.quiet(c::GET_VEHICLE_PED_IS_USING, &[ped[0], ped[1], 0], 2).map(|r| [r[0], r[1]]);
+    let Some(v) = vehicle.filter(|v| *v != [0, 0]) else {
+        return "no vehicle".to_owned();
+    };
+    let handbrake = match s.quiet(c::IS_VEHICLE_HANDBRAKE_ON, &[v[0], v[1]], 1) {
+        Some(r) if r[0] & 0xFF != 0 => "on",
+        Some(_) => "off",
+        None => "not checked",
+    };
+    let inputs: Vec<String> = DRIVE_INPUTS
+        .iter()
+        .map(|&(name, input)| match s.quiet(c::GET_CONTROL_NORMAL, &[0, u64::from(input)], 1) {
+            Some(r) => format!("{name} {:.2}", f32::from_bits(r[0] as u32)),
+            None => format!("{name} not checked"),
+        })
+        .collect();
+    format!("the title's inputs: {}; the vehicle's handbrake {handbrake}", inputs.join(", "))
 }
 
 /// p24: what the swap needs checked and reads, nothing changed.
@@ -1792,7 +1829,35 @@ mod tests {
         assert_eq!(reads.len(), 120, "60 s by default");
         assert!(reads[0].starts_with("p26 drive: read 1/120: speed 12.50 m/s, at 0.0, 0.0, 0.0, seat None"), "{}", reads[0]);
         assert_eq!(game.called(c::GET_ENTITY_SPEED)[0], vec![0xAAAA, 0x0001_0002]);
+        assert!(reads[0].ends_with("A up; no vehicle"), "{}", reads[0]);
         assert!(p.over());
+    }
+
+    #[test]
+    fn the_drive_step_says_what_the_title_makes_of_the_input_in_a_vehicle() {
+        let mut game = Fake::with_player();
+        game.answers.insert(c::GET_VEHICLE_PED_IS_USING, vec![0xBBBB, 0x0003_0004]);
+        game.answers.insert(c::IS_VEHICLE_HANDBRAKE_ON, vec![1]);
+        game.answers.insert(c::GET_CONTROL_NORMAL, vec![u64::from(0.5f32.to_bits())]);
+        let mut p = Probe::new(vec![Step::Drive]);
+        let lines = drive(&mut p, &mut game, DRIVE_EVERY, 400);
+        let read = lines.iter().find(|l| l.starts_with("p26 drive: read 1/")).expect("a reading");
+        assert!(
+            read.ends_with("the title's inputs: gas 0.50, brake 0.50, handbrake 0.50; the vehicle's handbrake on"),
+            "{read}"
+        );
+        assert_eq!(game.called(c::GET_VEHICLE_PED_IS_USING)[0], vec![0xAAAA, 0x0001_0002, 0]);
+        assert_eq!(game.called(c::IS_VEHICLE_HANDBRAKE_ON)[0], vec![0xBBBB, 0x0003_0004]);
+        let asked: Vec<u64> = game.called(c::GET_CONTROL_NORMAL).iter().take(3).map(|a| a[1]).collect();
+        assert_eq!(asked, DRIVE_INPUTS.iter().map(|&(_, i)| u64::from(i)).collect::<Vec<_>>());
+        assert!(game.called(c::GET_CONTROL_NORMAL).iter().all(|a| a[0] == 0), "the player's controls");
+    }
+
+    #[test]
+    fn the_drive_step_names_the_title_inputs_by_their_hashes() {
+        // flying-cars and lightbar read the same inputs in the game by these names.
+        assert_eq!(DRIVE_INPUTS[0].1, palmline_hle::inputrules::joaat("input_veh_accelerate"));
+        assert_eq!(palmline_hle::inputrules::joaat("INPUT_VEH_MOVE_UD"), 0x8A81_C00C);
     }
 
     #[test]

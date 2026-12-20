@@ -20,6 +20,14 @@
 //! - [`child_guard`]: a composite entity's child that is gone (a null
 //!   vtable) is skipped instead of called. `PALMLINE_CHILD_GUARD=0`
 //!   leaves it out.
+//! - [`frame_flip`]: a per-frame flip of two buffers that deletes an object
+//!   already torn down (its vtable an abstract base's, whose first entry is
+//!   the title's stop) skips the delete instead of ending the game.
+//!   `PALMLINE_FLIP_GUARD=0` leaves it out.
+//! - [`stale_jobs`]: a title job whose object was destroyed while it was
+//!   queued is skipped before its lock is taken, instead of waiting on a
+//!   garbage lock until the title's watchdog ends the game.
+//!   `PALMLINE_STALE_JOB_GUARD=0` leaves it out.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -203,6 +211,8 @@ static GONE_OBJECTS: AtomicU64 = AtomicU64::new(0);
 static NO_CONTACT_LIST: AtomicU64 = AtomicU64::new(0);
 /// How often a composite entity met a child with no vtable and skipped it.
 static GONE_CHILDREN: AtomicU64 = AtomicU64::new(0);
+/// How often the frame flip met an object already torn down and skipped its delete.
+static TORN_DOWN: AtomicU64 = AtomicU64::new(0);
 
 /// `jmp [rip+0]; <to>`.
 fn jump_to(to: usize) -> [u8; 14] {
@@ -299,13 +309,15 @@ fn report_guards() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("palmline-title-guards".into()).spawn(|| {
-            let mut said = (0, 0, 0);
+            let mut said = (0, 0, 0, 0, 0);
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 let now = (
                     GONE_OBJECTS.load(Ordering::Relaxed),
                     NO_CONTACT_LIST.load(Ordering::Relaxed),
                     GONE_CHILDREN.load(Ordering::Relaxed),
+                    TORN_DOWN.load(Ordering::Relaxed),
+                    STALE_JOBS.load(Ordering::Relaxed),
                 );
                 if now.0 != said.0 {
                     tracing::warn!(
@@ -323,6 +335,18 @@ fn report_guards() {
                     tracing::warn!(
                         "title guard: composite entities met {} child(ren) with no vtable and skipped them (title+0xdab0ee / title+0xdab157; the title would have read 0x28)",
                         now.2
+                    );
+                }
+                if now.3 != said.3 {
+                    tracing::warn!(
+                        "title guard: the frame flip met {} object(s) already torn down and skipped their delete (title+0x9b2af4; the title would have stopped at title+0x21b9c40)",
+                        now.3
+                    );
+                }
+                if now.4 != said.4 {
+                    tracing::warn!(
+                        "title guard: {} title job(s) on objects destroyed while queued skipped before their lock (title+0x27efac; the title would have waited on a garbage lock)",
+                        now.4
                     );
                 }
                 said = now;
@@ -1012,5 +1036,470 @@ mod child_guard_tests {
         assert_eq!(a[12], 0x50);
         assert_eq!(a[a.len() - 7..], [0x58, 0x48, 0x83, 0x04, 0x24, 0x3A, 0xC3]);
         assert!(p.len() <= 48 && a.len() <= 48, "{} / {}", p.len(), a.len());
+    }
+}
+
+// ------------------------------------------------------- frame flip guard
+
+/// The switch of [`frame_flip`]: on unless `0`.
+const FLIP_GUARD: &str = "PALMLINE_FLIP_GUARD";
+
+/// A per-frame flip of two buffers resets the one it moves to and deletes
+/// that buffer's object at +18h through its vtable: `mov rcx, [rsi+18h];
+/// test rcx, rcx; jz <past the call>; mov rax, [rcx]; mov edx, 1`, then the
+/// delete's `call [rax]` ([`FLIP_CALL`]) and the slot cleared after it.
+/// Whole instructions; the `jz` lands right after the call.
+const FLIP_AT: usize = 0x9B_2AF4;
+const FLIP_BYTES: [u8; 17] = [0x48, 0x8B, 0x4E, 0x18, 0x48, 0x85, 0xC9, 0x74, 0x0A, 0x48, 0x8B, 0x01, 0xBA, 0x01, 0x00, 0x00, 0x00];
+/// The title's `call [rax]` right after [`FLIP_BYTES`]; it stays the
+/// title's own, so the destructor returns into the title's frame.
+const FLIP_CALL: [u8; 2] = [0xFF, 0x10];
+/// The title's stop (`ud2`): the first entry of an abstract base's vtable,
+/// which an object already torn down is left with.
+const STOP_AT: usize = 0x21B_9C40;
+const STOP_BYTES: [u8; 2] = [0x0F, 0x0B];
+
+/// The stub over [`FLIP_BYTES`]: their loads and test as they were; an
+/// object whose first vtable entry is `stop` is counted and the delete is
+/// skipped (on at `after`, past the call, where the slot is cleared as
+/// before); any other goes back to the title's own `call [rax]` at
+/// `call_at` with `rcx`, `rax` and `edx` as the bytes left them. `r8`, which
+/// the stub uses for the compare, is not kept across the title's call
+/// either. The stub calls nothing itself.
+fn flip_stub(call_at: usize, after: usize, stop: usize, counter: &'static AtomicU64) -> Vec<u8> {
+    let mut code = FLIP_BYTES[..7].to_vec(); // mov rcx, [rsi+18h]; test rcx, rcx
+    let none = branch(&mut code, JE);
+    code.extend_from_slice(&FLIP_BYTES[9..12]); // mov rax, [rcx]
+    code.extend_from_slice(&[0x49, 0xB8]); // mov r8, stop
+    code.extend_from_slice(&(stop as u64).to_le_bytes());
+    code.extend_from_slice(&[0x4C, 0x39, 0x00]); // cmp [rax], r8
+    let gone = branch(&mut code, JE);
+    code.extend_from_slice(&FLIP_BYTES[12..]); // mov edx, 1
+    code.extend_from_slice(&jump_to(call_at));
+    let counted = code.len();
+    aim(&mut code, gone, counted);
+    count(&mut code, counter);
+    let out = code.len();
+    aim(&mut code, none, out);
+    code.extend_from_slice(&jump_to(after));
+    code
+}
+
+/// Guards the frame flip's delete in the image at `base`: after fast
+/// teleports the object it deletes can be torn down already, and the call
+/// through its vtable reaches the title's stop, which ends the game. With
+/// the guard such an object's delete is skipped (its slot is cleared as
+/// before); any other is deleted by the title's own call. Only for build
+/// 1.0.2.1 and only when the flip's bytes, the call after them and the stop
+/// are as expected, byte for byte; `PALMLINE_FLIP_GUARD=0` leaves it out.
+/// Call before the title runs.
+pub fn frame_flip(blake3_hex: &str, base: usize, image_size: usize) {
+    const WITHOUT: &str = "an object already torn down ends the game as before";
+    if blake3_hex != crate::hooks::RETAIL_BUILD {
+        tracing::debug!("title guard: none for this build (frame flip)");
+        return;
+    }
+    if palmline_core::switch::asked(FLIP_GUARD) == Some(false) {
+        tracing::info!("title guard: the frame flip is left as the title's ({FLIP_GUARD}=0)");
+        return;
+    }
+    let call_at = FLIP_AT + FLIP_BYTES.len();
+    if !inside(FLIP_AT, FLIP_BYTES.len() + FLIP_CALL.len(), image_size) || !inside(STOP_AT, STOP_BYTES.len(), image_size) {
+        tracing::warn!("title guard: the frame flip lies outside the image: {WITHOUT}");
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above), read only.
+    let (call, stop) = unsafe {
+        (
+            std::slice::from_raw_parts((base + call_at) as *const u8, FLIP_CALL.len()),
+            std::slice::from_raw_parts((base + STOP_AT) as *const u8, STOP_BYTES.len()),
+        )
+    };
+    if call != FLIP_CALL || stop != STOP_BYTES {
+        tracing::warn!("title guard: the frame flip's call or the title's stop is not as expected: {WITHOUT}");
+        return;
+    }
+    let stub = flip_stub(base + call_at, base + call_at + FLIP_CALL.len(), base + STOP_AT, &TORN_DOWN);
+    // SAFETY: build 1.0.2.1 (its hash), mapped at `base`; `jump_stub`
+    // compares the bytes (whole instructions; the only branch into the
+    // code around them, their own `jz`, lands past the call) before
+    // writing; the stub does what they did, on the same frame, and leaves by
+    // the title's own code; no title code runs yet.
+    match unsafe { palmline_loader::jump_stub(base + FLIP_AT, &FLIP_BYTES, &stub) } {
+        Ok(_) => {
+            tracing::info!("title guard: the frame flip at title+{FLIP_AT:#x} skips deleting an object already torn down ({FLIP_GUARD}=0 leaves it out)");
+            report_guards();
+        }
+        Err(e) => tracing::warn!("title guard: the frame flip at title+{FLIP_AT:#x} is left as it is ({e}): {WITHOUT}"),
+    }
+}
+
+#[cfg(test)]
+mod frame_flip_tests {
+    use super::*;
+
+    static TORN: AtomicU64 = AtomicU64::new(0);
+    static DELETES: AtomicU64 = AtomicU64::new(0);
+    static FLAG: AtomicU64 = AtomicU64::new(0);
+    /// Where the title's stop would be: only compared, never run.
+    static STOP: [u8; 2] = STOP_BYTES;
+
+    extern "system" fn delete(_this: usize, flag: u32) {
+        DELETES.fetch_add(1, Ordering::SeqCst);
+        FLAG.store(u64::from(flag), Ordering::SeqCst);
+    }
+
+    /// The flip in a page of ours: at 0 `push rsi; sub rsp, 20h; mov rsi,
+    /// rcx` (the holder) and the jump to the stub; at 64 the title's `call
+    /// [rax]` and right after it the function's end; the stub at 128. A
+    /// function of the holder.
+    struct Flip(*mut u8);
+
+    impl Drop for Flip {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    impl Flip {
+        fn new() -> Self {
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let entry = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE];
+            // call [rax]; add rsp, 20h; pop rsi; ret
+            let call = [0xFF, 0x10, 0x48, 0x83, 0xC4, 0x20, 0x5E, 0xC3];
+            // SAFETY: a fresh page of ours, written inside its 512 bytes.
+            unsafe {
+                let p = VirtualAlloc(std::ptr::null(), 512, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+                assert!(!p.is_null());
+                let f = Self(p);
+                let stub = flip_stub(p.add(64) as usize, p.add(64 + FLIP_CALL.len()) as usize, STOP.as_ptr() as usize, &TORN);
+                let to_stub = jump_to(p.add(128) as usize);
+                for (offset, bytes) in [(0, &entry[..]), (entry.len(), &to_stub[..]), (64, &call[..]), (128, &stub[..])] {
+                    assert!(offset + bytes.len() <= 512);
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(offset), bytes.len());
+                }
+                FlushInstructionCache(GetCurrentProcess(), p.cast(), 512);
+                f
+            }
+        }
+
+        /// Runs the flip on a holder whose object at +18h is `object`.
+        fn run(&self, object: usize) {
+            let holder = [0usize, 0, 0, object];
+            // SAFETY: the page's code is a function of one argument.
+            let f: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0) };
+            f(holder.as_ptr() as usize);
+        }
+    }
+
+    /// No object: nothing deleted, nothing counted. A live one: the title's
+    /// own call with edx 1. One whose first vtable entry is the stop: no
+    /// delete, counted.
+    #[test]
+    fn the_flip_skips_an_object_torn_down_and_deletes_a_live_one() {
+        let flip = Flip::new();
+        flip.run(0);
+        assert_eq!((DELETES.load(Ordering::SeqCst), TORN.load(Ordering::SeqCst)), (0, 0));
+        let live_vtable = [delete as *const () as usize];
+        let live = [live_vtable.as_ptr() as usize];
+        flip.run(live.as_ptr() as usize);
+        assert_eq!((DELETES.load(Ordering::SeqCst), FLAG.load(Ordering::SeqCst), TORN.load(Ordering::SeqCst)), (1, 1, 0));
+        let torn_vtable = [STOP.as_ptr() as usize];
+        let torn = [torn_vtable.as_ptr() as usize];
+        flip.run(torn.as_ptr() as usize);
+        assert_eq!((DELETES.load(Ordering::SeqCst), TORN.load(Ordering::SeqCst)), (1, 1));
+        flip.run(live.as_ptr() as usize);
+        assert_eq!((DELETES.load(Ordering::SeqCst), TORN.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    /// The stub keeps the bytes' loads, and its ways out are the jumps to
+    /// the title's own call and past it; it fits a jump stub.
+    #[test]
+    fn the_stub_keeps_the_titles_call() {
+        let (call_at, after) = (0x1111_2222_3333_4444, 0x1111_2222_3333_4446);
+        let stub = flip_stub(call_at, after, 0xAAAA_BBBB_CCCC_DDDD, &TORN);
+        assert_eq!(stub[..7], FLIP_BYTES[..7]);
+        let to_call = jump_to(call_at);
+        let past = jump_to(after);
+        assert_eq!(stub.windows(14).filter(|w| *w == to_call).count(), 1);
+        assert_eq!(&stub[stub.len() - 14..], past, "the last way out is past the call");
+        // mov edx, 1 right before the jump to the call, as the bytes left it.
+        let at = stub.windows(14).position(|w| w == to_call).unwrap();
+        assert_eq!(stub[at - 5..at], FLIP_BYTES[12..]);
+        assert!(stub.len() <= palmline_loader::MAX_JUMP_STUB);
+        // The bytes' own jz lands right after the call.
+        assert_eq!((FLIP_BYTES[7], 9 + FLIP_BYTES[8] as usize), (0x74, FLIP_BYTES.len() + FLIP_CALL.len()));
+    }
+
+    /// Build 1.0.2.1's executable as `PALMLINE_TEST_GAME_EXE` names it (read
+    /// only): the flip's bytes, the call after them and the stop are the
+    /// file's. Nothing to compare without the variable.
+    #[test]
+    fn the_flip_is_the_executables_when_one_is_given() {
+        let Some(path) = std::env::var_os("PALMLINE_TEST_GAME_EXE") else { return };
+        let file = std::fs::read(path).expect("the executable reads");
+        let u16_at = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]) as usize;
+        let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let pe = u32_at(0x3C);
+        let sections = pe + 24 + u16_at(pe + 20);
+        let read = |rva: usize, len: usize| {
+            let (va, _, raw) = (0..u16_at(pe + 6))
+                .map(|i| sections + i * 40)
+                .map(|s| (u32_at(s + 12), u32_at(s + 16), u32_at(s + 20)))
+                .find(|&(va, size, _)| rva >= va && rva + len <= va + size)
+                .expect("inside a section");
+            file[raw + rva - va..raw + rva - va + len].to_vec()
+        };
+        assert_eq!(read(FLIP_AT, FLIP_BYTES.len()), FLIP_BYTES);
+        assert_eq!(read(FLIP_AT + FLIP_BYTES.len(), FLIP_CALL.len()), FLIP_CALL);
+        assert_eq!(read(STOP_AT, STOP_BYTES.len()), STOP_BYTES);
+    }
+}
+
+// ------------------------------------------------------- stale-job guard
+
+/// The switch of [`stale_jobs`]: on unless `0`.
+const STALE_JOB_GUARD: &str = "PALMLINE_STALE_JOB_GUARD";
+
+/// A title job worker's take of its subject's lock: `mov rcx, r13` (the
+/// lock, at +10h of the subject in r15), the `call` of the lock
+/// ([`STALE_LOCK_CALL`], at [`STALE_AT`]), the skip test of a subject in
+/// state 3, the virtual call of its method and the unlock. Whole
+/// instructions; the test's own `je` lands at the unlock.
+const STALE_CONTEXT_AT: usize = 0x27_EFA9;
+const STALE_CONTEXT: [u8; 32] = [
+    0x4C, 0x89, 0xE9, 0xE8, 0x8F, 0x5B, 0xD8, 0xFF, 0x41, 0x83, 0x7F, 0x0C, 0x03, 0x74, 0x09, 0x49, 0x8B, 0x07, 0x4C, 0x89, 0xF9,
+    0xFF, 0x50, 0x08, 0x4C, 0x89, 0xE9, 0xE8, 0xE7, 0xEA, 0xB1, 0x04,
+];
+/// The lock's call, the jump stub's site.
+const STALE_AT: usize = 0x27_EFAC;
+const STALE_LOCK_CALL: [u8; 5] = [0xE8, 0x8F, 0x5B, 0xD8, 0xFF];
+/// The title's lock (`push r15; push r14; push rsi; push rdi; push rbp;
+/// push rbx`), the call's target.
+const STALE_LOCK_AT: usize = 0x4B40;
+const STALE_LOCK_HEAD: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
+/// After the unlock: where a job goes on when it is done, holding no lock.
+const STALE_AFTER_UNLOCK: usize = 0x27_EFC9;
+/// The title's `.rdata`, where every vtable lies.
+const STALE_RDATA_AT: usize = 0x5F4_1000;
+const STALE_RDATA_BYTES: u32 = 0x8A_0C0C;
+
+/// How often a job's subject was found destroyed and its job skipped.
+static STALE_JOBS: AtomicU64 = AtomicU64::new(0);
+
+/// The jump stub over the lock's call: a subject (its vtable word at the
+/// lock's -10h) whose vtable lies in `rdata` (`start`, `bytes`) gets its
+/// lock taken as before: the call's return address (`back`) is pushed and
+/// the title's lock (`lock`) is entered, so it returns where the call would
+/// have. One outside `.rdata` has been destroyed while its job was queued
+/// (0, or a free lock word): it is counted and the job goes on at `after`,
+/// past the unlock, as a job that is done, its lock never touched. `rax`,
+/// `r11` and the flags are used; the lock would not keep them either.
+fn stale_job_stub(rdata: (usize, u32), lock: usize, back: usize, after: usize, counter: &'static AtomicU64) -> Vec<u8> {
+    assert!(rdata.1 < 0x8000_0000, "an rdata size a sign-extended compare takes");
+    let mut code = vec![0x48, 0x8B, 0x41, 0xF0]; // mov rax, [rcx-10h]
+    code.extend_from_slice(&[0x49, 0xBB]); // mov r11, <rdata start>
+    code.extend_from_slice(&(rdata.0 as u64).to_le_bytes());
+    code.extend_from_slice(&[0x4C, 0x29, 0xD8]); // sub rax, r11
+    code.extend_from_slice(&[0x48, 0x3D]); // cmp rax, <rdata bytes>
+    code.extend_from_slice(&rdata.1.to_le_bytes());
+    let live = branch(&mut code, 0x82); // jb <live>
+    count(&mut code, counter);
+    code.extend_from_slice(&jump_to(after));
+    let at = code.len();
+    aim(&mut code, live, at);
+    code.extend_from_slice(&[0x48, 0xB8]); // mov rax, <back>
+    code.extend_from_slice(&(back as u64).to_le_bytes());
+    code.push(0x50); // push rax
+    code.extend_from_slice(&jump_to(lock));
+    code
+}
+
+/// Guards the title job worker's take of its subject's lock in the image
+/// at `base`: a subject destroyed while its job was queued has a vtable
+/// word of 0 or a free lock word, and its lock word is garbage, so taking
+/// it could spin or sleep until the title's 30 s watchdog ended the game
+/// (and a lock taken led to a faulting virtual call). With the guard such
+/// a job is skipped as done, before its lock; a live subject's job runs as
+/// before. A subject destroyed in the short time after the check still
+/// faults at the virtual call; the loader's handler then takes the title's
+/// own skip branch (`palmline_loader::enable_stale_job_recovery`). Only for
+/// build 1.0.2.1 and only when the worker's code and the lock's head are as
+/// expected, byte for byte; `PALMLINE_STALE_JOB_GUARD=0` leaves both out.
+/// Call after `palmline_loader::report_crashes`, before the title runs.
+pub fn stale_jobs(blake3_hex: &str, base: usize, image_size: usize) {
+    const WITHOUT: &str = "a job on a destroyed object waits for its lock as before";
+    if blake3_hex != crate::hooks::RETAIL_BUILD {
+        tracing::debug!("title guard: none for this build (stale jobs)");
+        return;
+    }
+    if palmline_core::switch::asked(STALE_JOB_GUARD) == Some(false) {
+        tracing::info!("title guard: title jobs on destroyed objects are left as the title's ({STALE_JOB_GUARD}=0)");
+        return;
+    }
+    if !inside(STALE_CONTEXT_AT, STALE_CONTEXT.len(), image_size)
+        || !inside(STALE_LOCK_AT, STALE_LOCK_HEAD.len(), image_size)
+        || !inside(STALE_RDATA_AT, STALE_RDATA_BYTES as usize, image_size)
+    {
+        tracing::warn!("title guard: the job worker lies outside the image: {WITHOUT}");
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above), read only.
+    let (context, lock) = unsafe {
+        (
+            std::slice::from_raw_parts((base + STALE_CONTEXT_AT) as *const u8, STALE_CONTEXT.len()),
+            std::slice::from_raw_parts((base + STALE_LOCK_AT) as *const u8, STALE_LOCK_HEAD.len()),
+        )
+    };
+    if context != STALE_CONTEXT || lock != STALE_LOCK_HEAD {
+        tracing::warn!("title guard: the job worker at title+{STALE_AT:#x} or the lock it calls is not as expected: {WITHOUT}");
+        return;
+    }
+    let recovery = palmline_loader::enable_stale_job_recovery(blake3_hex, base);
+    let stub = stale_job_stub(
+        (base + STALE_RDATA_AT, STALE_RDATA_BYTES),
+        base + STALE_LOCK_AT,
+        base + STALE_AT + STALE_LOCK_CALL.len(),
+        base + STALE_AFTER_UNLOCK,
+        &STALE_JOBS,
+    );
+    // SAFETY: build 1.0.2.1 (its hash), mapped at `base`; `jump_stub`
+    // compares the call's bytes (one whole instruction, no branch into it)
+    // before writing; for a live subject the stub makes the call the title
+    // made, with the same return address and registers the lock reads; no
+    // title code runs yet.
+    match unsafe { palmline_loader::jump_stub(base + STALE_AT, &STALE_LOCK_CALL, &stub) } {
+        Ok(_) => {
+            tracing::info!(
+                recovery,
+                "title guard: a title job whose object was destroyed while queued is skipped before its lock (title+{STALE_AT:#x}; {STALE_JOB_GUARD}=0 leaves it out)"
+            );
+            report_guards();
+        }
+        Err(e) => tracing::warn!(recovery, "title guard: the job worker at title+{STALE_AT:#x} is left as it is ({e}): {WITHOUT}"),
+    }
+}
+
+#[cfg(test)]
+mod stale_job_tests {
+    use super::*;
+
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+    /// The title's lock as the test has it: counts its calls at the lock's +8.
+    extern "system" fn lock(at: usize) {
+        // SAFETY: the test's subject, live for the call.
+        unsafe { std::ptr::write_volatile((at + 8) as *mut u64, std::ptr::read_volatile((at + 8) as *const u64) + 1) };
+    }
+
+    /// The worker in a page of ours: at 0 `sub rsp, 28h` and the jump to
+    /// the stub where the lock's call was; at 9, where the call returns,
+    /// `mov eax, 1`; at 33, past the unlock, `mov eax, 2`; each then `add
+    /// rsp, 28h; ret`. The stub at 128. A function of the lock.
+    struct Worker(*mut u8);
+
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    impl Worker {
+        fn new(rdata: (usize, u32)) -> Self {
+            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            // SAFETY: a fresh page of ours, written inside its 512 bytes.
+            unsafe {
+                let p = VirtualAlloc(std::ptr::null(), 512, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+                assert!(!p.is_null());
+                let w = Self(p);
+                std::ptr::write_bytes(p, 0xCC, 512);
+                let stub = stale_job_stub(rdata, lock as *const () as usize, p.add(9) as usize, p.add(33) as usize, &SKIPPED);
+                let to_stub = (128i32 - 9).to_le_bytes();
+                let head = [0x48, 0x83, 0xEC, 0x28, 0xE9, to_stub[0], to_stub[1], to_stub[2], to_stub[3]];
+                let back = [0xB8, 1, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+                let after = [0xB8, 2, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3];
+                for (offset, bytes) in [(0, &head[..]), (9, &back[..]), (33, &after[..]), (128, &stub[..])] {
+                    assert!(offset + bytes.len() <= 512);
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(offset), bytes.len());
+                }
+                FlushInstructionCache(GetCurrentProcess(), p.cast(), 512);
+                w
+            }
+        }
+
+        fn run(&self, lock: usize) -> u32 {
+            // SAFETY: the page's code is a function of one argument.
+            let f: extern "system" fn(usize) -> u32 = unsafe { std::mem::transmute(self.0) };
+            f(lock)
+        }
+    }
+
+    /// A live subject's lock is taken and the call returns where it would
+    /// have; one with a vtable word of 0 or a free lock word is skipped past
+    /// the unlock, its lock untouched, and counted.
+    #[test]
+    fn a_destroyed_subject_is_skipped_before_its_lock() {
+        let rdata = [0u64; 4];
+        let worker = Worker::new((rdata.as_ptr() as usize, 32));
+        let live = rdata.as_ptr() as u64 + 8;
+        for (vtable, expected, locks) in [(live, 1, 1), (0, 2, 0), (0xFFFF_FFFF_0000_0000, 2, 0), (live + 32, 2, 0)] {
+            // The vtable word, the state, then the lock at +10h (its +8 counts the lock's calls).
+            let mut subject = [vtable, 0, 0, 0];
+            let before = SKIPPED.load(Ordering::SeqCst);
+            assert_eq!(worker.run(subject.as_mut_ptr() as usize + 0x10), expected, "{vtable:#x}");
+            // SAFETY: the array is live; the test's lock wrote it behind the compiler's back.
+            assert_eq!(unsafe { std::ptr::read_volatile(&subject[3]) }, locks, "{vtable:#x}");
+            assert_eq!(SKIPPED.load(Ordering::SeqCst) - before, 1 - locks, "{vtable:#x}");
+        }
+    }
+
+    /// The sites lie where the context says, the call names the lock, and
+    /// the stub fits a jump stub.
+    #[test]
+    fn the_sites_are_the_contexts() {
+        let call = STALE_AT - STALE_CONTEXT_AT;
+        assert_eq!(STALE_CONTEXT[call..call + 5], STALE_LOCK_CALL);
+        let rel = i32::from_le_bytes(STALE_LOCK_CALL[1..].try_into().unwrap());
+        assert_eq!((STALE_AT + 5).wrapping_add_signed(rel as isize), STALE_LOCK_AT);
+        // The unlock's call ends the context, right before where a skipped job goes on.
+        assert_eq!(STALE_CONTEXT_AT + STALE_CONTEXT.len(), STALE_AFTER_UNLOCK);
+        let stub = stale_job_stub((0x1_4000_0000, STALE_RDATA_BYTES), 0x1_4000_4B40, 0x1_4027_EFB1, 0x1_4027_EFC9, &SKIPPED);
+        assert!(stub.len() <= palmline_loader::MAX_JUMP_STUB);
+        assert_eq!(stub[..4], [0x48, 0x8B, 0x41, 0xF0]);
+        assert_eq!(&stub[stub.len() - 14..], jump_to(0x1_4000_4B40), "the last way out is the lock");
+    }
+
+    /// Build 1.0.2.1's executable as `PALMLINE_TEST_GAME_EXE` names it (read
+    /// only): the worker's code, the lock's head and the `.rdata` section are
+    /// the file's. Nothing to compare without the variable.
+    #[test]
+    fn the_worker_is_the_executables_when_one_is_given() {
+        let Some(path) = std::env::var_os("PALMLINE_TEST_GAME_EXE") else { return };
+        let file = std::fs::read(path).expect("the executable reads");
+        let u16_at = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]) as usize;
+        let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let pe = u32_at(0x3C);
+        let sections = pe + 24 + u16_at(pe + 20);
+        let headers: Vec<_> = (0..u16_at(pe + 6)).map(|i| sections + i * 40).collect();
+        let read = |rva: usize, len: usize| {
+            let (va, _, raw) = headers
+                .iter()
+                .map(|&s| (u32_at(s + 12), u32_at(s + 8), u32_at(s + 20)))
+                .find(|&(va, size, _)| rva >= va && rva + len <= va + size)
+                .expect("inside a section");
+            file[raw + rva - va..raw + rva - va + len].to_vec()
+        };
+        assert_eq!(read(STALE_CONTEXT_AT, STALE_CONTEXT.len()), STALE_CONTEXT);
+        assert_eq!(read(STALE_LOCK_AT, STALE_LOCK_HEAD.len()), STALE_LOCK_HEAD);
+        let rdata = headers.iter().find(|&&s| &file[s..s + 8] == b".rdata\0\0").expect("an .rdata section");
+        assert_eq!((u32_at(rdata + 12), u32_at(rdata + 8)), (STALE_RDATA_AT, STALE_RDATA_BYTES as usize));
     }
 }

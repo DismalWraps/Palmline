@@ -530,29 +530,29 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "right_stick_up",
         aliases: &["rightstickup"],
         label: "Right Stick Up",
-        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
-        default_text: "I",
+        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only. No key by default: the mouse turns the camera.",
+        default_text: "none",
     },
     ControlMeta {
         key: "right_stick_down",
         aliases: &["rightstickdown"],
         label: "Right Stick Down",
-        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
-        default_text: "K",
+        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only. No key by default: the mouse turns the camera.",
+        default_text: "none",
     },
     ControlMeta {
         key: "right_stick_left",
         aliases: &["rightstickleft"],
         label: "Right Stick Left",
-        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
-        default_text: "J",
+        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only. No key by default: the mouse turns the camera.",
+        default_text: "none",
     },
     ControlMeta {
         key: "right_stick_right",
         aliases: &["rightstickright"],
         label: "Right Stick Right",
-        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
-        default_text: "L",
+        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only. No key by default: the mouse turns the camera.",
+        default_text: "none",
     },
     ControlMeta {
         key: "walk",
@@ -635,28 +635,28 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "flight_pitch_down",
         aliases: &["flightpitchdown"],
         label: "Aircraft: pitch forward (nose down)",
-        about: "Pilot seat only: left stick forward. Unbound by default (Classic PC profile: Num8, I).",
+        about: "Pilot seat only: left stick forward. Unbound by default (Classic PC profile: Num8, Up).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_pitch_up",
         aliases: &["flightpitchup"],
         label: "Aircraft: pitch back (nose up)",
-        about: "Pilot seat only: left stick back (lift off / climb). Unbound by default (Classic PC profile: Num5, K).",
+        about: "Pilot seat only: left stick back (lift off / climb). Unbound by default (Classic PC profile: Num5, Down).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_roll_left",
         aliases: &["flightrollleft"],
         label: "Aircraft: roll left",
-        about: "Pilot seat only: left stick left. Unbound by default (Classic PC profile: Num4, J).",
+        about: "Pilot seat only: left stick left. Unbound by default (Classic PC profile: Num4, Left).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_roll_right",
         aliases: &["flightrollright"],
         label: "Aircraft: roll right",
-        about: "Pilot seat only: left stick right. Unbound by default (Classic PC profile: Num6, L).",
+        about: "Pilot seat only: left stick right. Unbound by default (Classic PC profile: Num6, Right).",
         default_text: "none",
     },
     ControlMeta {
@@ -746,7 +746,8 @@ struct Bindings {
     /// Modifier held under `PALMLINE_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
-    /// Keyboard fallback for the right stick (default I/K/J/L).
+    /// Keyboard fallback for the right stick: no key by default (the mouse
+    /// turns the camera); the player's own keys from the file.
     right_stick_up: Vec<u8>,
     right_stick_down: Vec<u8>,
     right_stick_left: Vec<u8>,
@@ -1270,6 +1271,13 @@ fn configured_keys<'a>(
     }
     None
 }
+
+/// The D-pad's four buttons.
+const DPAD: u32 = UP | DOWN | LEFT | RIGHT;
+
+/// The camera's lines in the controls file: up, down, left, right.
+const CAMERA_LINES: [&str; 4] = ["right_stick_up", "right_stick_down", "right_stick_left", "right_stick_right"];
+
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     let configured = |key: &str| match CONTROLS.iter().find(|meta| meta.key == key) {
         Some(meta) => configured_keys(custom, meta.binding_names()),
@@ -1352,10 +1360,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: key_for("move_right", b'D'),
         handbrake_vk: single_key("handbrake", 0x20),
         right_stick_mouse_vk: single_key("right_stick_mouse", 0x12),
-        right_stick_up: key_for("right_stick_up", b'I'),
-        right_stick_down: key_for("right_stick_down", b'K'),
-        right_stick_left: key_for("right_stick_left", b'J'),
-        right_stick_right: key_for("right_stick_right", b'L'),
+        right_stick_up: optional_keys("right_stick_up"),
+        right_stick_down: optional_keys("right_stick_down"),
+        right_stick_left: optional_keys("right_stick_left"),
+        right_stick_right: optional_keys("right_stick_right"),
         walk_vks: walk_keys(custom),
         soft_trigger_vks: optional_keys("soft_trigger"),
         horn_vks: optional_keys("horn"),
@@ -1648,6 +1656,16 @@ fn store() -> &'static Mutex<LiveStore> {
             && let Some(v) = custom.get("enabled")
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
+        }
+        // Lines that only repeat the I J K L defaults earlier builds wrote
+        // follow today's (saved with the file's next change).
+        let retired = retire_old_camera_lines(&mut raw_text, &mut custom);
+        if retired != Retired::default() {
+            tracing::info!(
+                camera = retired.camera,
+                flight = retired.flight,
+                "controls.ini: lines that repeated the old I J K L defaults follow today's (the camera on the mouse alone, Classic PC flight on the arrows)"
+            );
         }
         let profile = load_profile(&mut raw_text, &mut custom);
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
@@ -2313,16 +2331,19 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
     ("right_stick_drag", "R, MOUSE5"),
-    // W/S work the throttle, A/D the rudder. IJKL mirror the numpad pitch and roll
-    // so the throttle and stick can be held together on any keyboard.
+    // W/S work the throttle, A/D the rudder. The arrow keys (the D-pad's
+    // elsewhere) mirror the numpad pitch and roll so the throttle and stick can
+    // be held together on any keyboard; in the pilot's seat they fly, and are
+    // the D-pad there while a menu, the map, a wheel or the phone is open
+    // ([`ArrowRole`]).
     ("flight_throttle_up", "W, NUMADD"),
     ("flight_throttle_down", "S, NUMSUBTRACT"),
     ("flight_yaw_left", "A, NUM7"),
     ("flight_yaw_right", "D, NUM9"),
-    ("flight_pitch_down", "NUM8, I"),
-    ("flight_pitch_up", "NUM5, K"),
-    ("flight_roll_left", "NUM4, J"),
-    ("flight_roll_right", "NUM6, L"),
+    ("flight_pitch_down", "NUM8, UP"),
+    ("flight_pitch_up", "NUM5, DOWN"),
+    ("flight_roll_left", "NUM4, LEFT"),
+    ("flight_roll_right", "NUM6, RIGHT"),
     ("flight_fire", "SPACE, NUM0"),
     ("flight_gear", "G"),
 ];
@@ -2488,6 +2509,77 @@ fn infer_profile(entries: &HashMap<String, String>) -> Profile {
         Some(Profile::Modern) | None if matches_preset(entries, Profile::Modern) => Profile::Modern,
         _ => Profile::Custom,
     }
+}
+
+/// The Classic PC profile's flight mirror of earlier builds: I, K, J and L
+/// beside the numpad (the arrow keys now).
+const PREVIOUS_CLASSIC_FLIGHT_MIRROR: [(&str, &str); 4] = [
+    ("flight_pitch_down", "NUM8, I"),
+    ("flight_pitch_up", "NUM5, K"),
+    ("flight_roll_left", "NUM4, J"),
+    ("flight_roll_right", "NUM6, L"),
+];
+
+/// The camera's lines as the F1 menu's reset of earlier builds wrote them,
+/// when I, K, J and L were the camera's default keys.
+const OLD_CAMERA_LINES: [(&str, &str); 4] =
+    [("right_stick_up", "I"), ("right_stick_down", "K"), ("right_stick_left", "J"), ("right_stick_right", "L")];
+
+/// The names a binding is read by (its line and its aliases).
+fn line_names(key: &'static str) -> Vec<&'static str> {
+    match CONTROLS.iter().find(|m| m.key == key) {
+        Some(meta) => meta.binding_names().collect(),
+        None => vec![key],
+    }
+}
+
+/// Whether every one of `lines` binds exactly the keys of its old value.
+fn all_lines_are(entries: &HashMap<String, String>, lines: &[(&'static str, &str)]) -> bool {
+    lines.iter().all(|&(key, old)| {
+        let wanted: Vec<u8> = old.split(',').filter_map(|k| parse_vk(k.trim())).collect();
+        configured_keys(entries, line_names(key)) == Some(wanted)
+    })
+}
+
+/// What [`retire_old_camera_lines`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Retired {
+    /// The four camera lines naming I, K, J, L were taken out: the camera
+    /// has no keys, as by default.
+    camera: bool,
+    /// The four flight lines naming the old mirror were set to the arrows.
+    flight: bool,
+}
+
+/// A file's lines that only repeat the I, J, K, L defaults of earlier builds
+/// follow today's: the camera's four lines are taken out (the mouse alone
+/// turns it), Classic PC's four pitch / roll lines fly with the arrows. The
+/// F1 menu's reset, a settings import and the Classic PC profile wrote them;
+/// a player who chose keys has a set that differs from them. Only the whole
+/// set is taken (all four camera lines exactly I, K, J, L; all four flight
+/// mirror lines exactly the old Classic PC values): else the lines stay.
+fn retire_old_camera_lines(raw_text: &mut String, entries: &mut HashMap<String, String>) -> Retired {
+    let mut done = Retired::default();
+    if all_lines_are(entries, &OLD_CAMERA_LINES) {
+        let names: Vec<&str> = CAMERA_LINES.iter().flat_map(|&k| line_names(k)).collect();
+        *raw_text = remove_ini_keys(raw_text, &names);
+        entries.retain(|k, _| !names.contains(&k.as_str()));
+        done.camera = true;
+    }
+    if all_lines_are(entries, &PREVIOUS_CLASSIC_FLIGHT_MIRROR) {
+        for (key, _) in PREVIOUS_CLASSIC_FLIGHT_MIRROR {
+            let value = CLASSIC_PRESET.iter().find(|(k, _)| *k == key).map_or("none", |&(_, v)| v);
+            let names = line_names(key);
+            let aliases: Vec<&str> = names.iter().copied().filter(|&n| n != key).collect();
+            for alias in &aliases {
+                entries.remove(*alias);
+            }
+            entries.insert(key.to_owned(), value.to_owned());
+            *raw_text = upsert_ini_key(raw_text, key, &aliases, value);
+        }
+        done.flight = true;
+    }
+    done
 }
 
 fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) -> Profile {
@@ -4500,6 +4592,159 @@ fn phone_input_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
     })
 }
 
+/// What the keys bound both to a pilot-seat flight key and to a D-pad button
+/// ([`flight_dpad_keys`]: Classic PC's arrow keys, the numpad's twins for
+/// pitch and roll) do now. Out of the pilot's seat they are the D-pad, as
+/// every other D-pad key. In it, as with Q (cover on foot, the radio at the
+/// wheel), the moment decides: the D-pad where the D-pad is what the title
+/// reads ([`dpad_wanted`]: a menu or screen of the title, the map, a wheel,
+/// the phone), else they fly. A press keeps the role it began with until
+/// every such key is let go ([`arrow_role_step`]), so a menu that opens or
+/// closes under a held arrow, or a seat taken with one held, does not turn a
+/// pitch into a D-pad press or back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ArrowRole {
+    /// The D-pad; the flight keys do not see them.
+    Dpad = 0,
+    /// The flight keys (pilot's seat); their D-pad buttons are not pressed.
+    Fly = 1,
+}
+
+impl ArrowRole {
+    fn from_u8(v: u8) -> Self {
+        if v == 1 { Self::Fly } else { Self::Dpad }
+    }
+}
+
+static ARROW_ROLE: AtomicU8 = AtomicU8::new(ArrowRole::Dpad as u8);
+
+/// Whether the arrows are the D-pad in the pilot's seat now: a screen of the
+/// title is up (its front end, a pause, its pause or shop menu:
+/// `mousehook::title_screen_open`), the map, the weapon / radio wheel, or the
+/// phone as guessed from the keys ([`PHONE_GUESS`]).
+fn dpad_wanted(screen_open: bool, map_open: bool, wheel_open: bool, phone_open: bool) -> bool {
+    screen_open || map_open || wheel_open || phone_open
+}
+
+/// One poll of [`ArrowRole`]: while a shared key is held (`held`) the role
+/// stays; with none held they fly where `fly` says so (the pilot's seat and
+/// not [`dpad_wanted`]), else they are the D-pad.
+fn arrow_role_step(was: ArrowRole, held: bool, fly: bool) -> ArrowRole {
+    match (held, fly) {
+        (true, _) => was,
+        (false, true) => ArrowRole::Fly,
+        (false, false) => ArrowRole::Dpad,
+    }
+}
+
+/// The keys bound both to a pilot-seat flight key and to a D-pad button, in
+/// binding order.
+fn flight_dpad_keys(cfg: &Bindings) -> Vec<u8> {
+    let mut keys = Vec::new();
+    for &(vk, bit) in &cfg.buttons {
+        if bit & DPAD != 0 && cfg.flight.claims(vk) && !keys.contains(&vk) {
+            keys.push(vk);
+        }
+    }
+    keys
+}
+
+/// `cfg` as one [`ArrowRole`] sees it: for the D-pad, the shared keys
+/// (`shared`) fly nothing (a flight key of the pilot's seat otherwise wins);
+/// for flying, they press no D-pad button.
+fn in_role(cfg: &Bindings, shared: &[u8], role: ArrowRole) -> Bindings {
+    let mut b = cfg.clone();
+    match role {
+        ArrowRole::Fly => b.buttons.retain(|&(vk, bit)| bit & DPAD == 0 || !shared.contains(&vk)),
+        ArrowRole::Dpad => {
+            let f = &mut b.flight;
+            for list in [
+                &mut f.throttle_up,
+                &mut f.throttle_down,
+                &mut f.yaw_left,
+                &mut f.yaw_right,
+                &mut f.pitch_down,
+                &mut f.pitch_up,
+                &mut f.roll_left,
+                &mut f.roll_right,
+                &mut f.fire,
+                &mut f.gear,
+            ] {
+                list.retain(|vk| !shared.contains(vk));
+            }
+        }
+    }
+    b
+}
+
+/// The bindings as each [`ArrowRole`] sees them, made once per change of
+/// the bindings (`role_views`).
+#[derive(Debug)]
+struct RoleViews {
+    /// The keys of both ([`flight_dpad_keys`]); none: both views are the bindings.
+    shared: Vec<u8>,
+    dpad: Arc<Bindings>,
+    fly: Arc<Bindings>,
+}
+
+impl RoleViews {
+    fn of(cfg: &Arc<Bindings>) -> Self {
+        let shared = flight_dpad_keys(cfg);
+        if shared.is_empty() {
+            return Self { shared, dpad: Arc::clone(cfg), fly: Arc::clone(cfg) };
+        }
+        let dpad = Arc::new(in_role(cfg, &shared, ArrowRole::Dpad));
+        let fly = Arc::new(in_role(cfg, &shared, ArrowRole::Fly));
+        Self { shared, dpad, fly }
+    }
+
+    fn get(&self, role: ArrowRole) -> &Arc<Bindings> {
+        match role {
+            ArrowRole::Dpad => &self.dpad,
+            ArrowRole::Fly => &self.fly,
+        }
+    }
+}
+
+/// [`RoleViews`] of the bindings `cfg` (`load_config`'s), kept for the poll
+/// thread until the bindings change.
+fn role_views(cfg: &Arc<Bindings>) -> Arc<RoleViews> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(Arc<Bindings>, Arc<RoleViews>)>> = const { std::cell::RefCell::new(None) };
+    }
+    CACHE.with(|cell| {
+        if let Some((of, views)) = &*cell.borrow()
+            && Arc::ptr_eq(of, cfg)
+        {
+            return Arc::clone(views);
+        }
+        let views = Arc::new(RoleViews::of(cfg));
+        *cell.borrow_mut() = Some((Arc::clone(cfg), Arc::clone(&views)));
+        views
+    })
+}
+
+/// The phone as guessed from the keys, wherever the player is, for
+/// [`ArrowRole`]: nothing of the title says whether it is open. As
+/// [`WheelPhone`]: a D-pad Up press in play (an arrow while it is the
+/// D-pad, T in Classic PC, 1) opens it, phone input (D-pad, A, B) keeps
+/// it open, [`WHEEL_PHONE_IDLE`] without any closes it, and a back press
+/// (B) leaves [`WHEEL_PHONE_BACK_GRACE`] for a nested screen.
+static PHONE_GUESS: Mutex<WheelPhone> = Mutex::new(WheelPhone { up_was_held: false, last_input: None, last_back: None });
+
+/// One poll of [`PHONE_GUESS`] with the bindings of the role in use (`cfg`):
+/// whether the phone counts as open after it. While a screen of the title
+/// or the map is up (`screen`) nothing is stepped: an arrow pressed in a
+/// menu is not the phone key, and an open phone stays open behind the menu.
+fn phone_guess_step(guess: &mut WheelPhone, now: Instant, screen: bool, cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    if screen {
+        return guess.open_at(now);
+    }
+    let held = |want: u32| cfg.buttons.iter().any(|&(vk, bit)| bit == want && bound_vk_held(keys, mb, vk));
+    guess.step(now, true, held(UP), phone_input_held(cfg, keys, mb), held(B))
+}
+
 /// The automatic puzzle drag's mode: the controls file's `puzzle_auto`, else
 /// `PALMLINE_PUZZLE_AUTO`, else off. A value neither reads is as unset.
 fn puzzle_auto_from(custom: &HashMap<String, String>, env: Option<&str>) -> PuzzleAuto {
@@ -4960,11 +5205,12 @@ fn trigger_for_seat(
     }
 }
 
-/// Keyboard fallback for the right stick (default `I/J/K/L`, rebindable in
-/// F10), normalized to the unit circle, used while the mouse is idle. Mouse
-/// buttons count too, like every other binding. While flying, any key claimed
-/// by a pilot-seat flight bind (e.g. `flight_pitch_down = I`) is excluded so
-/// aircraft controls do not spin the camera.
+/// Keyboard fallback for the right stick (no key by default: the mouse turns
+/// the camera; bindable in F1), normalized to the unit circle, used while the
+/// mouse is idle. Mouse buttons count too, like every
+/// other binding. While flying, any key claimed by a pilot-seat flight bind
+/// (e.g. Classic PC's `flight_pitch_down = NUM8, UP`) is excluded so aircraft
+/// controls do not spin the camera.
 fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool) -> (f32, f32) {
     let axis = |vks: &[u8]| -> f32 {
         if vks.iter().any(|&vk| !(flying && cfg.flight.claims(vk)) && bound_vk_held(keys, mb, vk)) {
@@ -4992,21 +5238,72 @@ fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u3
     }
 }
 
-/// Scales active left/right triggers while the `soft_trigger` modifier is held
-/// so keyboard/mouse players can hold partial trigger deflection in precision
-/// minigames such as vault cracking (#5553).
+/// The triggers' pressure while the `soft_trigger` modifier is held, so
+/// keyboard/mouse players can hold partial trigger deflection in precision
+/// minigames such as vault cracking (#5553). Both start at
+/// `soft_trigger_scale`; with the modifier and a trigger held, each wheel
+/// notch sets that trigger's pressure [`PRESSURE_STEP`] higher (up) or lower
+/// (down), and with both held the one pressed last. So the two can stand at
+/// different strengths (a drill that wants the left low and the right high):
+/// set one, then the other, then hold both. The pressures stay for the run
+/// (a new `soft_trigger_scale` starts them over); a trigger let go is 0.
 ///
 /// Note on ADS sensitivity: [`is_armed_aiming`] requires `left_trigger > 0.5`,
-/// so holding `soft_trigger` with `soft_trigger_scale <= 0.5` (including the
-/// `0.45` default) uses ordinary unscaled look sensitivity, while scales
-/// `> 0.5` keep `ads_sensitivity` active.
-fn apply_soft_trigger(held: bool, scale: f32, left_trigger: &mut f32, right_trigger: &mut f32) {
-    if !held {
-        return;
+/// so holding `soft_trigger` at a pressure `<= 0.5` (including the `0.45`
+/// default) uses ordinary unscaled look sensitivity, while pressures `> 0.5`
+/// keep `ads_sensitivity` active.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TriggerPressure {
+    /// Left then right, 0..=1.
+    levels: [f32; 2],
+    /// The `soft_trigger_scale` the levels started from (`None`: not yet).
+    from: Option<f32>,
+    /// The triggers held at the last poll with the modifier held.
+    held: [bool; 2],
+    /// The trigger the wheel sets: 0 left, 1 right.
+    target: usize,
+}
+
+/// One wheel notch's change of a trigger's pressure.
+const PRESSURE_STEP: f32 = 0.05;
+
+static TRIGGER_PRESSURE: Mutex<TriggerPressure> = Mutex::new(TriggerPressure::new());
+
+impl TriggerPressure {
+    const fn new() -> Self {
+        Self { levels: [0.0; 2], from: None, held: [false; 2], target: 0 }
     }
-    let s = scale.clamp(0.05, 0.95);
-    *left_trigger *= s;
-    *right_trigger *= s;
+
+    /// One poll with the modifier held: `held` the triggers' binds, `wheel`
+    /// the poll's notch (taken when it sets a pressure). The triggers' values.
+    fn step(&mut self, scale: f32, held: [bool; 2], wheel: &mut i32) -> [f32; 2] {
+        let scale = scale.clamp(0.05, 0.95);
+        if self.from != Some(scale) {
+            self.levels = [scale; 2];
+            self.from = Some(scale);
+        }
+        for (side, &now) in held.iter().enumerate() {
+            if now && !self.held[side] {
+                self.target = side;
+            }
+        }
+        if !held[self.target] {
+            self.target = 1 - self.target;
+        }
+        self.held = held;
+        if held[self.target] && *wheel != 0 {
+            let level = &mut self.levels[self.target];
+            *level = (*level + PRESSURE_STEP * wheel.signum() as f32).clamp(0.0, 1.0);
+            *wheel = 0;
+        }
+        std::array::from_fn(|side| if held[side] { self.levels[side] } else { 0.0 })
+    }
+
+    /// A poll without the modifier: a trigger held when it is pressed again
+    /// counts as newly pressed.
+    fn release(&mut self) {
+        self.held = [false; 2];
+    }
 }
 
 /// Whether the player is actively aiming an equipped weapon on foot (`LT > 0.5`).
@@ -5016,7 +5313,8 @@ fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `PALMLINE_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
-    let cfg = load_config();
+    // Every binding; `cfg` below is them as the arrow keys' role sees them.
+    let all = load_config();
 
     // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
     // `clear_radial_wheel()` bumps `RADIAL_WHEEL_GEN` after `CAPTURED` drops on
@@ -5039,7 +5337,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mb = polled_mouse_buttons(captured);
 
     // Where the player sits, read only when a seat feature is on (`None`: out of play).
-    let read = if crate::vehicle::keyboard_driving() || cfg.flight.any() {
+    let read = if crate::vehicle::keyboard_driving() || all.flight.any() {
         crate::vehicle::seat_in_play()
     } else {
         Some(crate::vehicle::Seat::None)
@@ -5055,8 +5353,29 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let seat = if force_on_foot { crate::vehicle::Seat::None } else { read.unwrap_or_default() };
     let driving_seat = driving_seat(crate::vehicle::keyboard_driving(), seat);
     let driving = driving_seat != Seat::None;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    let flying = all.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+
+    // Classic PC's arrow keys (any key bound to a flight key and a D-pad
+    // button): in the pilot's seat they fly, but in a screen, on the map, in
+    // a wheel or the phone they are the D-pad, as everywhere else (`ArrowRole`).
+    let views = role_views(&all);
+    let cfg = if views.shared.is_empty() {
+        Arc::clone(&all)
+    } else {
+        let screen = crate::mousehook::title_screen_open() || map_open;
+        let mut guess = PHONE_GUESS.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let held = views.shared.iter().any(|&vk| bound_vk_held(keys, mb, vk));
+        let fly = flying && !dpad_wanted(screen, map_open, wheel_open, guess.open_at(now));
+        let role = arrow_role_step(ArrowRole::from_u8(ARROW_ROLE.load(Ordering::Relaxed)), held, fly);
+        if ARROW_ROLE.swap(role as u8, Ordering::Relaxed) != role as u8 {
+            tracing::debug!(role = ?role, "mouse & keyboard: the arrow keys' role");
+        }
+        let cfg = Arc::clone(views.get(role));
+        phone_guess_step(&mut guess, now, screen, &cfg, keys, mb);
+        cfg
+    };
 
     // Right-Stick mouse hold (default Alt) and puzzle drag (`left_stick_drag` / `right_stick_drag`):
     // temporarily pause direct camera look and steer the analog stick directly with the mouse,
@@ -5104,11 +5423,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons_with_wheel(&cfg, keys, mb, driving_seat, cinematic, direct_active, wheel_for_keys)
     };
 
-    let wheel = wheel_press();
-    let wheel_buttons = wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
-    WHEEL_BUTTONS.store(wheel_buttons, Ordering::Relaxed);
-    buttons |= wheel_buttons;
-
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button and, in the pilot's seat, while no
@@ -5117,13 +5431,27 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
-    if !driving && !flying && any_bound_vk_held(keys, mb, &cfg.soft_trigger_vks) {
-        let scale = match SOFT_TRIGGER_SCALE_BITS.load(Ordering::Relaxed) {
-            0 => DEFAULT_SOFT_TRIGGER_SCALE,
-            bits => f32::from_bits(bits),
-        };
-        apply_soft_trigger(true, scale, &mut left_trigger, &mut right_trigger);
+
+    let mut wheel = wheel_press();
+    // With the soft trigger held the triggers take their pressures, and a
+    // wheel notch with a trigger held sets that trigger's (`TriggerPressure`),
+    // pressing no D-pad button.
+    {
+        let mut pressure = TRIGGER_PRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+        if !driving && !flying && any_bound_vk_held(keys, mb, &cfg.soft_trigger_vks) {
+            let scale = match SOFT_TRIGGER_SCALE_BITS.load(Ordering::Relaxed) {
+                0 => DEFAULT_SOFT_TRIGGER_SCALE,
+                bits => f32::from_bits(bits),
+            };
+            [left_trigger, right_trigger] =
+                pressure.step(scale, [left_trigger > 0.0, right_trigger > 0.0], &mut wheel);
+        } else {
+            pressure.release();
+        }
     }
+    let wheel_buttons = wheel_scroll_buttons(wheel, wheel_open, WHEEL_RADIAL_PANELS.load(Ordering::Relaxed));
+    WHEEL_BUTTONS.store(wheel_buttons, Ordering::Relaxed);
+    buttons |= wheel_buttons;
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if driving {
@@ -5246,7 +5574,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
+    // Keyboard fallback for right stick (the player's keys; none by default), normalized to a
     // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
         (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
@@ -5966,6 +6294,234 @@ mod tests {
         assert_eq!(eval_buttons_with_wheel(&b, &[ks(b'Q')], 0, Seat::Driver, false, false, true), RIGHT_SHOULDER);
     }
 
+    /// The arrow keys are the D-pad, on foot and in a vehicle, in both
+    /// profiles, as 1 to 4 (and T in Classic PC) are; they turn no camera.
+    /// Classic PC's flight mirror shares them, but out of the pilot's seat
+    /// the role is the D-pad's and every key does what it did.
+    #[test]
+    fn the_arrows_are_the_dpad_on_foot_and_in_vehicles() {
+        let arrows = [(0x26, UP), (0x28, DOWN), (0x25, LEFT), (0x27, RIGHT)];
+        for (name, file) in [("modern", HashMap::new()), ("classic", preset_entries(Profile::Classic))] {
+            let all = Arc::new(build_bindings(&file));
+            let views = RoleViews::of(&all);
+            let dpad = views.get(ArrowRole::Dpad);
+            for (vk, bit) in arrows {
+                for seat in [Seat::None, Seat::Driver, Seat::Passenger] {
+                    for view in [&all, dpad] {
+                        assert_eq!(eval_buttons(view, &[ks(vk)], 0, seat, false, false), bit, "{name} {vk:#x} {seat:?}");
+                    }
+                }
+                assert_eq!(keyboard_right_stick(&all, &[ks(vk)], 0, false), (0.0, 0.0), "{name} {vk:#x}: no camera");
+            }
+            for (vk, bit) in [(b'1', UP), (b'2', DOWN), (b'3', LEFT), (b'4', RIGHT)] {
+                assert_eq!(eval_buttons(dpad, &[ks(vk)], 0, Seat::None, false, false), bit, "{name} {}", vk as char);
+            }
+            // Every other key does in the D-pad's view what it did.
+            for vk in [b'W', b'E', b'F', b'Q', b'T', b'C', 0x20, 0x10, 0x11, 0x09, 0x0D, 0x08, 0x1B] {
+                let before = eval_buttons(&all, &[ks(vk)], 0, Seat::None, false, false);
+                assert_eq!(eval_buttons(dpad, &[ks(vk)], 0, Seat::None, false, false), before, "{name} {vk:#x}");
+            }
+        }
+        // Only Classic PC's flight mirror shares the arrows; Modern PC flies with nothing.
+        let mut shared = RoleViews::of(&Arc::new(build_bindings(&preset_entries(Profile::Classic)))).shared;
+        shared.sort_unstable();
+        assert_eq!(shared, [0x25, 0x26, 0x27, 0x28]);
+        assert!(RoleViews::of(&Arc::new(build_bindings(&HashMap::new()))).shared.is_empty());
+        // Out of the pilot's seat the role is the D-pad's, held or not.
+        assert_eq!(arrow_role_step(ArrowRole::Dpad, false, false), ArrowRole::Dpad);
+        assert_eq!(arrow_role_step(ArrowRole::Fly, false, false), ArrowRole::Dpad);
+    }
+
+    /// The camera is the mouse's: no key turns it by default, in either
+    /// profile, and I, J, K, L are free. A player's own keys turn it.
+    #[test]
+    fn the_camera_has_no_default_keys() {
+        use palmline_core::pad::PadControl as C;
+        use palmline_core::pad::VK_MOUSE_MOTION;
+        for (name, file) in [("modern", HashMap::new()), ("classic", preset_entries(Profile::Classic))] {
+            let b = build_bindings(&file);
+            for list in [&b.right_stick_up, &b.right_stick_down, &b.right_stick_left, &b.right_stick_right] {
+                assert!(list.is_empty(), "{name}: {list:?}");
+            }
+            for vk in [b'I', b'J', b'K', b'L', 0x26, 0x28, 0x25, 0x27] {
+                assert_eq!(keyboard_right_stick(&b, &[ks(vk)], 0, false), (0.0, 0.0), "{name} {vk:#x}");
+            }
+            for vk in *b"IJKL" {
+                assert!(!bindings_use(&b, vk), "{name}: {} is bound", vk as char);
+            }
+            // The prompts show the mouse alone.
+            let bound = bound_keys_of(&b, MousePrompt::Directions);
+            assert_eq!(keys_of(&bound, C::RightStickUp), vec![VK_MOUSE_MOTION], "{name}");
+        }
+        for key in CAMERA_LINES {
+            assert!(CONTROLS.iter().any(|m| m.key == key && m.default_text == "none"), "{key}");
+        }
+        let own = build_bindings(&parse_ini_text("right_stick_up = I\nright_stick_down = K\nright_stick_left = J\nright_stick_right = L\n"));
+        assert_eq!(keyboard_right_stick(&own, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&own, &[ks(b'L')], 0, false), (1.0, 0.0));
+    }
+
+    /// What decides the arrows' role in the pilot's seat, and that a press
+    /// keeps it: a menu opened under a held arrow does not turn a pitch into
+    /// a D-pad press (or the other way round) until the arrow is let go.
+    #[test]
+    fn the_context_decides_the_arrows_role_and_a_press_keeps_it() {
+        assert!(!dpad_wanted(false, false, false, false), "flying: the flight keys");
+        assert!(dpad_wanted(true, false, false, false), "a screen of the title (pause, front end, shop)");
+        assert!(dpad_wanted(false, true, false, false), "the map");
+        assert!(dpad_wanted(false, false, true, false), "the weapon / radio wheel");
+        assert!(dpad_wanted(false, false, false, true), "the phone");
+        let mut role = ArrowRole::Dpad;
+        let mut step = |held: bool, fly: bool| {
+            role = arrow_role_step(role, held, fly);
+            role
+        };
+        assert_eq!(step(false, false), ArrowRole::Dpad, "on foot");
+        assert_eq!(step(true, true), ArrowRole::Dpad, "the pilot's seat taken with an arrow held: still the D-pad");
+        assert_eq!(step(false, true), ArrowRole::Fly, "let go: they fly");
+        assert_eq!(step(true, true), ArrowRole::Fly, "a pitch");
+        assert_eq!(step(true, false), ArrowRole::Fly, "the pause opened under it: still flying");
+        assert_eq!(step(false, false), ArrowRole::Dpad, "let go: the menu's");
+        assert_eq!(step(true, true), ArrowRole::Dpad, "the menu closed under it: still the D-pad");
+        assert_eq!(step(false, true), ArrowRole::Fly);
+        assert_eq!(ArrowRole::from_u8(ArrowRole::Dpad as u8), ArrowRole::Dpad);
+        assert_eq!(ArrowRole::from_u8(ArrowRole::Fly as u8), ArrowRole::Fly);
+    }
+
+    /// The phone is guessed from the keys: the phone key (D-pad Up) opens
+    /// it, and while it is open the arrows are the D-pad in the pilot's seat
+    /// too; phone input keeps it open, a back press closes it after a short
+    /// grace. While they fly the Up arrow pitches and opens nothing; in a
+    /// menu it is the menu's and opens nothing either.
+    #[test]
+    fn the_phone_key_makes_the_arrows_the_phones_until_it_is_put_away() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let all = Arc::new(build_bindings(&preset_entries(Profile::Classic)));
+        let v = RoleViews::of(&all);
+        let (fly, dpad) = (v.get(ArrowRole::Fly), v.get(ArrowRole::Dpad));
+        let mut g = WheelPhone::default();
+        assert!(!phone_guess_step(&mut g, at(0), false, fly, &[ks(0x26)], 0), "the Up arrow while flying pitches");
+        assert!(!phone_guess_step(&mut g, at(10), false, fly, &[], 0));
+        assert!(phone_guess_step(&mut g, at(20), false, fly, &[ks(b'T')], 0), "T opens the phone");
+        assert!(dpad_wanted(false, false, false, g.open_at(at(30))), "the arrows are the phone's now");
+        assert!(phone_guess_step(&mut g, at(7_000), false, dpad, &[ks(0x28)], 0), "an arrow in the phone keeps it");
+        assert!(phone_guess_step(&mut g, at(14_000), false, dpad, &[], 0));
+        assert!(phone_guess_step(&mut g, at(14_100), false, dpad, &[ks(0x08)], 0), "Backspace: back");
+        assert!(phone_guess_step(&mut g, at(14_200), false, dpad, &[], 0), "a short grace for a nested screen");
+        assert!(!phone_guess_step(&mut g, at(16_300), false, dpad, &[], 0), "put away: the arrows fly again");
+        let mut idle = WheelPhone::default();
+        assert!(phone_guess_step(&mut idle, at(20_000), false, fly, &[ks(b'1')], 0), "1 opens it too");
+        assert!(!phone_guess_step(&mut idle, at(28_100), false, dpad, &[], 0), "8 s without phone input: closed");
+        // On foot the Up arrow is D-pad Up: the phone key.
+        let mut foot = WheelPhone::default();
+        assert!(phone_guess_step(&mut foot, at(29_000), false, dpad, &[ks(0x26)], 0));
+        // In a menu an arrow is the menu's, not the phone key; a phone open
+        // behind the menu stays open.
+        let mut menu = WheelPhone::default();
+        assert!(!phone_guess_step(&mut menu, at(30_000), true, dpad, &[ks(0x26)], 0));
+        assert!(!phone_guess_step(&mut menu, at(30_010), false, fly, &[], 0));
+        assert!(phone_guess_step(&mut menu, at(30_020), false, fly, &[ks(b'T')], 0));
+        assert!(phone_guess_step(&mut menu, at(30_030), true, dpad, &[], 0), "the pause over the phone");
+        assert!(phone_guess_step(&mut menu, at(30_040), false, dpad, &[], 0), "back from the pause: still the phone's");
+    }
+
+    /// The flight mirror: in the pilot's seat the arrow keys pitch and roll
+    /// as the numpad does (no camera, no D-pad); with a screen, the map, a
+    /// wheel or the phone up they are the D-pad, and the numpad still flies.
+    #[test]
+    fn the_arrows_fly_in_the_pilots_seat_and_are_the_dpad_in_its_menus() {
+        let all = Arc::new(build_bindings(&preset_entries(Profile::Classic)));
+        let v = RoleViews::of(&all);
+        let (fly_view, dpad) = (v.get(ArrowRole::Fly), v.get(ArrowRole::Dpad));
+        for (vk, numpad, axes) in [(0x26, 0x68, (0.0, 1.0)), (0x28, 0x65, (0.0, -1.0)), (0x25, 0x64, (-1.0, 0.0)), (0x27, 0x66, (1.0, 0.0))] {
+            let (buttons, _, _, lx, ly) = fly(fly_view, &[ks(vk)], 0);
+            assert_eq!(buttons, 0, "{vk:#x}: no D-pad button");
+            assert_eq!((lx, ly), axes, "{vk:#x} flies");
+            assert_eq!(keyboard_right_stick(fly_view, &[ks(vk)], 0, true), (0.0, 0.0), "{vk:#x}: no camera while flying");
+            let (buttons, _, _, lx, ly) = fly(dpad, &[ks(vk)], 0);
+            assert_eq!(buttons & DPAD, eval_buttons(dpad, &[ks(vk)], 0, Seat::None, false, false), "{vk:#x}: the D-pad");
+            assert_ne!(buttons & DPAD, 0, "{vk:#x}");
+            assert_eq!((lx, ly), (0.0, 0.0), "{vk:#x} does not fly in a menu");
+            let (_, _, _, lx, ly) = fly(dpad, &[ks(numpad)], 0);
+            assert_eq!((lx, ly), axes, "{numpad:#x}: the numpad flies in both");
+        }
+    }
+
+    /// Files that only repeat the I, J, K, L defaults of earlier builds (the
+    /// F1 menu's reset wrote `right_stick_up = I` and the rest, the Classic PC
+    /// profile `flight_pitch_down = NUM8, I` and the rest, the example file
+    /// the camera lines) follow today's: the camera lines are taken out (the
+    /// mouse alone), the flight lines fly with the arrows. A player's own
+    /// choice stays.
+    #[test]
+    fn saved_files_that_repeat_the_old_ijkl_defaults_follow_todays() {
+        let old_lines = "right_stick_up = I\r\nright_stick_down = K\r\nright_stick_left = J\r\nright_stick_right = L\r\n";
+        let load = |text: &str| {
+            let mut text = text.to_owned();
+            let mut entries = parse_ini_text(&text);
+            let retired = retire_old_camera_lines(&mut text, &mut entries);
+            let profile = load_profile(&mut text, &mut entries);
+            (retired, profile, text, build_bindings(&entries))
+        };
+        let camera = |b: &Bindings| [&b.right_stick_up, &b.right_stick_down, &b.right_stick_left, &b.right_stick_right].map(|l| l.clone());
+        let none: [Vec<u8>; 4] = Default::default();
+        // The old reset's lines in a Custom file.
+        let (retired, profile, text, b) = load(&format!("profile = custom\r\njump = B\r\n{old_lines}"));
+        assert_eq!(retired, Retired { camera: true, flight: false });
+        assert_eq!(profile, Profile::Custom);
+        assert!(!text.contains("right_stick") && text.contains("jump = B\r\n"), "{text}");
+        assert_eq!(camera(&b), none);
+        // By their aliases too, and beside an arrow given to another action.
+        let (retired, ..) = load("rightstickup = I\nrightstickdown = K\nrightstickleft = J\nrightstickright = L\n");
+        assert!(retired.camera);
+        let (retired, _, _, b) = load(&format!("move_up = W, Up\n{old_lines}"));
+        assert!(retired.camera);
+        assert_eq!(camera(&b), none);
+        assert_eq!(b.move_up, [b'W', 0x26]);
+        // The example file of earlier builds (Classic PC with the camera lines) is Classic PC.
+        let mut example = preset_entries(Profile::Classic).into_iter().map(|(k, v)| format!("{k} = {v}\n")).collect::<String>();
+        example.push_str("profile = classic\n");
+        example.push_str(old_lines);
+        let (retired, profile, _, b) = load(&example);
+        assert!(retired.camera);
+        assert_eq!(profile, Profile::Classic);
+        assert_eq!(camera(&b), none);
+        // A Classic PC file with the old flight mirror (as the profile wrote it) is Classic PC
+        // with the arrows; so is the same lines' set in a Custom file.
+        let mut flight = preset_entries(Profile::Classic);
+        for (k, v) in PREVIOUS_CLASSIC_FLIGHT_MIRROR {
+            flight.insert(k.to_owned(), v.to_owned());
+        }
+        flight.insert("profile".to_owned(), "classic".to_owned());
+        let text: String = flight.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        let (retired, profile, text, b) = load(&text);
+        assert_eq!(retired, Retired { camera: false, flight: true });
+        assert_eq!(profile, Profile::Classic);
+        assert!(text.contains("flight_pitch_down = NUM8, UP"), "{text}");
+        assert_eq!(b, build_bindings(&preset_entries(Profile::Classic)));
+        let (retired, _, _, b) = load("profile = custom\nflight_pitch_down = NUM8, I\nflight_pitch_up = NUM5, K\nflight_roll_left = NUM4, J\nflight_roll_right = NUM6, L\n");
+        assert!(retired.flight);
+        assert_eq!(b.flight.pitch_down, [0x68, 0x26]);
+        // A player's own choice stays: one line differs, so the set is theirs.
+        let (retired, _, text, b) = load("right_stick_up = I\nright_stick_down = K\nright_stick_left = J\nright_stick_right = U\n");
+        assert_eq!(retired, Retired::default());
+        assert!(text.contains("right_stick_right = U"));
+        assert_eq!(camera(&b), [vec![b'I'], vec![b'K'], vec![b'J'], vec![b'U']]);
+        let (retired, _, _, b) = load("right_stick_up = UP\nright_stick_down = DOWN\nright_stick_left = LEFT\nright_stick_right = RIGHT\n");
+        assert_eq!(retired, Retired::default());
+        assert_eq!(camera(&b), [vec![0x26], vec![0x28], vec![0x25], vec![0x27]]);
+        let (retired, _, _, b) = load("flight_pitch_down = NUM8, I\nflight_pitch_up = NUM5, K\nflight_roll_left = NUM4, J\nflight_roll_right = NUM6\n");
+        assert_eq!(retired, Retired::default());
+        assert_eq!(b.flight.pitch_down, [0x68, b'I']);
+        // Nothing to do in a file without them, or in today's example file.
+        let (retired, profile, _, b) = load(include_str!("../../../../../docs/controls.example.ini"));
+        assert_eq!(retired, Retired::default());
+        assert_eq!(profile, Profile::Classic);
+        assert_eq!(camera(&b), none);
+        assert_eq!(load("").0, Retired::default());
+    }
+
     /// In the Classic PC profile W is the gas (RT) and S the brake (LT) at the
     /// wheel, not the left stick, though W and S are the flight throttle too.
     #[test]
@@ -6396,10 +6952,10 @@ mod tests {
             move_right: vec![b'D'],
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
-            right_stick_up: vec![b'I'],
-            right_stick_down: vec![b'K'],
-            right_stick_left: vec![b'J'],
-            right_stick_right: vec![b'L'],
+            right_stick_up: Vec::new(),
+            right_stick_down: Vec::new(),
+            right_stick_left: Vec::new(),
+            right_stick_right: Vec::new(),
             walk_vks: Vec::new(),
             soft_trigger_vks: Vec::new(),
             horn_vks: Vec::new(),
@@ -6466,20 +7022,26 @@ mod tests {
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
         // The mouse is the right stick: its directions' prompts are a "Mouse"
-        // cap first (`PALMLINE_PUZZLE_PROMPT`), then their keys; the stick's press keeps its keys.
+        // cap first (`PALMLINE_PUZZLE_PROMPT`), then the player's keys (none
+        // by default); the stick's press keeps its keys.
         use palmline_core::pad::VK_MOUSE_MOTION;
+        let mut own = default_bindings();
+        (own.right_stick_up, own.right_stick_down, own.right_stick_left, own.right_stick_right) =
+            (vec![b'I'], vec![b'K'], vec![b'J'], vec![b'L']);
+        let own_bound = bound_keys_of(&own, MousePrompt::Directions);
         for (c, key) in [
             (C::RightStickUp, b'I'),
             (C::RightStickDown, b'K'),
             (C::RightStickLeft, b'J'),
             (C::RightStickRight, b'L'),
         ] {
-            assert_eq!(keys_of(&bound, c), vec![VK_MOUSE_MOTION, key], "{c:?}");
+            assert_eq!(keys_of(&bound, c), vec![VK_MOUSE_MOTION], "{c:?}");
+            assert_eq!(keys_of(&own_bound, c), vec![VK_MOUSE_MOTION, key], "{c:?}");
         }
-        let all = bound_keys_of(&default_bindings(), MousePrompt::All);
+        let all = bound_keys_of(&own, MousePrompt::All);
         assert_eq!(keys_of(&all, C::RightStick), vec![VK_MOUSE_MOTION, b'C', 0x04]);
         assert_eq!(keys_of(&all, C::RightStickLeft), vec![VK_MOUSE_MOTION, b'J']);
-        let off = bound_keys_of(&default_bindings(), MousePrompt::Off);
+        let off = bound_keys_of(&own, MousePrompt::Off);
         assert_eq!(keys_of(&off, C::RightStickUp), vec![b'I'], "off: only the keys");
         assert_eq!(keys_of(&off, C::RightStick), vec![b'C', 0x04]);
         // The press and the face buttons are the same in every mode.
@@ -6737,6 +7299,10 @@ mod tests {
                 "flight_fire" => b.flight.fire.clone(),
                 "flight_gear" => b.flight.gear.clone(),
                 "soft_trigger" => b.soft_trigger_vks.clone(),
+                "right_stick_up" => b.right_stick_up.clone(),
+                "right_stick_down" => b.right_stick_down.clone(),
+                "right_stick_left" => b.right_stick_left.clone(),
+                "right_stick_right" => b.right_stick_right.clone(),
                 other => panic!("{other}: listed without a default key, not known here"),
             }
         };
@@ -6773,10 +7339,6 @@ mod tests {
                 "shoot_key" => assert_eq!(b.right_trigger_vk, key),
                 "handbrake" => assert_eq!(b.handbrake_vk, key),
                 "right_stick_mouse" => assert_eq!(b.right_stick_mouse_vk, key),
-                "right_stick_up" => assert_eq!(b.right_stick_up, [key]),
-                "right_stick_down" => assert_eq!(b.right_stick_down, [key]),
-                "right_stick_left" => assert_eq!(b.right_stick_left, [key]),
-                "right_stick_right" => assert_eq!(b.right_stick_right, [key]),
                 "focus" => assert_eq!(b.focus_vks, [key]),
                 _ => {
                     let pad = a.pad.unwrap();
@@ -6797,10 +7359,6 @@ mod tests {
                 "shoot_key" => unbound.right_trigger_vk == 0,
                 "handbrake" => unbound.handbrake_vk == 0,
                 "right_stick_mouse" => unbound.right_stick_mouse_vk == 0,
-                "right_stick_up" => unbound.right_stick_up.is_empty(),
-                "right_stick_down" => unbound.right_stick_down.is_empty(),
-                "right_stick_left" => unbound.right_stick_left.is_empty(),
-                "right_stick_right" => unbound.right_stick_right.is_empty(),
                 "focus" => unbound.focus_vks.is_empty(),
                 _ => unbound.buttons.len() < b.buttons.len(),
             };
@@ -7091,12 +7649,23 @@ mod tests {
 
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
 
+        // No key turns the camera by default (the mouse does); I / J / K / L
+        // and the arrows move no stick then. The player's own keys do.
         let defaults = build_bindings(&HashMap::new());
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')], 0, false), (0.0, 1.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')], 0, false), (0.0, -1.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')], 0, false), (-1.0, 0.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')], 0, false), (1.0, 0.0));
-        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], 0, false);
+        for vk in [b'I', b'J', b'K', b'L', 0x26, 0x28, 0x25, 0x27] {
+            assert_eq!(keyboard_right_stick(&defaults, &[ks(vk)], 0, false), (0.0, 0.0), "{vk:#x}");
+        }
+        for vk in *b"IJKL" {
+            assert!(!bindings_use(&defaults, vk), "{} is bound by default", vk as char);
+        }
+        let ijkl = build_bindings(&parse_ini_text(
+            "right_stick_up = I\nright_stick_down = K\nright_stick_left = J\nright_stick_right = L\n",
+        ));
+        assert_eq!(keyboard_right_stick(&ijkl, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&ijkl, &[ks(b'K')], 0, false), (0.0, -1.0));
+        assert_eq!(keyboard_right_stick(&ijkl, &[ks(b'J')], 0, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&ijkl, &[ks(b'L')], 0, false), (1.0, 0.0));
+        let (x, y) = keyboard_right_stick(&ijkl, &[ks(b'I'), ks(b'L')], 0, false);
         assert!((x.hypot(y) - 1.0).abs() < 1e-5);
 
         let custom = build_bindings(&parse_ini_text(
@@ -7141,8 +7710,8 @@ mod tests {
         assert_eq!(classic.left_drag_vks, vec![0x05]);
         assert_eq!(classic.right_drag_vks, vec![b'R', 0x06]);
         // The keyboard's drag key presses nothing else: no default binding
-        // has T (the right-stick keys I / J / K / L, the D-pad's 1 to 4 and
-        // the runtime's F keys are not T either).
+        // has T (the right stick has no keys, the D-pad's 1 to 4 and the
+        // runtime's F keys are not T either).
         let mut without = HashMap::new();
         without.insert("right_stick_drag".to_owned(), "none".to_owned());
         let rest = build_bindings(&without);
@@ -7151,7 +7720,8 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'T')], 0, Seat::None, false, true), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'T')], 0, Seat::Driver, false, true), 0);
         assert!(any_bound_vk_held(&[ks(b'T')], 0, &b.right_drag_vks));
-        assert!(!b"IJKL1234".contains(&b'T'));
+        assert!(!b"1234".contains(&b'T'));
+        assert!([&b.right_stick_up, &b.right_stick_down, &b.right_stick_left, &b.right_stick_right].iter().all(|l| l.is_empty()));
         // A file's line replaces the default; `none` unbinds.
         let mut one = HashMap::new();
         one.insert("right_stick_drag".to_owned(), "Mouse5".to_owned());
@@ -7183,10 +7753,11 @@ mod tests {
         assert_eq!(f.throttle_down, vec![b'S', 0x6D]);
         assert_eq!(f.yaw_left, vec![b'A', 0x67]);
         assert_eq!(f.yaw_right, vec![b'D', 0x69]);
-        assert_eq!(f.pitch_down, vec![0x68, b'I']);
-        assert_eq!(f.pitch_up, vec![0x65, b'K']);
-        assert_eq!(f.roll_left, vec![0x64, b'J']);
-        assert_eq!(f.roll_right, vec![0x66, b'L']);
+        // The arrow keys mirror the numpad's pitch and roll.
+        assert_eq!(f.pitch_down, vec![0x68, 0x26]);
+        assert_eq!(f.pitch_up, vec![0x65, 0x28]);
+        assert_eq!(f.roll_left, vec![0x64, 0x25]);
+        assert_eq!(f.roll_right, vec![0x66, 0x27]);
         assert_eq!(f.fire, vec![0x20, 0x60]);
         assert_eq!(f.gear, vec![b'G']);
         // No key does two flight actions.
@@ -7218,7 +7789,7 @@ mod tests {
         old.insert("profile".to_owned(), "classic".to_owned());
         assert_eq!(infer_profile(&old), Profile::Classic);
         let filled = with_preset_additions(&old, Profile::Classic);
-        assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("NUM8, I"));
+        assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("NUM8, UP"));
         assert_eq!(filled.get("left_stick_drag").map(String::as_str), Some("MOUSE4"));
         assert_eq!(filled.get("radio_wheel").map(String::as_str), Some("Q"));
         assert_eq!(filled.get("headlights").map(String::as_str), Some("H"));
@@ -7288,7 +7859,7 @@ mod tests {
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.0"));
         apply_profile_to(&mut text, &mut entries, Profile::Classic);
         let parsed = parse_ini_text(&text);
-        assert_eq!(parsed.get("flight_roll_right").map(String::as_str), Some("NUM6, L"));
+        assert_eq!(parsed.get("flight_roll_right").map(String::as_str), Some("NUM6, RIGHT"));
         assert_eq!(infer_profile(&parsed), Profile::Classic);
     }
 
@@ -7304,18 +7875,24 @@ mod tests {
     #[test]
     fn pilot_seat_keys_map_to_console_pad_flight_controls() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        // Pitch and roll stay independent of throttle.
-        for vk in [0x68, b'I'] {
+        // Pitch and roll stay independent of throttle; the arrow keys are
+        // the numpad's twins and press no D-pad button in the pilot's seat
+        // (in its menus they are the D-pad: `ArrowRole`).
+        for vk in [0x68, 0x26] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 0.0, 1.0));
         }
-        for vk in [0x65, b'K'] {
+        for vk in [0x65, 0x28] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 0.0, -1.0));
         }
-        for vk in [0x64, b'J'] {
+        for vk in [0x64, 0x25] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, -1.0, 0.0));
         }
-        for vk in [0x66, b'L'] {
+        for vk in [0x66, 0x27] {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 1.0, 0.0));
+        }
+        // I / J / K / L fly no more.
+        for vk in *b"IJKL" {
+            assert_eq!(fly(&b, &[ks(vk)], 0), (0, 0.0, 0.0, 0.0, 0.0), "{}", vk as char);
         }
         // Yaw sends the game's rudder buttons with the left stick centered.
         for vk in [b'A', 0x67] {
@@ -7331,14 +7908,14 @@ mod tests {
             assert_eq!(fly(&b, &[ks(vk)], 0), (0, 1.0, 0.0, 0.0, 0.0));
         }
         // Takeoff: keep W held and pull up with either pitch key, no mouse buttons.
-        for vk in [0x65, b'K'] {
+        for vk in [0x65, 0x28] {
             let held = [ks(b'W'), ks(vk)];
             assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
             assert_eq!(keyboard_right_stick(&b, &held, 0, true), (0.0, 0.0));
         }
         // Helicopter: climb and pitch forward together, without mouse input.
-        assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
-        assert_eq!(fly(&b, &[ks(b'S'), ks(b'I')], 0), (0, 1.0, 0.0, 0.0, 1.0));
+        assert_eq!(fly(&b, &[ks(b'W'), ks(0x26)], 0), (0, 0.0, 1.0, 0.0, 1.0));
+        assert_eq!(fly(&b, &[ks(b'S'), ks(0x26)], 0), (0, 1.0, 0.0, 0.0, 1.0));
         // Space / Num0 fire (RB), it does not jump / handbrake (A).
         for vk in [0x20, 0x60] {
             assert_eq!(fly(&b, &[ks(vk)], 0).0, RIGHT_SHOULDER);
@@ -7353,7 +7930,7 @@ mod tests {
         let (_, _, _, lx, ly) = fly(&b, &[ks(0x65), ks(0x66)], 0);
         assert_eq!((lx, ly), (1.0, -1.0));
         // The key and its numpad twin together do not double the stick.
-        assert_eq!(fly(&b, &[ks(b'I'), ks(0x68)], 0).4, 1.0);
+        assert_eq!(fly(&b, &[ks(0x26), ks(0x68)], 0).4, 1.0);
     }
 
     #[test]
@@ -8935,7 +9512,11 @@ mod tests {
     #[test]
     fn flight_claimed_mouse_trigger_and_ijkl_do_not_bleed_into_throttle_or_camera() {
         let map = parse_ini_text(
-            "flight_throttle_up = W\n\
+            "right_stick_up = I\n\
+             right_stick_down = K\n\
+             right_stick_left = J\n\
+             right_stick_right = L\n\
+             flight_throttle_up = W\n\
              flight_pitch_down = I\n\
              flight_pitch_up = K\n\
              flight_roll_left = A, J\n\
@@ -8955,7 +9536,7 @@ mod tests {
         assert_eq!(trigger_for_seat(&[ks(b'X')], 0, cfg.right_trigger_vk, MB_LEFT, 0x01, true, &cfg.flight), 0.0);
         assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
 
-        // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
+        // The player's I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, false), (0.0, 1.0));
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, true), (0.0, 0.0));
         assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
@@ -9252,26 +9833,21 @@ mod tests {
 
     #[test]
     fn soft_trigger_modifier_scales_active_triggers_and_parses_config() {
-        let mut lt = 1.0_f32;
-        let mut rt = 1.0_f32;
-        apply_soft_trigger(false, 0.45, &mut lt, &mut rt);
-        assert_eq!((lt, rt), (1.0, 1.0));
-        assert!(is_armed_aiming(true, false, Some(false), lt));
+        assert!(is_armed_aiming(true, false, Some(false), 1.0));
 
-        apply_soft_trigger(true, 0.45, &mut lt, &mut rt);
+        let mut wheel = 0;
+        let [lt, rt] = TriggerPressure::new().step(0.45, [true, true], &mut wheel);
         assert!((lt - 0.45).abs() < 1e-6);
         assert!((rt - 0.45).abs() < 1e-6);
         // Scale <= 0.5 stays below the 0.5 ADS threshold (ordinary look sensitivity).
         assert!(!is_armed_aiming(true, false, Some(false), lt));
 
         // Scale > 0.5 keeps ADS sensitivity active.
-        let (mut lt_hi, mut rt_hi) = (1.0_f32, 0.0_f32);
-        apply_soft_trigger(true, 0.60, &mut lt_hi, &mut rt_hi);
+        let [lt_hi, rt_hi] = TriggerPressure::new().step(0.60, [true, false], &mut wheel);
         assert!(is_armed_aiming(true, false, Some(false), lt_hi));
+        assert_eq!(rt_hi, 0.0);
 
-        let mut zero_lt = 0.0_f32;
-        let mut one_rt = 1.0_f32;
-        apply_soft_trigger(true, 0.01, &mut zero_lt, &mut one_rt);
+        let [zero_lt, one_rt] = TriggerPressure::new().step(0.01, [false, true], &mut wheel);
         assert_eq!(zero_lt, 0.0);
         assert!((one_rt - 0.05).abs() < 1e-6);
 
@@ -9290,6 +9866,52 @@ mod tests {
 
         let off = build_bindings(&parse_ini_text("soft_trigger = none\n"));
         assert!(off.soft_trigger_vks.is_empty());
+    }
+
+    #[test]
+    fn the_wheel_sets_each_soft_triggers_pressure_on_its_own() {
+        let mut pressure = TriggerPressure::new();
+        let mut poll = |held: [bool; 2], wheel: i32| {
+            let mut wheel = wheel;
+            let [lt, rt] = pressure.step(0.45, held, &mut wheel);
+            ((lt * 100.0).round() as i32, (rt * 100.0).round() as i32, wheel)
+        };
+        // No trigger held: the notch stays the D-pad's.
+        assert_eq!(poll([false, false], 120), (0, 0, 120));
+        // The left held: four notches down take it to 25 %.
+        assert_eq!(poll([true, false], -120), (40, 0, 0));
+        for _ in 0..3 {
+            poll([true, false], -120);
+        }
+        assert_eq!(poll([true, false], 0), (25, 0, 0));
+        // The right pressed too: the wheel is the right's now.
+        assert_eq!(poll([true, true], 120), (25, 50, 0));
+        for _ in 0..30 {
+            poll([true, true], 120);
+        }
+        assert_eq!(poll([true, true], 0), (25, 100, 0), "a pressure ends at full");
+        // The right let go: the wheel goes back to the left, and the right keeps its pressure.
+        assert_eq!(poll([true, false], 120), (30, 0, 0));
+        assert_eq!(poll([false, true], 0), (0, 100, 0));
+        for _ in 0..40 {
+            poll([false, true], -120);
+        }
+        assert_eq!(poll([false, true], 0), (0, 0, 0), "and at none");
+        // A new scale starts both over.
+        let mut wheel = 0;
+        assert_eq!(pressure.step(0.6, [true, true], &mut wheel), [0.6, 0.6]);
+    }
+
+    #[test]
+    fn a_trigger_held_through_the_modifiers_release_takes_the_wheel_when_it_comes_back() {
+        let mut pressure = TriggerPressure::new();
+        let mut wheel = 0;
+        pressure.step(0.5, [false, true], &mut wheel);
+        pressure.step(0.5, [true, true], &mut wheel);
+        assert_eq!(pressure.target, 0);
+        pressure.release();
+        pressure.step(0.5, [false, true], &mut wheel);
+        assert_eq!(pressure.target, 1);
     }
 
     #[test]

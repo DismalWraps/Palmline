@@ -437,6 +437,28 @@ pub fn parse_abi(abi: &str) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
 
+    /// Every mod shipped in the repository's `mods` folder passes the same
+    /// checks the mod host makes before it loads one (a label over 100 bytes
+    /// had the driving dashboard refused in the game).
+    #[test]
+    fn built_in_mods_pass_the_checks() {
+        let mods = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&mods).expect("the mods folder") {
+            let folder = entry.expect("an entry").path();
+            let file = folder.join("mod.toml");
+            if !file.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).expect("mod.toml");
+            let name = folder.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+            let (manifest, problems) = parse(&text, name.as_deref());
+            assert!(manifest.is_some() && problems.is_empty(), "{}: {problems:?}", file.display());
+            seen += 1;
+        }
+        assert!(seen > 0, "no built-in mod found in {}", mods.display());
+    }
+
     const GOOD: &str = r#"
 [mod]
 id = "palmline-trainer"

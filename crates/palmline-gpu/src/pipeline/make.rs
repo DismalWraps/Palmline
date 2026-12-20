@@ -155,6 +155,13 @@ mod guard_and_glass_tests {
 // What the rest of the crate takes from here (`crate::pipeline::make::...`).
 pub(crate) use claims::making_now;
 pub use guard::on_preload_exit;
+pub(super) use guard::removed_after_driver_fault;
+
+/// Whether the driver's compiler crashes and faults are caught or noted
+/// (`PALMLINE_COMPILER_GUARD=0`: not; `super::blobs`' fault notes).
+pub(super) fn compiler_guard_on() -> bool {
+    guard::guard_on()
+}
 pub use hold::{input_given_at, preload_done};
 pub use residency::configure_preload_threads;
 pub(crate) use waits::{SinceReport, peek, since_report};
@@ -169,7 +176,7 @@ pub(crate) use waits::{ready, take_waits_in_play, waiting};
 pub(in crate::pipeline) use waits::{GAMEPLAY, prefetch};
 pub(crate) use watchdog::{card_stall_feeds_until, feed_watchdog_at};
 pub(crate) use workers::{memory_cap, total_ram_gib, wake_workers};
-pub(crate) use world_load::{render_phases_built, render_phases_hooked};
+pub(crate) use world_load::{render_phases_begin, render_phases_built, render_phases_hooked};
 
 // What this file uses of its parts itself.
 use creation::quad_key;
@@ -179,7 +186,7 @@ use guard::{SKIPPED_BAD, is_bad_key};
 #[cfg(test)]
 use guard::compiler_fault_at;
 #[cfg(test)]
-use guard::{append_line, format_bad_entry, has_strike, is_hex, parse_bad_keys, strike_line, warm_fingerprint};
+use guard::{append_line, fault_note, format_bad_entry, has_strike, is_hex, parse_bad_keys, strike_line, warm_fingerprint};
 #[cfg(test)]
 use hold::{PRELOAD_FLUSH_S, flush_limit_s, flushed, group_digits, preload_asked};
 #[cfg(test)]
@@ -194,7 +201,7 @@ use priority::{
 use residency::{
     AMD_SKIPPED_UNASKED, DRAWN_COMMIT_CHECK_STRIDE, DRAWN_COMMIT_LOW, KEPT_COMPUTE, KEPT_FOR_DRAWS, KEPT_PLAYED,
     RELEASED, keep_drawn_pipeline, keep_graphics_pipelines, keeps_quad_variant,
-    kept_under_commit_guard, refresh_drawn_commit_guard,
+    kept_at_start, kept_under_commit_guard, refresh_drawn_commit_guard, startup_card_room,
 };
 #[cfg(test)]
 use residency::{
@@ -413,6 +420,9 @@ impl Pending {
             made_one();
             return;
         }
+        // The title pipeline the driver's creation calls below make, for a fault of the
+        // driver's code in one of them (`super::blobs::driver_faults`).
+        let _key = super::blobs::key_while(&self.key);
         let host = || {
             // A worker of the NVIDIA preload runs on its own physical core
             // (`crate::affinity`) while the driver compiles; checked here, just
@@ -461,7 +471,14 @@ impl Pending {
         // held; released there, each was made again at its first draw, and
         // drawn whole with its base pipeline until then ([`ready`]), which
         // shows (dithered clouds flickering).
-        let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
+        // While the title is held, they stop with the drawn ones at the
+        // card's ceiling (`kept_at_start`); in play they are kept as before.
+        let keep_quad = !compute
+            && kept_at_start(
+                keeps_quad_variant(self.base.is_some(), false),
+                DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+                || !hold::warming_up() || startup_card_room(),
+            );
         // One the title created during its world's load (`PALMLINE_KEEP_WORLD_LOAD`)
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.

@@ -171,6 +171,7 @@ pub(crate) fn of_translation(
         depth_first: false,
         diag: None,
         replaced,
+        link_mesh: false,
     };
     Arc::new(Shader {
         stage,
@@ -211,6 +212,10 @@ pub(crate) struct Translated {
     pub(crate) diag: Option<(u32, [u32; 3])>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// A mesh program's translation whose outputs pass the D3D12 limit of 32 KiB
+    /// (`palmline_shader::emit::mesh_link::needs_link`): its pipelines link it to
+    /// their pixel program (`host.rs`, `PALMLINE_MESH_LINK`).
+    pub(crate) link_mesh: bool,
 }
 
 /// A translation's host code (DXIL), kept apart from the rest of its
@@ -759,6 +764,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         depth_first: false,
         diag: None,
         replaced: false,
+        link_mesh: false,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -821,7 +827,25 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     // (Parsed and unpacked once, for the cache's key, the translation and what is known of it.)
     let parsed = crate::shader_cache::Parsed::new(container)?;
     let host = parsed.host_shader(quad_masked)?;
-    Ok(translated_from_meta(host, crate::shader_cache::native_meta(parsed.programs(), None)))
+    let link_mesh = past_mesh_limit(&host);
+    let mut t = translated_from_meta(host, crate::shader_cache::native_meta(parsed.programs(), None));
+    t.link_mesh = link_mesh;
+    Ok(t)
+}
+
+/// Whether `host`, a translation with its code, is a mesh program whose outputs
+/// pass the D3D12 limit ([`Translated::link_mesh`]).
+fn past_mesh_limit(host: &palmline_shader::emit::HostShader) -> bool {
+    if host.stage != palmline_shader::HwStage::Ms {
+        return false;
+    }
+    match palmline_shader::emit::mesh_link::needs_link(&host.dxil) {
+        Ok(past) => past,
+        Err(error) => {
+            tracing::warn!(%error, "mesh link: the mesh translation's outputs cannot be read");
+            false
+        }
+    }
 }
 
 fn translated_from_meta(
@@ -839,6 +863,7 @@ fn translated_from_meta(
         depth_first: meta.depth_first,
         diag: meta.diag,
         replaced: false,
+        link_mesh: false,
     }
 }
 
@@ -1354,6 +1379,7 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+mod memory_gate;
 mod spent;
 pub mod warm;
 mod manifest;
@@ -1376,6 +1402,12 @@ pub(crate) fn save_lists_soon() {
 /// (`blobs::removal_note`).
 pub(crate) fn removal_note() -> String {
     blobs::removal_note()
+}
+
+/// At a device removal: a pipeline whose creation the driver's code faulted in
+/// shortly before is struck (`make::removed_after_driver_fault`).
+pub(crate) fn note_driver_faults_at_removal() {
+    make::removed_after_driver_fault();
 }
 
 /// `dump` prints every thread's stack (`palmline_loader::dump_stacks`); the
@@ -1417,6 +1449,12 @@ pub fn input_given_at() -> Option<std::time::Instant> {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// The title begins to build its render phases: the world's load is on
+/// until [`wait_until_all_made`] returns (`make::render_phases_begin`).
+pub fn render_phases_begin() {
+    make::render_phases_begin();
 }
 
 /// The detour that calls [`wait_until_all_made`] is placed
@@ -1641,6 +1679,7 @@ mod dxil_eviction_tests {
             depth_first: false,
             diag: None,
             replaced,
+            link_mesh: false,
         }
     }
 

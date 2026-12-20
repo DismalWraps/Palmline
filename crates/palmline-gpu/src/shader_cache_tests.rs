@@ -3,6 +3,24 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
+#[test]
+fn linked_mesh_keys_tell_pixel_programs_and_depth_only_apart() {
+    let rules = [0; 32];
+    assert_ne!(mesh_rules(&rules, None), mesh_rules(&rules, Some(&[])));
+    assert_ne!(mesh_rules(&rules, Some(b"ps")), mesh_rules(&rules, Some(b"quad")));
+    assert_ne!(mesh_rules(&rules, Some(b"ps")), mesh_rules(&[1; 32], Some(b"ps")));
+    // Each its own entry, apart from the standalone translations.
+    let ids = [PLAIN, QUAD, LINKED_MESH, LINKED_PIXEL, LINKED_PIXEL_QUAD];
+    for (i, a) in ids.iter().enumerate() {
+        for b in &ids[i + 1..] {
+            assert_ne!(
+                key_of(a, &[0; 32], false, false, &rules, b"x"),
+                key_of(b, &[0; 32], false, false, &rules, b"x")
+            );
+        }
+    }
+}
+
 fn shader(tag: u8) -> HostShader {
     HostShader {
         stage: HwStage::Ps,

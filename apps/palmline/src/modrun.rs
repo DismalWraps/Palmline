@@ -106,6 +106,25 @@ pub fn start(blake3_hex: &str, base: usize, size: usize) {
         roles,
         key_down: Some(palmline_hle::modules::gameinput::key_held),
         phone_message: Some(crate::phone::from_mod),
+        // The mods' shapes (ABI 1.2), painted over the presented frame.
+        draw: Some(palmline_gpu::overlay::mods_layer),
+        // A vehicle's wheels (ABI 1.3), where the facts hold for this image.
+        vehicle_wheels: match crate::wheels::install(blake3_hex, base, size) {
+            Ok(()) => Some(crate::wheels::read),
+            Err(why) => {
+                tracing::info!("mod host: no wheel reads for mods ({why})");
+                None
+            }
+        },
+        // A vehicle's gear (ABI 1.4), where the facts hold (after the wheels').
+        vehicle_gears: match crate::wheels::install_gears(blake3_hex, base, size) {
+            Ok(()) => Some(crate::wheels::read_gears),
+            Err(why) => {
+                tracing::info!("mod host: no gear reads for mods ({why})");
+                None
+            }
+        },
+        menu_open: Some(palmline_menu_open),
         ..Config::default()
     };
     let mut host = Host::new(config, Arc::new(log));
@@ -130,6 +149,13 @@ pub fn start(blake3_hex: &str, base: usize, size: usize) {
         "mod host: {running} of {} SDK mods run, after each in-game tick; {api}",
         ready.len()
     );
+}
+
+/// Whether a menu of Palmline's is open over the game (F1, F2, F8 and the
+/// like): what the mods' `hud_hidden` calls `PLM_HUD_MENU`.
+fn palmline_menu_open() -> bool {
+    use palmline_hle::modules::gameinput::modkeys;
+    palmline_gpu::overlay::menus_open() || modkeys::menu_open() || modkeys::other_menu_open()
 }
 
 /// After each in-game tick, on the title's update thread.

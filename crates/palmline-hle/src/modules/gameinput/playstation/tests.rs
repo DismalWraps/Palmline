@@ -1,3 +1,28 @@
+/// A trigger that shakes a few steps under a still finger (a vibrating
+/// adaptive trigger) holds its value; a real move, a release and a full
+/// press pass.
+#[test]
+fn a_shaking_trigger_holds_its_value() {
+    use super::super::PadState;
+    use super::{TriggerHold, hold_band_of};
+    let band = hold_band_of(6);
+    let mut hold = TriggerHold::default();
+    let mut read = |right: u8| {
+        let mut state = PadState { right_trigger: f32::from(right) / 255.0 / 0.95, ..PadState::default() };
+        hold.apply_with(&mut state, band);
+        state.right_trigger
+    };
+    let at = read(170);
+    for shake in [168u8, 172, 166, 174, 171, 169] {
+        assert_eq!(read(shake), at, "step {shake}");
+    }
+    assert!(read(200) > at);
+    assert_eq!(read(0), 0.0);
+    let back = read(170);
+    assert!(back > 0.0);
+    assert!(read(255) >= 1.0);
+}
+
 /// A trigger that stops a few percent short of its end reads as fully
 /// pressed, and the pull stays proportional below that.
 #[test]
@@ -195,7 +220,7 @@ fn a_usb_report_reads_as_a_pad() {
         (pad.left_x, pad.left_y, pad.left_trigger),
         (-1.0, -1.0, 1.0)
     );
-    assert!(pad.right_x.abs() < 0.01 && pad.right_y.abs() < 0.01);
+    assert_eq!((pad.right_x, pad.right_y), (0.0, 0.0));
 }
 
 #[test]
@@ -228,8 +253,69 @@ fn the_short_bluetooth_report_reads_too() {
     assert!((pad.left_trigger - 0.5).abs() < 0.01);
 }
 
+#[test]
+fn a_centred_stick_reads_exactly_zero_and_the_ends_reach_one() {
+    assert_eq!(stick_axis(128), 0.0);
+    assert_eq!((stick_axis(0), stick_axis(255)), (-1.0, 1.0));
+    assert_eq!((stick_axis(64), stick_axis(192)), (-0.5, 64.0 / 127.0));
+    assert_eq!((stick_axis(127), stick_axis(129)), (-1.0 / 128.0, 1.0 / 127.0));
+    // Every byte: inside the range, the exact step from the centre on
+    // its side, strictly rising, and of the sign of its side.
+    for v in 0..=255u8 {
+        let a = stick_axis(v);
+        assert!((-1.0..=1.0).contains(&a), "{v}");
+        let expected = (f32::from(v) - 128.0) / if v < 128 { 128.0 } else { 127.0 };
+        assert_eq!(a, expected, "{v}");
+        assert_eq!(a < 0.0, v < 128, "{v}");
+        assert_eq!(a > 0.0, v > 128, "{v}");
+        if v < 255 {
+            assert!(a < stick_axis(v + 1), "{v}");
+        }
+    }
+}
+
+#[test]
+fn every_stick_byte_reads_the_same_on_both_sticks_and_transports() {
+    // Y is inverted (down on the pad is positive); X is not. Each
+    // report form carries the sticks at its own offset.
+    for v in 0..=255u8 {
+        let a = stick_axis(v);
+        let mut usb = vec![0u8; 64];
+        usb[0] = 0x01;
+        usb[1..5].copy_from_slice(&[v, v, v, v]);
+        let mut bt_full = vec![0u8; 78];
+        bt_full[0] = 0x31;
+        bt_full[2..6].copy_from_slice(&[v, v, v, v]);
+        let mut bt_short = vec![0u8; 10];
+        bt_short[0] = 0x01;
+        bt_short[1..5].copy_from_slice(&[v, v, v, v]);
+        let mut ds4_bt = vec![0u8; 547];
+        ds4_bt[0] = 0x11;
+        ds4_bt[3..7].copy_from_slice(&[v, v, v, v]);
+        let pads = [
+            parse(Sony::DualSense, &usb, false),
+            parse(Sony::DualSense, &bt_full, true),
+            parse(Sony::DualSense, &bt_short, true),
+            parse(Sony::DualShock4, &usb, false),
+            parse(Sony::DualShock4, &bt_short, true),
+            parse(Sony::DualShock4, &ds4_bt, true),
+        ];
+        for pad in pads {
+            let pad = pad.unwrap();
+            assert_eq!((pad.left_x, pad.right_x), (a, a), "{v}");
+            assert_eq!((pad.left_y, pad.right_y), (-a, -a), "{v}");
+        }
+    }
+    // Both sticks independently: left at rest, right at its ends.
+    let mut usb = vec![0u8; 64];
+    usb[0] = 0x01;
+    usb[1..5].copy_from_slice(&[128, 128, 0, 255]);
+    let pad = parse(Sony::DualSense, &usb, false).unwrap();
+    assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (0.0, 0.0, -1.0, -1.0));
+}
+
 // Ported from VIscosity's hid.rs tests (commit d8db7a0), adapted to
-// this reader: sticks centre at 127.5 here, so 128 reads as nearly 0.
+// this reader: sticks centre at 128 here, which reads as exactly 0.
 
 /// A DualSense USB report: sticks, triggers, counter, three button
 /// bytes, the rest zero.
@@ -243,7 +329,7 @@ fn dualsense_usb(sticks: [u8; 4], triggers: [u8; 2], buttons: [u8; 3]) -> Vec<u8
 }
 
 fn at_rest(v: f32) -> bool {
-    v.abs() < 0.01
+    v == 0.0
 }
 
 #[test]

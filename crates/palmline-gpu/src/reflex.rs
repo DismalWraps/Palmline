@@ -502,6 +502,27 @@ fn slept(us: u64) {
     LONGEST_US.fetch_max(us, Relaxed);
 }
 
+/// The game clock's steps of the last ticks by their frame number, for the
+/// pacing line ([`pacing_text`]): the frame, the step given and the tick's
+/// own real time, in microseconds.
+static STEPS: Mutex<VecDeque<(u64, u32, u32)>> = Mutex::new(VecDeque::new());
+/// More than the driver's report holds (64 frames).
+const STEPS_KEPT: usize = 256;
+
+/// The tick [`tick_begin`] opened read the game clock (`crate::gameclock`):
+/// its step, given and real, kept by its frame number while the mode is on.
+pub(crate) fn tick_step(given_us: u32, real_us: u32) {
+    let frame = TICK.load(Relaxed);
+    if frame == 0 || !ACTIVE.load(Relaxed) {
+        return;
+    }
+    let mut steps = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
+    steps.push_back((frame, given_us, real_us));
+    while steps.len() > STEPS_KEPT {
+        steps.pop_front();
+    }
+}
+
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
@@ -777,10 +798,51 @@ pub(crate) fn latency_line_for_test(reports: &mut [FrameTiming], last: &mut u64)
     latency(reports, last).map(|stats| stats.to_string())
 }
 
-fn latency_since_line() -> Option<Latency> {
+/// How even the frames reach the screen against how the world moves: the
+/// times between the card's ends of consecutive frames of `reports` (sorted
+/// by number) newer than `after`, and how far each frame's game step
+/// (`steps`, by frame number) is from its time; the same for the ticks' own
+/// real times. `None` without two such frames with a step.
+fn pacing_text(reports: &[FrameTiming], after: u64, steps: &VecDeque<(u64, u32, u32)>) -> Option<String> {
+    let (mut shown, mut off_given, mut off_real) = (Vec::new(), Vec::new(), Vec::new());
+    for pair in reports.windows(2) {
+        let (before, this) = (&pair[0], &pair[1]);
+        if this.frame_id <= after || this.frame_id != before.frame_id + 1 || before.gpu[1] == 0 || this.gpu[1] <= before.gpu[1] {
+            continue;
+        }
+        let Some(&(_, given, real)) = steps.iter().find(|s| s.0 == this.frame_id) else { continue };
+        let apart = u32::try_from(this.gpu[1] - before.gpu[1]).unwrap_or(u32::MAX);
+        shown.push(apart);
+        off_given.push(given.abs_diff(apart));
+        off_real.push(real.abs_diff(apart));
+    }
+    let spread = crate::gameclock::Spread::of(&shown)?;
+    let off = |v: &mut Vec<u32>| {
+        v.sort_unstable();
+        let at = |share: f64| f64::from(v[((v.len() - 1) as f64 * share).round() as usize]) / 1e3;
+        (at(0.5), at(0.95))
+    };
+    let ((given_median, given_p95), (real_median, real_p95)) = (off(&mut off_given), off(&mut off_real));
+    let ms = |us: u32| f64::from(us) / 1e3;
+    Some(format!(
+        "frames={}, the card's ends of the frames apart: median {:.1} ms, 95th percentile {:.1}, change from one to the next 95th \
+         percentile {:.1}; the game steps given off them: median {given_median:.1} ms, 95th percentile {given_p95:.1}; the ticks' own \
+         times off them: median {real_median:.1} ms, 95th percentile {real_p95:.1}",
+        shown.len(),
+        ms(spread.median),
+        ms(spread.p95),
+        ms(spread.change_p95),
+    ))
+}
+
+/// The driver's figures since the last line, and its pacing line.
+fn latency_since_line() -> Option<(Option<Latency>, Option<String>)> {
     static LAST: Mutex<u64> = Mutex::new(0);
     let mut reports = latency_reports(API.get()?.as_ref().ok()?)?;
-    latency(&mut reports, &mut LAST.lock().unwrap_or_else(PoisonError::into_inner))
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    reports.sort_unstable_by_key(|r| r.frame_id);
+    let pacing = pacing_text(&reports, *last, &STEPS.lock().unwrap_or_else(PoisonError::into_inner));
+    Some((latency(&mut reports, &mut last), pacing))
 }
 
 /// The log's lines of what was counted since the last, while the mode is
@@ -805,8 +867,13 @@ pub(crate) fn line() {
             longest as f64 / 1e3,
         );
     }
-    if let Some(stats) = latency_since_line() {
-        tracing::info!("  Reflex latency: {stats}");
+    if let Some((stats, pacing)) = latency_since_line() {
+        if let Some(stats) = stats {
+            tracing::info!("  Reflex latency: {stats}");
+        }
+        if let Some(pacing) = pacing {
+            tracing::info!("  Reflex pacing: {pacing}");
+        }
     }
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
@@ -940,6 +1007,27 @@ mod tests {
             Some("frames=3, queue n=2 avg=2.00 ms max=2.50 ms, gpu n=3 avg=1.00 ms max=1.00 ms")
         );
         assert_eq!(last, 3);
+    }
+
+    /// Frames the card ends 25 ms apart, from ticks 13 and 37 ms apart in
+    /// turn that were given 25 ms steps: the given steps are on time, the
+    /// ticks' own times 12 ms off. Frames older than the cursor, out of
+    /// turn or without a step are not counted.
+    #[test]
+    fn the_pacing_line_sets_the_steps_against_the_card_ends() {
+        let frame = |frame_id: u64, end: u64| FrameTiming { frame_id, gpu: [end - 20_000, end], ..Default::default() };
+        let reports: Vec<FrameTiming> = (1..=9).map(|i| frame(i, 100_000 + 25_000 * i)).collect();
+        let steps: VecDeque<(u64, u32, u32)> =
+            (2..=8).map(|i| (i, 25_000, if i % 2 == 0 { 13_000 } else { 37_000 })).collect();
+        let line = pacing_text(&reports, 2, &steps).expect("frames 3 to 8 have steps");
+        assert_eq!(
+            line,
+            "frames=6, the card's ends of the frames apart: median 25.0 ms, 95th percentile 25.0, change from one to the next \
+             95th percentile 0.0; the game steps given off them: median 0.0 ms, 95th percentile 0.0; the ticks' own times off \
+             them: median 12.0 ms, 95th percentile 12.0"
+        );
+        assert_eq!(pacing_text(&reports, 9, &steps), None);
+        assert_eq!(pacing_text(&reports[..1], 0, &steps), None);
     }
 
     #[test]

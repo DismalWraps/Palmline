@@ -4,7 +4,7 @@
 //! game's menu look ([`look::card`]: the benchmark, the pipelines' progress,
 //! the car radio's station) in the bottom left corner, each shown and hidden
 //! on its own, and a short notice of its own ([`toast`]: an achievement) at
-//! one of six places the player picks.
+//! one of six places the player picks, and the shapes mods draw ([`mods_layer`], mod ABI 1.2).
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -19,6 +19,7 @@
 pub mod bench;
 mod font;
 pub mod look;
+mod modlayer;
 pub mod palette;
 pub mod perf;
 mod vpanel;
@@ -30,6 +31,8 @@ pub mod panels;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+pub use modlayer::mods_layer;
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,17 +156,19 @@ impl Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]) and the
-/// short notice's ([`toast`], where [`ToastAt`] says).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]), the
+/// short notice's ([`toast`], where [`ToastAt`] says) and the mods' shapes
+/// ([`mods_layer`], where they say), drawn first, under the rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
     Toast = 3,
+    Mods = 4,
 }
 
-const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
+const PLACES: [Place; 5] = [Place::Mods, Place::Middle, Place::Corner, Place::Top, Place::Toast];
 
 /// Where the short notice ([`toast`]) shows: a corner, or the middle of the top or the bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -224,7 +229,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -384,6 +389,9 @@ pub enum Menu {
     Settings = 1,
     /// The F2 mod menu.
     Mods = 2,
+    /// Another menu over the game: a mod's own (the F8 menu). Only the mods'
+    /// shapes give way to it.
+    Other = 4,
 }
 
 /// The menus open now, a bit each ([`Menu`]).
@@ -406,9 +414,10 @@ pub fn menus_open() -> bool {
 }
 
 /// Whether the panel at `place`, shown or not as `shown` says, is drawn while `menus` (bits of
-/// [`Menu`]) are open: the corner gives way to the menus.
+/// [`Menu`]) are open: the corner gives way to the F1 and F2 menus, the mods' shapes to any.
 fn drawn_at(place: Place, shown: bool, menus: u32) -> bool {
-    shown && !(place == Place::Corner && menus != 0)
+    let ours = Menu::Settings as u32 | Menu::Mods as u32;
+    shown && !(place == Place::Corner && menus & ours != 0) && !(place == Place::Mods && menus != 0)
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1196,6 +1205,9 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// Where the picture's top left goes, for a place whose painter says
+        /// (the mods' shapes).
+        at: (u32, u32),
     }
 
     /// Pops an idle pooled slot (`Arc::strong_count == 1`) whose capacity fits
@@ -1263,7 +1275,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     /// Where the notice is drawn now ([`super::toast`]).
     fn toast_at() -> ToastAt {
@@ -1298,7 +1310,9 @@ mod copy {
             .iter()
             .filter(|&&place| {
                 let shown = SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+                // The mods' shapes only while the game ticks (`modlayer::FRESH_MS`).
                 drawn_at(place, shown, MENUS.load(std::sync::atomic::Ordering::Acquire))
+                    && (place != Place::Mods || super::modlayer::fresh())
             })
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
@@ -1325,6 +1339,8 @@ mod copy {
                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                 Some((raster(panel, look, system_font), look.px(CORNER_INSET)))
             }
+            // Painted only.
+            Place::Mods => None,
         }
     }
 
@@ -1360,15 +1376,22 @@ mod copy {
             number: 0,
             inset: 0,
             blend: false,
+            at: (0, 0),
         });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let can_blend = super::blend::ready(host, format);
+        if place == Place::Mods && !can_blend {
+            // Shapes over the game need the blend; a solid copy would hide it.
+            return None;
+        }
+        // The mods' painter squeezes its shapes itself, around them only.
+        let squeeze_by = if place == Place::Mods { (1.0, 1.0) } else { (fx, fy) };
         let system_font = use_system_font(palmline_core::i18n::language());
         let draw = |panel: &Panel| {
             let (picture, inset) = draw_place(place, panel, (width, height), corner_scale(height), system_font)?;
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), !can_blend, draw) {
+        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), squeeze_by, !can_blend, draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
                 let pitch = u64::from(picture.width) * 4;
                 let need = pitch * u64::from(picture.height);
@@ -1389,6 +1412,7 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
+                d.at = if place == Place::Mods { super::modlayer::origin() } else { (0, 0) };
                 return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
@@ -1428,6 +1452,7 @@ mod copy {
             // Bottom left: the pipelines' progress stays out of the picture's middle.
             Place::Top => (inset, height - f.Height - inset),
             Place::Toast => toast_at().at((width, height), (f.Width, f.Height), inset),
+            Place::Mods => return None,
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1471,6 +1496,8 @@ mod copy {
             Place::Corner => (inset, inset),
             Place::Top => (inset, height - f.Height - inset),
             Place::Toast => toast_at().at((width, height), (f.Width, f.Height), inset),
+            Place::Mods if d.at.0 + f.Width <= width && d.at.1 + f.Height <= height => d.at,
+            Place::Mods => return None,
         };
         super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
@@ -1594,6 +1621,20 @@ mod tests {
         assert!(!menus_open() && corner(true), "both closed: back");
         assert!(!corner(false), "back only if it was shown");
         assert_eq!(perf::size(), size, "the panel's own setting is untouched");
+    }
+
+    /// The mods' shapes give way to every menu over the game, the F8 menu too; the performance
+    /// panel only to F1 and F2, as before.
+    #[test]
+    fn the_mods_shapes_give_way_to_any_menu() {
+        use super::{Menu, Place, drawn_at};
+        let mods = |menus: u32| drawn_at(Place::Mods, true, menus);
+        assert!(mods(0) && !drawn_at(Place::Mods, false, 0));
+        for menu in [Menu::Settings, Menu::Mods, Menu::Other] {
+            assert!(!mods(menu as u32), "{menu:?}");
+        }
+        assert!(drawn_at(Place::Corner, true, Menu::Other as u32), "the panel stays under the F8 menu");
+        assert!(!drawn_at(Place::Corner, true, Menu::Other as u32 | Menu::Mods as u32));
     }
 
     #[test]

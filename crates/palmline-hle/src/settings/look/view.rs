@@ -503,7 +503,7 @@ fn playtime(s: &State) -> Option<String> {
 
 /// The line at the foot's right: the play time and Palmline's version.
 pub(super) fn version(s: &State) -> String {
-    let version = format!("Palmline {}", env!("CARGO_PKG_VERSION"));
+    let version = format!("Palmline {}", palmline_core::build::name());
     match playtime(s) {
         Some(time) => format!("{time}   ·   {version}"),
         None => version,

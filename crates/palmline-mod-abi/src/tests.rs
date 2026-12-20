@@ -90,7 +90,8 @@ fn host_table_matches_the_header() {
             size, abi_major, abi_minor, flags, reserved0, palmline_version, palmline_version_len,
             game_blake3, log, report_fault, setting_get, setting_set, store_get, store_put,
             store_remove, action_register, subscribe, queue, cmd_call, player_ped,
-            entity_position, entity_set_position, key_down, phone_message),
+            entity_position, entity_set_position, key_down, phone_message, draw, vehicle_wheels,
+            hud_hidden, vehicle_gears),
     );
 }
 
@@ -103,6 +104,22 @@ fn mod_info_matches_the_header() {
 fn event_data_and_vec3_match_the_header() {
     check("PlmEventData", &fields!(PlmEventData; size, event, frame, dt, reserved, a, b));
     check("PlmVec3", &fields!(PlmVec3; x, y, z));
+}
+
+#[test]
+fn the_draw_command_matches_the_header() {
+    check("PlmDrawCmd", &fields!(PlmDrawCmd; kind, rgba, x, y, w, h, a, b, text, text_len, flags, reserved));
+}
+
+#[test]
+fn the_wheels_match_the_header() {
+    check("PlmWheel", &fields!(PlmWheel; flags, tyre_health, tyre_max, damage));
+    check("PlmWheels", &fields!(PlmWheels; size, count, wheel));
+}
+
+#[test]
+fn the_gears_match_the_header() {
+    check("PlmGears", &fields!(PlmGears; size, gear, next, gears));
 }
 
 #[test]
@@ -137,6 +154,33 @@ fn constants_match_the_header() {
         ("PLM_EVENT_CUTSCENE_END", PLM_EVENT_CUTSCENE_END as i64),
         ("PLM_HOST_GAME_API", PLM_HOST_GAME_API as i64),
         ("PLM_HOST_DEV_RELOAD", PLM_HOST_DEV_RELOAD as i64),
+        ("PLM_DRAW_RECT", PLM_DRAW_RECT as i64),
+        ("PLM_DRAW_ARC", PLM_DRAW_ARC as i64),
+        ("PLM_DRAW_LINE", PLM_DRAW_LINE as i64),
+        ("PLM_DRAW_TRIANGLE", PLM_DRAW_TRIANGLE as i64),
+        ("PLM_DRAW_TEXT", PLM_DRAW_TEXT as i64),
+        ("PLM_DRAW_ANCHOR", PLM_DRAW_ANCHOR as i64),
+        ("PLM_DRAW_ALIGN_LEFT", PLM_DRAW_ALIGN_LEFT as i64),
+        ("PLM_DRAW_ALIGN_CENTER", PLM_DRAW_ALIGN_CENTER as i64),
+        ("PLM_DRAW_ALIGN_RIGHT", PLM_DRAW_ALIGN_RIGHT as i64),
+        ("PLM_DRAW_BOLD", PLM_DRAW_BOLD as i64),
+        ("PLM_DRAW_ROUND", PLM_DRAW_ROUND as i64),
+        ("PLM_DRAW_TOP", PLM_DRAW_TOP as i64),
+        ("PLM_DRAW_BOTTOM", PLM_DRAW_BOTTOM as i64),
+        ("PLM_DRAW_MAX_CMDS", PLM_DRAW_MAX_CMDS as i64),
+        ("PLM_DRAW_MAX_TEXT", PLM_DRAW_MAX_TEXT as i64),
+        ("PLM_DRAW_MAX_TEXT_LEN", PLM_DRAW_MAX_TEXT_LEN as i64),
+        ("PLM_WHEELS_MAX", PLM_WHEELS_MAX as i64),
+        ("PLM_WHEEL_PRESENT", PLM_WHEEL_PRESENT as i64),
+        ("PLM_WHEEL_TYRE", PLM_WHEEL_TYRE as i64),
+        ("PLM_WHEEL_DAMAGE", PLM_WHEEL_DAMAGE as i64),
+        ("PLM_HUD_MENU", PLM_HUD_MENU as i64),
+        ("PLM_HUD_PAUSED", PLM_HUD_PAUSED as i64),
+        ("PLM_HUD_CINEMATIC", PLM_HUD_CINEMATIC as i64),
+        ("PLM_HUD_CAMERA", PLM_HUD_CAMERA as i64),
+        ("PLM_HUD_FADED", PLM_HUD_FADED as i64),
+        ("PLM_HUD_SWITCH", PLM_HUD_SWITCH as i64),
+        ("PLM_HUD_LOADING", PLM_HUD_LOADING as i64),
     ];
     for (name, value) in pairs {
         assert_eq!(header_define(name), *value, "{name}");
@@ -158,13 +202,32 @@ fn has_compares_against_the_size_the_host_gives() {
     // 1.1 appended `phone_message`; a 1.0 host's table does not reach it.
     let end_of_phone = offset_of!(PlmHostV1, phone_message) + size_of::<usize>();
     assert_eq!(end_of_phone, HOST_V1_1_SIZE);
+    // 1.2 appended `draw`; a 1.1 host's table does not reach it.
+    let end_of_draw = offset_of!(PlmHostV1, draw) + size_of::<usize>();
+    assert_eq!(end_of_draw, HOST_V1_2_SIZE);
     // SAFETY: every field of the table is an integer, a raw pointer or an
     // `Option` of a function pointer, for which all zero bits are valid.
     let mut host: PlmHostV1 = unsafe { core::mem::zeroed() };
     host.size = HOST_V1_0_SIZE as u32;
     assert!(host.has(end_of_key_down));
     assert!(!host.has(end_of_phone));
-    host.size -= 8;
+    host.size = HOST_V1_1_SIZE as u32;
+    assert!(host.has(end_of_phone) && !host.has(end_of_draw));
+    // 1.3 appended `vehicle_wheels` and `hud_hidden`; a 1.2 host's table reaches neither.
+    let end_of_wheels = offset_of!(PlmHostV1, vehicle_wheels) + size_of::<usize>();
+    let end_of_hud = offset_of!(PlmHostV1, hud_hidden) + size_of::<usize>();
+    assert_eq!(end_of_hud, HOST_V1_3_SIZE);
+    host.size = HOST_V1_2_SIZE as u32;
+    assert!(host.has(end_of_draw) && !host.has(end_of_wheels) && !host.has(end_of_hud));
+    host.size = HOST_V1_3_SIZE as u32;
+    assert!(host.has(end_of_wheels) && host.has(end_of_hud));
+    // 1.4 appended `vehicle_gears`; a 1.3 host's table does not reach it.
+    let end_of_gears = offset_of!(PlmHostV1, vehicle_gears) + size_of::<usize>();
+    assert_eq!(end_of_gears, HOST_V1_4_SIZE);
+    assert!(!host.has(end_of_gears));
+    host.size = HOST_V1_4_SIZE as u32;
+    assert!(host.has(end_of_gears));
+    host.size = HOST_V1_0_SIZE as u32 - 8;
     assert!(!host.has(end_of_key_down));
     assert!(host.has(offset_of!(PlmHostV1, entity_set_position) + size_of::<usize>()));
 }

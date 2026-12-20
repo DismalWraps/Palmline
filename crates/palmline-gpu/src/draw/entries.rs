@@ -265,6 +265,7 @@ impl State {
     ) -> Option<Entry> {
         use crate::descriptor::SlotKind;
         use crate::descriptor::stage::{self, Found, Got};
+        let _split = super::bindsplit::span(super::bindsplit::ENTRY);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let count = |_what: usize| {
@@ -327,7 +328,10 @@ impl State {
             }
         };
         let view = match slot {
-            SlotKind::Staged(r) if staged_here => match stage::take(&r, &self.live) {
+            SlotKind::Staged(r) if staged_here => match {
+                let _split = super::bindsplit::span(super::bindsplit::TAKE);
+                stage::take(&r, &self.live)
+            } {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]

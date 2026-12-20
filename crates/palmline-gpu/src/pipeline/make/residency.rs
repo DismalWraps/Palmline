@@ -237,15 +237,29 @@ pub(super) fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
 }
 
+/// Whether a pipeline `wanted` resident at the start is kept: under the
+/// commit guard ([`kept_under_commit_guard`]) and while the card has room
+/// (`card_room`, asked only when the rest holds: [`startup_card_room`]).
+/// The one rule of the drawn pipelines and of the quad mask variants made
+/// while the title is held, so the card's ceiling stops both together.
+/// (The world's load is after the hold and has its own cap,
+/// `world_load::WORLD_LOAD_CAP`; a ceiling there would trade the room for
+/// blob reads on the title's thread in the world.)
+pub(super) fn kept_at_start(wanted: bool, commit_low: bool, card_room: impl FnOnce() -> bool) -> bool {
+    kept_under_commit_guard(wanted, commit_low) && card_room()
+}
+
 pub(super) fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled()
-        && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
-        && drawn_before(key)
-        && drawn_card_room()
+    kept_at_start(
+        keep_drawn_pipelines_enabled() && drawn_before(key),
+        DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+        startup_card_room,
+    )
 }
 
 /// The card's use, in tenths of its budget, past which no more pipelines
-/// drawn in earlier runs are kept resident: the rest load on demand
+/// are kept resident at the start (those drawn in earlier runs, and the
+/// quad mask variants made while the title is held): the rest load on demand
 /// (`PALMLINE_PRELOAD_CARD_TENTHS`, 1 to 10; `0` or an off word turns the
 /// ceiling off). A kept host pipeline's code lies in the card's memory in
 /// no pool, and the commit guard above never sees it. `drawn-pipelines.txt`
@@ -258,8 +272,8 @@ pub(super) fn keep_drawn_pipeline(key: &str) -> bool {
 /// copies a fifth of the budget under their own cap.
 pub(super) const PRELOAD_CARD_TENTHS: u64 = 6;
 
-/// The card ceiling stopped the drawn pipelines' retention
-/// ([`drawn_card_room`]); it stays stopped for the run.
+/// The card ceiling stopped the retention at the start
+/// ([`startup_card_room`]); it stays stopped for the run.
 pub(super) static PRELOAD_CARD_STOPPED: AtomicBool = AtomicBool::new(false);
 static PRELOAD_CARD_CHECKS: AtomicU64 = AtomicU64::new(0);
 
@@ -280,7 +294,7 @@ fn preload_card_tenths() -> u64 {
     *TENTHS.get_or_init(|| parse_preload_card_tenths(std::env::var("PALMLINE_PRELOAD_CARD_TENTHS").ok().as_deref()))
 }
 
-/// Whether the card's `(budget, used)` leaves room to keep another drawn
+/// Whether the card's `(budget, used)` leaves room to keep another
 /// pipeline under `tenths` of the budget. With no figures, it does.
 pub(super) fn card_allows_preload(card: Option<(u64, u64)>, tenths: u64) -> bool {
     match card {
@@ -289,10 +303,10 @@ pub(super) fn card_allows_preload(card: Option<(u64, u64)>, tenths: u64) -> bool
     }
 }
 
-/// Whether the card's memory still lets a drawn pipeline be kept: sampled
-/// every 32nd ask, and once past the ceiling ([`card_allows_preload`]) not
-/// again this run.
-fn drawn_card_room() -> bool {
+/// Whether the card's memory still lets a pipeline be kept at the start
+/// ([`kept_at_start`]): sampled every 32nd ask, and once past the ceiling
+/// ([`card_allows_preload`]) not again this run.
+pub(super) fn startup_card_room() -> bool {
     const SAMPLE_STRIDE: u64 = 32;
     if PRELOAD_CARD_STOPPED.load(Ordering::Relaxed) {
         return false;
@@ -311,7 +325,7 @@ fn drawn_card_room() -> bool {
             card_used_mb = used_mb,
             card_budget_mb = budget_mb,
             ceiling_mb = budget_mb / 10 * tenths,
-            "pipelines: card memory reached the preload ceiling; the remaining drawn pipelines load on demand (PALMLINE_PRELOAD_CARD_TENTHS)"
+            "pipelines: card memory reached the preload ceiling; the remaining drawn pipelines and the hold's quad mask variants load on demand (PALMLINE_PRELOAD_CARD_TENTHS)"
         );
     }
     false

@@ -2,10 +2,14 @@
 //! `eae3498e6553afa8` counts the tiles of each class, `b8f3f7979d6bbc50` writes them into
 //! the room that was counted, and a tile classified differently by the two lands outside
 //! its list; `191ecaed66eea3b1` reads and marks the same list.
+//! `07c93bfb77fecebb` (the full shadow-ray trace) runs as two 32-lane waves per group of 64
+//! and joins their ballots, lane reads, minimums and sums through group memory.
 
 const COUNT: &str = include_str!("../../../shaders/replace/eae3498e6553afa8.compute.hlsl");
 const WRITE: &str = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.compute.hlsl");
 const CLASSIFY: &str = include_str!("../../../shaders/replace/191ecaed66eea3b1.compute.hlsl");
+const TRACE_SHADOW_RAYS: &str =
+    include_str!("../../../shaders/replace/07c93bfb77fecebb.compute.hlsl");
 
 /// The code from `uint mask` to the end of the class selection, without comments and
 /// indentation.
@@ -363,4 +367,114 @@ fn the_classifier_synchronizes_wave_and_tile_marks() {
         "groupshared uint mark_tile;",
         "the tile reduction uses group-shared storage"
     );
+}
+
+/// The full shadow-ray trace runs as two 32-lane waves per group of 64, where the console ran
+/// one 64-lane wave: each wave operation the program uses for the whole group (two ballots of
+/// a mark, the first live lane's values, a minimum and two sums) is taken per wave, put in group
+/// memory (`_79[1136..1153]`, unused by the program) by each wave's first lane and joined after
+/// a group barrier. No per-half `countbits` trick is left outside the one-lane tail.
+#[test]
+fn the_shadow_ray_trace_joins_both_32_lane_waves_through_group_memory() {
+    let lines = code(TRACE_SHADOW_RAYS);
+    assert!(
+        lines.contains(&"[WaveSize(32)]") && lines.contains(&"[numthreads(64, 1, 1)]"),
+        "two 32-lane waves per group of 64"
+    );
+    assert!(lines.contains(&"groupshared uint _79[1155];"), "group memory of 1155 words");
+    assert!(
+        !lines.iter().any(|l| l.contains("_14780") || l.contains("_14791")),
+        "the old first-live-lane arithmetic is gone"
+    );
+
+    // The tail only the group's first lane runs.
+    let tail_start = lines
+        .iter()
+        .position(|l| *l == "if (0u == ((_115 << 3u) + _110))")
+        .expect("the first lane's tail");
+    let mut depth = 0i32;
+    let mut tail_end = None;
+    for (i, l) in lines.iter().enumerate().skip(tail_start + 1) {
+        depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+        if depth == 0 && *l == "}" {
+            tail_end = Some(i);
+            break;
+        }
+    }
+    let tail_end = tail_end.expect("the end of the first lane's tail");
+    for (i, l) in lines.iter().enumerate() {
+        if !(tail_start..=tail_end).contains(&i) {
+            assert!(!l.contains("countbits("), "a per-half count outside the tail, line {i}: {l}");
+        }
+    }
+
+    let first: &[&str] = &[
+        "uint4 _13674 = WaveActiveBallot(4294967295u == _13667);",
+        "uint _13675 = _13674.x;",
+        "bool _13676 = _150 >= 32u;",
+        "if (WaveIsFirstLane())",
+        "{",
+        "_79[_13676 ? 1153u : 1152u] = _13675;",
+        "}",
+        "GroupMemoryBarrierWithGroupSync();",
+        "uint _13675_lo = _13676 ? _79[1152u] : _13675;",
+        "uint _13675_hi = _13676 ? _13675 : _79[1153u];",
+        "bool _13684 = (_13675_lo | _13675_hi) != 0u;",
+    ];
+    let first_start = find(&lines, first).expect("the first join, behind one barrier");
+    let first_end = first_start + first.len() - 1;
+
+    let second_start = lines
+        .iter()
+        .position(|l| *l == "uint4 _14775 = WaveActiveBallot(true);")
+        .expect("the second join");
+    assert_eq!(
+        lines.get(tail_start - 1).copied(),
+        Some("GroupMemoryBarrierWithGroupSync();"),
+        "a group barrier right before the first lane's tail"
+    );
+    let second_end = tail_start - 1;
+    let second = &lines[second_start..=second_end];
+    for expected in [
+        "uint _lds_base1 = _13676 ? 1143u : 1136u;",
+        "GroupMemoryBarrierWithGroupSync();",
+        "uint _14777 = _13676 ? _79[1136u] : _14776;",
+        "uint _14778 = _13676 ? _14776 : _79[1143u];",
+        "uint _14792 = (_14777 != 0u) ? (_13676 ? _79[1137u] : _14790_local) : (_13676 ? _14790_local : _79[1144u]);",
+        "uint _14805 = (_14777 != 0u) ? (_13676 ? _79[1138u] : _14767_local) : (_13676 ? _14767_local : _79[1145u]);",
+        "uint _14819 = min(_13676 ? _79[1139u] : _14819_local, _13676 ? _14819_local : _79[1146u]);",
+        "precise float _14820 = (_13676 ? asfloat(_79[1140u]) : _14820_local) + (_13676 ? _14820_local : asfloat(_79[1147u]));",
+        "precise float _14821 = (_13676 ? asfloat(_79[1141u]) : _14821_local) + (_13676 ? _14821_local : asfloat(_79[1148u]));",
+        "float _14836 = min(_13676 ? asfloat(_79[1142u]) : _14836_local, _13676 ? _14836_local : asfloat(_79[1149u]));",
+        "uint _lds_base2 = _13676 ? 1152u : 1150u;",
+        "uint _14796_lo = _13676 ? _79[1150u] : _14796;",
+        "uint _14796_hi = _13676 ? _14796 : _79[1152u];",
+        "uint _14809_lo = _13676 ? _79[1151u] : _14809;",
+        "uint _14809_hi = _13676 ? _14809 : _79[1153u];",
+        "bool _14858 = ((_14803 == 0u) && (4.0f < float(uint(_14843)))) && ((_14777 | _14778) != 0u);",
+    ] {
+        assert!(second.contains(&expected), "the second join lacks {expected}");
+    }
+
+    // Outside the two joins the program touches only its own words of `_79`.
+    for (i, l) in lines.iter().enumerate() {
+        if (first_start..=first_end).contains(&i) || (second_start..=second_end).contains(&i) {
+            continue;
+        }
+        assert!(
+            !l.contains("_lds_base1") && !l.contains("_lds_base2"),
+            "a join's base outside the joins, line {i}: {l}"
+        );
+        let mut rest = *l;
+        while let Some(at) = rest.find("_79[") {
+            let after = &rest[at + 4..];
+            let end = after.find(']').expect("a closing bracket");
+            let index = &after[..end];
+            assert!(
+                matches!(index, "1155" | "1154u" | "1024u"),
+                "_79[{index}] outside the joins, line {i}: {l}"
+            );
+            rest = &after[end + 1..];
+        }
+    }
 }

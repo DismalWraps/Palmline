@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub(crate) mod loop_budget;
+pub mod mesh_compute;
 pub mod opt;
 mod pairs;
 
@@ -451,6 +452,67 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// Signature ids of the stage's inputs (`pixel`) or vertex outputs set to
+    /// `ids` (old id to new; `None`: the field left the signature): only the
+    /// id operand of their loads and stores changes. A pixel program's load
+    /// of a field that left is an error; a mesh program's store of one leaves
+    /// the code, everything else stays in order (`super::mesh_link`).
+    pub(super) fn remap_interface(&mut self, ids: &[Option<u32>], pixel: bool) -> Result<(), &'static str> {
+        let mut changes = Vec::new();
+        for b in &self.blocks {
+            for &id in &b.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else { continue };
+                let op = self.funcs[*f as usize].name.as_str();
+                let relevant = if pixel {
+                    op.starts_with("dx.op.loadInput.")
+                        || op.starts_with("dx.op.attributeAtVertex.")
+                        || op.starts_with("dx.op.evalCentroid.")
+                        || op.starts_with("dx.op.evalSampleIndex.")
+                        || op.starts_with("dx.op.evalSnapped.")
+                } else {
+                    op.starts_with("dx.op.storeVertexOutput.")
+                };
+                if !relevant {
+                    continue;
+                }
+                let old = args
+                    .get(1)
+                    .and_then(|&v| self.int_value(v))
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or("a signature id that is not a constant")?;
+                let new = *ids.get(old).ok_or("a signature id past the signature")?;
+                if pixel && new.is_none() {
+                    return Err("a read of a pixel input that left the signature");
+                }
+                if new != Some(old as u32) {
+                    changes.push((id, new));
+                }
+            }
+        }
+        let mut removed = Vec::new();
+        for (id, new) in changes {
+            if let Some(new) = new {
+                let value = self.i32(new);
+                if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                    args[1] = value;
+                }
+            } else {
+                // The store of a vertex field the pixel program does not read.
+                if removed.is_empty() {
+                    removed.resize(self.insts.len(), false);
+                }
+                removed[id as usize] = true;
+            }
+        }
+        if !removed.is_empty() {
+            for b in &mut self.blocks {
+                b.body.retain(|&id| !removed[id as usize]);
+            }
+            self.drop_unused_functions();
+        }
+        Ok(())
     }
 
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.

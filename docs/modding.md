@@ -14,6 +14,9 @@ Status of this build:
 |---|---|
 | Mod ABI 1.0 (`palmline_mod.h`, `palmline-mod-abi`) | done |
 | Mod ABI 1.1: `phone_message`, a message in the game's own notice (section 5.1) | in the build, to be checked in game |
+| Mod ABI 1.2: `draw`, shapes and text a mod draws over the game each tick (section 5.1) | in the build, tested without the game; to be checked in game |
+| Mod ABI 1.3: `vehicle_wheels`, a vehicle's wheels and tyres read from the game, and `hud_hidden`, why the game's HUD is away (section 5.1) | in the build, tested without the game; to be checked in game |
+| Mod ABI 1.4: `vehicle_gears`, a vehicle's gear read from its gearbox, and each wheel's own damage in `PlmWheel` (section 5.1) | in the build, tested without the game; to be checked in game |
 | Rust SDK (`palmline-sdk`) with a mock host for tests | done |
 | Example mod `hello` | done, tested against the mock host |
 | Manifests, the licence and source rule, load order with `requires`, `.disabled\`, quarantine | done (`palmline-modhost`) |
@@ -283,7 +286,7 @@ added within it; a change to an existing field raises `format`.
 |---|---|---|
 | `format` | int | `1` |
 | `palmline_version` | string | the runtime's version |
-| `abi` | string | the mod ABI the runtime offers, `"1.1"` |
+| `abi` | string | the mod ABI the runtime offers, `"1.4"` |
 | `sdk_mods_run` | bool | whether the next start runs the SDK mods that are `ready`: `true`, unless `PALMLINE_NO_MODS` is `1` or `sdk` (or not on Windows) |
 | `no_mods` | bool | `PALMLINE_NO_MODS=1` is set: the next start loads no mod |
 | `folders` | array | `{path, role, exists}`; `role` is `package`, `exe` or `user` |
@@ -525,7 +528,10 @@ licence and no source:
 ### 5.1 The ABI (`crates/palmline-mod-abi`)
 
 The C header `crates/palmline-mod-abi/include/palmline_mod.h` and its Rust
-mirror. **ABI 1.1** (1.0 and one appended entry, `phone_message`).
+mirror. **ABI 1.4** (1.0, then appended entries: `phone_message` in
+1.1, `draw` in 1.2, `vehicle_wheels` and `hud_hidden` in 1.3, `vehicle_gears`
+in 1.4). Mods built for
+an older minor load and run as before.
 
 - **One export:** `const PlmModV1 *palmline_mod_v1(const PlmHostV1 *host, PlmModHandle self);`
   The host calls it once after loading the DLL; the mod returns its info
@@ -543,7 +549,7 @@ mirror. **ABI 1.1** (1.0 and one appended entry, `phone_message`).
 - **Threads:** game calls work only inside callbacks the host runs on the game
   thread (tick, events, actions, queued tasks); elsewhere `PLM_E_WRONG_THREAD`.
   `log`, `report_fault`, settings, storage, `queue` and `phone_message` work
-  from any thread.
+  from any thread; `draw` only on the game thread, as a game call.
 - **Faults:** a mod that reports a fault (the SDK does on a panic) is called
   no more this session, its unload callback included.
 - **v1.0 offers:** log; report_fault; settings (`mods\<id>\settings.toml`);
@@ -560,6 +566,109 @@ mirror. **ABI 1.1** (1.0 and one appended entry, `phone_message`).
   It is queued (16 at most: `PLM_E_BUSY`) and shown after a later in-game
   tick; `PLM_E_UNSUPPORTED` on a game build whose notice is not known (only
   1.0.2.1 is). A mod for 1.0 hosts checks `PLM_HOST_HAS(host, phone_message)`.
+- **v1.2 adds:** `draw(cmds, n_cmds, text, text_len)`: the mod's shapes for
+  this tick, drawn by Palmline's overlay over the presented frame (section
+  5.1.1). A mod for older hosts checks `PLM_HOST_HAS(host, draw)`.
+- **v1.3 adds:** `vehicle_wheels(vehicle, out)`: a vehicle's wheels as
+  the game holds them, `PLM_WHEELS_MAX` (6) `PlmWheel`s by the tyre command's
+  numbers (front left, front right, middle left, middle right, rear left, rear
+  right). Each has `flags` (`PLM_WHEEL_PRESENT`: the vehicle has the wheel;
+  `PLM_WHEEL_TYRE`: its tyre's health was read), `tyre_health` and
+  `tyre_max` (the game's own tyre health and its full value; a burst tyre is
+  below full, a tyre on the rim at 0). The vehicle is checked by the game's
+  own handle lookup each call: a stale handle gives `PLM_E_GONE`, a game
+  build whose wheels are not known `PLM_E_UNSUPPORTED`; a game call.
+  The clutch is not offered: no field of it is verified in this build.
+  `hud_hidden(out)`: bits of why the game's HUD is away now, 0 when it
+  shows: `PLM_HUD_MENU` (a Palmline menu: F1, F2, F8), `PLM_HUD_PAUSED`
+  (the game's clock stood still two ticks running, as in its pause menu),
+  `PLM_HUD_CINEMATIC` (the cinematic camera), `PLM_HUD_CAMERA` (the
+  gameplay camera is not the one drawn: cut scenes, scripted cameras),
+  `PLM_HUD_FADED` (the screen faded or fading out), `PLM_HUD_SWITCH` (a
+  character switch), `PLM_HUD_LOADING` (a loading screen). The build has no
+  verified command for the phone, the map or the game's HUD switch. A game
+  call; the answer is worked out once a tick.
+- **v1.4 adds:** `vehicle_gears(vehicle, out)`: a vehicle's gear as its
+  gearbox holds it (`PlmGears`): `gear` now and `next`, the gear it shifts to
+  (`gear` when it does not shift), numbered as a driver counts them (-1
+  reverse, 0 neither, 1 on forward), and `gears`, how many forward gears it
+  has. The vehicle is checked as for `vehicle_wheels`; `PLM_E_UNSUPPORTED` on
+  a game build whose gearbox is not known, for a vehicle without one, or when
+  its numbers are out of the range the game keeps them in. A game call.
+  `PlmWheel::damage` (in the field 1.3 kept 0) with `PLM_WHEEL_DAMAGE`: the
+  wheel's own damage, 0 sound to 1, as the game measures it for the vehicle:
+  the larger of the wheel's bend (0..1, what turns the wheel off true and
+  pulls the steering; a repair sets it to 0) and 1 less its own health over
+  the game's full 1000. A 1.3 host leaves the flag unset and the field 0.
+
+#### 5.1.1 Drawing (1.2)
+
+A mod hands the host a list of up to `PLM_DRAW_MAX_CMDS` (256) commands
+(`PlmDrawCmd`, 48 bytes each) and one text buffer of up to
+`PLM_DRAW_MAX_TEXT` (4096) bytes, from a callback on the game thread
+(`PLM_E_WRONG_THREAD` elsewhere). The list replaces the mod's last one; an
+empty list takes its shapes away. Each mod has its own list; the overlay
+draws them in load order, later shapes over earlier ones, and under its own
+panels and menus.
+
+- **The place.** The game's picture inset by 4 % at each edge (the safe
+  area). Every length is in units of the safe area's height (**u**), so a
+  circle stays round on any screen, and on a monitor wider than 16:9 the
+  shapes go through the same squeeze as the game's picture. A point `x`, `y`
+  is in u from the **anchor**, right and down, within plus or minus 4 u. The
+  anchor is a point of the safe area in fractions of it (0, 0 its top left,
+  1, 1 its bottom right), set by a `PLM_DRAW_ANCHOR` command for the shapes
+  after it; a list starts anchored at 0, 0. A mod that draws in a corner
+  anchors there and needs no screen size. Angles are degrees, 0 straight up,
+  clockwise. Colours are `0xRRGGBBAA`, the alpha their opacity.
+- **The shapes** (the fields `w`, `h`, `a`, `b` per kind):
+
+  | Kind | `x`, `y` | `w`, `h`, `a`, `b` | Flags |
+  |---|---|---|---|
+  | `PLM_DRAW_RECT` | top left | size; `a` the corners' radius; `b` above 0: an outline that thick | |
+  | `PLM_DRAW_ARC` | middle | `w` outer radius, `h` thickness (at least `w`: a disc or a pie), `a` start, `b` sweep (360 or more whole, below 0 the other way) | `ROUND` ends |
+  | `PLM_DRAW_LINE` | one end | `w`, `h` the other end from it; `a` thickness | `ROUND` ends |
+  | `PLM_DRAW_TRIANGLE` | first corner | `w`, `h` and `a`, `b` the other two from it | |
+  | `PLM_DRAW_TEXT` | where it stands | `w` its size (a line's height); `text`, `text_len` its bytes in the buffer (1 to 128, UTF-8) | `ALIGN_CENTER`/`ALIGN_RIGHT`, `TOP`/`BOTTOM` (else its middle), `BOLD` (the narrow heading face) |
+  | `PLM_DRAW_ANCHOR` | the anchor, fractions 0 to 1 | | none |
+
+  Text is set in Windows' Bahnschrift (Bahnschrift SemiBold Condensed for
+  `BOLD`), as Palmline's own menus are; no font of the game's is read.
+- **Checked.** Mods are not trusted. A list with an unknown kind or flag,
+  two alignments, a number that is not finite or out of its range (lengths
+  0 to 2 u, offsets plus or minus 2 u, points plus or minus 4 u, angles
+  plus or minus 3600), a text outside the buffer, not UTF-8, empty, longer
+  than 128 bytes or with a control character, or a list past the caps is
+  refused whole (`PLM_E_ARGS`; the mod's log says why, the first three
+  times), and the mod's last good list stays as it was.
+- **When it shows.** While the mod sends a list each tick. The host takes it
+  away two ticks after the last, and when the mod is turned off or
+  unloaded. The overlay does not draw it while F1, F2, the F8 menu or
+  another menu over the game is open, nor while the game does not tick (its
+  pause menu, the map, a loading screen: no list for 300 ms).
+- **Cost.** Nothing while no mod draws. A list equal to the last one is not
+  painted again; a new one is painted once on the processor, on a thread
+  of its own (the present copies the finished picture), only around its
+  shapes, each shape over its own box (a ring skips its hole), texts
+  from a cache, within a budget of one output's pixels; the picture is then
+  blended over the frame like Palmline's own cards. Over an output the blend
+  pass cannot take, nothing is drawn.
+
+The SDK's `DrawList` (`palmline_sdk::draw`) builds such lists and keeps them
+valid (it clamps numbers, cleans texts and leaves out what would be
+refused); `Game::draw(&list)` hands one over:
+
+```rust
+use palmline_sdk::{Color, DrawList, TextStyle};
+
+m.on_tick(|game, _| {
+    let mut list = DrawList::new();
+    list.anchor(1.0, 1.0); // the safe area's bottom right
+    list.round_rect(-0.30, -0.10, 0.30, 0.10, 0.02, Color::rgba(0, 0, 0, 150));
+    list.text(-0.15, -0.05, 0.05, "Hello", TextStyle::centered().bold(), Color::WHITE);
+    let _ = game.draw(&list); // Unsupported before 1.2
+})?;
+```
 
 ### 5.2 The Rust SDK (`crates/palmline-sdk`)
 
@@ -587,7 +696,10 @@ palmline_sdk::register!(id = "hello", |m| {
   `store_get`/`store_put`/`store_remove`, `queue`, `phone_message`,
   `palmline_version`, `game_blake3`, `game_api`.
 - `Game`: everything of `Host`, plus `player_ped`, `position`, `set_position`,
-  `key_down`, `call::<N>(Command(hash), &args)`.
+  `key_down`, `call::<N>(Command(hash), &args)`, `draw(&DrawList)` (1.2).
+- `draw`: `DrawList` (rects, round rects, outlines, arcs, rings, discs,
+  lines, triangles, texts, anchors), `Color` (`rgba`, `parse("#RRGGBB")`,
+  `fade`, `mix`), `TextStyle`.
 - `natives`: the title's script commands by name, as `Command` constants
   per namespace and flat (`natives::GET_ENTITY_COORDS`,
   `natives::entity::GET_ENTITY_COORDS`), with `ALL`, `by_name` and `named`
@@ -606,7 +718,7 @@ palmline_sdk::register!(id = "hello", |m| {
 entry and drives it: `load`, `tick`/`ticks`, `fire`, `run_action`,
 `set_setting`, `place`/`position`/`set_player`, `press`, `on_command`,
 `unload`, and what the mod did: `logs`, `log_text`, `faults`, `stored`,
-`actions`. It keeps the host's rules (game calls only in callbacks, unknown
+`actions`, `drawn`/`drawn_texts`/`draw_count` (its last draw list). It keeps the host's rules (game calls only in callbacks, unknown
 commands `Unsupported`, a faulted mod is called no more).
 
 ### 5.3 Build the example
@@ -1303,16 +1415,42 @@ call them).
 
 ### The built-in mods
 
-The package ships three SDK mods of its own in `mods\` (source in the repository's
+The package ships four SDK mods of its own in `mods\` (source in the repository's
 `mods\`, built by `scripts\build-builtin-mods.ps1`, each with its source in its folder).
-Each is **off** until switched on in F1 > Mod settings; their actions can be put on a
-hotkey slot (F1 > Mod hotkeys). None has been run in the game yet (2026-12-12).
+The dashboard is **on** by default; the others are **off** until switched on in F1 > Mod
+settings. Their actions can be put on a hotkey slot (F1 > Mod hotkeys). None has been run in
+the game yet (the first three as of 2026-12-12, the dashboard as of 2026-12-19).
 
 | Mod | Settings | Action | From |
 |---|---|---|---|
 | `lightbar`: driving an emergency vehicle, the game's siren button goes lights only, then lights and siren, then off | `enabled`, `police_only` | `cycle`: the next stage | lightbar by keiranross (GPL-3.0) |
 | `open-interiors`: the story's "unavailable" flag cleared on 733 places with interiors, every 20 s (best on a save of its own) | `story_places` | | open-all-interiors by AvixWinner (GPL-3.0) |
 | `flying-cars`: at speed, nose up (stick back, Down or Num 5) and the car flies where its nose points | `enabled`, `invert_pitch` | `toggle` | FlyingCars by iMex6K (MIT) |
+| `speedometer`: a dashboard while driving, as a car's instrument cluster: speed, engine speed with its red zone, gear, fuel, the engine's, body's and tank's condition with a warning before the engine fails, each tyre (sound, damaged, flat or gone) seen from above; a round dial, large figures or a low strip (mod ABI 1.2) | `enabled`, `style`, `position`, `offset_x`, `offset_y`, `size`, `opacity`, `units`, `show_rpm`, `show_gear`, `show_fuel`, `show_condition`, `show_tyres`, `passenger`, `text_size`, `theme`, `accent`, and a hex colour each: `accent_color`, `needle_color`, `background_color`, `text_color`, `warning_color`, `redzone_color`, `tyre_ok_color`, `tyre_damaged_color`, `tyre_flat_color` | | our own |
+
+The dashboard's values are the game's, read through commands of the native catalog: the speed,
+the engine's speed (the mean turning rate of the vehicle's engines, in revolutions a minute),
+the fuel (what the tanks hold of their capacity), the engine's, body's and fuel tank's health
+and each tyre's state (`_GET_VEHICLE_ENGINE_RPM`, `_GET_VEHICLE_PETROL_CAPACITY_AND_LEVEL` and
+`_IS_VEHICLE_TYRE_BURST` in the SDK's `natives`, named for it; `mods/speedometer/src/game.rs`);
+on a 1.3 host the tyres come from `vehicle_wheels` instead, and on a 1.4 host the **gear**
+from `vehicle_gears`: the gearbox's own gear (R in reverse, `-` with the engine off), shown
+without a mark. The three healths are parts of whole in this build (1 sound, 0 failed; the
+body's command reads back 0.2 + 0.8 of the body's health), shown as such. Where the gearbox is
+not read, the gear is learned per vehicle (each gear is a steady part of the speed to the
+engine's speed, met while every wheel is on the ground; the gear shown is its rank among those
+seen, never more than 6, 5 on a motorcycle) and marked `EST`. The **engine's top** is not the
+game's: it is learned per vehicle (the highest engine speed seen, at least 6,000 rpm). It reads the motion and draws every game tick, and
+draws nothing while the game's HUD is away (`hud_hidden`: a menu, the paused game, the
+cinematic camera, a cut scene, a fade). A tyre is green when its health is full, yellow at
+any damage (a burst tyre still holding some air included) and red when flat on the rim (its
+health at 0) or its wheel gone (the game no longer has the wheel); on an older host, with the
+tyre command only, a missing wheel reads as sound, so a wheel that read damaged or flat and
+then sound without a repair is taken as gone. On a 1.4 host a wheel bent or hit itself (the
+damage that makes the steering pull) shows yellow on a sound tyre as well: its damage above
+0.001, the one point of 1000 a tyre is allowed too; a flat tyre stays red. The build has no command for a locked, spinning or sliding
+wheel, so those show nothing; a vehicle's middle wheels show once the game has them. The dashboard stands at the bottom right of the safe area by default,
+clear of the radar at the bottom left.
 
 Input names for `GET_CONTROL_NORMAL` and the like are the game's name hash of the name
 (`joaat`, Jenkins one-at-a-time over the lowercase name: `INPUT_VEH_MOVE_UD` is

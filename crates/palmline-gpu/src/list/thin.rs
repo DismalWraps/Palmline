@@ -70,16 +70,21 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
-/// Whether list calls are only written down (`PALMLINE_DEFER_LISTS=1`, with a
-/// host device).
+/// Whether list calls are only written down (on by default with a host
+/// device; `PALMLINE_DEFER_LISTS=0`, `off`, `false` or `no` leaves them
+/// translated on the title's threads; `auto` lets [`adapt`] choose).
+///
+/// On by default since 2026-12-20: at the balcony with an RTX 5090 (4K
+/// output, warm, two runs each) 50.7 and 51.0 fps against 45.5 and 40.7
+/// without, the card then busy 97 % instead of 83-89 %.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("PALMLINE_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
-        if !(auto || asked.as_deref() == Some("1")) {
+        if !asked_on(asked.as_deref()) {
             return false;
         }
+        let auto = asked.as_deref() == Some("auto");
         // Asked for but no host device yet: said, so a tester does not take a run without it
         // for one with it (every caller today comes after the device).
         if crate::host::host().is_none() {
@@ -90,6 +95,24 @@ pub(crate) fn on() -> bool {
         start();
         true
     })
+}
+
+/// What `PALMLINE_DEFER_LISTS` asks for: on unless an off word.
+fn asked_on(asked: Option<&str>) -> bool {
+    !matches!(asked, Some("0" | "off" | "false" | "no"))
+}
+
+#[cfg(test)]
+mod default_tests {
+    #[test]
+    fn deferred_lists_are_on_unless_an_off_word() {
+        for on in [None, Some("1"), Some("auto"), Some("on"), Some("")] {
+            assert!(super::asked_on(on), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!super::asked_on(Some(off)), "{off}");
+        }
+    }
 }
 
 mod adapt;

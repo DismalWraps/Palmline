@@ -27,6 +27,12 @@
 //! kept never pass twice the most bytes of copies alive at once, the slack
 //! and the heap being filled; a committed buffer each kept the bytes alive.
 //!
+//! **Small cards.** On a card under 10 GiB (`crate::cardmem::small_card_of`)
+//! the slack is [`TIGHT_SLACK`], and no heap is made once the card's use is
+//! at or past the layer's target; copies that fit the heap placed in now
+//! still go there, the rest are committed on their own ([`Growth`]).
+//! `PALMLINE_SMALL_CARD_SLAB=0` keeps the usual growth there.
+//!
 //! **Switch.** `PALMLINE_COPY_SLAB` (`0`/`off`; unset or anything else: on)
 //! turns the placing off, and every owned copy is committed on its own as
 //! before ([`enabled`]). The slabs are on by default; the switch is there to
@@ -58,6 +64,53 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// [`SLACK`] on a small card ([`Growth`]): heaps of copies no longer alive
+/// pin less of a card that has little to spare.
+const TIGHT_SLACK: u64 = 16 << 20;
+
+/// How far the heaps may grow for a copy: the slack past twice the copies
+/// alive ([`may_grow`]), and whether one more heap may be made at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Growth {
+    slack: u64,
+    more: bool,
+}
+
+impl Growth {
+    /// [`SLACK`], and new heaps as [`may_grow`] lets them.
+    const USUAL: Growth = Growth { slack: SLACK, more: true };
+
+    /// On a small card whose room under the target was `room` at the last
+    /// look (`crate::cardmem::room`): [`TIGHT_SLACK`], and no new heap with
+    /// none left. No figures (`None`): new heaps as usual.
+    fn small(room: Option<u64>) -> Growth {
+        Growth { slack: TIGHT_SLACK, more: room != Some(0) }
+    }
+
+    /// The device-local heaps' growth now. Takes no look at the card
+    /// (`crate::cardmem::small_card_seen`, `crate::cardmem::room`): copies
+    /// are made under the title's locks.
+    fn of_card() -> Growth {
+        if small_card_slab() && crate::cardmem::small_card_seen() {
+            Growth::small(crate::cardmem::room().1)
+        } else {
+            Growth::USUAL
+        }
+    }
+}
+
+/// Whether a small card's heaps grow by [`Growth::small`]
+/// (`PALMLINE_SMALL_CARD_SLAB`, on unless `0` or `off`).
+fn small_card_slab() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::cardmem::on_unless_off("PALMLINE_SMALL_CARD_SLAB");
+        if !on {
+            tracing::info!("owned copies: a small card's heaps grow as on larger cards (PALMLINE_SMALL_CARD_SLAB=0)");
+        }
+        on
+    })
+}
 
 /// The bytes of copies placed and alive, of the heaps that hold them (with
 /// the one placed in now), and of the heaps being made now. A heap being made
@@ -127,13 +180,14 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+/// `live` bytes of copies alive, `kept` bytes of heaps kept and `slack`
+/// ([`SLACK`], [`TIGHT_SLACK`]).
+fn may_grow(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
 }
 
 /// The heap placed in now, and its next free offset.
@@ -177,6 +231,16 @@ fn place_in<H: Clone>(
     size: u64,
     make: impl FnOnce() -> Option<H>,
 ) -> Option<(H, u64, Placed)> {
+    place_growing(slabs, size, Growth::USUAL, make)
+}
+
+/// [`place_in`], the heaps growing by `growth`.
+fn place_growing<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    growth: Growth,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
     if size == 0 || size > LARGEST {
         return None;
     }
@@ -213,7 +277,7 @@ fn place_in<H: Clone>(
             .kept
             .load(Relaxed)
             .saturating_add(s.counts.reserved.load(Relaxed));
-        if !may_grow(s.counts.live.load(Relaxed), pressure, bytes) {
+        if !growth.more || !may_grow(s.counts.live.load(Relaxed), pressure, bytes, growth.slack) {
             return None;
         }
         s.counts.reserved.fetch_add(HEAP, Relaxed);
@@ -238,7 +302,7 @@ fn place_in<H: Clone>(
             retired.push(now.heap);
         }
     }
-    if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+    if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, growth.slack) {
         return None;
     }
     let Some(heap) = heap else {
@@ -288,12 +352,13 @@ fn shared_enabled() -> bool {
 
 /// A device-local heap and an offset in it, never placed before, for a buffer
 /// of `size` bytes, and the place to keep with the copy; `None` for a copy to
-/// commit on its own (always, with `PALMLINE_COPY_SLAB` off).
+/// commit on its own (always, with `PALMLINE_COPY_SLAB` off). On a small
+/// card the heaps grow less ([`Growth::of_card`]).
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() {
         return None;
     }
-    place_in(&DEFAULT_SLABS, size, make_default)
+    place_growing(&DEFAULT_SLABS, size, Growth::of_card(), make_default)
 }
 
 /// A CPU-visible `WRITE_BACK` L0 heap and an offset in it, never placed before,
@@ -406,6 +471,44 @@ mod tests {
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
         const { assert!(LARGEST <= HEAP / 16) };
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+    }
+
+    #[test]
+    fn a_small_card_grows_by_the_tight_slack_and_not_past_its_target() {
+        const { assert!(TIGHT_SLACK < SLACK) };
+        assert_eq!(Growth::small(None), Growth { slack: TIGHT_SLACK, more: true });
+        assert_eq!(Growth::small(Some(1 << 20)), Growth { slack: TIGHT_SLACK, more: true });
+        assert_eq!(Growth::small(Some(0)), Growth { slack: TIGHT_SLACK, more: false });
+        // With no copy alive a heap of 16 MiB passes the usual slack, not the tight one.
+        assert!(may_grow(0, 0, ALIGN, SLACK));
+        assert!(may_grow(0, 0, ALIGN, TIGHT_SLACK));
+        assert!(may_grow(0, HEAP, ALIGN, SLACK));
+        assert!(!may_grow(0, HEAP, ALIGN, TIGHT_SLACK));
+        // Copies alive let the same heap in either way.
+        assert!(may_grow(HEAP, HEAP, ALIGN, TIGHT_SLACK));
+    }
+
+    #[test]
+    fn past_the_target_the_heap_placed_in_now_still_takes_copies() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let full = Growth::small(Some(0));
+        assert!(place_growing(&slabs, ALIGN, full, || unreachable!()).is_none(), "no heap to place in");
+        let first = place_growing(&slabs, LARGEST, Growth::small(None), || Some(1)).unwrap();
+        let mut rest = Vec::new();
+        for _ in 1..HEAP / LARGEST {
+            rest.push(place_growing(&slabs, LARGEST, full, || unreachable!()).unwrap());
+        }
+        assert!(rest.iter().all(|p| p.0 == 1));
+        assert!(place_growing(&slabs, LARGEST, full, || unreachable!()).is_none(), "the heap is full");
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        assert_eq!(c.reserved.load(Relaxed), 0);
+        drop((first, rest));
+        slabs.lock().unwrap().now = None;
+        assert_eq!(c.kept.load(Relaxed), 0);
     }
 
     #[test]

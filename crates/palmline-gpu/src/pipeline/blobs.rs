@@ -63,6 +63,9 @@ use palmline_core::config::parse_saturating_u128;
 
 #[path = "blobs/backlog.rs"]
 mod backlog;
+#[path = "blobs/faults.rs"]
+mod faults;
+pub(crate) use faults::{DriverFault, key_while};
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -502,8 +505,9 @@ pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
-/// pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
+/// pipeline, since when (`crate::host::now_us`), and the title pipeline key
+/// it is made for (`Pending::key`, [`key_while`]; empty for one of ours).
+static CALLS: Mutex<Vec<(u32, &'static str, String, u64, String)>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
@@ -534,17 +538,29 @@ fn call(what: &'static str, name: &str) -> Call {
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((thread, what, format!("{name} {label}"), since));
+        .push((thread, what, format!("{name} {label}"), since, faults::key_now()));
+    faults::call_begins();
     Call(thread, since, zone)
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        CALLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = calls.iter().position(|c| (c.0, c.3) == (self.0, self.1)) else { return };
+        let (thread, _, name, _, key) = calls.remove(at);
+        drop(calls);
+        faults::call_ends(thread, key, name);
     }
+}
+
+/// The creation calls the driver faulted in ([`faults`]): those running now, and those that
+/// ended within `within_us` of now. For the report of a device removal
+/// (`super::make::removed_after_driver_fault`).
+pub(crate) fn driver_faults(within_us: u64) -> Vec<DriverFault> {
+    faults::driver_faults(within_us, |thread| {
+        let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        calls.iter().find(|c| c.0 == thread).map(|c| (c.4.clone(), c.2.clone()))
+    })
 }
 
 /// For the report when the host device is removed: the pipeline creations
@@ -557,7 +573,7 @@ pub(crate) fn removal_note() -> String {
     if calls.is_empty() {
         text.push_str("no creation running");
     }
-    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
+    for (i, (thread, what, name, since, _)) in calls.iter().enumerate() {
         let _ = write!(
             text,
             "{}{what} of {name} running for {:.1} ms on thread {thread}",

@@ -64,6 +64,12 @@ step when editing such a read.
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## Upper halves of products
+
+Include `high_product.hlsli` and write `high_product(a, b)` for the console's `s_mul_hi_u32` and `v_mul_hi_u32`
+(every division of its programs uses them), not a 64-bit product shifted down: the file says which compiler gets
+that form wrong. A test (`apps/palmline/tests/shader_sources.rs`) keeps 64-bit products out of this folder.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and

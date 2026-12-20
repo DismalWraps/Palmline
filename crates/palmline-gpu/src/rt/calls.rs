@@ -848,6 +848,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 updated,
                 indices: from_indices,
+                versions: Default::default(),
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);

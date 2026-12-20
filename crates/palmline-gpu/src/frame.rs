@@ -270,6 +270,14 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
 /// left of it, then spins to the deadline. What was spent since `from` (the
 /// clock's sample: the frame-wait bookkeeping, a lock, a preemption) is not
 /// waited again.
+/// The sleep of a wait that times out: none for a poll (a zero time-out),
+/// where Windows would give the thread's turn away on `sleep(0)`.
+fn sleep_for_timeout(limit: Duration, sleep: impl FnOnce(Duration)) {
+    if !limit.is_zero() {
+        sleep(limit);
+    }
+}
+
 fn sleep_then_spin(from: Instant, wait: Duration) {
     if wait.is_zero() {
         return;
@@ -331,7 +339,7 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep_for_timeout(limit, std::thread::sleep);
         TIMEOUT
     } else {
         sleep_then_spin(from, wait);
@@ -410,6 +418,15 @@ mod tests {
         assert_eq!(out, [0xa5; 64]);
     }
 
+    /// A poll times out without sleeping; a longer time-out sleeps it out.
+    #[test]
+    fn a_zero_timeout_does_not_sleep() {
+        sleep_for_timeout(Duration::ZERO, |_| panic!("a poll must not sleep"));
+        let limit = Duration::from_millis(5);
+        let mut slept = None;
+        sleep_for_timeout(limit, |duration| slept = Some(duration));
+        assert_eq!(slept, Some(limit));
+    }
 }
 
 #[cfg(test)]

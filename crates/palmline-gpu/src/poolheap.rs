@@ -57,6 +57,9 @@
 //! come to (`crate::cardmem::share_pool_of`), it is decided for a whole
 //! placement at the first host copy asked for in it, so no member of it is
 //! made one way and the next another; with room, nothing else here is used.
+//! Even when the pool shares, the previous frame's scene colour that water
+//! samples (R11G11B10_FLOAT) gets memory of its own by default where the
+//! card has room for it ([`AliasPolicy`]).
 //!
 //! The memory of a texture taken into use holds what the member before it
 //! left: `crate::barriers` gives it zeros where the title's shaders may read
@@ -197,6 +200,14 @@ impl State {
         due
     }
 
+    /// [`State::replace`], and the heaps of every layout it replaced: those due
+    /// for retirement and those still waiting for title objects alike ([`lower`]).
+    fn replace_all(&mut self, placement: u64, live: &[(usize, usize)]) -> (Vec<Heaps>, Vec<Heaps>) {
+        let before = self.replaced.len();
+        let due = self.replace(placement, live);
+        (due, self.replaced[before..].iter().map(|r| r.heaps.clone()).collect())
+    }
+
     fn gone(&mut self, object: usize, address: usize) -> Vec<Heaps> {
         if self.members.get(&address).is_some_and(|m| m.object == object) {
             self.members.remove(&address);
@@ -280,7 +291,9 @@ const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
 const EVICTED: usize = 8;
 const NOT_EVICTED: usize = 9;
-const COUNTS: usize = 10;
+/// Heaps of replaced layouts put at the lowest residency priority ([`lower`]).
+const LOWERED: usize = 10;
+const COUNTS: usize = 11;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -483,14 +496,16 @@ pub(crate) fn replaced_due(now: u64) -> Option<Vec<usize>> {
     if OLDEST.load(Relaxed) >= placement && DUE.load(Relaxed) > now {
         return None;
     }
-    let (due, ended, heaps) = {
+    let (due, ended, heaps, replaced) = {
         let mut g = state();
         let s = g.as_mut()?;
-        let due = s.replace(placement, &crate::regions::pool_ranges());
+        let (due, replaced) = s.replace_all(placement, &crate::regions::pool_ranges());
         let ended = s.ended(left);
         s.publish();
-        (due, ended, s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>())
+        let heaps = s.replaced.iter().filter(|r| r.due <= now).flat_map(|r| r.heaps.iter().map(raw)).collect::<Vec<_>>();
+        (due, ended, heaps, replaced)
     };
+    lower(&replaced);
     retire(due);
     ended.into_iter().for_each(Ended::say);
     (!heaps.is_empty()).then_some(heaps)
@@ -517,6 +532,45 @@ pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
 
 fn raw(heap: &ID3D12Heap) -> usize {
     windows::core::Interface::as_raw(heap) as usize
+}
+
+/// The heaps of layouts the title has just replaced go to the lowest residency
+/// priority (`crate::residency::Priority::Lowest`). The title has let go of the
+/// layout, but its heaps stay alive here while a submission may still use them,
+/// view slots still show what lies in them, or title objects of them are not
+/// released yet ([`Replaced`], [`Waiting`]), and they were at the render targets'
+/// priority. A settings change in the title (its upscaler, its reflections'
+/// quality) replaces a layout of about 1.4 GB at once: on a card of 8 GB, with
+/// both at that priority, the system moved the textures in use off the card
+/// instead, about 28 -> 13 fps until the old heaps went. A priority is a hint
+/// only: what the card still reads is brought back first, nothing is lost.
+/// Under `crate::residency`'s own switch and gate; `PALMLINE_ALIAS_RETIRED_LOW=0`
+/// leaves them where they were.
+fn lower(replaced: &[Heaps]) {
+    if replaced.iter().all(|heaps| heaps.is_empty()) || !crate::residency::enabled() || !retired_low() {
+        return;
+    }
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    for heap in replaced.iter().flat_map(|heaps| heaps.iter()) {
+        crate::residency::set_heap(&host.device, heap, crate::residency::Priority::Lowest);
+        COUNT[LOWERED].fetch_add(1, Relaxed);
+    }
+}
+
+/// Whether [`lower`] is on (`PALMLINE_ALIAS_RETIRED_LOW`: on unless `0`, `off`,
+/// `false` or `no`).
+fn retired_low() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = alias_pool_setting(std::env::var("PALMLINE_ALIAS_RETIRED_LOW").ok().as_deref());
+        tracing::info!(
+            on,
+            tiers_on = crate::residency::enabled(),
+            "alias pool: replaced layouts' heaps at the lowest residency priority (PALMLINE_ALIAS_RETIRED_LOW, under \
+             PALMLINE_RESIDENCY_PRIORITY)"
+        );
+        on
+    })
 }
 
 fn retire(due: Vec<Heaps>) {
@@ -902,6 +956,27 @@ mod replaced_tests {
         assert_eq!(placements(&s).1, [2]);
         assert_eq!((s.replaced[0].looks, s.replaced[0].due), (0, 0));
     }
+
+    /// Every layout a replacement replaces has its heaps lowered, the one still
+    /// waiting for a title object as well as the one due, and each only once.
+    #[test]
+    fn every_replaced_layout_is_lowered_once() {
+        let mut s = with_owner();
+        s.layouts.extend(laid_out(&[(ELSEWHERE, 1), (POOL, 2)]).layouts);
+        let (due, replaced) = s.replace_all(2, &[POOL]);
+        assert_eq!(placements(&s), (vec![2], vec![1, 1]));
+        assert_eq!((due.len(), replaced.len()), (1, 2));
+        assert!(replaced.iter().zip(&s.replaced).all(|(r, own)| Arc::ptr_eq(r, &own.heaps)));
+        assert!(due.iter().all(|d| replaced.iter().any(|r| Arc::ptr_eq(d, r))));
+        assert_eq!(s.waiting.len(), 1);
+        let (due, replaced) = s.replace_all(2, &[POOL]);
+        assert!(due.is_empty() && replaced.is_empty());
+        // Layouts without heaps ask nothing of the device, and count none.
+        let before = COUNT[LOWERED].load(Relaxed);
+        lower(&[]);
+        lower(&[Arc::from(Vec::new())]);
+        assert_eq!(COUNT[LOWERED].load(Relaxed), before);
+    }
 }
 
 /// `resource`, placed in `heap`, holds it until the host destroys it, and
@@ -1030,9 +1105,135 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// Which members keep memory of their own even where the title has them
+/// share a page. Even a whole-page overlap can destroy the previous frame's
+/// R11G11B10_FLOAT scene colour that water samples (blue and cyan
+/// artefacts), so that format is kept apart by default, without turning
+/// sharing off for the rest. The other two limits can only restrict sharing
+/// further.
+///
+/// `PALMLINE_ALIAS_OWN`: the DXGI format numbers kept apart (default `26`;
+/// empty turns just this rule off), `PALMLINE_ALIAS_WHOLE`: formats that
+/// share only where they overlap on every page, `PALMLINE_ALIAS_SHARE_MIN`:
+/// the least fraction of the smaller member's pages two members must share
+/// (default 0).
+#[derive(Clone, Debug)]
+struct AliasPolicy {
+    own: Vec<i32>,
+    whole: Vec<i32>,
+    min: f64,
+    /// The default rule: kept only where the card has room for it
+    /// ([`AliasPolicy::fits`]).
+    automatic: bool,
+}
+
+impl AliasPolicy {
+    fn new(own: Option<&str>, whole: Option<&str>, min: Option<&str>) -> Self {
+        let formats = |text: &str| {
+            text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|v| v.parse::<i32>().ok()).collect()
+        };
+        Self {
+            own: own.map_or_else(|| vec![windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT.0], formats),
+            whole: whole.map_or_else(Vec::new, formats),
+            min: min.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0),
+            automatic: own.is_none(),
+        }
+    }
+
+    /// The policy of this run, read once.
+    fn current() -> &'static Self {
+        static POLICY: std::sync::LazyLock<AliasPolicy> = std::sync::LazyLock::new(|| {
+            AliasPolicy::new(
+                std::env::var("PALMLINE_ALIAS_OWN").ok().as_deref(),
+                std::env::var("PALMLINE_ALIAS_WHOLE").ok().as_deref(),
+                std::env::var("PALMLINE_ALIAS_SHARE_MIN").ok().as_deref(),
+            )
+        });
+        &POLICY
+    }
+
+    /// Which members may share memory (`formats`: each member's; `pages`:
+    /// the title's pages under each; `by_page`: the members on each page):
+    /// two members on one page, unless either is kept apart, or the pages
+    /// they share are too few a part of the smaller one's.
+    fn sharing(&self, formats: &[i32], pages: &[Vec<[usize; 2]>], by_page: &HashMap<[usize; 2], Vec<usize>>) -> Vec<Vec<bool>> {
+        let n = formats.len();
+        let mut shares = vec![vec![false; n]; n];
+        let own: Vec<_> = formats.iter().map(|f| self.own.contains(f)).collect();
+        if self.min == 0.0 && self.whole.is_empty() {
+            // The usual walk over the pages, with no fractions to count.
+            for there in by_page.values() {
+                for &i in there.iter().filter(|&&i| !own[i]) {
+                    for &j in there {
+                        shares[i][j] = i != j && !own[j];
+                    }
+                }
+            }
+            return shares;
+        }
+        let whole: Vec<_> = formats.iter().map(|f| self.whole.contains(f)).collect();
+        let mut counts = vec![0usize; n];
+        for i in 0..n {
+            if own[i] {
+                continue;
+            }
+            counts.fill(0);
+            for page in &pages[i] {
+                for &j in by_page.get(page).into_iter().flatten() {
+                    counts[j] += 1;
+                }
+            }
+            for j in i + 1..n {
+                if own[j] || counts[j] == 0 {
+                    continue;
+                }
+                let smaller = if pages[i].len() <= pages[j].len() { i } else { j };
+                let fraction = counts[j] as f64 / pages[smaller].len() as f64;
+                let min = if whole[i] || whole[j] { 1.0 } else { self.min };
+                if fraction >= min {
+                    shares[i][j] = true;
+                    shares[j][i] = true;
+                }
+            }
+        }
+        shares
+    }
+
+    /// The bytes the rule adds: only the members kept apart can add to the
+    /// heaps, which a layout without the rule has to make as well. (Charging
+    /// the whole pool here would refuse the rule on most cards under 10 GiB.)
+    fn protected_bytes(&self, members: impl Iterator<Item = (i32, u64)>) -> u64 {
+        members.filter_map(|(format, size)| self.own.contains(&format).then_some(size)).sum()
+    }
+
+    /// Whether the card has room for `bytes` more with the streamed
+    /// textures' reserve kept; always for a rule the player set.
+    fn fits(&self, memory: Option<crate::cardmem::Figures>, bytes: u64) -> bool {
+        !self.automatic || memory.is_some_and(|f| bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve()))
+    }
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
-/// `members` (module comment).
+/// `members` (module comment): with the members of [`AliasPolicy`] kept
+/// apart, or, where the default rule finds no room or no heap, without.
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
+    let policy = AliasPolicy::current();
+    match try_layout(members, range, placement, policy) {
+        Err(Why::NoHeap)
+            if policy.automatic && members.range(range.0..range.1).any(|(_, m)| policy.own.contains(&m.desc.Format.0)) =>
+        {
+            // Again before any place is published: never every member in
+            // memory of its own on a small card for the sake of the rule.
+            tracing::info!("alias pool: laid out again without keeping R11G11B10 members apart");
+            let without = AliasPolicy { own: Vec::new(), automatic: false, ..policy.clone() };
+            try_layout(members, range, placement, &without)
+        }
+        result => result,
+    }
+}
+
+/// [`lay_out`] under `policy`.
+fn try_layout(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64, policy: &AliasPolicy) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
     // (The pages come in address order.)
@@ -1060,15 +1261,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    // The title's pages under each of `ones`.
+    let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
     for (&address, m) in members.range(range.0..range.1) {
         // One the title gave no pages has no memory of the pool's.
-        let mut any = false;
-        for page in under(address, m.end) {
-            by_page.entry(page).or_default().push(ones.len());
-            any = true;
-        }
-        if !any {
+        let here: Vec<[usize; 2]> = under(address, m.end).collect();
+        if here.is_empty() {
             continue;
+        }
+        for &page in &here {
+            by_page.entry(page).or_default().push(ones.len());
         }
         let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
@@ -1088,11 +1290,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             )
         };
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        pages_of.push(here);
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
     // The figure [`crate::cardmem::share_pool_of`] goes by, for every run:
     // read once, so the line states the budget the decision was made on.
-    let budget = crate::cardmem::figures().map(|f| f.budget);
+    let memory = crate::cardmem::figures();
+    let budget = memory.map(|f| f.budget);
     let said = format!(
         "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB)",
         ones.len(),
@@ -1104,14 +1308,18 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         tracing::info!("{said}: not shared, the card has room for it");
         return Err(Why::Room);
     };
-    let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
-    for there in by_page.values() {
-        for &i in there {
-            for &j in there {
-                shares[i][j] = i != j;
-            }
-        }
+    // The members kept apart ([`AliasPolicy`]): by the default rule only
+    // where the card has room for what they add.
+    let protected = policy.protected_bytes(ones.iter().map(|o| (o.desc.Format.0, o.size)));
+    if protected != 0 && !policy.fits(memory, protected) {
+        tracing::info!(
+            "{said}: no room for {} MB of R11G11B10 members kept apart with the streamed textures' reserve",
+            protected >> 20
+        );
+        return Err(Why::NoHeap);
     }
+    let formats: Vec<i32> = ones.iter().map(|o| o.desc.Format.0).collect();
+    let shares = policy.sharing(&formats, &pages_of, &by_page);
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
     // with it.
@@ -1194,7 +1402,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
     LAST[2].store(held, Relaxed);
-    tracing::info!("{said}: shared in {} MB of {} heap(s), {why}", held >> 20, heaps.len());
+    tracing::info!(
+        "{said}: shared in {} MB of {} heap(s), {why}; kept apart: formats {:?}, {} MB",
+        held >> 20,
+        heaps.len(),
+        policy.own,
+        protected >> 20
+    );
     let places = ones
         .iter()
         .enumerate()
@@ -1258,6 +1472,85 @@ fn alias_pool_setting(value: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
+mod alias_policy_tests {
+    use super::{AliasPolicy, HashMap};
+    use crate::cardmem::{Figures, Shared};
+
+    /// The sharing of four members: the first two share all their pages,
+    /// the third one of them, the last none.
+    fn shares_of(policy: &AliasPolicy) -> Vec<Vec<bool>> {
+        let pages = vec![vec![[0, 1], [0, 2]], vec![[0, 1], [0, 2]], vec![[0, 2], [0, 3]], vec![[1, 2]]];
+        let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+        for (i, here) in pages.iter().enumerate() {
+            for &page in here {
+                by_page.entry(page).or_default().push(i);
+            }
+        }
+        policy.sharing(&[26, 10, 28, 28], &pages, &by_page)
+    }
+
+    #[test]
+    fn the_water_colour_shares_with_nothing_by_default() {
+        let policy = AliasPolicy::new(None, None, None);
+        assert_eq!(policy.own, [26]);
+        assert!(policy.automatic);
+        let shares = shares_of(&policy);
+        assert!(shares[0].iter().all(|&v| !v));
+        assert!(shares.iter().all(|row| !row[0]));
+        assert!(shares[1][2] && shares[2][1]);
+        assert!(shares[3].iter().all(|&v| !v));
+    }
+
+    #[test]
+    fn an_empty_list_shares_as_the_title_does_and_a_list_set_replaces_the_default() {
+        let shares = shares_of(&AliasPolicy::new(Some(""), None, None));
+        assert!(shares[0][1] && shares[0][2] && shares[1][2]);
+        assert!((0..4).all(|i| !shares[i][i]));
+        assert!(shares[3].iter().all(|&v| !v));
+        let policy = AliasPolicy::new(Some("10, 28  invalid"), Some("26"), None);
+        assert_eq!(policy.own, [10, 28]);
+        assert!(!policy.automatic);
+        assert!(shares_of(&policy).iter().flatten().all(|&v| !v));
+        let forced = shares_of(&AliasPolicy::new(Some("26"), Some("26"), Some("0")));
+        assert!(!forced[0][1] && forced[1][2]);
+    }
+
+    #[test]
+    fn whole_formats_and_the_least_fraction_go_by_the_titles_pages() {
+        let shares = shares_of(&AliasPolicy::new(Some(""), Some("26"), None));
+        assert!(shares[0][1] && !shares[0][2] && shares[1][2]);
+        for (setting, partial) in [("0.5", true), ("0.51", false), ("2", false), ("-1", true), ("NaN", true)] {
+            let shares = shares_of(&AliasPolicy::new(Some(""), None, Some(setting)));
+            assert!(shares[0][1], "{setting}");
+            assert_eq!(shares[0][2], partial, "{setting}");
+            assert_eq!(shares[1][2], partial, "{setting}");
+            assert!(shares[3].iter().all(|&v| !v), "{setting}");
+        }
+    }
+
+    #[test]
+    fn the_default_rule_keeps_the_streamed_textures_reserve_on_an_eight_gib_card() {
+        let auto = AliasPolicy::new(None, None, None);
+        let memory =
+            Figures { budget: 7 << 30, system: 8 << 30, used: 4 << 30, commit_room: u64::MAX, small: true, shared: Shared::NONE };
+        let room = memory.target() - memory.used - memory.reserve();
+        // Only the members kept apart are charged, never the whole pool.
+        let members = [(28, 2 << 30), (26, 32 << 20), (10, 1 << 30), (26, 16 << 20)];
+        let protected = auto.protected_bytes(members.into_iter());
+        assert_eq!(protected, 48 << 20);
+        assert!(protected <= room);
+        assert!(auto.fits(Some(memory), protected));
+        assert!(!auto.fits(Some(memory), members.iter().map(|m| m.1).sum()));
+        assert!(auto.fits(Some(memory), room));
+        assert!(!auto.fits(Some(memory), room + 1));
+        assert!(!auto.fits(Some(Figures { used: 8 << 30, ..memory }), 1));
+        assert!(!auto.fits(None, 1));
+        // A list the player set holds whatever the card.
+        assert!(AliasPolicy::new(Some("26"), None, None).fits(None, 1));
+    }
+}
+
+#[cfg(test)]
 mod alias_pool_residency_tests {
     use super::alias_pool_setting;
 
@@ -1283,7 +1576,8 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}, replaced layouts evicted {}, evictions skipped or failed {}",
+         pages' table was busy {}, heaps refused {}, replaced layouts evicted {}, evictions skipped or failed {}, heaps of \
+         replaced layouts put at the lowest residency priority {}",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -1298,5 +1592,6 @@ pub(crate) fn report() {
         c[NO_HEAP],
         c[EVICTED],
         c[NOT_EVICTED],
+        c[LOWERED],
     );
 }

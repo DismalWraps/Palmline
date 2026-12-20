@@ -364,7 +364,10 @@ fn carry_out(menu: &mut Menu, effects: Vec<Effect>) -> bool {
             Effect::SetBuiltin { id, on } => set_builtin(&id, on),
             // The car radio's: at once, kept in the settings menu's file when this call returns.
             Effect::SetSetting { mod_id, key, value, .. } if mod_id == RADIO => {
-                set_radio(&key, value.as_str().unwrap_or_default());
+                // A note (the DJ line heard) is no warning: shown, not logged as one.
+                if let Some(note) = set_radio(&key, value.as_str().unwrap_or_default()) {
+                    menu.set_note(note);
+                }
                 None
             }
             // The achievements' likewise.
@@ -717,11 +720,153 @@ fn radio_settings() -> Vec<SettingItem> {
     row(crate::radio::KEY, "key", names, chosen_key, default_key);
     let plays = vec![t("modmenu.radio.game_radio.off"), t("modmenu.radio.game_radio.any")];
     row(crate::radio::GAME_RADIO, "game_radio", plays, usize::from(w.any), 0);
+    out.extend(dj_settings(&heading, &w));
     out
 }
 
-/// A car radio setting changed on the Mod settings page to the choice `text`.
-fn set_radio(key: &str, text: &str) {
+/// The spoken DJ's choices of a station: off, on in the game's language, English, German.
+fn dj_choice_texts() -> Vec<String> {
+    vec![t("modmenu.radio.dj_voice.off"), t("modmenu.radio.dj_voice.auto"), "English".to_owned(), "Deutsch".to_owned()]
+}
+
+/// The kinds of line the preview row plays.
+const PREVIEW_KINDS: [(palmline_radio::lines::Kind, &str); 3] = [
+    (palmline_radio::lines::Kind::Intro, "modmenu.radio.preview.intro"),
+    (palmline_radio::lines::Kind::Back, "modmenu.radio.preview.back"),
+    (palmline_radio::lines::Kind::Ident, "modmenu.radio.preview.ident"),
+];
+
+/// The preview row's key (not kept: a change plays a line).
+const PREVIEW_KEY: &str = "radio_dj_preview";
+
+/// The spoken DJ's rows under the car radio's: how far its lines are (or why
+/// it cannot speak), whether each station's DJ speaks, the voice of each
+/// language, how far the songs go down under it, and a row that plays a line.
+fn dj_settings(heading: &str, w: &crate::radio::Wanted) -> Vec<SettingItem> {
+    use palmline_modhost::menu::{own_choice, own_info};
+    use palmline_radio::speech::Choice;
+    let Some(d) = crate::radio::dj_status() else { return Vec::new() };
+    let duck_db = w.duck_db;
+    let mut out = Vec::new();
+    let any_on = d.stations.iter().any(|(_, c)| *c != Choice::Off);
+    let state = if !d.piper_found {
+        palmline_core::i18n::format("modmenu.radio.speech.no_piper", &[&d.piper.display()])
+    } else if !any_on {
+        t("modmenu.radio.speech.off_all")
+    } else {
+        let p = d.progress.clone().unwrap_or_default();
+        let ready = palmline_core::i18n::format("modmenu.radio.speech.ready", &[&p.ready, &p.wanted.max(p.ready)]);
+        match p.problem {
+            Some(why) => format!("{ready}; {why}"),
+            None => ready,
+        }
+    };
+    let about = palmline_core::i18n::format("modmenu.radio.speech.about", &[&d.piper.display(), &d.voices_dir.display()]);
+    out.push(own_info(RADIO, heading, "radio_speech", t("modmenu.radio.speech"), about, state));
+    let choices = dj_choice_texts();
+    for (name, choice) in &d.stations {
+        let label = palmline_core::i18n::format("modmenu.radio.dj_voice", &[&clip_name(name)]);
+        let at = Choice::ALL.iter().position(|c| c == choice).unwrap_or(0);
+        let key = crate::radio::dj_key(name);
+        out.push(match fixed_by(crate::radio::DJ_VOICE.0).filter(|_| d.fixed_all) {
+            Some(why) => own_info(RADIO, heading, &key, label, why, choices[at].clone()),
+            None => own_choice(RADIO, heading, &key, label, t("modmenu.radio.dj_voice.about"), choices.clone(), at, 0),
+        });
+    }
+    for (i, (which, label)) in [(crate::radio::VOICE_EN, "modmenu.radio.voice_en"), (crate::radio::VOICE_DE, "modmenu.radio.voice_de")]
+        .into_iter()
+        .enumerate()
+    {
+        let (names, chosen) = &d.voices[i];
+        let row = if names.is_empty() {
+            let none = palmline_core::i18n::format("modmenu.radio.voice.none", &[&d.voices_dir.display()]);
+            own_info(RADIO, heading, which.1, t(label), t("modmenu.radio.voice.about"), none)
+        } else if let Some(why) = fixed_by(which.0) {
+            own_info(RADIO, heading, which.1, t(label), why, chosen.clone().unwrap_or_default())
+        } else {
+            let at = chosen.as_ref().and_then(|c| names.iter().position(|n| n == c)).unwrap_or(0);
+            own_choice(RADIO, heading, which.1, t(label), t("modmenu.radio.voice.about"), names.clone(), at, 0)
+        };
+        out.push(row);
+    }
+    let ducks: Vec<u32> = (palmline_radio::DUCK_LEAST..=palmline_radio::DUCK_MOST).collect();
+    let duck_texts: Vec<String> = ducks.iter().map(|d| duck_text(*d)).collect();
+    let at = |v: u32| ducks.iter().position(|&x| x == v).unwrap_or(0);
+    let (label, about) = (t("modmenu.radio.duck"), t("modmenu.radio.duck.about"));
+    out.push(match fixed_by(crate::radio::DUCK.0) {
+        Some(why) => own_info(RADIO, heading, crate::radio::DUCK.1, label, why, duck_text(duck_db)),
+        None => own_choice(RADIO, heading, crate::radio::DUCK.1, label, about, duck_texts, at(duck_db), at(palmline_radio::DUCK_DB)),
+    });
+    let fx_texts = dj_fx_texts();
+    let (label, about) = (t("modmenu.radio.dj_fx"), t("modmenu.radio.dj_fx.about"));
+    let chosen = usize::from(w.dj_fx);
+    out.push(match fixed_by(crate::radio::DJ_FX.0) {
+        Some(why) => own_info(RADIO, heading, crate::radio::DJ_FX.1, label, why, fx_texts[chosen].clone()),
+        None => own_choice(RADIO, heading, crate::radio::DJ_FX.1, label, about, fx_texts, chosen, 1),
+    });
+    if any_on {
+        let kinds: Vec<String> = PREVIEW_KINDS.iter().map(|(_, k)| t(k)).collect();
+        let (label, about) = (t("modmenu.radio.preview"), t("modmenu.radio.preview.about"));
+        out.push(own_choice(RADIO, heading, PREVIEW_KEY, label, about, kinds, 0, 0));
+    }
+    out
+}
+
+/// The broadcast sound's choices: off, on.
+fn dj_fx_texts() -> Vec<String> {
+    vec![t("modmenu.radio.dj_fx.off"), t("modmenu.radio.dj_fx.on")]
+}
+
+fn duck_text(db: u32) -> String {
+    palmline_core::i18n::format("modmenu.radio.duck.value", &[&db])
+}
+
+/// A station's name cut for a row's label.
+fn clip_name(name: &str) -> String {
+    const MOST: usize = 28;
+    if name.chars().count() <= MOST {
+        return name.to_owned();
+    }
+    let mut s: String = name.chars().take(MOST - 3).collect();
+    s.push_str("...");
+    s
+}
+
+/// A car radio setting changed on the Mod settings page to the choice `text`; the note to show, if any.
+fn set_radio(key: &str, text: &str) -> Option<String> {
+    use palmline_radio::lines::Lang;
+    use palmline_radio::speech::Choice;
+    if key == PREVIEW_KEY {
+        let kind = PREVIEW_KINDS.iter().find(|(_, k)| t(k) == text).map(|(kind, _)| *kind)?;
+        return Some(crate::radio::preview(kind));
+    }
+    if key.starts_with(crate::radio::DJ_STATION) {
+        let d = crate::radio::dj_status()?;
+        let (name, _) = d.stations.iter().find(|(n, _)| crate::radio::dj_key(n) == key)?;
+        let at = dj_choice_texts().iter().position(|c| c == text)?;
+        crate::radio::set_dj_voice(name, Choice::ALL[at]);
+        return None;
+    }
+    match key {
+        k if k == crate::radio::VOICE_EN.1 => crate::radio::set_voice(Lang::En, text),
+        k if k == crate::radio::VOICE_DE.1 => crate::radio::set_voice(Lang::De, text),
+        k if k == crate::radio::DUCK.1 => {
+            if let Some(db) = (palmline_radio::DUCK_LEAST..=palmline_radio::DUCK_MOST).find(|&d| duck_text(d) == text) {
+                crate::radio::set_duck(db);
+            }
+        }
+        k if k == crate::radio::DJ_FX.1 => {
+            if let Some(at) = dj_fx_texts().iter().position(|c| c == text) {
+                crate::radio::set_dj_fx(at == 1);
+            }
+        }
+        _ => set_radio_basic(key, text),
+    }
+    None
+}
+
+/// A car radio setting of the first rows changed to the choice `text`.
+fn set_radio_basic(key: &str, text: &str) {
     match key {
         k if k == crate::radio::VOLUME.1 => {
             if let Ok(v) = text.trim_end_matches('%').parse() {

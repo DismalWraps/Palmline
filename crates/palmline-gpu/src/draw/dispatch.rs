@@ -56,6 +56,12 @@ impl State {
             list.draw_counts.dropped();
             return;
         }
+        // A held ray-tracing dispatch: its outputs filled with fallbacks, it does not run.
+        if crate::rt::take_fill(list) {
+            self.host_compute_lost();
+            list.draw_counts.dropped();
+            return;
+        }
         // A listed program's dispatch waits for earlier compute UAV access
         // (`crate::exposure_barrier`, Intel cards by default).
         crate::exposure_barrier::before(list, p);
@@ -114,7 +120,8 @@ impl State {
         // Without host ray tracing: the stand-in for the indirect light after the programs it
         // follows (`crate::ambient`).
         let gps = crate::gps_line::wanted();
-        if crate::ambient::on() || gps {
+        let dof = crate::custom_dof::wanted();
+        if crate::ambient::on() || gps || dof {
             let role = p.stages.first().and_then(|s| crate::ambient::role_of(&s.shader));
             if crate::ambient::on()
                 && let Some(role) = role
@@ -126,6 +133,24 @@ impl State {
             if gps && role == Some(crate::ambient::Role::Resolve) {
                 self.gps_line(list);
             }
+            // Our depth of field (`crate::custom_dof`) keeps the same depth in metres.
+            if dof && role == Some(crate::ambient::Role::Resolve) {
+                self.custom_dof(list);
+            }
+        }
+    }
+
+    /// The depth of field of ours: the depth in metres and the Auto focus
+    /// kept after the title's resolve of the screen probes' light, from the
+    /// depth in the dispatch's tables (`crate::custom_dof`).
+    fn custom_dof(&mut self, list: &HostList) {
+        let roots = &self.compute;
+        let view = |(slot, dword): (u8, u32)| match roots.get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
+            _ => None,
+        };
+        if crate::custom_dof::after_resolve(list, view) {
+            self.after_foreign(list);
         }
     }
 

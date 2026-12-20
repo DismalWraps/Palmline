@@ -110,12 +110,24 @@ fn sources_holds_every_source_but_the_data_entries_once() {
 fn only_modules_declared_for_tests_are_left_out() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let sources = palmline_shader::sources();
-    for name in ["emit/buffer_tests.rs", "emit/mesh_tests.rs", "emit/intel_tests.rs"] {
+    for name in [
+        "emit/buffer_tests.rs",
+        "emit/mesh_tests.rs",
+        "emit/intel_tests.rs",
+        "emit/bitcode/mesh_compute/gpu_tests.rs",
+    ] {
         assert!(test_only(&src, name), "{name}");
         let tests = std::fs::read_to_string(src.join(name)).unwrap();
         assert!(!sources.iter().any(|s| *s == tests), "{name} in the translator's key");
     }
-    for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
+    for name in [
+        "emit/lower.rs",
+        "emit/mod.rs",
+        "lib.rs",
+        "emit/bitcode/opt.rs",
+        "emit/bitcode/mesh_compute.rs",
+        "emit/mesh_link.rs",
+    ] {
         assert!(!test_only(&src, name), "{name}");
     }
 }

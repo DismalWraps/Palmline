@@ -1,5 +1,6 @@
 //! Pipelines the title creates during its world's load, kept resident up
-//! to a cap, in a window that opens when the menu's hold ends.
+//! to a cap, in a window that opens when the menu's hold ends or the title
+//! begins to build its render phases, whichever comes first.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -37,9 +38,8 @@ pub(super) fn world_load_cap(headroom_bytes: Option<u64>) -> usize {
         .map_or(WORLD_LOAD_FLOOR, |(_, cap)| *cap)
 }
 
-/// [`world_load_cap`] as read when the hold ended ([`note_hold_ended`]); the
-/// floor until then, so a creation that sees the window open before it sees
-/// this store is bounded by the floor.
+/// [`world_load_cap`] as read once, when the world-load window first opened
+/// ([`note_hold_ended`]); the floor until then.
 pub(super) static WORLD_LOAD_CAP: AtomicUsize = AtomicUsize::new(WORLD_LOAD_FLOOR);
 
 /// The world load's places held now ([`mark_for_world_load`]), the
@@ -165,22 +165,53 @@ pub(super) fn battlemage_defaults_apply_only_when_unset() {
 /// so only then can [`PHASES_DONE`] close the world-load window.
 pub(super) static PHASES_HOOKED: AtomicBool = AtomicBool::new(false);
 
-/// When (host ms) the menu's hold ended; 0 while it has not.
+/// When (host ms) the world-load window first opened ([`note_hold_ended`]);
+/// 0 while it has not.
 pub(super) static HOLD_ENDED_MS: AtomicU64 = AtomicU64::new(0);
 
-/// The longest the world-load window stays open after the hold, in case the
-/// render phases are never built (a title left at its menu).
+/// The longest the world-load window stays open after the hold while the
+/// title sits at its menu, in case the render phases are never built. Once
+/// their build begins ([`IN_PHASES_CREATE`]) the window is open until it
+/// ends, however long the menu took.
 pub(super) const WORLD_LOAD_WINDOW_MS: u64 = 600_000;
 
-/// The menu's hold ended: sets the world load's cap for the commit headroom
-/// now ([`world_load_cap`]) and opens the world-load window
-/// ([`in_world_load`]). Neither unless `PALMLINE_KEEP_WORLD_LOAD` is on.
+/// Opens the world-load window ([`in_world_load`]), once: sets the world
+/// load's cap for the commit headroom now ([`world_load_cap`]) and the time
+/// it opened. Called where the menu's hold ends, where the menu gets its
+/// input early, and where the render phases' build begins
+/// ([`render_phases_begin`]); the first wins, so the cap is written once
+/// before any creation can see the window open. Neither unless
+/// `PALMLINE_KEEP_WORLD_LOAD` is on.
 pub(super) fn note_hold_ended() {
-    if keep_world_load() {
+    if !keep_world_load() {
+        return;
+    }
+    static OPEN: std::sync::Once = std::sync::Once::new();
+    OPEN.call_once(|| {
         let cap = world_load_cap(SystemCommit::sample().map(|c| c.headroom()));
         WORLD_LOAD_CAP.store(cap, Ordering::Relaxed);
-        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
-    }
+        // Release: pairs with the Acquire load in `world_load_now`, so a
+        // creation that sees the window open sees this cap.
+        HOLD_ENDED_MS.store(crate::host::now_ms().max(1), Ordering::Release);
+    });
+}
+
+/// From the start of the title's render-phase build ([`render_phases_begin`])
+/// until every pipeline it created is made ([`super::wait_until_all_made`]):
+/// the world's load is on whether or not the hold has ended, and however
+/// long ago it did.
+pub(super) static IN_PHASES_CREATE: AtomicBool = AtomicBool::new(false);
+
+/// Called as the title begins `frame_render_phases_create`, before it creates
+/// the pipelines of its render phases: opens the world-load window if it is
+/// not open yet ([`note_hold_ended`]) and keeps it open until the build is
+/// over. Not [`crate::pipeline::begin_render_phases`], which is called at the
+/// same place for the prefetch.
+pub(crate) fn render_phases_begin() {
+    note_hold_ended();
+    // Release: pairs with the Acquire load in `world_load_now`, so every
+    // creation in the build sees the cap `note_hold_ended` wrote.
+    IN_PHASES_CREATE.store(true, Ordering::Release);
 }
 
 /// Called when the detour of the title's render-phase build is placed.
@@ -195,10 +226,39 @@ pub(crate) fn render_phases_built() -> bool {
     !PHASES_HOOKED.load(Ordering::Acquire) || super::hold::PHASES_DONE.load(Ordering::Relaxed)
 }
 
+/// Whether a creation made now is kept for the world's load: the switch is
+/// on, it is no compute pipeline, and [`in_world_load`] holds now.
+pub(super) fn world_load_now(computes: bool) -> bool {
+    keep_world_load()
+        && !computes
+        && in_world_load(
+            PHASES_HOOKED.load(Ordering::Relaxed),
+            super::hold::holding_input(),
+            // Acquire: pairs with the Release stores in `render_phases_begin`
+            // and `note_hold_ended`, so the cap is seen before marking.
+            IN_PHASES_CREATE.load(Ordering::Acquire),
+            super::hold::PHASES_DONE.load(Ordering::Relaxed),
+            HOLD_ENDED_MS.load(Ordering::Acquire),
+            crate::host::now_ms(),
+        )
+}
+
 /// Whether a creation now falls in the world's load: the render-phase
-/// detour is placed, the hold is over, the phases are not built yet, and
-/// the hold ended less than [`WORLD_LOAD_WINDOW_MS`] ago. Without the
-/// detour nothing would close the window, so it never opens.
-pub(super) fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64, now_ms: u64) -> bool {
-    hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
+/// detour is placed, the phases are not built yet, and either their build
+/// has begun (`in_phases_create`) or the hold is over and ended less than
+/// [`WORLD_LOAD_WINDOW_MS`] ago. Without the detour nothing would close the
+/// window, so it never opens.
+pub(super) fn in_world_load(
+    hooked: bool,
+    hold: bool,
+    in_phases_create: bool,
+    phases_done: bool,
+    hold_ended_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !hooked || phases_done {
+        return false;
+    }
+    in_phases_create
+        || (!hold && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS)
 }

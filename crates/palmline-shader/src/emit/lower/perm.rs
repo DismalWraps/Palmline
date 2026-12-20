@@ -913,6 +913,153 @@ mod tests {
             }
         }
 
+        /// A compute program whose lanes each read (`v_movrels_b32 v6, v2`)
+        /// or write (`v_movreld_b32 v2, v6`) register `v2 + (lane & 3)`
+        /// through the console compiler's waterfall loop over M0: per pass
+        /// the first lane's index (`v_readfirstlane_b32 s22, v1`), the lanes
+        /// with that index (`v_cmp_eq_u32`, `s_and_saveexec_b32`), M0 from
+        /// it, the move, then the other lanes again. Out: `v6` (a read) or
+        /// `v2 + v3 + v4 + v5` (a write of 50 over 10..13), a dword a lane.
+        fn movrel_waterfall_program(write: bool) -> NativeProgram {
+            const VCC_LO: u8 = 106;
+            const EXEC_LO: u8 = 126;
+            const M0: u8 = 124;
+            let v_cmp_eq_u32 = |src0: u16, vsrc1: u8| -> u32 {
+                0x7C00_0000 | (0xC2 << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+            };
+            let s_and_saveexec_b32 = |sdst: u8, src0: u8| -> u32 {
+                0xBE80_0000 | ((sdst as u32) << 16) | (0x3C << 8) | (src0 as u32)
+            };
+            let s_xor_b32 = |sdst: u8, src0: u8, src1: u8| -> u32 {
+                0x8000_0000 | (0x12 << 23) | ((sdst as u32) << 16) | ((src1 as u32) << 8) | (src0 as u32)
+            };
+            let s_cbranch_execnz = |rel_dwords: i16| -> u32 { 0xBF80_0000 | (9 << 16) | (rel_dwords as u16) as u32 };
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.push(vop2(0x1B, 1, 128 + 3, 0)); // v_and_b32 v1, 3, v0
+            for (r, value) in (2u8..6).zip(10u16..) {
+                words.push(vop1(0x01, r, 128 + value)); // v_mov_b32 v<r>, <value>
+            }
+            words.push(vop1(0x01, 6, 128 + 50)); // v_mov_b32 v6, 50
+            words.push(s_mov_b32(20, EXEC_LO));
+            let loop_start = words.len();
+            words.push(vop1(0x02, 22, vgpr(1))); // v_readfirstlane_b32 s22, v1
+            words.push(v_cmp_eq_u32(sgpr(22), 1)); // v_cmp_eq_u32 vcc_lo, s22, v1
+            words.push(s_and_saveexec_b32(21, VCC_LO));
+            words.push(s_mov_b32(M0, 22));
+            words.push(if write {
+                vop1(0x42, 2, vgpr(6)) // v_movreld_b32 v2, v6
+            } else {
+                vop1(0x43, 6, vgpr(2)) // v_movrels_b32 v6, v2
+            });
+            words.push(s_xor_b32(EXEC_LO, EXEC_LO, 21));
+            let rel = -((words.len() + 1 - loop_start) as i16);
+            words.push(s_cbranch_execnz(rel));
+            words.push(s_mov_b32(EXEC_LO, 20));
+            let out = if write {
+                words.push(vop2(0x25, 7, vgpr(2), 3)); // v_add_nc_u32 v7, v2, v3
+                words.push(vop2(0x25, 7, vgpr(4), 7)); // v_add_nc_u32 v7, v4, v7
+                words.push(vop2(0x25, 7, vgpr(5), 7)); // v_add_nc_u32 v7, v5, v7
+                7
+            } else {
+                6
+            };
+            words.push(vop2(0x1A, 1, 130, 0)); // v_lshlrev_b32 v1, 2, v0
+            words.extend([0xE070_1000, 0x8002_0000 | out << 8 | 1, S_ENDPGM]);
+            NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 0,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        }
+
+        /// With `PALMLINE_MOVREL_WATERFALL` as `on`: the loop's tracked
+        /// waterfall and the translation.
+        fn movrel_waterfall(write: bool, on: bool) -> (resource::Waterfall, HostShader) {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    resource::TEST_MOVREL_WATERFALL.set(None);
+                }
+            }
+            let _reset = Reset;
+            resource::TEST_MOVREL_WATERFALL.set(Some(on));
+            let native = movrel_waterfall_program(write);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            (res.waterfall, lower_validated(native))
+        }
+
+        /// The loop over M0 is proven (its compare holds in every lane, its
+        /// first-lane read is the lane's own) where the switch is on and left
+        /// as it stands where it is off, for a read and a write through M0.
+        #[test]
+        fn movrel_waterfall_is_proven_only_with_the_switch() {
+            for write in [false, true] {
+                let (on, on_shader) = movrel_waterfall(write, true);
+                assert_eq!(on.movrel.len(), 1, "write {write}: one loop proven");
+                assert_eq!(on.compares.len(), 1, "write {write}: its compare");
+                assert_eq!(on.reads.len(), 1, "write {write}: its first-lane read");
+                assert!(on.loads.is_empty());
+                let (off, off_shader) = movrel_waterfall(write, false);
+                assert_eq!(off, resource::Waterfall::default(), "write {write}: nothing proven when off");
+                assert_ne!(on_shader.dxil, off_shader.dxil, "write {write}: the proof changes the translation");
+            }
+        }
+
+        /// Run once per lane, the loop gives every lane its own register, as
+        /// the loop that runs a pass per index does.
+        #[test]
+        fn movrel_waterfall_gives_each_lane_its_own_register() {
+            for on in [true, false] {
+                let (_, read) = movrel_waterfall(false, on);
+                let want: Vec<u32> = (0..64).map(|t| 10 + (t & 3)).collect();
+                run_cases(&read, &[[0; 4]], 64, |backend, _, got| {
+                    assert_eq!(got, want.as_slice(), "{backend} read, switch {on}");
+                });
+                let (_, write) = movrel_waterfall(true, on);
+                // Each lane's write of 50 stands in for its own register only.
+                let want: Vec<u32> = (0..64).map(|t| 10 + 11 + 12 + 13 - (10 + (t & 3)) + 50).collect();
+                run_cases(&write, &[[0; 4]], 64, |backend, _, got| {
+                    assert_eq!(got, want.as_slice(), "{backend} write, switch {on}");
+                });
+            }
+        }
+
         #[test]
         fn indexed_read_empty_range_for_unavailable_base_vgpr_returns_zero() {
             let cs_program = |src_vgpr: u8, vgprs: u16| {

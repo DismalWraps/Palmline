@@ -23,6 +23,7 @@
 // the title's area, which is not traced.
 // The walk's scratch registers that reach code after X keep their root-skip values (at the walk).
 #include "view_heap_layout.hlsli"
+#include "high_product.hlsli"
 
 static uint _4179;
 static bool _18858;
@@ -1790,7 +1791,7 @@ void comp_main()
                     {
                         uint _2047 = min(asuint(asfloat(_54.Load<uint>((_1953 >> 2u) * 4 + 0))), NULL_SLOT);
                         uint _2063 = min(asuint(asfloat(_54.Load<uint>((_1966 >> 2u) * 4 + 0))), NULL_SLOT);
-                        precise float _2074 = 0.0039215688593685626983642578125f * float((asuint(asfloat(heap_srv_raw(_2063).Load<uint>(shifted(_2063, (min((((asuint(asfloat(heap_srv_raw(_2047).Load<uint>((min(((_704 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0)))) >> 24u) & 255u);
+                        precise float _2074 = 0.0039215688593685626983642578125f * float((asuint(asfloat(heap_srv_raw(_2063).Load<uint>(shifted(_2063, (min((((asuint(asfloat(heap_srv_raw(_2047).Load<uint>(shifted(_2047, (min(((_704 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0)))) >> 24u) & 255u);
                         _2077 = asuint(_2074);
                     }
                     else
@@ -2342,7 +2343,7 @@ void comp_main()
                             {
                                 uint _2747 = min(asuint(asfloat(_54.Load<uint>((_1953 >> 2u) * 4 + 0))), NULL_SLOT);
                                 uint _2763 = min(asuint(asfloat(_54.Load<uint>((_1966 >> 2u) * 4 + 0))), NULL_SLOT);
-                                _2775 = (1u == (1u & (asuint(asfloat(heap_srv_raw(_2763).Load<uint>(shifted(_2763, (min((((asuint(asfloat(heap_srv_raw(_2747).Load<uint>((min(((_704 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0)))) >> 20u))) ? 4294967295u : 0u;
+                                _2775 = (1u == (1u & (asuint(asfloat(heap_srv_raw(_2763).Load<uint>(shifted(_2763, (min((((asuint(asfloat(heap_srv_raw(_2747).Load<uint>(shifted(_2747, (min(((_704 * 48u) + 12u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) * 32u) + 24u), 2147483584u) >> 2u) * 4 + 0)))) >> 20u))) ? 4294967295u : 0u;
                             }
                             else
                             {
@@ -3727,7 +3728,7 @@ void comp_main()
                 precise float _15729 = 4294966784.0f * _15723;
                 float _15733 = mad(_15722, _15718, _15728);
                 uint _15736 = WaveReadLaneFirst(uint((_15723 == 0.0f) ? 0.0f : _15729));
-                uint _15748 = uint((uint64_t(_15697) * uint64_t(_15736 + uint((uint64_t(_15736) * uint64_t((~_135) * _15736)) >> 32ull))) >> 32ull);
+                uint _15748 = high_product(_15697, _15736 + high_product(_15736, (~_135) * _15736));
                 uint _15750 = _15697 - (_15748 * _15711);
                 bool _15752 = _15711 <= _15750;
                 uint _15755 = _15752 ? (1u + _15748) : _15748;
@@ -3786,7 +3787,7 @@ void comp_main()
                         precise float _15912 = 1.0f / float(_15906);
                         precise float _15913 = 4294966784.0f * _15912;
                         uint _15917 = WaveReadLaneFirst(uint((_15912 == 0.0f) ? 0.0f : _15913));
-                        uint _15929 = uint((uint64_t(_15907) * uint64_t(_15917 + uint((uint64_t(_15917) * uint64_t((-_15906) * _15917)) >> 32ull))) >> 32ull);
+                        uint _15929 = high_product(_15907, _15917 + high_product(_15917, (-_15906) * _15917));
                         uint _15944 = _15907 - (_15929 * _15906);
                         bool _15945 = _15906 <= _15944;
                         uint _15947 = _15945 ? (1u + _15929) : _15929;
@@ -4015,7 +4016,7 @@ void comp_main()
                 precise float _16483 = 4294966784.0f * _16478;
                 float _16486 = mad(_16477, _16473, _16482);
                 uint _16489 = WaveReadLaneFirst(uint((_16478 == 0.0f) ? 0.0f : _16483));
-                uint _16501 = uint((uint64_t(_16440) * uint64_t(_16489 + uint((uint64_t(_16489) * uint64_t((~_135) * _16489)) >> 32ull))) >> 32ull);
+                uint _16501 = high_product(_16440, _16489 + high_product(_16489, (~_135) * _16489));
                 uint _16503 = _16440 - (_16501 * _16466);
                 bool _16505 = _16466 <= _16503;
                 uint _16508 = _16505 ? (1u + _16501) : _16501;
@@ -4073,7 +4074,7 @@ void comp_main()
                         precise float _16660 = 1.0f / float(_16654);
                         precise float _16661 = 4294966784.0f * _16660;
                         uint _16665 = WaveReadLaneFirst(uint((_16660 == 0.0f) ? 0.0f : _16661));
-                        uint _16677 = uint((uint64_t(_16655) * uint64_t(_16665 + uint((uint64_t(_16665) * uint64_t((-_16654) * _16665)) >> 32ull))) >> 32ull);
+                        uint _16677 = high_product(_16655, _16665 + high_product(_16665, (-_16654) * _16665));
                         uint _16692 = _16655 - (_16677 * _16654);
                         bool _16693 = _16654 <= _16692;
                         uint _16695 = _16693 ? (1u + _16677) : _16677;
@@ -4455,6 +4456,7 @@ void comp_main()
         uint _17887 = min((((_108 + 608u) >> 5u) << 2u), 2147483584u);
         precise float _17888 = 0.5f + float(_17483);
         uint _17890 = uint(_17888);
+        GroupMemoryBarrierWithGroupSync();
         uint _17895 = 4294967040u + _79[512u];
         bool _17901 = (255u < _79[512u]) ? (!(_826 > _17895)) : true;
         if (!_17901)
@@ -4464,7 +4466,7 @@ void comp_main()
             precise float _17919 = 1.0f / float(_17912);
             precise float _17920 = 4294966784.0f * _17919;
             uint _17924 = WaveReadLaneFirst(uint((_17919 == 0.0f) ? 0.0f : _17920));
-            uint _17936 = uint((uint64_t(_17895) * uint64_t(_17924 + uint((uint64_t(_17924) * uint64_t((-_17912) * _17924)) >> 32ull))) >> 32ull);
+            uint _17936 = high_product(_17895, _17924 + high_product(_17924, (-_17912) * _17924));
             uint _17939 = _17895 - (_17936 * _17912);
             bool _17940 = _17912 <= _17939;
             uint _17942 = WaveReadLaneFirst(_17940 ? (1u + _17936) : _17936);
@@ -4486,7 +4488,7 @@ void comp_main()
             precise float _18008 = 1.0f / float(_18000);
             precise float _18009 = 4294966784.0f * _18008;
             uint _18013 = WaveReadLaneFirst(uint((_18008 == 0.0f) ? 0.0f : _18009));
-            uint _18025 = uint((uint64_t(_17895) * uint64_t(_18013 + uint((uint64_t(_18013) * uint64_t((-_18000) * _18013)) >> 32ull))) >> 32ull);
+            uint _18025 = high_product(_17895, _18013 + high_product(_18013, (-_18000) * _18013));
             uint _18028 = _17895 - (_18025 * _18000);
             bool _18029 = _18000 <= _18028;
             uint _18031 = WaveReadLaneFirst(_18029 ? (1u + _18025) : _18025);

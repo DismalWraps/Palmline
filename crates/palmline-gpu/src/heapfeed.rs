@@ -60,6 +60,22 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod lanes;
+
+use lanes::LANES;
+
+/// Whether small announcements go on their threads' lanes ([`lanes`]): set
+/// when the card buffer is made, from `PALMLINE_HEAP_LANES` (on unless 0)
+/// with small writes merged (`PALMLINE_HEAP_COALESCE`), not wide
+/// (`PALMLINE_HEAP_COALESCE_WIDE`) and not checked (`PALMLINE_HEAP_CHECK`).
+static LANES_ON: AtomicBool = AtomicBool::new(false);
+
+/// `PALMLINE_HEAP_LANES`, on unless 0, read once.
+fn lanes_switch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::asked("PALMLINE_HEAP_LANES") != Some(false))
+}
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -660,6 +676,10 @@ struct Feed {
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
     staging: Staging,
+    /// Batches of the lanes' writes a send took, and their number order
+    /// ([`Feed::take_lanes`]), kept for their memory.
+    lane_batches: Vec<lanes::Batch>,
+    lane_order: Vec<(u64, u32, u32)>,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -688,6 +708,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     scratch: Vec::new(),
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    lane_batches: Vec::new(),
+    lane_order: Vec::new(),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -970,6 +992,42 @@ fn can_coalesce_span(
 }
 
 impl Feed {
+    /// Every lane's write numbered below `until` ([`lanes::Lanes::take_below`])
+    /// appended to the pending small writes in number order, its bytes
+    /// copied into `scratch`: the pending writes stay in number order, as
+    /// every write already pending has a number below those still in lanes.
+    /// `skip`: this thread's own lane while it announces on it. Whether any
+    /// write was taken, and whether writes at or above `until` stay in lanes.
+    fn take_lanes(&mut self, lanes: &lanes::Lanes, skip: *const lanes::Lane, until: u64) -> (bool, bool) {
+        let mut batches = std::mem::take(&mut self.lane_batches);
+        let left = lanes.take_below(until, skip, &mut batches);
+        let took = !batches.is_empty();
+        if took {
+            let mut order = std::mem::take(&mut self.lane_order);
+            lanes::order(&batches, &mut order);
+            for &(_, b, w) in &order {
+                let batch = &batches[b as usize];
+                let write = batch.writes[w as usize];
+                let scratch_off = self.scratch.len();
+                self.scratch.extend_from_slice(batch.bytes_of(&write));
+                let end = write.at.checked_add(u64::from(write.len)).expect("queued write end must fit the fed heap");
+                self.pending_min_at = self.pending_min_at.min(write.at);
+                self.pending_max_end = self.pending_max_end.max(end);
+                self.pending_bytes = self.pending_bytes.saturating_add(u64::from(write.len));
+                self.pending_small.push(SmallWrite {
+                    at: write.at,
+                    scratch_off: u32::try_from(scratch_off).expect("pending scratch stays below 4 GiB"),
+                    len: write.len,
+                });
+            }
+            order.clear();
+            self.lane_order = order;
+            lanes.give_back(&mut batches);
+        }
+        self.lane_batches = batches;
+        (took, left)
+    }
+
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
         self.pending_max_end = 0;
@@ -1307,6 +1365,25 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let checked = {
+            #[cfg(feature = "diagnostics")]
+            {
+                feed.model.is_some()
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                false
+            }
+        };
+        let laned = lanes_switch() && feed.limits.enabled && !feed.limits.wide && !checked;
+        // (Before the range, which an announcement reads first.)
+        LANES_ON.store(laned, Ordering::Relaxed);
+        if laned {
+            tracing::info!(
+                "the fed graphics heap: announcements of at most {SMALL_MAX} bytes are taken on their threads' own lanes, \
+                 not under the feed's lock (PALMLINE_HEAP_LANES)"
+            );
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -1486,6 +1563,29 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // A small announcement on this thread's lane, no lock ([`lanes`]).
+    if stop != 0 && LANES_ON.load(Ordering::Relaxed) {
+        let (from, to) = (address.max(start), end.min(stop));
+        if to - from <= SMALL_MAX
+            && let Some(told) = lanes::on_lane(start, from, to, |src, into| take(src, into.as_mut_ptr(), into.len()))
+        {
+            if told.copies > 0 {
+                count(2 * event as usize, told.copies as u64);
+                count(2 * event as usize + 1, told.kept as u64);
+                // After the lane's lock let the writes go: a send that set it
+                // false before it took this lane's writes is seen here, so the
+                // writes it left are never hidden.
+                if !QUEUED.load(Ordering::Acquire) {
+                    QUEUED.store(true, Ordering::Release);
+                }
+            }
+            if told.refused > 0 {
+                count(REFUSED, 1);
+                count(REFUSED + 1, told.refused as u64);
+            }
+            return;
+        }
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1503,6 +1603,14 @@ pub fn written(address: usize, len: usize, event: Event) {
             return;
         };
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        // This range's number, and every lane's write numbered before it
+        // pending ahead of it.
+        if LANES_ON.load(Ordering::Relaxed) {
+            let until = LANES.number();
+            if feed.take_lanes(&LANES, lanes::busy_here(), until).0 {
+                QUEUED.store(true, Ordering::Release);
+            }
+        }
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
@@ -1588,7 +1696,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    LANES.own_set(&joined);
+    feed.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2626,9 +2736,20 @@ fn take_queued_pieces<T>(
 /// needed) and returns `(queued, card_buffer)` for submission `number`.
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let mut made: Option<Made> = None;
+    let laned = LANES_ON.load(Ordering::Relaxed);
+    // Whether lanes keep writes numbered after this send's.
+    let mut left = false;
     let (mut guard, held) = loop {
         let mut guard = feed();
         let held = Held::now();
+        if laned {
+            // False before the lanes are looked at: a lane that adds a write
+            // after its look sets it again ([`written`]); one before is taken
+            // here or counted in `left`.
+            QUEUED.store(false, Ordering::SeqCst);
+            let until = LANES.number();
+            left = guard.take_lanes(&LANES, lanes::busy_here(), until).1;
+        }
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
@@ -2654,7 +2775,12 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         break (guard, held);
     };
     QUEUED_BYTES.store(0, Ordering::Relaxed);
-    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+    if !laned {
+        QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
+    } else if left || !guard.pending_small.is_empty() {
+        // Never false here: a lane may have added a write since the look.
+        QUEUED.store(true, Ordering::Release);
+    }
     let out = if guard.queued.is_empty() {
         None
     } else {
@@ -2747,6 +2873,163 @@ pub(crate) fn test_watch_range(start: usize, end: usize) -> TestRangeGuard {
 #[cfg(test)]
 pub(crate) fn test_dropped_counts() -> (u64, u64) {
     (COUNTS[DROPPED].load(Ordering::Relaxed), COUNTS[DROPPED + 1].load(Ordering::Relaxed))
+}
+
+/// Small announcements on lanes and others under the lock, from many
+/// threads over one heap, laid by the feed's own pending writes and
+/// coalescer into an image of the card buffer, as the sends would.
+#[cfg(test)]
+mod lanes_feed_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64 as Word;
+
+    /// Words of the test's heap (64 KiB).
+    const WORDS: usize = 8192;
+
+    fn test_feed(cards_own: &[(usize, usize)]) -> Feed {
+        Feed {
+            heap: None,
+            limits: CoalesceLimits { enabled: true, ..CoalesceLimits::DEFAULT },
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            pending_bytes: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
+            staging: Staging::new("the lanes test", uploads_made),
+            lane_batches: Vec::new(),
+            lane_order: Vec::new(),
+            cards_own: cards_own.to_vec(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+
+    /// Title memory's bytes at `at` (a multiple of 8), each word read whole.
+    fn read(title: &[Word], at: usize, into: &mut [u8]) {
+        for (i, chunk) in into.chunks_exact_mut(8).enumerate() {
+            chunk.copy_from_slice(&title[at / 8 + i].load(Ordering::Relaxed).to_le_bytes());
+        }
+    }
+
+    /// The pending writes laid into `image` as a flush plans them: blocks of
+    /// the coalescer, each assembled by its writes in their order (no gap is
+    /// bridged: `max_gap` 0, as before the card's own ranges are known).
+    fn lay(feed: &mut Feed, image: &mut [u8]) {
+        let mut writes = std::mem::take(&mut feed.pending_small);
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0, &feed.cards_own, 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        let mut buf = Vec::new();
+        for block in &blocks {
+            let group = &mut writes[block.first..block.first + block.count];
+            assemble_block(block.start, block.end, group, &feed.scratch, &mut buf, |_, _| panic!("no gap is bridged"));
+            image[block.start as usize..block.end as usize].copy_from_slice(&buf);
+        }
+        feed.scratch.clear();
+        feed.reset_pending_bounds();
+    }
+
+    /// A send: every lane's write before it pending, and laid.
+    fn send(lanes: &lanes::Lanes, shared: &Mutex<(Feed, Vec<u8>)>) {
+        let mut held = shared.lock().unwrap();
+        let (feed, image) = &mut *held;
+        let until = lanes.number();
+        feed.take_lanes(lanes, std::ptr::null(), until);
+        lay(feed, image);
+    }
+
+    /// Eight threads write words all over the heap and announce them: most
+    /// on their lanes, some small ones under the lock (a lane full or busy),
+    /// some large ones under the lock written straight into the image after
+    /// what is pending, as a direct copy goes after the pending writes it
+    /// meets; sends lay the pending writes now and then. At the end the
+    /// image is title memory byte for byte outside the card's own range,
+    /// and that range is as the card left it.
+    fn many_threads(cards_own: Option<(usize, usize)>) {
+        let lanes: &'static lanes::Lanes = Box::leak(Box::new(lanes::Lanes::new()));
+        let own: Vec<(usize, usize)> = cards_own.into_iter().collect();
+        lanes.own_set(&own);
+        let title: Vec<Word> = (0..WORDS).map(|_| Word::new(0)).collect();
+        let shared = Mutex::new((test_feed(&own), vec![0u8; WORDS * 8]));
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let (title, shared, own) = (&title, &shared, &own);
+                s.spawn(move || {
+                    let mut hold = lanes.join();
+                    let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (t + 1).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+                    let mut next = || {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        rng
+                    };
+                    for step in 0..6_000u64 {
+                        let r = next();
+                        let kind = r % 100;
+                        let words = if kind < 90 { 1 + (r >> 8) as usize % 512 } else { 512 + (r >> 8) as usize % 1536 };
+                        let first = (r >> 24) as usize % (WORDS - words);
+                        for w in first..first + words {
+                            title[w].store(t << 56 | step << 16 | w as u64, Ordering::Relaxed);
+                        }
+                        let (from, to) = (first * 8, (first + words) * 8);
+                        let laned = kind < 80
+                            && lanes.announce(&mut hold, 0, from, to, |at, into| read(title, at, into)).is_some();
+                        if !laned {
+                            let mut held = shared.lock().unwrap();
+                            let (feed, image) = &mut *held;
+                            let until = lanes.number();
+                            feed.take_lanes(lanes, std::ptr::null(), until);
+                            for (a, b) in outside(from, to, own) {
+                                if kind < 90 {
+                                    // A small write pending under the lock.
+                                    let scratch_off = feed.scratch.len();
+                                    feed.scratch.resize(scratch_off + (b - a), 0);
+                                    read(title, a, &mut feed.scratch[scratch_off..]);
+                                    feed.pending_small.push(SmallWrite { at: a as u64, scratch_off: scratch_off as u32, len: (b - a) as u32 });
+                                } else {
+                                    // A direct copy: after the pending writes.
+                                    lay(feed, image);
+                                    read(title, a, &mut image[a..b]);
+                                }
+                            }
+                        }
+                        if kind == 99 {
+                            send(lanes, shared);
+                        }
+                    }
+                });
+            }
+        });
+        send(lanes, &shared);
+        assert!(lanes.all_empty(), "every lane is empty once its thread ended and a send took it");
+        let held = shared.lock().unwrap();
+        let mut now = vec![0u8; WORDS * 8];
+        read(&title, 0, &mut now);
+        let (image, own) = (&held.1, cards_own.unwrap_or((0, 0)));
+        for (at, (got, want)) in image.iter().zip(&now).enumerate() {
+            if (own.0..own.1).contains(&at) {
+                assert_eq!(*got, 0, "byte {at:#x} in the card's own range was written");
+            } else {
+                assert_eq!(got, want, "byte {at:#x} differs from title memory");
+            }
+        }
+    }
+
+    #[test]
+    fn lanes_and_the_lock_leave_the_image_as_title_memory() {
+        many_threads(None);
+    }
+
+    #[test]
+    fn lanes_and_the_lock_keep_the_cards_own_range() {
+        many_threads(Some((0x6000, 0x9000)));
+    }
 }
 
 #[cfg(test)]

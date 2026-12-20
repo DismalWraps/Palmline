@@ -205,6 +205,8 @@ unsafe extern "C" fn run(
 unsafe extern "C" fn menu_open(open: i32) {
     let open = open != 0;
     palmline_hle::modules::gameinput::modkeys::set_other_menu_open(open);
+    // The mods' shapes give way to it, as to F1 and F2.
+    palmline_gpu::overlay::menu_open(palmline_gpu::overlay::Menu::Other, open);
     tracing::info!(
         "bridge: the mod's menu {}",
         if open { "is open: the game gets no keys and no pad meanwhile" } else { "closed: the game gets the keys and the pad again (once all are let go)" }

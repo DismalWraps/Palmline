@@ -210,7 +210,25 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The release this build carries, for the log's first line, the window and the menus
+/// (`src/build.rs`): `PALMLINE_BUILD` where the build sets it, else the first line of the
+/// repository's `VERSION` file (the release the source was last published as, so a build from
+/// source says the same as the release's own program), else "dev".
+fn release_name() {
+    println!("cargo:rerun-if-env-changed=PALMLINE_BUILD");
+    let file = Path::new("../../VERSION");
+    println!("cargo:rerun-if-changed={}", file.display());
+    let asked = std::env::var("PALMLINE_BUILD").ok().filter(|name| !name.trim().is_empty());
+    let name = asked
+        .or_else(|| std::fs::read_to_string(file).ok()?.lines().next().map(str::to_owned))
+        .unwrap_or_default();
+    let name: String = name.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
+    let name = if name.is_empty() { "dev".to_owned() } else { name };
+    println!("cargo:rustc-env=PALMLINE_RELEASE_BUILT={name}");
+}
+
 fn main() {
+    release_name();
     let dir = Path::new("../../locales");
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut files: Vec<_> = std::fs::read_dir(dir)

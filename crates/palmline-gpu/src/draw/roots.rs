@@ -620,6 +620,11 @@ impl State {
         };
         if let Some((a, s)) = &shadow {
             ready(*a, s);
+            // A held ray-tracing dispatch fills what it writes here with a fallback instead
+            // of running (`crate::rt::take_fill`).
+            if writes {
+                crate::rt::hold_record(&s.buffer, s.gpu(*a), s.left(*a));
+            }
         }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.

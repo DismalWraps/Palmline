@@ -477,9 +477,12 @@ enum Warn {
     /// The colour ramp's texture is no loaded handle's, or has no plain
     /// image (a resource object).
     RampTexture,
+    /// `tex_release` of a texture with description flag 0x40 that still
+    /// names memory: the title's assert at 0x144FB0508 ([`release_asserts`]).
+    ReleaseFlag40,
 }
 
-static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
+static WARNED: [AtomicBool; 12] = [const { AtomicBool::new(false) }; 12];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -1774,8 +1777,17 @@ extern "system" fn release(texture: u64) -> u64 {
     unsafe {
         let memory = get::<u64>(tex + 0x18);
         // 0x144FB0465
-        if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
-            unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
+        if release_asserts(get::<u8>(tex + 0x44), memory) {
+            // 0x144FB0508: an assert, `int3` then `jmp 0x144FB0479`: the
+            // title goes on with the release below and leaves the memory
+            // to its owner. The title's own textures do not reach it; a
+            // script picture given back (a mod's `picture_release`) does.
+            warn(Warn::ReleaseFlag40, || {
+                format!(
+                    "tex_release of a texture with description flag 0x40 and memory {memory:#x} (the title's assert \
+                     at 0x144fb0508); released as the title goes on after it, the memory left to its owner"
+                )
+            });
         }
         // 0x144FB0479: the parts {+0 the object, +8 the owned memory's
         // address, +0x10 dword +0x14, +0x14 mem & 3, +0x15 mem & 0x40}.
@@ -1831,6 +1843,13 @@ extern "system" fn release(texture: u64) -> u64 {
         }
     }
     0
+}
+
+/// Whether `tex_release` passes the title's assert at 0x144FB0508: a texture
+/// whose description flags (+0x44) have 0x40 and whose memory field (+0x18)
+/// still names memory. The title only asserts there and goes on.
+fn release_asserts(desc_flags: u8, memory: u64) -> bool {
+    desc_flags & 0x40 != 0 && memory != 0
 }
 
 /// The texture's loaded handle: its address ([`texture_address`]) when
@@ -2722,6 +2741,35 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::{Ordering, WARNED, Warn, release_asserts, warn};
+
+    /// Only a texture with description flag 0x40 that still names memory reaches the
+    /// title's assert in `tex_release`.
+    #[test]
+    fn the_release_assert_needs_flag_0x40_and_memory() {
+        assert!(release_asserts(0x40, 0x1000));
+        assert!(release_asserts(0xFF, 1));
+        assert!(!release_asserts(0x40, 0));
+        assert!(!release_asserts(0xBF, 0x1000));
+        assert!(!release_asserts(0, 0));
+    }
+
+    /// The assert is a warning with a mark of its own, said once, and the release
+    /// goes on: no stop. (Without a subscriber the line itself is not made.)
+    #[test]
+    fn the_release_assert_is_a_warning_of_its_own() {
+        assert_eq!(WARNED.len(), Warn::ReleaseFlag40 as usize + 1, "a mark for every warning");
+        let mark = &WARNED[Warn::ReleaseFlag40 as usize];
+        assert!(!mark.load(Ordering::Relaxed));
+        for _ in 0..3 {
+            warn(Warn::ReleaseFlag40, String::new);
+        }
+        assert!(mark.load(Ordering::Relaxed));
+    }
 }
 
 #[cfg(test)]

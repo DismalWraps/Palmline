@@ -253,6 +253,12 @@ impl State {
         if crate::gps_line::before_composite(list, target as This, p, triangle) {
             self.after_foreign(list);
         }
+        // Our depth of field (`crate::custom_dof`) over the scene and the
+        // route on the road, under the interface; before the copy of the
+        // colour without it, of which it is part.
+        if crate::custom_dof::before_composite(list, target as This, p, triangle) {
+            self.after_foreign(list);
+        }
         if crate::hudless::wanted() {
             crate::hudless::before_target_draw(list, target as This, p, triangle);
         }

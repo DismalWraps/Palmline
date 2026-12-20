@@ -23,6 +23,14 @@
 //! The crash report says when a fault is in the interpreter, and for the
 //! videogame mission's read names the call whose result was null and the
 //! paths it was given, to find which of the engine's answers is missing.
+//! It also says where the script heap stands ([`heap_lines`]): its two
+//! regions, and in which of them the registers' and the script stack's
+//! pointers lie, so a pointer into a heap already released shows.
+//!
+//! A fourth place, +0x3de5770 (read 0x8), is the same kind as +0x3de5030:
+//! the handler reads a field through the object on top of the script's
+//! stack, with the field's offset from the opcode, inside the same body and
+//! frame; the guard takes it as it takes the others.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -321,6 +329,7 @@ fn frame_lines(base: usize, rva: usize, context: &CONTEXT) -> Vec<String> {
             .to_owned(),
     );
     let thread = thread_of(context);
+    lines.extend(heap_lines(base, thread, context));
     let frame = word(thread + script::FRAME);
     if let Some(frame) = frame {
         let program = word(frame + 8).unwrap_or(0);
@@ -362,9 +371,130 @@ fn frame_lines(base: usize, rva: usize, context: &CONTEXT) -> Vec<String> {
     lines
 }
 
+/// The script heap's globals (build 1.0.2.1): the title makes the heap as
+/// two regions at its start (+0x1d6e620, from +0x5b53d90) and releases it
+/// whole at +0x3e1a850, which sets the bases to 0. The first region is its
+/// pages of 64 KiB and 2 MiB more; the second has its size beside it.
+mod heap {
+    pub(super) const FIRST: usize = 0xabc_e178;
+    pub(super) const FIRST_PAGES: usize = 0xabc_e180;
+    pub(super) const FIRST_MORE: usize = 2 << 20;
+    pub(super) const SECOND_SIZE: usize = 0xabc_e1b0;
+    pub(super) const SECOND: usize = 0xabc_e1c0;
+}
+
+/// The script heap's two regions, `[start, end)` each (a start of 0: none,
+/// or released), from the globals `first`, `pages`, `second` and its size.
+fn heap_regions(first: usize, pages: usize, second: usize, second_size: usize) -> [(usize, usize); 2] {
+    let first_end = if first == 0 { 0 } else { first.saturating_add(pages.saturating_mul(1 << 16)).saturating_add(heap::FIRST_MORE) };
+    [(first, first_end), (second, if second == 0 { 0 } else { second.saturating_add(second_size) })]
+}
+
+/// Where `address` lies with respect to the script heap's `regions`.
+fn heap_place(regions: &[(usize, usize); 2], address: usize) -> String {
+    match regions.iter().position(|&(start, end)| start != 0 && (start..end).contains(&address)) {
+        Some(0) => format!("first region +{:#x}", address - regions[0].0),
+        Some(_) => format!("second region +{:#x}", address - regions[1].0),
+        None if address < NULL_PAGE_END => "null".to_owned(),
+        None => "in neither region".to_owned(),
+    }
+}
+
+/// The crash report's lines on the script heap at a fault in the
+/// interpreter (title image at `base`, the script thread `thread`): its two
+/// regions, and where rax, rcx and rdx and the top of the script's stack
+/// lie; a pointer into a region of 0 means the heap was released.
+fn heap_lines(base: usize, thread: usize, context: &CONTEXT) -> Vec<String> {
+    let global = |rva: usize| word(base + rva).unwrap_or(0);
+    let (first, pages, second, second_size) = (global(heap::FIRST), global(heap::FIRST_PAGES), global(heap::SECOND), global(heap::SECOND_SIZE));
+    let regions = heap_regions(first, pages, second, second_size);
+    let released = if first == 0 && second == 0 { " (both 0: not made yet, or released)" } else { "" };
+    let mut lines = vec![format!(
+        "  script heap: first region {:#x}..{:#x} ([+{:#x}], [+{:#x}] = {pages:#x} pages), second {:#x}..{:#x} ([+{:#x}], [+{:#x}]){released}",
+        regions[0].0,
+        regions[0].1,
+        heap::FIRST,
+        heap::FIRST_PAGES,
+        regions[1].0,
+        regions[1].1,
+        heap::SECOND,
+        heap::SECOND_SIZE
+    )];
+    let registers = [("rax", context.Rax), ("rcx", context.Rcx), ("rdx", context.Rdx)]
+        .map(|(name, value)| format!("{name} {value:#x} ({})", heap_place(&regions, value as usize)));
+    let stack = word(thread + script::STACK);
+    let top = stack.and_then(|s| word(s.checked_sub(8)?));
+    lines.push(format!(
+        "  script heap: {}; the script's stack {} holds {} on top",
+        registers.join(", "),
+        stack.map_or_else(|| "unreadable".to_owned(), |s| format!("{s:#x} ({})", heap_place(&regions, s))),
+        top.map_or_else(|| "nothing readable".to_owned(), |t| format!("{t:#x} ({})", heap_place(&regions, t))),
+    ));
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_script_heap_says_where_a_pointer_lies() {
+        // The first region: 3 pages of 64 KiB and 2 MiB more; the second 0x1000 long.
+        let regions = heap_regions(0x10_0000_0000, 3, 0x20_0000_0000, 0x1000);
+        assert_eq!(regions[0], (0x10_0000_0000, 0x10_0000_0000 + 0x3_0000 + 0x20_0000));
+        assert_eq!(heap_place(&regions, 0x10_0000_0010), "first region +0x10");
+        assert_eq!(heap_place(&regions, 0x10_0023_0000), "in neither region", "the first region's end");
+        assert_eq!(heap_place(&regions, 0x20_0000_0fff), "second region +0xfff");
+        assert_eq!(heap_place(&regions, 0x8), "null");
+        // Released: the bases are 0, nothing lies in them.
+        let released = heap_regions(0, 3, 0, 0x1000);
+        assert_eq!(released, [(0, 0), (0, 0)]);
+        assert_eq!(heap_place(&released, 0x10_0000_0010), "in neither region");
+    }
+
+    /// Build 1.0.2.1's executable as `PALMLINE_TEST_GAME_EXE` names it (read
+    /// only): `len` bytes at `rva`; `None` without the variable.
+    fn executable(rva: usize, len: usize) -> Option<Vec<u8>> {
+        let path = std::env::var_os("PALMLINE_TEST_GAME_EXE")?;
+        let file = std::fs::read(path).expect("the executable reads");
+        let u16_at = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]) as usize;
+        let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let pe = u32_at(0x3C);
+        let sections = pe + 24 + u16_at(pe + 20);
+        let (va, raw) = (0..u16_at(pe + 6))
+            .map(|i| sections + i * 40)
+            .map(|s| (u32_at(s + 12), u32_at(s + 16), u32_at(s + 20)))
+            .find(|&(va, size, _)| rva >= va && rva + len <= va + size)
+            .map(|(va, _, raw)| (va, raw))?;
+        file.get(raw + rva - va..raw + rva - va + len).map(<[u8]>::to_vec)
+    }
+
+    /// With the executable: +0x3de5770 reads a field through the object on
+    /// top of the script's stack, and the heap's globals are where the
+    /// title writes its regions.
+    #[test]
+    fn the_fourth_place_and_the_heap_are_the_executables_when_one_is_given() {
+        // mov rax, [r13]; movzx edx, byte [rsp+0x30]; mov rcx, [rax-8]; mov rcx, [rcx+rdx+8]
+        let Some(handler) = executable(0x3de5763, 18) else { return };
+        assert_eq!(handler, [0x49, 0x8b, 0x45, 0x00, 0x0f, 0xb6, 0x54, 0x24, 0x30, 0x48, 0x8b, 0x48, 0xf8, 0x48, 0x8b, 0x4c, 0x11, 0x08]);
+        // The handlers' frame slot of the opcode's byte, and the stack field
+        // r13 stands for (the interpreter's `lea r13, [rbp+0x90]`).
+        assert!(script::CODE.iter().any(|&(_, b)| b == [0x4c, 0x8d, 0xad, 0x90, 0x00, 0x00, 0x00]));
+        // The heap's maker stores the first region's base, its pages, and the
+        // second region's size: `mov [rip+d], rax` / `rsi` / `rbx`.
+        let rip_store = |at: usize, reg: u8| {
+            let code = executable(at, 7).unwrap();
+            assert_eq!(code[..3], [0x48, 0x89, reg], "{at:#x}");
+            (at + 7).wrapping_add_signed(i32::from_le_bytes(code[3..].try_into().unwrap()) as isize)
+        };
+        assert_eq!(rip_store(0x5b53dc5, 0x05), heap::FIRST);
+        assert_eq!(rip_store(0x5b53dd4, 0x35), heap::FIRST_PAGES);
+        assert_eq!(rip_store(0x5b53dea, 0x1d), heap::SECOND_SIZE);
+        // `add rsi, -0x200000; shr rsi, 0x10`: the pages leave 2 MiB out.
+        assert_eq!(executable(0x5b53dba, 7).unwrap(), [0x48, 0x81, 0xc6, 0x00, 0x00, 0xe0, 0xff]);
+        // The second region's base, stored by the maker (+0x1d6e685, from rcx).
+        assert_eq!(rip_store(0x1d6e685, 0x0d), heap::SECOND);
+    }
 
     /// Memory of regions: the title's code where the interpreter's layout was
     /// read from, a script call's frame, its thread and its frames.
@@ -461,6 +591,9 @@ mod tests {
         assert_eq!(end_of(&memory, 0x3de5030, 0, 0x2c), Some(end));
         assert!(end_of(&memory, 0x3de5cea, 0, 0).is_some());
         assert!(end_of(&memory, 0x3de5f4f, 1, 0x8).is_some());
+        // A field read through the object on top of the script's stack, as
+        // the videogame mission's (+0x3de5770, read 0x8).
+        assert!(end_of(&memory, 0x3de5770, 0, 0x8).is_some());
     }
 
     #[test]
@@ -534,7 +667,7 @@ mod tests {
     fn the_layout_fits_the_checks() {
         // The three places are in the body; its exit, the caller's return
         // and the prologue are not.
-        for rva in [0x3de5030, 0x3de5cea, 0x3de5f4f] {
+        for rva in [0x3de5030, 0x3de5cea, 0x3de5f4f, 0x3de5770] {
             assert!(script::BODY.contains(&rva), "{rva:#x}");
         }
         assert!(!script::BODY.contains(&0x3de2550) && !script::BODY.contains(&script::CALLED_FROM));

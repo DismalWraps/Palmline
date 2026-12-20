@@ -1,8 +1,20 @@
-//! Intel XeSS Frame Generation (XeSS-FG), 2x, with Intel's latency reduction
-//! (XeLL): one more frame generator beside FSR, MVFG and DLSS, for every card
-//! Intel's library runs on (Intel, NVIDIA and AMD alike). Off by default and
-//! experimental: taken only where asked, for the whole run
-//! (`PALMLINE_XESS_FG=2`), as its swap chain is made in place of ours.
+//! Intel XeSS Frame Generation (XeSS-FG), 2x to 4x, with Intel's latency
+//! reduction (XeLL): one more frame generator beside FSR, MVFG and DLSS, for
+//! every card Intel's library runs on (Intel, NVIDIA and AMD alike). Off by
+//! default and experimental: taken only where asked, for the whole run
+//! (`PALMLINE_XESS_FG=2`, `3` or `4`), as its swap chain is made in place of
+//! ours.
+//!
+//! 2x runs on every card. Past it, Intel's library offers its own most on an
+//! Intel card; on any other it offers one generated frame, and 3x or 4x is
+//! had only where the loaded `libxess_fg.dll` is the one build
+//! [`crate::xeunlock`] knows (1.3.1.78), whose cap is then lifted in this
+//! process's memory before the first context is made, and whose pictures
+//! [`crate::xepacing`] puts on even time slots. Any other build, or a byte
+//! that does not match, runs at 2x: the log says why once, and so does the
+//! settings menu's frame generation row ([`status`]). The count is also held
+//! to what the display shows (`crate::dlssfg::display_most`), as for the
+//! other generators.
 //!
 //! Intel's swap chain is a proxy made in place of ours ([`swap_chain`]); it
 //! presents and paces the generated frame itself, so while a session owns the
@@ -50,7 +62,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -67,7 +79,8 @@ use windows::core::{GUID, Interface};
 type Handle = *mut c_void;
 type LogFn = unsafe extern "C" fn(*const c_char, i32, *mut c_void);
 
-/// The switch: `2` asks for XeSS frame generation 2x for the run.
+/// The switch: `2`, `3` or `4` asks for XeSS frame generation at that
+/// multiplier for the run.
 const SWITCH: &str = "PALMLINE_XESS_FG";
 
 const SUCCESS: i32 = 0;
@@ -90,6 +103,9 @@ const XELL_PRESENT_END: u32 = 5;
 /// One interpolated frame: 2x, the count Intel offers on every card maker's
 /// card.
 const INTERPOLATED: u32 = 1;
+
+/// The most multiplier asked for: 4x (three interpolated frames).
+const MOST_MULTIPLIER: u32 = crate::xeunlock::MOST + 1;
 
 /// The two libraries, loaded in this order.
 const XELL_LIBRARY: &str = "libxell.dll";
@@ -216,42 +232,55 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// Held across `xellSleep` (never with [`SESSION`] or the presenter's lock
 /// held), and by [`retire`] before XeLL is destroyed.
 static SLEEPING: Mutex<()> = Mutex::new(());
+/// The interpolated frames [`crate::xeunlock`] lifted the library's cap to
+/// (0: its own cap).
+static LIFTED: AtomicU32 = AtomicU32::new(0);
+/// Why 3x or 4x asked off an Intel card was not lifted.
+static NOT_LIFTED: OnceLock<String> = OnceLock::new();
+/// The multiplier of the session that presents (0: none).
+static RUNS: AtomicU32 = AtomicU32::new(0);
+/// Why that session runs below the multiplier asked.
+static HELD: Mutex<Option<String>> = Mutex::new(None);
 
 fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What `PALMLINE_XESS_FG` asks: `Some(true)` for 2x, `Some(false)` for
-/// off (unset, empty, `0`, `off`), `None` for anything else (refused, said).
-fn parse_request(value: Option<&str>) -> Option<bool> {
-    match value.map(str::trim) {
-        None | Some("" | "0" | "off" | "OFF" | "Off") => Some(false),
-        Some("2" | "2x" | "2X" | "on" | "ON" | "On" | "1") => Some(true),
+/// What `PALMLINE_XESS_FG` asks: the multiplier, `Some(2)` to `Some(4)`
+/// (`2`, `2x`, `on`, `1` for 2x; `3`, `3x`; `4`, `4x`); `Some(0)` for off
+/// (unset, empty, `0`, `off`); `None` for anything else (refused, said).
+fn parse_request(value: Option<&str>) -> Option<u32> {
+    let value = value.map(|v| v.trim().to_ascii_lowercase());
+    match value.as_deref() {
+        None | Some("" | "0" | "off") => Some(0),
+        Some("2" | "2x" | "on" | "1") => Some(2),
+        Some("3" | "3x") => Some(3),
+        Some("4" | "4x") => Some(MOST_MULTIPLIER),
         Some(_) => None,
     }
 }
 
-/// XeSS frame generation was asked for this run (`PALMLINE_XESS_FG=2`), read
-/// once and said.
-fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
+/// The multiplier XeSS frame generation was asked for in this run
+/// (`PALMLINE_XESS_FG`; 0: off), read once and said.
+fn asked() -> u32 {
+    static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| {
         let value = std::env::var(SWITCH).ok();
         match parse_request(value.as_deref()) {
-            Some(true) => {
+            Some(0) => 0,
+            Some(multiplier) => {
                 tracing::warn!(
-                    "XeSS frame generation 2x asked ({SWITCH}, experimental): Intel's swap chain presents; palmline's own \
-                     frame generation, Anti-Lag 2 and Reflex stand aside while it does"
+                    "XeSS frame generation {multiplier}x asked ({SWITCH}, experimental): Intel's swap chain presents; \
+                     palmline's own frame generation, Anti-Lag 2 and Reflex stand aside while it does"
                 );
-                true
+                multiplier
             }
-            Some(false) => false,
             None => {
                 tracing::warn!(
                     value = value.as_deref().unwrap_or(""),
-                    "XeSS frame generation: {SWITCH} takes 2 (2x) or 0 (off); left off"
+                    "XeSS frame generation: {SWITCH} takes 2, 3 or 4 (2x to 4x) or 0 (off); left off"
                 );
-                false
+                0
             }
         }
     })
@@ -259,7 +288,97 @@ fn asked() -> bool {
 
 /// XeSS FG was asked for this run and may still start.
 pub(crate) fn wanted() -> bool {
-    asked() && !REFUSED.load(Relaxed)
+    asked() > 0 && !REFUSED.load(Relaxed)
+}
+
+/// For the settings menu's frame generation row: what XeSS frame generation
+/// does against the multiplier asked, and why it runs below it; `None` where
+/// it is not asked for.
+pub(crate) fn status() -> Option<String> {
+    let asked = asked();
+    if asked == 0 {
+        return None;
+    }
+    let runs = RUNS.load(Relaxed);
+    if runs == 0 {
+        return Some(if REFUSED.load(Relaxed) {
+            format!("Intel XeSS frame generation: {asked}x asked, not running (the log says why: \"XeSS frame generation\").")
+        } else {
+            format!("Intel XeSS frame generation: {asked}x asked, taken when its swap chain is made.")
+        });
+    }
+    Some(match lock(&HELD).as_deref() {
+        Some(why) if runs < asked => format!("Intel XeSS frame generation: {runs}x ({asked}x asked; {why})."),
+        _ => format!("Intel XeSS frame generation: {runs}x."),
+    })
+}
+
+/// Why the session runs at fewer interpolated frames than asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Held {
+    /// Intel's library offers fewer here.
+    Library,
+    /// The display shows no more (`crate::dlssfg::display_most`).
+    Display,
+}
+
+/// The interpolated frames a session makes for `multiplier` asked (2 to 4),
+/// `offered` the most Intel's library takes and `display` the most the
+/// display shows; and why it is fewer than asked. At least one (2x).
+fn interpolated_for(multiplier: u32, offered: u32, display: u32) -> (u32, Option<Held>) {
+    let want = multiplier.saturating_sub(1).max(INTERPOLATED);
+    let library = want.min(offered.max(INTERPOLATED));
+    let n = library.min(display.max(INTERPOLATED));
+    let held = if library < want {
+        Some(Held::Library)
+    } else if n < want {
+        Some(Held::Display)
+    } else {
+        None
+    };
+    (n, held)
+}
+
+/// Before Intel's first context: 3x or 4x asked off an Intel card lifts the
+/// library's cap ([`crate::xeunlock`]) and paces its pictures
+/// ([`crate::xepacing`]). Any other build stays as it is (2x, said once).
+/// An error only where a place was written and could not be put back: the
+/// library is then not used.
+fn lift(fg: *mut c_void) -> Result<(), String> {
+    let multiplier = asked();
+    if multiplier <= 2 {
+        return Ok(());
+    }
+    if crate::host::is_intel_vendor() {
+        // On Intel's cards the library offers its own most: nothing changed.
+        return Ok(());
+    }
+    match crate::xeunlock::apply(fg, multiplier - 1) {
+        Ok(()) => {
+            LIFTED.store(multiplier - 1, Relaxed);
+            let paced = crate::xepacing::install(fg);
+            tracing::info!(
+                build = crate::xeunlock::BUILD,
+                multiplier,
+                paced,
+                "XeSS frame generation: the library's 2x cap off Intel cards lifted in memory"
+            );
+            Ok(())
+        }
+        Err(e) if e.intact => {
+            tracing::warn!(
+                why = e.why,
+                "XeSS frame generation: {multiplier}x asked, 2x runs: 3x and 4x off Intel cards need {}",
+                crate::xeunlock::BUILD
+            );
+            let _ = NOT_LIFTED.set(format!("3x and 4x on this card need {}", crate::xeunlock::BUILD));
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "its 2x cap could not be lifted and the library is not as Intel made it ({}); not used",
+            e.why
+        )),
+    }
 }
 
 /// No new session for the rest of the run.
@@ -332,7 +451,9 @@ fn load() -> Result<Api, String> {
     };
     let xell = open(XELL_LIBRARY)?;
     let fg = open(FG_LIBRARY)?;
-    let find = |m, name: &CStr| -> Result<usize, String> {
+    // Before any context of it is made.
+    lift(fg)?;
+    let find =|m, name: &CStr| -> Result<usize, String> {
         // SAFETY: a loaded module and a terminated name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }
             .map(|f| f as usize)
@@ -617,10 +738,16 @@ pub(crate) fn swap_chain(
         return fail("not supported on this device", code, null_mut(), xell);
     }
     let flags = INIT_INVERTED_DEPTH;
+    let multiplier = asked();
+    // Past 2x, where the library takes more (an Intel card, or its cap
+    // lifted), its swap chain is made for the most it offers (`UINT32_MAX`:
+    // a fixed count past its most is refused at init), and the count is set
+    // below; else for one.
+    let past_2x = multiplier > 2 && (LIFTED.load(Relaxed) > 0 || crate::host::is_intel_vendor());
     let params = InitParams {
         application_swap_chain: null_mut(),
         init_flags: flags,
-        max_interpolated_frames: INTERPOLATED,
+        max_interpolated_frames: if past_2x { u32::MAX } else { INTERPOLATED },
         creation_node_mask: 0,
         visible_node_mask: 0,
         temp_buffer_heap: null_mut(),
@@ -647,11 +774,32 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     let code = unsafe { (api.properties)(fg, &mut props) };
-    if code != SUCCESS || props.max_supported_interpolations < INTERPOLATED {
+    let offered = props.max_supported_interpolations.max(LIFTED.load(Relaxed));
+    if code != SUCCESS || offered < INTERPOLATED {
         return fail("2x is not offered here", code, fg, xell);
     }
+    let (mut interpolated, held) = interpolated_for(multiplier, offered, crate::dlssfg::display_most());
+    // (Why the cap was not lifted is said already, by [`lift`].)
+    let mut said = held == Some(Held::Library) && NOT_LIFTED.get().is_some();
+    let mut held = held.map(|h| match h {
+        Held::Library => NOT_LIFTED
+            .get()
+            .cloned()
+            .unwrap_or_else(|| format!("Intel's library offers {}x at most here", offered + 1)),
+        Held::Display => {
+            "the display shows no more while the title keeps 30 frames a second; PALMLINE_FG_ANY_RATE=1 lifts that".to_owned()
+        }
+    });
     // SAFETY: as above.
-    let code = unsafe { (api.set_interpolated)(fg, INTERPOLATED) };
+    let mut code = unsafe { (api.set_interpolated)(fg, interpolated) };
+    if code != SUCCESS && interpolated > INTERPOLATED {
+        tracing::warn!(code, multiplier = interpolated + 1, "XeSS frame generation: Intel's swap chain refused this multiplier; 2x runs");
+        held = Some(format!("Intel's library refused {}x", interpolated + 1));
+        said = true;
+        interpolated = INTERPOLATED;
+        // SAFETY: as above.
+        code = unsafe { (api.set_interpolated)(fg, interpolated) };
+    }
     if code != SUCCESS {
         return fail("one interpolated frame was refused", code, fg, xell);
     }
@@ -671,12 +819,20 @@ pub(crate) fn swap_chain(
     tracing::info!(
         version = api.version,
         from = %api.folder.display(),
-        most = props.max_supported_interpolations + 1,
+        most = offered + 1,
+        lifted = LIFTED.load(Relaxed) > 0,
+        asked = multiplier,
         format = desc.Format.0,
         width = desc.Width,
         height = desc.Height,
-        "XeSS frame generation: Intel's swap chain presents (2x; generation starts with the first complete frame)"
+        "XeSS frame generation: Intel's swap chain presents ({}x; generation starts with the first complete frame)",
+        interpolated + 1
     );
+    if let Some(why) = held.as_ref().filter(|_| !said) {
+        tracing::warn!("XeSS frame generation: {multiplier}x asked, {}x runs: {why}", interpolated + 1);
+    }
+    *lock(&HELD) = held;
+    RUNS.store(interpolated + 1, Relaxed);
     *lock(&SESSION) = Some(Session {
         fg,
         xell,
@@ -807,8 +963,12 @@ pub(crate) fn tag(
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
         reset_history: u32::from(input.reset || s.reset || !s.enabled),
-        frame_render_time: 0.0,
+        // The measured render time while the pictures are paced past 2x
+        // (`crate::xepacing`, whose waits it leaves out); else 0, which leaves
+        // the measuring to Intel's library.
+        frame_render_time: crate::xepacing::render_time_ms() as f32,
     };
+    crate::xepacing::note_fed_frame_time(f64::from(constants.frame_render_time));
     let depth_size = depth_size(&input);
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources are held by the
@@ -962,6 +1122,7 @@ pub(crate) fn resizing() {
 pub(crate) fn retire(why: &str, wait: Duration, idle: bool) {
     let Some(mut s) = lock(&SESSION).take() else { return };
     ACTIVE.store(false, Relaxed);
+    RUNS.store(0, Relaxed);
     let Some(api) = API.get().and_then(|a| a.as_ref().ok()) else { return };
     if !idle {
         // Intel's work may still read what it would free.
@@ -1037,19 +1198,47 @@ mod tests {
         assert!(!supports(DXGI_FORMAT_R16G16B16A16_FLOAT));
     }
 
-    /// Off unless asked; 2x asked by `2`; 3x and more are not offered on
-    /// every card maker's card and are refused, never lowered.
+    /// Off unless asked; 2x, 3x or 4x asked by its number (or its name);
+    /// anything past 4x, or no multiplier, is refused, never lowered.
     #[test]
-    fn the_switch_asks_for_2x_or_nothing() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some(" 0 ")] {
-            assert_eq!(parse_request(off), Some(false), "{off:?}");
+    fn the_switch_asks_for_2x_to_4x_or_nothing() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some(" 0 "), Some("OFF")] {
+            assert_eq!(parse_request(off), Some(0), "{off:?}");
         }
-        for on in [Some("2"), Some(" 2 "), Some("2x"), Some("on"), Some("1")] {
-            assert_eq!(parse_request(on), Some(true), "{on:?}");
+        for two in [Some("2"), Some(" 2 "), Some("2x"), Some("2X"), Some("on"), Some("1")] {
+            assert_eq!(parse_request(two), Some(2), "{two:?}");
         }
-        for other in [Some("3"), Some("4x"), Some("yes please")] {
+        for three in [Some("3"), Some("3x"), Some(" 3X ")] {
+            assert_eq!(parse_request(three), Some(3), "{three:?}");
+        }
+        for four in [Some("4"), Some("4x")] {
+            assert_eq!(parse_request(four), Some(4), "{four:?}");
+        }
+        for other in [Some("5"), Some("6x"), Some("yes please")] {
             assert_eq!(parse_request(other), None, "{other:?}");
         }
+    }
+
+    /// The count a session makes: the multiplier asked, within what Intel's
+    /// library takes and what the display shows, never below 2x; and which
+    /// of the two held it back.
+    #[test]
+    fn the_count_is_held_to_the_library_and_the_display() {
+        let any = u32::MAX;
+        assert_eq!(interpolated_for(2, 1, any), (1, None));
+        assert_eq!(interpolated_for(4, 3, any), (3, None));
+        assert_eq!(interpolated_for(3, 3, any), (2, None));
+        // Intel's own cap off Intel cards (not lifted): 2x.
+        assert_eq!(interpolated_for(4, 1, any), (1, Some(Held::Library)));
+        assert_eq!(interpolated_for(3, 1, any), (1, Some(Held::Library)));
+        // A 60 Hz display holds 4x to 2x, a 100 Hz one to 3x.
+        assert_eq!(interpolated_for(4, 3, 1), (1, Some(Held::Display)));
+        assert_eq!(interpolated_for(4, 3, 2), (2, Some(Held::Display)));
+        // Both: the library is named, the stricter for the user to mend.
+        assert_eq!(interpolated_for(4, 1, 1), (1, Some(Held::Library)));
+        // Never below one, whatever is said.
+        assert_eq!(interpolated_for(2, 0, 0), (1, None));
+        assert_eq!(interpolated_for(0, 3, any), (1, None));
     }
 
     /// The libraries' folder: the one `PALMLINE_XESS_PATH` names (or the

@@ -52,6 +52,7 @@ macro_rules! eprint {
 
 mod console_insn;
 mod crash;
+mod crash_dump;
 mod detour;
 mod entity_test;
 mod parachute_guard;
@@ -67,6 +68,7 @@ mod replay;
 pub mod resolve;
 mod script_vm;
 mod stacks;
+mod stale_job;
 mod threads;
 mod thunks;
 mod tls;
@@ -79,10 +81,12 @@ pub use crash::{
     blame_crashes_on, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     step_over_breaks,
 };
+pub use crash_dump::{CRASH_DUMP_SUBCOMMAND, crash_dump_helper};
 pub use after::call_after;
 #[cfg(windows)]
 pub use console_insn::replace_before_start as replace_console_instructions;
 pub use parachute_guard::enable_parachute_guard;
+pub use stale_job::enable_stale_job_recovery;
 
 /// Turns on, for the title image at `base` whose original BLAKE3 is `hash`
 /// (build 1.0.2.1 only), the vectored handler's two guards over the title's
@@ -104,7 +108,7 @@ pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
-pub use tls::{title_tls_block, title_tls_index};
+pub use tls::{title_code_as_mapped, title_tls_block, title_tls_index};
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{

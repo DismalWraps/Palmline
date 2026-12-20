@@ -1157,14 +1157,56 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. With `PALMLINE_SHAPES_HASH_WIDE` (on
+/// unless 0) the words are taken eight bytes at a time in four lanes that
+/// do not wait on one another ([`shape_hash_wide`]); else one word after
+/// another ([`shape_hash_chain`]). The switch is read once for the run, as
+/// [`SHAPE_INDEX`] places every shape by the one hash: the numbers and the
+/// record words are the same either way, only the places differ.
 fn shape_hash(shape: &Shape) -> u64 {
+    if shapes_hash_wide() { shape_hash_wide(shape) } else { shape_hash_chain(shape) }
+}
+
+/// `PALMLINE_SHAPES_HASH_WIDE`, on unless 0, read once.
+fn shapes_hash_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| palmline_core::switch::asked("PALMLINE_SHAPES_HASH_WIDE") != Some(false))
+}
+
+/// [`shape_hash`] one word after another: a chain of 28 multiplies, each
+/// waiting on the one before.
+fn shape_hash_chain(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
     for &word in shape.1.iter().chain(&shape.2) {
         h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
+}
+
+/// The multipliers of [`shape_hash_wide`]'s four lanes, odd and of mixed
+/// bits.
+const SHAPE_LANE_KEYS: [u64; 4] = [0x9E37_79B9_7F4A_7C15, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x85EB_CA77_C2B2_AE63];
+
+/// [`shape_hash`] of the 28 words two at a time, in four lanes that do not
+/// wait on one another (a chain of four multiplies a lane where the chain
+/// takes 28), joined and mixed at the end so both the low bits (a thread's
+/// [`SHAPE_NUMBERS`]) and the high bits ([`SHAPE_INDEX`]) hang on every
+/// word.
+fn shape_hash_wide(shape: &Shape) -> u64 {
+    let mut lanes = [u64::from(shape.0), 1, 2, 3];
+    let pairs = shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2));
+    for (at, pair) in pairs.enumerate() {
+        let lane = at % SHAPE_LANE_KEYS.len();
+        let words = u64::from(pair[0]) | u64::from(pair[1]) << 32;
+        lanes[lane] = (lanes[lane] ^ words).wrapping_mul(SHAPE_LANE_KEYS[lane]);
+    }
+    let [a, b, c, d] = lanes;
+    let mut h = a ^ b.rotate_left(17) ^ c.rotate_left(31) ^ d.rotate_left(47);
+    h = (h ^ h >> 32).wrapping_mul(SHAPE_LANE_KEYS[0]);
+    h ^= h >> 29;
+    h = h.wrapping_mul(SHAPE_LANE_KEYS[1]);
+    h ^ h >> 32
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
@@ -2237,6 +2279,22 @@ pub(crate) fn read_slot(handle: u64) -> SlotRead {
     decode_slot(read_record::<8>(handle))
 }
 
+/// Asks the processor ahead for what a bind looks up for the record at
+/// `handle` (`stage::load_ahead`), before the record is read for its entry:
+/// a table's entries are asked for together, so their lookups do not each
+/// wait for memory. The record's words are read once, with no wait for a
+/// writer: a torn read asks for another place, which costs only the ask.
+#[inline]
+pub(crate) fn load_ahead(handle: u64) {
+    if handle == 0 {
+        return;
+    }
+    let [tag, i, generation, a, _, _, d, _] = read_words::<8>(handle);
+    if tag == VIEW_TAG {
+        stage::load_ahead(i, generation, a, d);
+    }
+}
+
 /// The view named by a previously read [`Record`], without re-reading
 /// descriptor memory.
 pub(crate) fn record_view(record: Record) -> Option<View> {
@@ -2904,6 +2962,113 @@ mod tests {
     }
 
     use super::{SHAPES, View, Views, due, fill_text, normalize_placed_desc, paired_runs, shape_of};
+
+    /// `n` shapes as the title makes them: buffers of many sizes and
+    /// strides, typed and raw, read and unordered, each marked by `mark` in a
+    /// word no other test's shapes use.
+    fn many_shapes(n: u32, mark: u32) -> Vec<super::Shape> {
+        (0..n)
+            .map(|i| {
+                let mut resource = [0u32; 14];
+                resource[0] = 1; // a buffer
+                resource[2] = (i + 1) * 256; // its width
+                resource[13] = mark;
+                let mut view = [0u32; 14];
+                view[0] = [0, 28, 41, 2][(i % 4) as usize]; // format
+                view[1] = 1; // a buffer view
+                view[4] = i * 3 + 1; // first element
+                view[6] = (i % 7) * 4; // stride
+                view[7] = i / 3; // elements
+                (i % 5 == 0, resource, view)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_wide_shape_hash_spreads_low_and_high_bits() {
+        use std::collections::HashSet;
+        let shapes = many_shapes(3_000, 0x5348_0001);
+        for hash in [super::shape_hash_chain, super::shape_hash_wide] {
+            let hashes: Vec<u64> = shapes.iter().map(hash).collect();
+            // Every shape its own hash.
+            assert_eq!(hashes.iter().collect::<HashSet<_>>().len(), shapes.len());
+            // A thread's places (512): 3,000 shapes fill nearly all.
+            let low: HashSet<usize> = hashes.iter().map(|&h| h as usize % super::SHAPE_NUMBERS_KEPT).collect();
+            assert!(low.len() >= 480, "{} of 512 thread places used", low.len());
+            // The index's places: few start at the same one.
+            let bits = (SHAPES * 2).trailing_zeros();
+            let high: HashSet<u64> = hashes.iter().map(|&h| h >> (64 - bits)).collect();
+            assert!(shapes.len() - high.len() <= 8, "{} index places shared", shapes.len() - high.len());
+        }
+        // One word changed by one bit changes the wide hash's place.
+        let (u, r, mut v) = shapes[17];
+        let before = super::shape_hash_wide(&(u, r, v));
+        for word in 0..14 {
+            for bit in [0, 13, 31] {
+                v[word] ^= 1 << bit;
+                assert_ne!(super::shape_hash_wide(&(u, r, v)) >> 40, before >> 40, "word {word} bit {bit}");
+                v[word] ^= 1 << bit;
+            }
+        }
+    }
+
+    #[test]
+    fn shapes_written_three_times_keep_their_numbers_on_every_thread() {
+        let shapes = many_shapes(3_000, 0x5348_0002);
+        let here: Vec<Option<u32>> = shapes.iter().map(|&s| super::shape_number(s)).collect();
+        assert!(here.iter().all(Option::is_some));
+        // Every shape its own number.
+        let distinct: std::collections::HashSet<_> = here.iter().collect();
+        assert_eq!(distinct.len(), shapes.len());
+        for _ in 0..2 {
+            let again: Vec<Option<u32>> = shapes.iter().map(|&s| super::shape_number(s)).collect();
+            assert_eq!(again, here);
+        }
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let shapes = shapes.clone();
+                std::thread::spawn(move || {
+                    let order: Vec<usize> = (0..shapes.len()).map(|i| (i * 7 + t * 13) % shapes.len()).collect();
+                    let mut out = vec![None; shapes.len()];
+                    for _ in 0..3 {
+                        for &i in &order {
+                            out[i] = super::shape_number(shapes[i]);
+                        }
+                    }
+                    out
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap(), here);
+        }
+        // The shapes are those numbered.
+        for (s, n) in shapes.iter().zip(&here) {
+            assert_eq!(super::shape_at(n.unwrap() as usize), Some(s));
+        }
+    }
+
+    /// `cargo test -p palmline-gpu --release -- --ignored shape_hash_cost --nocapture`
+    #[test]
+    #[ignore = "a bench"]
+    fn shape_hash_cost() {
+        let shapes = many_shapes(400, 0x5348_0003);
+        for (name, hash) in [("chain", super::shape_hash_chain as fn(&super::Shape) -> u64), ("wide", super::shape_hash_wide)] {
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let began = std::time::Instant::now();
+                let mut x = 0u64;
+                for _ in 0..5_000 {
+                    for s in &shapes {
+                        x ^= hash(std::hint::black_box(s));
+                    }
+                }
+                std::hint::black_box(x);
+                best = best.min(began.elapsed().as_nanos() as f64 / (5_000.0 * shapes.len() as f64));
+            }
+            println!("{name}: {best:.2} ns a hash");
+        }
+    }
 
     fn runs(src: &[(u64, u32)], dst: &[(u64, u32)], step: u32) -> Vec<(u64, u64, u32)> {
         let mut out = Vec::new();

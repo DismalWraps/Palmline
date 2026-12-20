@@ -261,6 +261,9 @@ fn translation_switches_on() -> Vec<u8> {
         // (AMD hosts but RDNA 2: a texture's size query through a handle of its own,
         // `lower/descriptors.rs` `size_view_handle`.)
         (palmline_shader::emit::amd_texture_sizes(), "PALMLINE_AMD_TEXTURE_SIZES=1"),
+        // (AMD hosts under Windows: a pixel program's `SV_Barycentrics` no code reads left out,
+        // `emit/shader.rs` `finish_with_exits`.)
+        (palmline_shader::emit::unused_barycentrics_dropped(), "PALMLINE_UNUSED_BARYCENTRICS=1"),
     ] {
         if on {
             bytes.extend_from_slice(name.as_bytes());
@@ -283,6 +286,46 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| palmline_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, QUAD, translate)
+}
+
+/// The pixel program of `container` translated for a mesh program linked to it
+/// (`palmline_shader::emit::mesh_link::pixel`, with `quad` its quad mask variant): an
+/// entry of its own, which does not depend on the mesh program it is drawn with.
+pub(crate) fn linked_pixel(container: &[u8], quad: bool) -> Result<HostShader, String> {
+    let id = if quad { LINKED_PIXEL_QUAD } else { LINKED_PIXEL };
+    translation(container, id, |c| {
+        palmline_shader::emit::mesh_link::pixel(c, quad).map_err(|e| e.to_string())
+    })
+}
+
+/// The rules of a linked mesh program's entry: its own, and the code of the pixel
+/// program it was linked to (`None`: a draw without one), which its outputs follow.
+fn mesh_rules(rules: &[u8; 32], pixel: Option<&[u8]>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(rules);
+    hash.update(&[u8::from(pixel.is_some())]);
+    if let Some(ps) = pixel {
+        hash.update(ps);
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// The mesh program of `container` translated with only the outputs `pixel` (a
+/// [`linked_pixel`] translation's code; `None` for a draw without a pixel program)
+/// reads (`palmline_shader::emit::mesh_link::mesh`): an entry for each pixel program.
+pub(crate) fn linked_mesh(container: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| palmline_shader::emit::mesh_link::mesh(c, pixel).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else { return translate(container) };
+    cached(
+        cache,
+        LINKED_MESH,
+        build(),
+        palmline_shader::emit::host_uses_wave32(),
+        palmline_shader::emit::differs_by_diagnostics(container),
+        &mesh_rules(&palmline_shader::emit::rules_for(container), pixel),
+        container,
+        translate,
+    )
 }
 
 /// A container parsed and its programs unpacked once, for its translations and their
@@ -459,6 +502,11 @@ pub(crate) fn native_meta(programs: &[NativeProgram], diag: Option<(u32, [u32; 3
 /// mask variant.
 const PLAIN: &str = "shader.dxil";
 const QUAD: &str = "shader-quad-mask.dxil";
+/// A mesh program linked to the pixel program it is drawn with, and that pixel
+/// program (its quad mask variant) as the link translates it.
+const LINKED_MESH: &str = "mesh-linked.dxil";
+const LINKED_PIXEL: &str = "mesh-pixel.dxil";
+const LINKED_PIXEL_QUAD: &str = "mesh-pixel-quad.dxil";
 
 /// The folder of the cache, if one is kept (`crate::shader_index` keeps its
 /// index there).

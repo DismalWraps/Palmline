@@ -247,6 +247,14 @@ pub(super) struct RootShape {
     uavs: u32,
 }
 
+impl RootShape {
+    /// Its root constants.
+    #[cfg(test)]
+    pub(super) fn constants(&self) -> u32 {
+        self.constants
+    }
+}
+
 /// [`super::shaders::DECODE`]: triangles, swap, bias, vertex count, bytes.
 pub(super) const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 
@@ -259,6 +267,9 @@ pub(super) const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, 
 pub(super) const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 
 pub(super) const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
+
+/// `super::hold`'s fallbacks of held outputs: dwords, value, step; the output (u0).
+pub(super) const FILL_ROOT: RootShape = RootShape { constants: 3, srvs: 0, uavs: 1 };
 
 /// Whether a failed compile of a pass of ours, `errors` its error text, is the compiler's
 /// failing and not our source's. Microsoft's 2013 compiler says `unrecognized compiler target`

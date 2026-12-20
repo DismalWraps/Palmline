@@ -34,6 +34,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use palmline_formats::bcpack::{self, Tables};
 use palmline_gpu::mips::Destination;
 
+mod damaged;
 mod destinations;
 mod stats;
 mod store;
@@ -942,7 +943,9 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        // Equal virtual times (all are 0 at the start) go to the more urgent
+        // class: real-time before high, normal and low.
+        let key = |l: &Lane, seq: u64| (clock[l.class], std::cmp::Reverse(l.class), l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         let (_, winner_id, winner_seq, winner_staging) = self
@@ -1468,7 +1471,26 @@ fn file_name(path: &str) -> &str {
 /// line then names the file and its size, never a directory. A memory source,
 /// a plain copy and an early validation error have no identity and get no
 /// such fields.
+///
+/// A failure on a file's data is counted by file, and the file named at the
+/// 1st, 10th, 100th and 1000th one ([`damaged`]); the requests' own lines are
+/// said for the first few, then one in a hundred.
 fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str) -> HRESULT {
+    let n = damaged::count_request();
+    // (Every line in tests, which fail requests in parallel.)
+    if cfg!(test) || damaged::request_said(n) {
+        say_failed(request, file, hr, why, n);
+    }
+    if let Some(file) = file
+        && damaged::on_its_data(hr)
+    {
+        damaged::note(file.path(), file_name(file.path()), request.offset, u64::from(request.source_size));
+    }
+    hr
+}
+
+/// The line of [`fail`] for one request, the `n`th failed since the start.
+fn say_failed(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str, n: u64) {
     match file {
         Some(file) => tracing::warn!(
             options = format_args!("{:#x}", request.options),
@@ -1482,6 +1504,7 @@ fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str)
             file_size = file.size(),
             hr = format_args!("{:#010x}", hr as u32),
             hint = ?failure_hint(hr),
+            failed_since_start = n,
             "dstorage: request failed: {why}"
         ),
         None => tracing::warn!(
@@ -1494,10 +1517,10 @@ fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str)
             name = text(request.name),
             hr = format_args!("{:#010x}", hr as u32),
             hint = ?failure_hint(hr),
+            failed_since_start = n,
             "dstorage: request failed: {why}"
         ),
     }
-    hr
 }
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
@@ -2744,16 +2767,37 @@ mod queue_tests {
         push_read(&mut lanes, 2, 1 << 20);
         push_read(&mut lanes, 3, 1 << 20);
 
-        // The first high-priority request ties at virtual time zero and starts
-        // before real-time. Once high advances its class clock, real-time must
-        // win before another high lane; the old three-class clamp merged them.
-        let high = lanes.start().expect("high-priority request starts");
-        assert_eq!(high.lane, 1);
-        lanes.finish(&high, Ok(()));
-
-        let realtime = lanes.start().expect("real-time request starts next");
+        // At virtual time zero the classes tie and real-time starts first. Once
+        // real-time advances its own class clock, high wins before another
+        // real-time read; the old three-class clamp merged them.
+        let realtime = lanes.start().expect("real-time request starts first");
         assert_eq!(realtime.lane, 3);
         lanes.finish(&realtime, Ok(()));
+
+        let high = lanes.start().expect("high-priority request starts next");
+        assert_eq!(high.lane, 1);
+        lanes.finish(&high, Ok(()));
+    }
+
+    /// Lanes of every class whose virtual times are equal start from the most
+    /// urgent class down: real-time, high, normal, low.
+    #[test]
+    fn equal_virtual_times_start_the_most_urgent_class_first() {
+        let mut lanes = test_lanes(32 << 20);
+        for (id, priority) in [(1, -1), (2, 0), (3, 1), (4, 2)] {
+            lanes.lanes.insert(id, Lane::new(priority, 8));
+            push_read(&mut lanes, id, 1 << 20);
+        }
+        lanes.clock = [7 << 20; PRIORITY_CLASSES];
+        let mut order = Vec::new();
+        for _ in 0..4 {
+            let job = lanes.start().expect("a read starts");
+            order.push(job.lane);
+            lanes.finish(&job, Ok(()));
+            // Each class's clock back to the others', so every pick is a tie.
+            lanes.clock = [7 << 20; PRIORITY_CLASSES];
+        }
+        assert_eq!(order, [4, 3, 2, 1]);
     }
 
     #[test]
@@ -3558,13 +3602,20 @@ mod failure_tests {
 
     use super::*;
 
-    /// Every WARN (and above) event, with its fields formatted.
+    /// Every WARN (and above) event, with its fields formatted; the
+    /// damaged-file lines (`damaged`, counted by path across the tests that
+    /// run at once) only with the second field set.
     #[derive(Clone, Default)]
-    struct Lines(Arc<Mutex<Vec<(tracing::Level, Vec<(String, String)>)>>>);
+    struct Lines(Arc<Mutex<Vec<(tracing::Level, Vec<(String, String)>)>>>, bool);
 
     impl Subscriber for Lines {
         fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            *metadata.level() <= tracing::Level::WARN
+            *metadata.level() <= tracing::Level::WARN && (self.1 || !metadata.target().ends_with("::damaged"))
+        }
+        // Asked at every event: subscribers that differ in what they take
+        // run at once.
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
         }
         fn new_span(&self, _: &Attributes<'_>) -> Id {
             Id::from_u64(1)
@@ -3777,6 +3828,30 @@ mod failure_tests {
             assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
         }
         assert_eq!(lines.events().len(), 3);
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn a_file_failing_on_its_data_is_named_at_its_first_and_tenth_failure() {
+        let (file, at) = file_at(&[0u8; 4096], r"C:\Users\alice\data\only-this-test.rpf");
+        let lines = Lines(Arc::default(), true);
+        for i in 0..10u64 {
+            let mut out = [0u8; 64];
+            let r = read_request(file.cast_const(), ZLIB, 100 + i * 64, 64, out.as_mut_ptr().cast(), 64);
+            assert!(matches!(run(&lines, &r), Err(hr) if hr == INVALID_DATA));
+        }
+        let named: Vec<String> = lines
+            .events()
+            .iter()
+            .filter_map(|(_, fields)| fields.iter().find(|(name, _)| name == "message").map(|(_, v)| v.clone()))
+            .filter(|message| message.contains("may be damaged"))
+            .collect();
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(named[0].contains("\"only-this-test.rpf\": 1 failed request on its data, offsets 100 to 164"), "{}", named[0]);
+        assert!(named[1].contains(": 10 failed requests on its data, offsets 100 to 740"), "{}", named[1]);
+        assert!(named[1].contains("let the launcher check them"), "{}", named[1]);
+        assert!(named.iter().all(|m| !m.contains("alice") && !m.contains('\\')), "{named:?}");
         release::<File>(file.cast());
         std::fs::remove_file(&at).unwrap();
     }

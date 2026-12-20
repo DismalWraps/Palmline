@@ -56,10 +56,11 @@ pub(super) const ACTIONS: [Action; 49] = [
     action("view", "movement", "V", None, Some("view"), &["back", "select"]),
     action("look_behind", "movement", "C", Some("Mouse3"), Some("rs"), &["rs"]),
     action("right_stick_mouse", "movement", "Alt", None, None, &["rightstickmouse"]),
-    action("right_stick_up", "movement", "I", None, None, &["rightstickup"]),
-    action("right_stick_down", "movement", "K", None, None, &["rightstickdown"]),
-    action("right_stick_left", "movement", "J", None, None, &["rightstickleft"]),
-    action("right_stick_right", "movement", "L", None, None, &["rightstickright"]),
+    // No key by default: the mouse turns the camera.
+    action("right_stick_up", "movement", "-", None, None, &["rightstickup"]),
+    action("right_stick_down", "movement", "-", None, None, &["rightstickdown"]),
+    action("right_stick_left", "movement", "-", None, None, &["rightstickleft"]),
+    action("right_stick_right", "movement", "-", None, None, &["rightstickright"]),
     action("walk", "movement", "-", None, None, &[]),
     action("soft_trigger", "movement", "-", None, None, &["softtrigger"]),
     action("left_stick_drag", "movement", "-", Some("Mouse4"), None, &[]),
@@ -427,6 +428,20 @@ mod tests {
         assert!(elsewhere.is_empty(), "{elsewhere:?}");
         // The side buttons are the drags', not LB / RB's, by default.
         assert!(ACTIONS.iter().all(|a| MOUSE_BOUND.contains(&a.id) || !matches!(a.mouse, Some("Mouse4" | "Mouse5"))));
+        // The arrow keys are the D-pad's alone by default (Classic PC's flight
+        // mirror is the profile's, not a default); the camera has no key (the
+        // mouse turns it), and no action has the camera's keys of earlier
+        // builds, I J K L.
+        for (dpad, key) in [("dpad_up", "Up"), ("dpad_down", "Down"), ("dpad_left", "Left"), ("dpad_right", "Right")] {
+            let with: Vec<&str> = ACTIONS.iter().filter(|a| a.key == key || a.mouse == Some(key)).map(|a| a.id).collect();
+            assert_eq!(with, [dpad], "{key}");
+        }
+        for camera in ["right_stick_up", "right_stick_down", "right_stick_left", "right_stick_right"] {
+            assert!(default_keys(drag(camera)).is_empty(), "{camera}");
+        }
+        for key in ["I", "J", "K", "L"] {
+            assert!(ACTIONS.iter().all(|a| a.key != key && a.mouse != Some(key)), "{key} is a default key");
+        }
     }
 
     #[test]

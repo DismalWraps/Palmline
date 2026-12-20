@@ -73,6 +73,31 @@ fn alchemist_shares_allocators_battlemage_does_not_and_the_switch_wins() {
     assert!(!per_list_for(Some(" 0 "), true, false));
 }
 
+/// [`per_list_reuses`] from `PALMLINE_ALLOCATOR_PER_LIST_REUSE`: on unless an off word. On, a list
+/// opened on an allocator of its own takes it from its thread's [`Home`] pool and [`free`] resets it
+/// back there; off, as up to 2026.12.22, each such list made an allocator and released it once the
+/// card had run the list. That was a kernel allocation and its release for every list (with
+/// `PALMLINE_LIST_CUT`, hundreds a frame), and it broke this file's rule that an Arc B-series card
+/// never sees allocators released while lists run. The tester logs of Arc B570/B580 under Windows
+/// showed 0.2-0.9 ms a draw against 0.035 ms for the same card under Linux, whose lists share theirs.
+fn per_list_reuses_for(env: Option<&str>) -> bool {
+    !matches!(env.map(str::trim), Some("0" | "off" | "false"))
+}
+
+#[cfg(test)]
+#[test]
+fn one_allocator_a_list_comes_from_the_pool_unless_switched_off() {
+    assert!(per_list_reuses_for(None));
+    assert!(per_list_reuses_for(Some("1")));
+    assert!(!per_list_reuses_for(Some("0")));
+    assert!(!per_list_reuses_for(Some(" off ")));
+}
+
+fn per_list_reuses() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| per_list_reuses_for(std::env::var("PALMLINE_ALLOCATOR_PER_LIST_REUSE").ok().as_deref()))
+}
+
 fn per_list() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -426,7 +451,13 @@ fn open_with<T>(
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
     let pooled = if per_list() {
-        let p = take(kind, false, None)?;
+        // The thread's pool, unless switched off or the thread is ending: then one made for this list.
+        let home = if per_list_reuses() {
+            TAKEN.try_with(|taken| taken.borrow_mut().home.get_or_insert_with(new_home).clone()).ok()
+        } else {
+            None
+        };
+        let p = take(kind, false, home.as_ref())?;
         claim(&p, frame);
         p
     } else {
@@ -591,7 +622,7 @@ pub(crate) fn log(frames: f64) {
              mesh draws with no colour target left out (PALMLINE_DEPTH_MESH) {left}"
         ),
     };
-    tracing::debug!(
+    tracing::info!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
          {} alive, {free} of them reset and free, {:.1} let go past PALMLINE_ALLOCATOR_HOME_MOST; \
          host lists not sent as they held nothing {:.1}{untouched}{arc}",

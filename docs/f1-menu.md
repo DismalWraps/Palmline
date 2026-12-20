@@ -191,7 +191,7 @@ first, as with F1's start options).
 | Trainer (F2) | at once | `trainer = 0` in `menu_style.ini` | — | `F2` opens nothing and the hotkey slots' `palmline:` actions do not run |
 | Mod menu by Raxu (F2) | at the next start | `raxu_menu = 0` in `menu_style.ini` | PALMLINE_RAXU_MENU | not loaded; `F2` opens the trainer's pages again |
 
-The SDK mods (flying cars, the lightbar, open interiors, and any other) are rows of the same tab
+The SDK mods (flying cars, the lightbar, open interiors, the dashboard, and any other) are rows of the same tab
 and are switched for the next start, as before. The car radio's settings are on Mod settings,
 under *Car radio*: the radio folder and how many stations it has (shown only), the volume (0 to
 100 by 5), a DJ or jingle never or after every 1 to 10 songs, the key for the next station (keys
@@ -233,6 +233,10 @@ upscales. It applies at once and needs an NVIDIA RTX card, DLSS as the upscaler 
 `nvngx_dlssd.dll` in the `dlss` folder; the row's status line says which of these is missing, or
 that it waits for a frame it can use. Without them, or after repeated failures (turn it off and
 on to try again), DLSS upscales as it does without it.
+
+The row is marked experimental: the game's own denoising still runs before it, so it costs frames
+and can smear fine detail. A release build logs a line a minute while it is asked for (`ray
+reconstruction: N frames with it, without it: ...`), so a log report says whether it ran at all.
 
 ### One upscaler row, one render scale row
 

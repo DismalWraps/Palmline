@@ -174,9 +174,10 @@ impl Drop for Resource {
                     )
                 })
             };
-            crate::host::retire_title_texture(host, say);
+            crate::host::retire_title_texture(host, bytes, say);
             if let Some(twin) = twin {
-                crate::host::retire_title_texture(twin, || None);
+                let bytes = twin.colour.bytes;
+                crate::host::retire_title_texture(twin, bytes, || None);
             }
         }
         if let Backing::Address(at) = self.backing {

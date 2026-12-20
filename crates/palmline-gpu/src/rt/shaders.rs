@@ -261,6 +261,10 @@ float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0)
 float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
+    // A geometry with no vertices (its indices still counted): no clamp is left, and the read
+    // through the root view would leave the buffer (a page fault removes the device). A NaN
+    // vertex makes the triangle an inactive one.
+    if (vertices == 0u) return asfloat(uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u));
     uint a = vbias + stride * min(v, vertices - 1u);
     if (format == 6u) {
         uint w = a >> 2u;

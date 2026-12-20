@@ -1450,6 +1450,92 @@ pub struct RadioState {
     pub vehicle: usize,
 }
 
+/// A vehicle's wheels as the title holds them (mod ABI 1.3 `vehicle_wheels`,
+/// `apps/palmline` `wheels.rs`), read the way the title's own
+/// `_IS_VEHICLE_TYRE_BURST` reads them (handler `0x4A8_AAF0`, worker
+/// `0x4AA_6B90`):
+///
+/// - [`Self::resolve`] `(&handle) -> entity` (0: the handle names no vehicle
+///   now: the pool's lookup and the entity's own type check, by its vtable's
+///   +8 with the vehicle's type hash). The worker then asks the entity's byte
+///   +[`Self::kind`] to be at most [`Self::kind_most`].
+/// - [`Self::wheels`] `(entity's u32 +`[`Self::part`]`) -> container` (0
+///   none), [`Self::wheel`] `(container, wheel id) -> wheel` (0: the vehicle
+///   has no such wheel: the id's byte in the container's map is 0xFF). The
+///   ids are [`Self::ids`], by the command's numbers (its table at
+///   `0x66C_EA50`: front left, front right, middle left, middle right, rear
+///   left, rear right).
+/// - The tyre's health record is the pointer at wheel +[`Self::tyre`]: its
+///   health when sound is the f32 its qword +8 points at (that qword 0: the
+///   one its definition's (its qword +0) qword +0x10 points at, 8 on), the
+///   damage taken the f32 at +0x10; the health now is the one less the other
+///   (`0x95_9840` and `0x95_9860`, which the worker calls). The command calls
+///   a tyre damaged below 1000 and flat at 0.
+/// - The wheel's own damage (mod ABI 1.4 `PlmWheel::damage`), as the title
+///   measures it for the whole vehicle (`0x4FB_3E60`, reached through the
+///   vehicle's switch `0x4FB_3D10`; and `0x4EB_EFE0`): the larger of the
+///   wheel's bend and 1 less its health, both over the wheels.
+///   - Its health is a second record of the tyre's layout, the pointer at
+///     wheel +[`Self::wheel_health`] (the wheel's constructor `0x5F_0840`
+///     sets it to the same default record as the tyre's; `0x4FB_3F40` and
+///     `0x4FB_3FA0` read its health as the tyre's; `0x24F_7660` hands it
+///     damage the way `0x24E_B660` hands the tyre's). The title counts it
+///     against [`Self::wheel_full`]: 1 − 0.001 × min(health, 1000)
+///     (`0x615_9C28`, `0x615_9EC4`, `0x615_A160`).
+///   - Its bend is the f32 at wheel +[`Self::bend`]: its setter `0x1F8_17B0`
+///     clamps it to 0..1, the wheel's set-up `0x136_3800` and its repair
+///     `0x47A_7530` set it to 0, and `0x513_A160` turns it into the wheel's
+///     angle (× 0.12, `0x615_A1E8`, signed by the wheel's side), which the
+///     wheel's geometry takes: the pull a bent wheel gives the steering.
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleWheels {
+    pub resolve: Function,
+    pub kind: usize,
+    pub kind_most: u8,
+    pub part: usize,
+    pub wheels: Function,
+    pub wheel: Function,
+    pub ids: [u32; 6],
+    pub tyre: usize,
+    pub wheel_health: usize,
+    pub wheel_full: f32,
+    pub bend: usize,
+}
+
+/// A vehicle's gear as its gearbox holds it (mod ABI 1.4 `vehicle_gears`,
+/// `apps/palmline` `wheels.rs`); the vehicle resolved as for
+/// [`VehicleWheels`]. [`Self::gearbox`] `(entity's u32 +`[`VehicleWheels::part`]`)`
+/// is the title's lookup of the vehicle's gearbox part (0 none), whose
+/// transmission begins at its +0x10 (the physics step takes it from there,
+/// `0x519_1270`). The fields, of the part:
+///
+/// - [`Self::gear`] (i32): the gear now, an index into the transmission's
+///   per-gear tables (its ratios at transmission +0x28); [`Self::next`]
+///   (i32) the gear it shifts to. The shift step (`0x519_B080`) moves it by
+///   one (`inc`) and writes both, bounded by [`Self::count`] less one; the
+///   command `0xAD16_95F6_26AD_9EE8` clamps both into its lowest and highest
+///   gear (`0x24E_58A0`, the highest at most [`Self::count`] less one).
+/// - [`Self::count`] (i32): how many gears there are, reverse included; the
+///   command `0x5480_F51B_CA4D_D119` answers it as it is.
+/// - [`Self::reverse`] (i32, -1 none) and [`Self::first`] (i32): the gear
+///   the transmission takes going backwards and the lowest forward one
+///   (`0x24E_57C3`: the gear is the i32 at +0xE4 + 4 x (going forward) of the
+///   transmission); the forward gears are [`Self::first`] to
+///   [`Self::count`] less one.
+/// - A per-frame reader (`0x838_A2D`) takes a vehicle of at least 3 gears to
+///   shift up while [`Self::next`] is above [`Self::gear`]; another
+///   (`0x83E_914`) copies [`Self::gear`], [`Self::first`] and [`Self::count`]
+///   together and goes its own way below [`Self::first`].
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleGears {
+    pub gearbox: Function,
+    pub gear: usize,
+    pub next: usize,
+    pub count: usize,
+    pub reverse: usize,
+    pub first: usize,
+}
+
 /// The car radio's stations as one more station on the game's own radio
 /// wheel, heard through the game's own audio (`apps/palmline`
 /// `radio_menu`, `docs/radio.md`, `PALMLINE_RADIO_IN_MENU`). The method
@@ -1570,7 +1656,10 @@ pub struct RadioMenu {
 ///   ([`Self::slots`], a pointer to 16-byte entries, the texture first).
 ///   The game streams an icon in when a row with its key is first shown.
 /// - Our row (the donor's, whose station is not on the wheel) is given the
-///   donor's own icon key ([`Self::key`]); once that icon's slot holds a
+///   icon key the donor row carries when ours takes it over, if the
+///   registry knows it and no other row shows it (games differ here: one
+///   carried 0x4565_E746_0CD7_1E92), else [`Self::key`] (the donor's icon
+///   as read when the method was proven), if known; once that icon's slot holds a
 ///   texture, a texture of ours goes in its place: made with the title's
 ///   creation thunk ([`Self::create`]) over a buffer of our pixels in rows
 ///   ([`Self::desc`]: R8G8B8A8, [`Self::side`] square, one level, swizzle 0,
@@ -1802,6 +1891,8 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub radio_state: Option<RadioState>,
     pub radio_menu: Option<RadioMenu>,
+    pub vehicle_wheels: Option<VehicleWheels>,
+    pub vehicle_gears: Option<VehicleGears>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
     pub depth_of_field: Option<DepthOfField>,
@@ -2683,10 +2774,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push r15; push r14; push r13.
         text_lookup: Function { rva: 0x375_80D0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         icon: Some(WheelIcon {
-            // The donor row's own icon (read from its row before ours
-            // replaces it, and compared).
+            // The donor station's icon as read when the method was proven: taken when the
+            // donor row's own key cannot be (unknown to the registry, or shown by another row).
             key: 0x718D_C4E9_1203_7335,
-            // push rsi; sub rsp, 20h; mov rax, gs:[58h].
+            // push rsi; sub rsp, 20h; mov rax, gs:[58h] (in memory the loader's call of its TLS
+            // thunk once it redirected the title's loads; compared with that too).
             lookup: Function {
                 rva: 0x4F6_6960,
                 entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00],
@@ -2714,6 +2806,47 @@ const HOOKS: &[Hooks] = &[Hooks {
             view_record: 0x18,
             memory: 0x18,
         }),
+    }),
+    vehicle_wheels: Some(VehicleWheels {
+        // push rsi; sub rsp, 20h; call (the pool's lookup).
+        resolve: Function { rva: 0xD3_5050, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x76, 0x22, 0x70, 0xFF], rip_relative: &[] },
+        kind: 0xFA,
+        kind_most: 8,
+        part: 0x9C,
+        // mov eax, ecx; and eax, 3E0000h; cmp eax, 40000h; jne; and ecx, 1FFFFh.
+        wheels: Function {
+            rva: 0x515_D910,
+            entry: &[0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3A, 0x81, 0xE1, 0xFF, 0xFF, 0x01, 0x00],
+            rip_relative: &[],
+        },
+        // mov r8d, edx; lea eax, [r8-1Eh]; cmp eax, 15h; ja; mov eax, eax; movzx eax, byte [rcx+rax+0C8h].
+        wheel: Function {
+            rva: 0x52E_B880,
+            entry: &[0x41, 0x89, 0xD0, 0x41, 0x8D, 0x40, 0xE2, 0x83, 0xF8, 0x15, 0x77, 0x21, 0x89, 0xC0, 0x0F, 0xB6, 0x84, 0x01, 0xC8, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        ids: [0x1E, 0x1F, 0x22, 0x23, 0x20, 0x21],
+        tyre: 0x12E8,
+        wheel_health: 0x1310,
+        wheel_full: 1000.0,
+        bend: 0x12AC,
+    }),
+    vehicle_gears: Some(VehicleGears {
+        // mov eax, ecx; and eax, 3E0000h; cmp eax, 40000h; jne; and ecx, 1FFFFh;
+        // imul ecx, [rip+..]; mov rax, [rip+..]; add ecx, 10h (the gearbox's column).
+        gearbox: Function {
+            rva: 0x505_6860,
+            entry: &[
+                0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x04, 0x00, 0x75, 0x3A, 0x81, 0xE1, 0xFF, 0xFF, 0x01, 0x00, 0x0F, 0xAF, 0x0D,
+                0x69, 0x77, 0xB6, 0x05, 0x48, 0x8B, 0x05, 0x6E, 0x77, 0xB6, 0x05, 0x83, 0xC1, 0x10,
+            ],
+            rip_relative: &[23, 30],
+        },
+        gear: 0xD4,
+        next: 0xDC,
+        count: 0xE4,
+        reverse: 0xF4,
+        first: 0xF8,
     }),
     spatial_audio_init: Some(SpatialAudioInit {
         // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.

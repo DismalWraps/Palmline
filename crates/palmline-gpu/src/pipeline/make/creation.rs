@@ -8,11 +8,9 @@ use std::time::{Duration, Instant};
 
 use super::Pending;
 use super::residency::{DRAWN_COMMIT_LOW, drawn_before, drawn_set, keep_drawn_pipelines_enabled, peak_memory};
-use super::hold::{HOLD, PHASES_DONE, give_input_early, holding_input, progress, warming_up};
+use super::hold::{HOLD, PHASES_DONE, give_input_early, progress, warming_up};
 use super::workers::start;
-use super::world_load::{
-    HOLD_ENDED_MS, PHASES_HOOKED, in_world_load, keep_world_load, mark_for_world_load,
-};
+use super::world_load::{PHASES_HOOKED, mark_for_world_load, world_load_now};
 
 /// The key of the quad mask variant of the pipeline with `key`.
 pub(crate) fn quad_key(key: &str) -> String {
@@ -80,15 +78,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     // are made and let go with nothing asking, and the world's first frames
     // make them again at their draws (139 in the first second of one run, a
     // 1.6 s frame).
-    let world_load = keep_world_load()
-        && !p.computes()
-        && in_world_load(
-            PHASES_HOOKED.load(Ordering::Relaxed),
-            holding_input(),
-            PHASES_DONE.load(Ordering::Relaxed),
-            HOLD_ENDED_MS.load(Ordering::Relaxed),
-            crate::host::now_ms(),
-        );
+    let world_load = world_load_now(p.computes());
     // A cold start: every graphics creation of the world's load is made
     // before the world begins and kept (`super::background::cold_world_load`).
     if super::background::cold_world_load(

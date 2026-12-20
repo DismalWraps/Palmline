@@ -448,6 +448,10 @@ fn figures() -> Vec<Figure> {
     let [.., heaps, released] = crate::heaps::counts();
     out.push(Figure::count("heaps of placed buffers held", heaps));
     out.push(Figure::count("heaps of placed buffers released", released));
+    // The title's let-go textures whose host copies still stand (off
+    // NVIDIA), and how hard the card guard acts (0 to 3).
+    out.push(Figure::bytes("let-go title textures held", crate::host::late_bytes()));
+    out.push(Figure::count("the card guard's level", crate::cardguard::level() as u64));
     // Last, so the figures before keep their places: the process's commit
     // (its private bytes), then the system's, to tell the two apart.
     out.push(Figure::bytes(

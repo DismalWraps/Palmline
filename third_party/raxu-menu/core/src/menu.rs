@@ -1274,7 +1274,7 @@ fn sense(g: &Game) -> Here {
         let Some(r) = native(PLAYER_PED_ID, &[]) else { return Here::default() };
         let p = [r[0], r[1]];
         let inside = native(0xE5D1_5782_9F6B_52FE, &[p[0], p[1], 0]).map(|r| [r[0], r[1]]).filter(|v| v[0] != 0);
-        let car = inside.or(near.map(|v| crate::scriptthread::handle_of(base, v)));
+        let car = inside.or(near.map(|v| crate::scriptthread::handle_of(base, v)).filter(|h| *h != [0, 0]));
         let int = |r: Option<[u64; 4]>| r.map_or(0, |r| r[0] as u32 as i32);
         let health = int(native(0x158C_3F08_7DC9_7878, &p));
         let max = int(native(0x17CD_B10C_B8FF_5BE9, &p));

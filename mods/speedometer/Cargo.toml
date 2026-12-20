@@ -1,0 +1,21 @@
+[package]
+name = "palmline-mod-speedometer"
+description = "Built-in mod: a small dashboard while driving (speed, engine speed and gear, fuel, condition, tyres)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "speedometer"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+palmline-sdk = { path = "../../crates/palmline-sdk" }
+
+[dev-dependencies]
+palmline-sdk = { path = "../../crates/palmline-sdk", features = ["mock"] }
+
+[lints]
+workspace = true

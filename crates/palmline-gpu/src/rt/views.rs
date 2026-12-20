@@ -13,7 +13,7 @@ use crate::host::{HostList, host};
 use crate::sparse::Span;
 
 use super::{P_DROPPED, P_WALKS_BOUND, count, made};
-use super::hold::held;
+use super::hold::{fill_on, held, mark_held};
 use super::live::{Holds, keep_holds, keep_span};
 use super::misses::{empty_top, misses, misses_for};
 use super::structures::map_read;
@@ -204,12 +204,23 @@ impl Drop for Remake {
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] or [`Misses`]
-/// are made: the dispatch is dropped (counted for `hash`).
+/// are made: the dispatch is dropped (counted for `hash`). While the frames that trace are
+/// held back ([`held`]) also false, or with `PALMLINE_RT_HOLD_FILL` true with the slots left as
+/// they are: the dispatch fills its outputs with fallbacks instead of running
+/// (`super::hold::take_fill`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    // (held back: dropped as before the host side is ready, [`held`])
-    if (made().is_none() && misses_for(hash).is_none()) || held() {
+    if made().is_none() && misses_for(hash).is_none() {
         count(hash, P_DROPPED);
         return false;
+    }
+    // (held back: dropped as before the host side is ready, [`held`])
+    if held() {
+        count(hash, P_DROPPED);
+        if !fill_on() {
+            return false;
+        }
+        mark_held(hash);
+        return true;
     }
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);

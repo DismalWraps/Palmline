@@ -211,6 +211,18 @@ pub const GET_ENTITY_HEADING: u64 = 0x91D0_AAF8_3DCF_226A;
 /// `(handle entity) -> f32`: how fast an entity moves, metres a second
 /// (VISE's `ENTITY::GET_ENTITY_SPEED`; the trainer probe's `drive` step).
 pub const GET_ENTITY_SPEED: u64 = 0x5ACC_207E_0494_5AEF;
+/// `(handle ped, bool) -> handle`: the vehicle the ped is in or getting
+/// into, none as 0 (VISE's `PED::GET_VEHICLE_PED_IS_USING`; the trainer
+/// probe's `drive` step).
+pub const GET_VEHICLE_PED_IS_USING: u64 = 0xE5D1_5782_9F6B_52FE;
+/// `(handle vehicle) -> bool`: the vehicle's handbrake is on, by the
+/// player's input or by a script (VISE's `VEHICLE::_IS_VEHICLE_HANDBRAKE_ON`;
+/// the trainer probe's `drive` step).
+pub const IS_VEHICLE_HANDBRAKE_ON: u64 = 0x2BDA_CD95_9D42_23F0;
+/// `(i32 control, u32 input) -> f32`: how far the title's input `input`
+/// is pressed for the player's controls (0), 0 where a script disabled it
+/// (VISE's `PAD::GET_CONTROL_NORMAL`; the trainer probe's `drive` step).
+pub const GET_CONTROL_NORMAL: u64 = 0xACD8_4A9C_13C3_6472;
 /// `(handle ped, i32 level)`: 0 clears the ped's wanted level (the inner
 /// function 0x2367480 takes its own clear path for 0); a level above the
 /// current one raises it (the NativeDB names it VI_RAISE_PLAYER_WANTED_LEVEL;

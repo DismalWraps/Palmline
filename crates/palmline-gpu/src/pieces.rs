@@ -36,17 +36,21 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`CHUNK`] ([`SMALL_CARD_CHUNK`] on a small card, in heaps of
+//!   their own: [`chunk_size`]): a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on chunks, not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
-//!   are placed first fit, which keeps them low and the chunks few. Where
-//!   the host cannot do it (`crate::sparse` has from which tier and why)
-//!   the buffer is committed whole.
+//!   are placed first fit, which keeps them low and the chunks few
+//!   (`PALMLINE_GEOMETRY_FULLEST_FIRST=1` fills holes of the fullest chunks
+//!   first instead: [`pick_place`]). Where the host cannot do it
+//!   (`crate::sparse` has from which tier and why) the buffer is committed
+//!   whole.
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
 //!   alignment), its length the buffer's count times stride rounded up to
-//!   256. Free space per large buffer: a first-fit list in 256-byte units.
+//!   256. Free space per large buffer: runs in 256-byte units, with each
+//!   chunk's units in use ([`Space`]).
 //! - **Bytes up.** At the making the system copy's bytes are read into
 //!   upload memory on the making thread (a placed buffer's are final then);
 //!   a vertex copy's go up again at each fill ([`filled`]). The copies go
@@ -134,6 +138,54 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
+/// The chunk of a large buffer made on a small card (`crate::cardmem::small_card_of`): a chunk
+/// a few pieces keep holds 2 MiB less, and its memory lies in heaps of four such chunks of their
+/// own (`crate::heaps::Kind::Geometry`, chosen by `crate::sparse` for this size), not in the
+/// card's buffer heaps, of which a few held chunks kept the frame's buffer heaps from emptying.
+pub(crate) const SMALL_CARD_CHUNK: u64 = 2 << 20;
+/// How long a chunk emptied counts as recently emptied for [`pick_place`]: shorter than the
+/// reserved buffers' idle time under pressure (500 ms), so it is likely still mapped.
+const RECENT_EMPTY_MS: u64 = 450;
+
+/// `PALMLINE_SMALL_CARD_GEOMETRY` (on unless `0` or `off`): on a small card a large buffer made
+/// is mapped in chunks of [`SMALL_CARD_CHUNK`] in heaps of their own. Read once.
+fn small_card_geometry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::cardmem::on_unless_off("PALMLINE_SMALL_CARD_GEOMETRY");
+        if !on {
+            tracing::info!("pieces: a small card's streamed geometry is mapped as on larger cards (PALMLINE_SMALL_CARD_GEOMETRY=0)");
+        }
+        on
+    })
+}
+
+/// The chunk of a large buffer made now: [`SMALL_CARD_CHUNK`] on a small card (the last look
+/// at it, `crate::cardmem::small_card_seen`; a buffer made before the first look keeps
+/// [`CHUNK`] for its life), else [`CHUNK`].
+fn chunk_size() -> u64 {
+    chunk_for(small_card_geometry() && crate::cardmem::small_card_seen())
+}
+
+/// [`chunk_size`] on a small card or not. Both divide [`LARGE`] into whole tiles.
+fn chunk_for(small: bool) -> u64 {
+    if small { SMALL_CARD_CHUNK } else { CHUNK }
+}
+
+/// `PALMLINE_GEOMETRY_FULLEST_FIRST` (off unless set on): a piece goes into the fullest
+/// occupied chunk with a fit, so lightly used chunks drain and unmap ([`pick_place`]). Off by
+/// default: with it on, drive tests elsewhere measured a higher peak of geometry's memory,
+/// while the small card's chunks and heaps alone lowered it. Read once.
+fn fullest_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::asked("PALMLINE_GEOMETRY_FULLEST_FIRST").unwrap_or(false);
+        if on {
+            tracing::info!("pieces: placed in the fullest chunk with room first (PALMLINE_GEOMETRY_FULLEST_FIRST=1)");
+        }
+        on
+    })
+}
 /// Dedicated card memory from which the large buffers are committed whole, not reserved
 /// ([`whole_large`]): 14 GiB, so that 16 GB cards whose driver keeps some of it back (16,064
 /// to 16,338 MiB reported) are in and 8-12 GB cards are not.
@@ -304,11 +356,81 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
-    /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    /// A large buffer's free units and its chunks' use (only large buffers
+    /// are cut into pieces).
+    space: Option<Space>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
+}
+
+/// A large buffer's free units (first unit to units, apart) and the units in
+/// use of each of its chunks, changed together under the table's lock. A
+/// resting piece's units stay in use until it settles.
+struct Space {
+    free: BTreeMap<u32, u32>,
+    /// A chunk's units (the buffer's chunk, `crate::sparse`).
+    chunk_units: u32,
+    chunk_used: Vec<u32>,
+    /// When each chunk was emptied (`crate::host::now_ms`), 0 while in use or
+    /// never.
+    chunk_emptied_ms: Vec<u64>,
+}
+
+impl Space {
+    fn new(chunk: u64) -> Self {
+        let count = (LARGE / chunk) as usize;
+        Self {
+            free: BTreeMap::from([(0, UNITS)]),
+            chunk_units: (chunk / UNIT) as u32,
+            chunk_used: vec![0; count],
+            chunk_emptied_ms: vec![0; count],
+        }
+    }
+
+    /// Chunk `c`'s units, `[start, end)` (the last ends at [`UNITS`]).
+    fn chunk_range(&self, c: usize) -> (u32, u32) {
+        let start = c as u32 * self.chunk_units;
+        (start, (start + self.chunk_units).min(UNITS))
+    }
+
+    fn chunk_cap(&self, c: usize) -> u32 {
+        let (start, end) = self.chunk_range(c);
+        end.saturating_sub(start)
+    }
+
+    /// Units `[first, first + n)` taken: they lie in one free run.
+    fn take(&mut self, first: u32, n: u32) {
+        take_range(&mut self.free, first, n);
+        self.adjust_chunks(first, n, true, 0);
+    }
+
+    /// Units `[first, first + n)` free again at `now_ms` (0 for a rollback, which must not
+    /// make a chunk whose mapping failed look recently emptied).
+    fn release(&mut self, first: u32, n: u32, now_ms: u64) {
+        give(&mut self.free, first, n);
+        self.adjust_chunks(first, n, false, now_ms);
+    }
+
+    fn adjust_chunks(&mut self, first: u32, n: u32, add: bool, now_ms: u64) {
+        let end = first + n;
+        let mut at = first;
+        while at < end {
+            let c = (at / self.chunk_units) as usize;
+            let next = ((c as u32 + 1) * self.chunk_units).min(end);
+            let delta = next - at;
+            if add {
+                self.chunk_used[c] += delta;
+                self.chunk_emptied_ms[c] = 0;
+            } else {
+                self.chunk_used[c] -= delta;
+                if self.chunk_used[c] == 0 {
+                    self.chunk_emptied_ms[c] = now_ms;
+                }
+            }
+            at = next;
+        }
+    }
 }
 
 /// What waits for the submissions started at a release to finish.
@@ -415,8 +537,8 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                    if let Some(space) = self.buffers.get_mut(&slot).and_then(|b| b.space.as_mut()) {
+                        space.release(first, n, crate::host::now_ms().max(1));
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -472,13 +594,14 @@ impl State {
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is. Not on a
         // card with memory to spare ([`whole_large`]).
+        let chunk = chunk_size();
         let sparse = if large {
             let sparse = if whole_large(host) {
                 None
             } else {
                 crate::sparse::Sparse::new(
                     size,
-                    CHUNK,
+                    chunk,
                     windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                     crate::sparse::Class::Geometry,
                 )
@@ -517,8 +640,8 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        let space = large.then(|| Space::new(chunk));
+        self.buffers.insert(slot, Buffer { resource, slots, space, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -539,31 +662,25 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
-            }
-        }
+        let mut spaces = self.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?)));
+        let found = if fullest_first() {
+            pick_place(spaces, n, crate::host::now_ms())
+        } else {
+            spaces.find_map(|(slot, s)| s.free.iter().find(|&(_, &len)| len >= n).map(|(&first, _)| (slot, first)))
+        };
         let (slot, first) = match found {
             Some(found) => found,
-            None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
-            }
+            None => (self.new_buffer(1, LARGE, true)?, 0),
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
+        let space = b.space.as_mut()?;
+        space.take(first, n);
         let span = match &b.sparse {
             Some(sparse) => match sparse.span(offset, len) {
                 Some(span) => Some(span),
                 None => {
-                    if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
-                    }
+                    space.release(first, n, 0);
                     add(NO_BUFFER, 1);
                     return None;
                 }
@@ -592,7 +709,7 @@ impl State {
             self.by_object.remove(&p.object);
         }
         let started = crate::host::submissions().0;
-        let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
+        let own = self.buffers.get(&p.slot).is_some_and(|b| b.space.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
@@ -686,14 +803,127 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
+/// Units `[at, at + n)` out of the free run they lie in, its parts before
+/// and after kept free.
+fn take_range(free: &mut BTreeMap<u32, u32>, at: u32, n: u32) {
+    // First fit takes the head of a run; only a placement inside one
+    // ([`pick_place`]) needs the run before it and leaves a part in front.
+    let end = if let Some(len) = free.remove(&at) {
+        at + len
+    } else {
+        let (&start, len) = free.range_mut(..at).next_back().expect("placement in a free run");
+        let end = start + *len;
+        *len = at - start;
+        end
+    };
+    debug_assert!(at + n <= end);
+    if at + n < end {
+        free.insert(at + n, end - (at + n));
     }
-    Some(first)
+}
+
+/// The first unit of a free run of `n` units inside the units `[start, end)` of a chunk.
+fn first_fit_in_chunk(free: &BTreeMap<u32, u32>, (start, end): (u32, u32), n: u32) -> Option<u32> {
+    if end.saturating_sub(start) < n {
+        return None;
+    }
+    if let Some((&a, &len)) = free.range(..start).next_back()
+        && a + len >= start + n
+    {
+        return Some(start);
+    }
+    free.range(start..=end - n).find_map(|(&a, &len)| (len >= n).then_some(a))
+}
+
+/// Where a piece of `n` units goes with `PALMLINE_GEOMETRY_FULLEST_FIRST` ([`fullest_first`]),
+/// over every large buffer before the next rule, the lowest slot and unit on a tie: (1) inside
+/// the fullest occupied chunk with a fit; (2) across two occupied chunks, the less used of the
+/// two the most used; (3) a wholly free chunk, the most recently emptied first while it is
+/// likely still mapped; (4) the fewest new chunks, then the fewest chunks. Takes nothing.
+fn pick_place<'a>(spaces: impl Iterator<Item = (u32, &'a Space)> + Clone, n: u32, now_ms: u64) -> Option<(u32, u32)> {
+    // 1. The fullest occupied chunk with a fit inside it.
+    let mut best: Option<(u32, u32, u32)> = None;
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
+        }
+        for (c, &used) in s.chunk_used.iter().enumerate() {
+            if used == 0 || best.is_some_and(|(score, ..)| used <= score) || s.chunk_cap(c) - used < n {
+                continue;
+            }
+            if let Some(first) = first_fit_in_chunk(&s.free, s.chunk_range(c), n) {
+                best = Some((used, slot, first));
+            }
+        }
+    }
+    if let Some((_, slot, first)) = best {
+        return Some((slot, first));
+    }
+    // 2. Across two occupied chunks. A free run over more than one boundary has an empty chunk
+    // in its middle; with no fit inside a chunk, a run that fits crosses one.
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
+        }
+        for (&first, &len) in &s.free {
+            if len < n {
+                continue;
+            }
+            let c = (first / s.chunk_units) as usize;
+            if (first + len - 1) / s.chunk_units != c as u32 + 1 {
+                continue;
+            }
+            let score = s.chunk_used[c].min(s.chunk_used[c + 1]);
+            if score > 0 && best.is_none_or(|(prev, ..)| score > prev) {
+                best = Some((score, slot, first));
+            }
+        }
+    }
+    if let Some((_, slot, first)) = best {
+        return Some((slot, first));
+    }
+    // 3. A wholly free chunk, the most recently emptied while that is recent.
+    let mut empty: Option<(u64, u32, u32)> = None;
+    for (slot, s) in spaces.clone() {
+        if n > s.chunk_units {
+            continue;
+        }
+        for (c, &used) in s.chunk_used.iter().enumerate() {
+            if used != 0 || s.chunk_cap(c) < n {
+                continue;
+            }
+            let at = s.chunk_emptied_ms[c];
+            let score = if now_ms.saturating_sub(at) <= RECENT_EMPTY_MS { at } else { 0 };
+            if empty.is_none_or(|(prev, ..)| score > prev) {
+                empty = Some((score, slot, s.chunk_range(c).0));
+            }
+        }
+    }
+    if let Some((_, slot, first)) = empty {
+        return Some((slot, first));
+    }
+    // 4. A piece over a chunk, or no chunk with room: the fewest new chunks, then the fewest
+    // chunks, at a run's start or its first chunk boundary.
+    let mut multi: Option<((usize, usize), u32, u32)> = None;
+    for (slot, s) in spaces {
+        for (&start, &len) in &s.free {
+            if len < n {
+                continue;
+            }
+            let aligned = start.next_multiple_of(s.chunk_units);
+            let extra = (aligned > start && aligned + n <= start + len).then_some(aligned);
+            for first in std::iter::once(start).chain(extra) {
+                let a = (first / s.chunk_units) as usize;
+                let b = ((first + n - 1) / s.chunk_units) as usize;
+                let new = s.chunk_used[a..=b].iter().filter(|&&used| used == 0).count();
+                let score = (new, b - a + 1);
+                if multi.is_none_or(|(prev, ..)| score < prev) {
+                    multi = Some((score, slot, first));
+                }
+            }
+        }
+    }
+    multi.map(|(_, slot, first)| (slot, first))
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
@@ -1486,8 +1716,8 @@ pub(crate) fn report(frames: f64) {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
-            s.buffers.values().filter(|b| b.free.is_some()).count(),
-            s.buffers.values().filter(|b| b.free.is_none()).count(),
+            s.buffers.values().filter(|b| b.space.is_some()).count(),
+            s.buffers.values().filter(|b| b.space.is_none()).count(),
             s.resting.len(),
             s.bytes,
         )
@@ -1535,10 +1765,10 @@ pub(crate) fn report(frames: f64) {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
-        let mut held = [0u64; 4];
-        let mut next = [0u64; 4];
+    const STEPS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, SMALL_CARD_CHUNK, CHUNK];
+    let on_steps = state().as_ref().map_or([0; STEPS.len()], |s| {
+        let mut held = [0u64; STEPS.len()];
+        let mut next = [0u64; STEPS.len()];
         for (&address, p) in &s.pieces {
             for (i, step) in STEPS.iter().enumerate() {
                 let first = (address / step).max(next[i]);
@@ -1553,15 +1783,17 @@ pub(crate) fn report(frames: f64) {
     });
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
-         {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
-         want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
-         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
+         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped, a buffer made now in chunks \
+         of {} MiB); per frame: chunks mapped {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; \
+         since the start: pieces refused for want of a chunk's memory {} (expected 0), large buffers made whole \
+         instead {}; the live pieces lie on {:.0} MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of \
+         2 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
         n.buffers,
         mib(n.reserved),
         mib(n.held),
         n.mapped,
+        chunk_size() >> 20,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
         per(COPY_WAITS),
@@ -1571,6 +1803,7 @@ pub(crate) fn report(frames: f64) {
         mib(on_steps[1]),
         mib(on_steps[2]),
         mib(on_steps[3]),
+        mib(on_steps[4]),
     );
     let (answered, answerers) = ANSWERED.take(frames);
     let (arena, arena_askers) = ARENA_ASKERS.take(frames);
@@ -1862,7 +2095,7 @@ mod tests {
         let id = {
             let mut g = state();
             let s = g.as_mut().unwrap();
-            s.buffers.insert(0, Buffer { resource, slots: 1, free: None, sparse: None });
+            s.buffers.insert(0, Buffer { resource, slots: 1, space: None, sparse: None });
             s.pieces[&ADDRESS].id
         };
         let from = bytes.as_ptr() as usize;
@@ -1919,5 +2152,153 @@ mod tests {
         assert_eq!(piece.with_source(from, 49, || Some(())), None);
         released(from, 1);
         assert_eq!(piece.with_source(from, 48, || Some(())), None);
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn a_small_card_maps_geometry_in_2_mib_chunks() {
+        for (small, chunk) in [(true, 2 << 20), (false, 4 << 20)] {
+            assert_eq!(chunk_for(small), chunk);
+            assert!(chunk % (64 << 10) == 0 && LARGE % chunk == 0);
+            let space = Space::new(chunk);
+            assert_eq!(space.chunk_used.len() as u64, LARGE / chunk);
+            let last = space.chunk_used.len() - 1;
+            // The last chunk ends at the tail no piece takes.
+            assert_eq!(space.chunk_cap(last), ((chunk - TAIL) / UNIT) as u32);
+            assert_eq!(space.chunk_range(last).1, UNITS);
+        }
+        assert_eq!(SMALL_CARD_CHUNK, chunk_for(true));
+    }
+
+    fn pick(s: &Space, n: u32, now_ms: u64) -> Option<u32> {
+        pick_place(std::iter::once((0, s)), n, now_ms).map(|(_, first)| first)
+    }
+
+    #[test]
+    fn fullest_chunk_first_packs_occupied_before_unmapped_and_drains_sparse_chunks() {
+        let mut s = Space::new(SMALL_CARD_CHUNK);
+        let u = s.chunk_units;
+        let piece = u / 10;
+        s.take(0, piece);
+        s.take(2 * u, u - 2 * piece);
+        for expected in [3 * u - 2 * piece, 3 * u - piece] {
+            let first = pick(&s, piece, 100).unwrap();
+            assert_eq!(first, expected);
+            s.take(first, piece);
+        }
+        assert_eq!(pick(&s, piece, 100), Some(piece));
+        assert_eq!(&s.chunk_used[..3], &[piece, 0, u]);
+        // The last old piece settles without a new piece pinning chunk 0.
+        s.release(0, piece, 100);
+        assert_eq!(s.chunk_used[0], 0);
+        s.release(3 * u - piece, piece, 200);
+        assert_eq!(pick(&s, piece, 1000), Some(3 * u - piece));
+    }
+
+    #[test]
+    fn fullest_fit_across_slots_can_start_inside_a_run_but_never_crosses_a_boundary() {
+        let mut low = Space::new(SMALL_CARD_CHUNK);
+        let mut high = Space::new(SMALL_CARD_CHUNK);
+        let u = low.chunk_units;
+        low.take(0, 1);
+        high.take(u + 32, u - 32);
+        assert_eq!(pick_place([(1, &low), (5, &high)].into_iter(), 32, 100), Some((5, u)));
+        assert_eq!(pick(&high, 33, 100), Some(0));
+        // Two separate holes are not one fit.
+        high.release(u + 64, 16, 100);
+        assert_eq!(pick(&high, 40, 100), Some(0));
+    }
+
+    #[test]
+    fn straddle_only_when_no_fit_inside_a_chunk_and_prefer_the_fuller_pair() {
+        let mut s = Space::new(SMALL_CARD_CHUNK);
+        let u = s.chunk_units;
+        s.take(0, u - 4);
+        s.take(u + 4, u - 4);
+        s.take(2 * u, u - 4);
+        s.take(3 * u + 4, u - 4);
+        s.release(8, 6, 10);
+        assert_eq!(pick(&s, 8, 100), Some(3 * u - 4));
+        s.release(32, 8, 10);
+        assert_eq!(pick(&s, 8, 100), Some(32));
+        assert_eq!(pick(&s, 9, 100), Some(4 * u));
+    }
+
+    #[test]
+    fn an_empty_chunk_recently_emptied_is_preferred_within_the_idle_time() {
+        let mut s = Space::new(SMALL_CARD_CHUNK);
+        let u = s.chunk_units;
+        for (c, at) in [(1, 900), (2, 1000)] {
+            s.take(c * u, 1);
+            s.release(c * u, 1, at);
+        }
+        assert_eq!(pick(&s, u, 1100), Some(2 * u));
+        assert_eq!(pick(&s, u, 1450), Some(2 * u));
+        assert_eq!(pick(&s, u, 1451), Some(0));
+        s.take(2 * u, 1);
+        assert_eq!(s.chunk_emptied_ms[2], 0);
+    }
+
+    #[test]
+    fn a_piece_over_a_chunk_starts_at_a_boundary_to_save_a_chunk() {
+        let mut s = Space::new(SMALL_CARD_CHUNK);
+        let u = s.chunk_units;
+        let start = 3 * u / 4;
+        let n = 5 * u / 4;
+        s.take(0, start);
+        s.take(start + 3 * u, UNITS - (start + 3 * u));
+        // 1.5 + 2.5 MiB ends at 4 MiB and needs one new chunk.
+        assert_eq!(pick(&s, n, 100), Some(start));
+        // One unit later it would touch three chunks for the same two new ones.
+        s.take(start, 1);
+        assert_eq!(pick(&s, n, 100), Some(u));
+    }
+
+    #[test]
+    fn runs_keep_their_free_units_at_edges_and_joins() {
+        let mut free = BTreeMap::from([(2, 8), (14, 4)]);
+        take_range(&mut free, 2, 3);
+        assert_eq!(free, BTreeMap::from([(5, 5), (14, 4)]));
+        take_range(&mut free, 14, 4);
+        take_range(&mut free, 8, 2);
+        assert_eq!(free, BTreeMap::from([(5, 3)]));
+        give(&mut free, 2, 3);
+        give(&mut free, 14, 4);
+        give(&mut free, 8, 6);
+        assert_eq!(free, BTreeMap::from([(2, 16)]));
+    }
+
+    #[test]
+    fn a_take_inside_a_run_splits_it_and_a_rollback_restores_the_chunks() {
+        let mut s = Space::new(SMALL_CARD_CHUNK);
+        s.take(32768, UNITS - 32768);
+        s.take(8192, 4096);
+        assert_eq!(s.free, BTreeMap::from([(0, 8192), (12288, 20480)]));
+        assert_eq!(s.chunk_used[1], 4096);
+        s.release(8192, 4096, 0);
+        assert_eq!(s.free, BTreeMap::from([(0, 32768)]));
+        assert_eq!(s.chunk_used[1], 0);
+        assert_eq!(s.chunk_emptied_ms[1], 0);
+        s.take(8191, 8194);
+        assert_eq!(&s.chunk_used[..3], &[1, 8192, 1]);
+        s.release(8191, 8194, 0);
+        assert_eq!(&s.chunk_used[..3], &[0; 3]);
+        assert_eq!(&s.chunk_emptied_ms[..3], &[0; 3]);
+        assert_eq!(s.free, BTreeMap::from([(0, 32768)]));
+    }
+
+    #[test]
+    fn first_fit_takes_the_lowest_run_as_before() {
+        let mut s = Space::new(CHUNK);
+        s.take(0, 100);
+        s.take(200, 50);
+        let first = s.free.iter().find(|&(_, &len)| len >= 100).map(|(&f, _)| f);
+        assert_eq!(first, Some(100));
+        let first = s.free.iter().find(|&(_, &len)| len >= 101).map(|(&f, _)| f);
+        assert_eq!(first, Some(250));
     }
 }

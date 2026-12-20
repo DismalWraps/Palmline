@@ -27,6 +27,13 @@
 //! - **Versions:** the SDK speaks ABI [`abi::ABI_MAJOR`].[`abi::ABI_MINOR`]. It
 //!   declines a host of another major version, and returns
 //!   [`Error::Unsupported`] for an entry an older host's table lacks.
+//! - **Drawing** (ABI 1.2): build a [`DrawList`] in a tick and pass it to
+//!   [`Game::draw`]; the overlay draws it over the game ([`draw`]).
+//! - **Vehicles and the HUD** (ABI 1.3): [`Game::vehicle_wheels`] gives a
+//!   vehicle's wheels as the title holds them ([`Wheel`]), and
+//!   [`Game::hud_hidden`] why the game's HUD is away now ([`Hud`]).
+//! - **Gears** (ABI 1.4): [`Game::vehicle_gears`] gives a vehicle's gear as
+//!   its gearbox holds it ([`Gears`]).
 //! - **Tests:** the `mock` feature brings [`mock::MockHost`], a host in
 //!   plain Rust that loads your mod's entry and drives it without the game.
 
@@ -40,8 +47,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 pub use palmline_mod_abi as abi;
 use abi::{PlmEventData, PlmHostV1, PlmModHandle, PlmModV1, PlmVec3};
 
+pub mod draw;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
+pub use draw::{Color, DrawList, TextStyle};
 /// The title's script commands by name (generated: `natives/gen.py`).
 pub mod natives;
 
@@ -506,6 +515,123 @@ impl Game<'_> {
         // SAFETY: the host's entry; the buffers and their lengths are ours.
         check(unsafe { call(self.host.handle, command.0, args.as_ptr(), args.len(), out.as_mut_ptr(), N) })?;
         Ok(out)
+    }
+
+    /// The wheels of `vehicle` (the game's two-slot handle) as the title
+    /// holds them, by `_IS_VEHICLE_TYRE_BURST`'s numbers (front left, front
+    /// right, middle left, middle right, rear left, rear right).
+    /// [`Error::Gone`] when the handle names no vehicle now;
+    /// [`Error::Unsupported`] from a host before ABI 1.3 or on a game build
+    /// where the reads are not verified.
+    pub fn vehicle_wheels(&self, vehicle: [u64; 2]) -> Result<[Wheel; abi::PLM_WHEELS_MAX]> {
+        let read = entry!(self.host, vehicle_wheels).ok_or(Error::Unsupported)?;
+        let mut out = abi::PlmWheels { size: size_of::<abi::PlmWheels>() as u32, ..abi::PlmWheels::default() };
+        // SAFETY: the host's entry; the handle's two slots and the struct are ours.
+        check(unsafe { read(self.host.handle, vehicle.as_ptr(), &raw mut out) })?;
+        let mut wheels = [Wheel::default(); abi::PLM_WHEELS_MAX];
+        for (wheel, raw) in wheels.iter_mut().zip(&out.wheel).take(out.count as usize) {
+            *wheel = Wheel::from(*raw);
+        }
+        Ok(wheels)
+    }
+
+    /// The gear of `vehicle` (the game's two-slot handle) as its gearbox
+    /// holds it. [`Error::Gone`] when the handle names no vehicle now;
+    /// [`Error::Unsupported`] from a host before ABI 1.4, on a game build
+    /// where the read is not verified, for a vehicle without a gearbox, or
+    /// when the gearbox's numbers are not a gearbox's.
+    pub fn vehicle_gears(&self, vehicle: [u64; 2]) -> Result<Gears> {
+        let read = entry!(self.host, vehicle_gears).ok_or(Error::Unsupported)?;
+        let mut out = abi::PlmGears { size: size_of::<abi::PlmGears>() as u32, ..abi::PlmGears::default() };
+        // SAFETY: the host's entry; the handle's two slots and the struct are ours.
+        check(unsafe { read(self.host.handle, vehicle.as_ptr(), &raw mut out) })?;
+        Ok(Gears { gear: out.gear, next: out.next, gears: out.gears })
+    }
+
+    /// Why the game's HUD is away now ([`Hud::shown`] when it is not).
+    /// [`Error::Unsupported`] from a host before ABI 1.3.
+    pub fn hud_hidden(&self) -> Result<Hud> {
+        let read = entry!(self.host, hud_hidden).ok_or(Error::Unsupported)?;
+        let mut bits = 0u32;
+        // SAFETY: the host's entry; the output is ours.
+        check(unsafe { read(self.host.handle, &raw mut bits) })?;
+        Ok(Hud(bits))
+    }
+
+    /// Hands the overlay this tick's shapes ([`draw`]): they replace the
+    /// mod's earlier list, and an empty list takes them away. Send it every
+    /// tick the shapes should stay. [`Error::Args`] when the host refused the
+    /// list (its log says why); [`Error::Unsupported`] from a host before
+    /// ABI 1.2 or one that cannot draw.
+    pub fn draw(&self, list: &DrawList) -> Result<()> {
+        let draw = entry!(self.host, draw).ok_or(Error::Unsupported)?;
+        let (cmds, text) = (list.commands(), list.text_bytes());
+        // SAFETY: the host's entry; the buffers and their lengths are the list's.
+        check(unsafe { draw(self.host.handle, cmds.as_ptr(), cmds.len(), text.as_ptr().cast(), text.len()) })
+    }
+}
+
+/// One wheel as the title holds it ([`Game::vehicle_wheels`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Wheel {
+    /// The title's wheel lookup finds it: it is on the vehicle.
+    pub present: bool,
+    /// The tyre's health now and when sound, if read.
+    pub tyre: Option<(f32, f32)>,
+    /// The wheel's own damage, 0 sound to 1 worst (how bent it is or how much
+    /// of its health it lost, the larger), if read (ABI 1.4).
+    pub damage: Option<f32>,
+}
+
+impl Wheel {
+    /// The tyre's health as a part of whole (1 sound, 0 flat), if read.
+    pub fn tyre_part(&self) -> Option<f32> {
+        self.tyre.filter(|(_, max)| *max > 0.0).map(|(now, max)| (now / max).clamp(0.0, 1.0))
+    }
+}
+
+impl From<abi::PlmWheel> for Wheel {
+    fn from(w: abi::PlmWheel) -> Wheel {
+        let tyre = (w.flags & abi::PLM_WHEEL_TYRE != 0 && w.tyre_health.is_finite() && w.tyre_max.is_finite())
+            .then_some((w.tyre_health, w.tyre_max));
+        let damage = (w.flags & abi::PLM_WHEEL_DAMAGE != 0 && w.damage.is_finite()).then(|| w.damage.clamp(0.0, 1.0));
+        Wheel { present: w.flags & abi::PLM_WHEEL_PRESENT != 0, tyre, damage }
+    }
+}
+
+/// A vehicle's gear as its gearbox holds it ([`Game::vehicle_gears`]),
+/// numbered as a driver counts it: -1 reverse, 0 neither (no gear of the
+/// gearbox's own drives), 1 to [`Gears::gears`] forward.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gears {
+    /// The gear now.
+    pub gear: i32,
+    /// The gear it shifts to; the gear now when it does not shift.
+    pub next: i32,
+    /// How many forward gears the gearbox has.
+    pub gears: u32,
+}
+
+impl Gears {
+    /// It shifts now: the gear it goes to is not the gear now.
+    pub fn shifting(&self) -> bool {
+        self.next != self.gear
+    }
+}
+
+/// Why the game's HUD is away (`PLM_HUD_*` bits; [`Game::hud_hidden`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hud(pub u32);
+
+impl Hud {
+    /// The HUD is shown: nothing hides it.
+    pub fn shown(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether one of `bits` (`PLM_HUD_*`) is set.
+    pub fn has(self, bits: u32) -> bool {
+        self.0 & bits != 0
     }
 }
 

@@ -706,6 +706,85 @@ fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
     if quad { s.quad_translated() } else { s.translated() }
 }
 
+/// `PALMLINE_MESH_LINK`: a mesh program whose outputs pass the D3D12 limit of 32 KiB
+/// even at one vertex and one primitive a lane ([`Translated::link_mesh`]) is linked to
+/// each pixel program it is drawn with ([`mesh_code`]). On unless set to an off word;
+/// off, such a program goes out with its whole interface, as before.
+fn mesh_link_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = palmline_core::switch::asked("PALMLINE_MESH_LINK").unwrap_or(true);
+        if !on {
+            tracing::info!("PALMLINE_MESH_LINK=0: mesh programs past the output limit go out with their whole interface");
+        }
+        on
+    })
+}
+
+/// The mesh and pixel programs (by hash, and whether the pixel stage is a quad mask
+/// variant) whose link did not hold or whose linked pipeline the driver refused: each
+/// is tried once a run, then made with its whole interface without asking again.
+static LINK_REFUSED: LazyLock<std::sync::Mutex<std::collections::HashSet<(String, String, bool)>>> =
+    LazyLock::new(Default::default);
+
+fn link_refused(key: &(String, String, bool)) -> bool {
+    LINK_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).contains(key)
+}
+
+fn refuse_link(key: (String, String, bool)) {
+    LINK_REFUSED.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+}
+
+/// The code of a linked translation, which must keep every field a host pipeline
+/// takes from `original` (its root signature and binding plans are made from the
+/// original's) but its code.
+fn linked_code(original: &Translated, mut linked: palmline_shader::emit::HostShader) -> Result<Vec<u8>, String> {
+    let code = std::mem::take(&mut linked.dxil);
+    // (`original.host` keeps no code: it is in `Translated::code`.)
+    let mut kept = original.host.clone();
+    kept.dxil = Vec::new();
+    if linked != kept {
+        return Err("the linked stage changed what its pipeline binds".into());
+    }
+    Ok(code)
+}
+
+/// A mesh pipeline's stages linked ([`mesh_code`]).
+struct MeshCode {
+    mesh: Vec<u8>,
+    /// `None`: the pipeline's own pixel stage (none, or a quad mask stage made
+    /// for it, which reads only `SV_Position`).
+    pixel: Option<Vec<u8>>,
+}
+
+/// The mesh program `first` (its translation `ms`) translated with only the outputs
+/// its pipeline's pixel program `pixel` reads (with whether it is the quad mask
+/// variant), and that pixel program translated without the inputs it never reads
+/// (`palmline_shader::emit::mesh_link`); both from the shader cache once made.
+fn mesh_code(first: &Shader, ms: &Translated, pixel: Option<(&Arc<Shader>, bool)>) -> Result<MeshCode, String> {
+    let pixel = match pixel {
+        Some((ps, quad)) => {
+            let t = translation(ps, quad).ok_or("the pixel program does not translate")?;
+            if t.replaced {
+                return Err("a replaced pixel program has an interface of its own".into());
+            }
+            Some(linked_code(t, crate::shader_cache::linked_pixel(&ps.container, quad)?)?)
+        }
+        None => None,
+    };
+    let linked = crate::shader_cache::linked_mesh(&first.container, pixel.as_deref())?;
+    Ok(MeshCode { mesh: linked_code(ms, linked)?, pixel })
+}
+
+/// A stage's code for a pipeline description (none for an empty one).
+fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
+    if code.is_empty() {
+        D3D12_SHADER_BYTECODE::default()
+    } else {
+        D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
+    }
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -1257,14 +1336,51 @@ impl HostPipeline {
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if is_mesh {
-            // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = timed(Part::Naming, || {
-                super::blobs::name("mesh triangles", &root_blob, &places, &[dxil(0), dxil(1)], &state)
-            });
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            // A mesh program past the output limit, linked to this pipeline's pixel
+            // program (`mesh_code`): not for a retry without replacements.
+            let first = stages[0].0;
+            let pixel = if has_quad_stage { None } else { stages.get(1).map(|&(ps, _, quad)| (ps, quad)) };
+            let key = (first.hash.clone(), pixel.map_or_else(String::new, |(ps, _)| ps.hash.clone()), quad);
+            let linked = match selected(0) {
+                Some(ms) if ms.link_mesh && !ms.replaced && fallbacks.is_none() && mesh_link_on() && !link_refused(&key) => {
+                    match mesh_code(first, ms, pixel) {
+                        Ok(pair) => Some(pair),
+                        Err(error) => {
+                            tracing::warn!(%error, ?shaders, "mesh link: does not hold, the pipeline keeps the whole interface");
+                            refuse_link(key.clone());
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            // The bytes the blob's name and the driver both see.
+            let create = |pair: Option<&MeshCode>| {
+                let (ms, ps) = match pair {
+                    Some(p) => (&p.mesh[..], p.pixel.as_deref().unwrap_or_else(|| dxil(1))),
+                    None => (dxil(0), dxil(1)),
+                };
+                // "triangles": the stream names its topology (`mesh_pipeline`).
+                let name = timed(Part::Naming, || super::blobs::name("mesh triangles", &root_blob, &places, &[ms, ps], &state));
+                // Before the host compiles it: a crash in the driver's compiler
+                // leaves this line without the "made" line after it.
+                tracing::trace!(?shaders, linked = pair.is_some(), "host pipeline: creating");
+                mesh_pipeline(device, &root, bytecode(ms), bytecode(ps), g, sample_mask, depth_bounds, &name)
+            };
+            let made = match create(linked.as_ref()) {
+                Err(e)
+                    if linked.is_some()
+                        && !super::blobs::passed_over()
+                        && !crate::host::creation_lost(&e, "a linked mesh pipeline's creation") =>
+                {
+                    tracing::warn!(error = %e, ?shaders, "mesh link: the linked pipeline was refused, made with the whole interface");
+                    log_messages();
+                    refuse_link(key);
+                    create(None)
+                }
+                made => made,
+            };
+            let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return Err(BuildOutcome::PassedOver),
@@ -2284,6 +2400,7 @@ mod replacement_fallback_tests {
             diag: None,
             threads: None,
             replaced,
+            link_mesh: false,
         }
     }
 

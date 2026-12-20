@@ -139,11 +139,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_CARD_TIMES",
     "PALMLINE_CARD_SPLIT",
     "PALMLINE_CARD_HEAP_MB",
+    // The size of ray tracing's shared buffers of prebuilt structures (`rt::slabs`):
+    // made at run time, no pipeline's description.
+    "PALMLINE_RT_SLAB_MB",
     "PALMLINE_TRACY_FINE",
     "PALMLINE_TRACY_WAIT",
     "PALMLINE_ZONE_TRACE",
     "PALMLINE_WARM_MANIFEST",
     "PALMLINE_TITLE_TEXTURES_IN_HEAPS",
+    // How streamed geometry's reserved buffers are mapped and where its pieces
+    // go (`pieces`, `heaps`): run time memory, no pipeline's description.
+    "PALMLINE_SMALL_CARD_GEOMETRY",
+    "PALMLINE_GEOMETRY_FULLEST_FIRST",
     "PALMLINE_STALL_S",
     // The title's watchdog fed while the card stands still (`crate::stall`).
     "PALMLINE_STALL_FEEDS",
@@ -162,6 +169,9 @@ const RUNTIME_ONLY: &[&str] = &[
     // Ray tracing's test whose rays meet nothing (`rt::setup` `no_hits`): the
     // layer's own instance pass, made at the start, not the title's pipelines.
     "PALMLINE_RT_NO_HITS",
+    // Which build of a top level a trace binds (`rt::structures`): chosen as
+    // a list is recorded, no pipeline's description.
+    "PALMLINE_RT_LIST_VISIBILITY",
     // When a title view heap that goes is let go (`descriptor` `heap_retired`).
     "PALMLINE_HEAP_RETIRE",
     // How long a title texture's host copy stands after the title lets it
@@ -213,22 +223,45 @@ const RUNTIME_ONLY: &[&str] = &[
     // (`cardmem` `share_pool`): the memory a resource is placed in, not a
     // pipeline's description (larpcity/larp 47cffcc3, mihalij).
     "PALMLINE_ALIAS_SHARE",
+    // Which alias-pool members keep memory of their own while the pool
+    // shares (`poolheap` `AliasPolicy`): memory, not a pipeline's description.
+    "PALMLINE_ALIAS_OWN",
+    "PALMLINE_ALIAS_WHOLE",
+    "PALMLINE_ALIAS_SHARE_MIN",
+    // The barriers around the copies into a view placed in another
+    // format's memory (`texture` `alias_writes`): recorded on lists only.
+    "PALMLINE_ALIAS_COPY_BARRIERS",
+    // The wait after ray-tracing structure builds (`rt::record` `after_builds`):
+    // recorded on lists only.
+    "PALMLINE_RT_SCOPED_BARRIERS",
     // The streaming pressure's pace and the budget the pool shares under
     // (`cardmem` `settle`): memory, not a pipeline's description.
     "PALMLINE_CARD_SETTLE",
+    // The streaming pressure's calm after a lowering that held (`cardmem`
+    // `unwind`): memory, not a pipeline's description.
+    "PALMLINE_PRESSURE_UNWIND",
     // The streamed categories' fit to the card (`pager` `fit_tick`):
     // the title's budgets, not a pipeline's description.
     "PALMLINE_STREAM_FIT",
     // The budget by what the card really holds (`cardroom`): memory, not a
     // pipeline's description.
     "PALMLINE_CARD_ROOM",
+    // The card's memory reserved for the process on a small card
+    // (`cardmem` `reserve_look`): what the system keeps for it, not a
+    // pipeline's description.
+    "PALMLINE_VRAM_RESERVE",
     // Frame pacing, the swap chain's buffers, the upscaler's version, the
     // way small copies and the settle before a sweep are sent, the
     // shadow buffers' copies on a shared-memory card, the driver's
     // Anti-Lag and the title's render threads: how frames are sent and
     // paced, none a pipeline's description (after larpcity/larp's list).
     "PALMLINE_EVEN_PACING",
+    // The game clock's step (`gameclock`): the title's time, not a
+    // pipeline's description.
+    "PALMLINE_SMOOTH_CLOCK",
     "PALMLINE_SWAP_BUFFERS",
+    // When the title's freed view slots go back to its pool (`slotfree`).
+    "PALMLINE_SLOTFREE_TWO_PHASE",
     "PALMLINE_FSR_VERSION",
     "PALMLINE_INLINE_SMALL_COPIES",
     "PALMLINE_SWEEP_SETTLE",
@@ -378,6 +411,8 @@ const INPUT_AND_PLAY_ONLY: &[&str] = &[
     "PALMLINE_FAST_TURNS",
     "PALMLINE_MODEL_INFO_GUARD",
     "PALMLINE_LEAVING_GUARD",
+    // The title guard over the frame flip's delete (`hooks::title_guards`).
+    "PALMLINE_FLIP_GUARD",
     // Faults of the title's code recovered in the crash handler (`palmline_loader`).
     "PALMLINE_ENTITY_GUARD",
     "PALMLINE_SCRIPT_GUARD",
@@ -420,6 +455,12 @@ const PICTURE_AND_GAME_SETTINGS: &[&str] = &[
     "PALMLINE_HUD_PLACEMENT",
     "PALMLINE_LANGUAGE",
     "PALMLINE_DOF",
+    // Our depth of field (`crate::custom_dof`): passes of our own after the
+    // title's, its sliders read as lists are recorded.
+    "PALMLINE_DOF_CUSTOM",
+    "PALMLINE_DOF_DISTANCE",
+    "PALMLINE_DOF_STRENGTH",
+    "PALMLINE_DOF_ROUGHNESS",
     "PALMLINE_EXPOSURE",
     "PALMLINE_SHARPENING",
     "PALMLINE_TEXTURE_DETAIL",
@@ -1626,10 +1667,15 @@ mod tests {
             ("PALMLINE_ALIAS_SHARE", "0"),
             ("PALMLINE_ALIAS_SHARE", "1"),
             ("PALMLINE_EVEN_PACING", "1"),
+            ("PALMLINE_SMOOTH_CLOCK", "1"),
             ("PALMLINE_SWAP_BUFFERS", "3"),
             ("PALMLINE_FSR_VERSION", "3.1.4"),
             ("PALMLINE_SUBRENDER_WORKERS", "2"),
             ("PALMLINE_GPS_LINE", "0"),
+            ("PALMLINE_DOF_CUSTOM", "1"),
+            ("PALMLINE_DOF_DISTANCE", "auto"),
+            ("PALMLINE_DOF_STRENGTH", "8"),
+            ("PALMLINE_DOF_ROUGHNESS", "70%"),
             ("PALMLINE_PANEL_SCALE", "1.5"),
             ("PALMLINE_DSTORAGE_WORKERS", "4"),
             ("PALMLINE_FAST_HEAP_TABLES", "0"),
@@ -1701,7 +1747,7 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = palmline_shader::SWITCHES.iter().copied().chain(["PALMLINE_SHADER_REPLACE", "PALMLINE_PIPELINE_BLOBS"]);
+        let inputs = palmline_shader::SWITCHES.iter().copied().chain(["PALMLINE_SHADER_REPLACE", "PALMLINE_PIPELINE_BLOBS", "PALMLINE_RT_WALK_REPLACE"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");

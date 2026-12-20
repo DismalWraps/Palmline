@@ -710,6 +710,8 @@ type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 /// What the keyboard and mouse pressed on the pad at the last poll: the right
 /// and left triggers and the left stick's y (bits of f32).
 static TYPED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// The buttons the keyboard and mouse pressed on the pad at the last poll.
+static TYPED_BUTTONS: AtomicU32 = AtomicU32::new(0);
 
 /// What the keyboard and mouse pressed on the pad at the last poll, for
 /// diagnostics (the trainer probe's `drive` step): the right trigger (gas at
@@ -717,6 +719,13 @@ static TYPED: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 pub fn keyboard_pad() -> (f32, f32, f32) {
     let [rt, lt, ly] = [0, 1, 2].map(|i| f32::from_bits(TYPED[i].load(Ordering::Relaxed)));
     (rt, lt, ly)
+}
+
+/// Whether the keyboard and mouse pressed A on the pad at the last poll:
+/// the handbrake at the wheel with keyboard driving (Space), the jump on
+/// foot. For diagnostics, beside [`keyboard_pad`].
+pub fn keyboard_pad_a() -> bool {
+    TYPED_BUTTONS.load(Ordering::Relaxed) & A != 0
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -1533,6 +1542,7 @@ impl State {
         for (slot, v) in TYPED.iter().zip([typed.right_trigger, typed.left_trigger, typed.left_y]) {
             slot.store(v.to_bits(), Ordering::Relaxed);
         }
+        TYPED_BUTTONS.store(typed.buttons, Ordering::Relaxed);
         let capture = mapped && mouse::mouse_captured();
         // In pad mode a used pad that is gone leaves the title without a pad
         // until it is back (the title then says the controller is
@@ -2538,12 +2548,79 @@ mod host {
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
         }
+
+        #[test]
+        fn keypad_keys_keep_a_scan_code_when_the_layout_gives_none() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+
+            // Set 1 make codes from the Win32 keyboard input table.
+            for (vk, scan) in [
+                (VK_NUMPAD0, 0x52),
+                (VK_NUMPAD1, 0x4F),
+                (VK_NUMPAD2, 0x50),
+                (VK_NUMPAD3, 0x51),
+                (VK_NUMPAD4, 0x4B),
+                (VK_NUMPAD5, 0x4C),
+                (VK_NUMPAD6, 0x4D),
+                (VK_NUMPAD7, 0x47),
+                (VK_NUMPAD8, 0x48),
+                (VK_NUMPAD9, 0x49),
+                (VK_MULTIPLY, 0x37),
+                (VK_ADD, 0x4E),
+                (VK_SUBTRACT, 0x4A),
+                (VK_DECIMAL, 0x53),
+                (VK_DIVIDE, 0xE035),
+            ] {
+                // Wine's lookup answers 0 for keypad keys.
+                assert_eq!(scan_for(vk as u8, 0), scan, "VK {vk:#x}");
+            }
+            // The keypad's places hold even against a wrong mapping.
+            assert_eq!(scan_for(VK_NUMPAD8 as u8, 0x48), 0x48);
+            assert_eq!(scan_for(VK_DECIMAL as u8, 0x79), 0x53);
+            assert_eq!(scan_for(VK_NUMPAD1 as u8, 0x79), 0x4F);
+            // Every other key keeps the layout's answer.
+            assert_eq!(scan_for(b'A', 0x1E), 0x1E);
+            assert_eq!(scan_for(b'A', 0), 0);
+            assert_eq!(scan_for(VK_SEPARATOR as u8, 0), 0);
+        }
+    }
+
+    /// The Set 1 scan code of a numeric keypad key, which sits in the same
+    /// place on every layout; 0 for any other key. Wine's `MapVirtualKeyW`
+    /// answers 0 for these keys, so a held keypad key reached the title with
+    /// no scan code on Linux.
+    const fn keypad_scan(vk: u8) -> u32 {
+        match vk {
+            0x60 => 0x52, // VK_NUMPAD0
+            0x61 => 0x4F,
+            0x62 => 0x50,
+            0x63 => 0x51,
+            0x64 => 0x4B,
+            0x65 => 0x4C,
+            0x66 => 0x4D,
+            0x67 => 0x47,
+            0x68 => 0x48,
+            0x69 => 0x49, // VK_NUMPAD9
+            0x6A => 0x37, // VK_MULTIPLY
+            0x6B => 0x4E, // VK_ADD
+            0x6D => 0x4A, // VK_SUBTRACT
+            0x6E => 0x53, // VK_DECIMAL
+            0x6F => 0xE035, // VK_DIVIDE
+            _ => 0,
+        }
+    }
+
+    /// The scan code of `vk`: the keypad's fixed one ([`keypad_scan`]), else
+    /// what the layout maps it to (`mapped`).
+    const fn scan_for(vk: u8, mapped: u32) -> u32 {
+        let fixed = keypad_scan(vk);
+        if fixed != 0 { fixed } else { mapped }
     }
 
     fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
         held.map(|vk| KeyState {
             // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            scan_code: scan_for(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }),
             virtual_key: vk,
             // shortcut: no characters (code point 0);
             // the title reads scan codes and virtual keys only.
