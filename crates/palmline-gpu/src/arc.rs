@@ -25,6 +25,22 @@
 //!   here: `crate::allocators` resets its allocators and keeps them, and never releases one.
 //!
 //! On any other card maker's card all of them are off unless their variables are set.
+//!
+//! A discrete Arc card under Windows without GPU_UPLOAD heaps (Resizable BAR off, or Windows
+//! before 11 24H2; [`lacks_gpu_upload`]) is warned of once and takes leaner defaults: lists
+//! cut at [`LIST_CUT_ARC_NO_UPLOAD`] units and `PALMLINE_COMMAND_MEMORY` off. In testers'
+//! reports 21 of 29 Arc runs without such heaps ended on a host list that did not close
+//! (0x8007000E), 6 of 40 with them.
+//!
+//! A host list's close that fails out of memory on an Intel card with ray tracing on, with
+//! GPU_UPLOAD heaps, names ray tracing as its likely cause and how to turn it off
+//! ([`close_failure_cause`]) in place of "a command recorded into it was invalid". On Arc
+//! A770 cards 10 of 13 testers' runs with ray tracing on ended so, every one 10 to 300 ms
+//! after the first dispatch of the ray-traced light in the world (the first frame with it),
+//! with GPU_UPLOAD heaps, and none of them reached a minute in the world; the B580 and B570
+//! ran with it. The session is not carried on without ray tracing there: a list that did not
+//! close holds the title's commands of its part of a frame, which cannot be recorded again,
+//! and running the frame without them could leave the title waiting or lose the device.
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,6 +74,27 @@ fn b_series_at(name: &str, prefix: &str) -> bool {
     name.match_indices(prefix).any(|(at, _)| name[at + prefix.len()..].starts_with(|c: char| c.is_ascii_digit()))
 }
 
+/// What the names of the discrete Arc A-series cards hold (lower case): "Intel(R) Arc(TM) A770
+/// Graphics", "Intel(R) Arc(TM) Pro A60 Graphics". Not the processors' Arc graphics ("Arc(TM)
+/// 140V", "Arc(TM) Graphics"), which have no letter before their number.
+const A_SERIES: [&str; 4] = ["arc(tm) a", "arc a", "arc(tm) pro a", "arc pro a"];
+
+/// Whether a card named `name` (as DXGI describes it) is a discrete Arc A-series card
+/// ([`A_SERIES`] followed by a digit).
+fn a_series_named(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    A_SERIES.iter().any(|p| b_series_at(&name, p))
+}
+
+/// Whether the host's card is a discrete Intel Arc A-series card: Intel's by its vendor id and
+/// named as [`a_series_named`]. On such cards most runs with ray tracing lost a host command list
+/// at its close in the first frames with ray-traced light (tester logs of 2026-12-21: 10 of 13
+/// A770 runs), so ray tracing is off there unless asked for (`crate::rt::setup`). False before
+/// [`set_card`].
+pub(crate) fn a_series_card() -> bool {
+    CARD.get().is_some_and(|c| c.0 == Card::Arc && c.2 == INTEL && a_series_named(&c.1))
+}
+
 impl Card {
     /// The kind of the card of PCI vendor `vendor` named `name` (as DXGI describes it): Intel's
     /// by its vendor id, Arc by "arc" in its name, B-series by [`B_SERIES`].
@@ -86,24 +123,86 @@ impl Card {
     }
 }
 
-/// The host's card: its kind, name and vendor id ([`set_card`]).
-static CARD: OnceLock<(Card, String, u32)> = OnceLock::new();
+/// What the host device says of its card's memory, for the defaults ([`lacks_gpu_upload`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Memory {
+    /// `D3D12_OPTIONS16.GPUUploadHeapSupported`: card memory the CPU maps (a large BAR on
+    /// Windows 11 24H2 or later).
+    pub(crate) gpu_upload: bool,
+    /// The card shares the system's memory (the processors' graphics): no BAR to turn on.
+    pub(crate) uma: bool,
+}
+
+/// The host's card: its kind, name and vendor id, and whether it lacks GPU_UPLOAD heaps
+/// ([`set_card`]).
+static CARD: OnceLock<(Card, String, u32, bool)> = OnceLock::new();
 
 /// Takes the host's card, once, when the host device is made (`crate::host::device`), and
-/// says which guards are on and why ([`log`]).
-pub(crate) fn set_card(vendor: u32, name: &str) {
+/// says which guards are on and why ([`log`]); a card that [`lacks_gpu_upload`] is warned of.
+pub(crate) fn set_card(vendor: u32, name: &str, memory: Memory) {
     let card = Card::of(vendor, name);
-    if CARD.set((card, name.to_owned(), vendor)).is_ok() {
+    let lean = lacks_gpu_upload(card, memory, crate::host::on_wine());
+    if CARD.set((card, name.to_owned(), vendor, lean)).is_ok() {
         // The translator's switches that default on for the B-series alone
         // (`PALMLINE_SIZE_UNIFORM`, `PALMLINE_INTEL_BARRIER_GROUP`).
         palmline_shader::emit::set_host_arc_b(card == Card::ArcB);
+        if lean {
+            tracing::warn!(
+                adapter = %name,
+                "{NO_GPU_UPLOAD}; leaner defaults taken: PALMLINE_LIST_CUT {LIST_CUT_ARC_NO_UPLOAD}, \
+                 PALMLINE_COMMAND_MEMORY release (a value set by hand is kept)"
+            );
+        }
         log();
     }
+}
+
+/// The warning's words for an Arc card without GPU_UPLOAD heaps: the cause and the fix.
+const NO_GPU_UPLOAD: &str = "Intel Arc card without GPU_UPLOAD heaps (Resizable BAR is off, or Windows is older \
+    than 11 24H2): most such runs lose a host command list, out of memory at its close; turn Resizable BAR (ReBAR, with \
+    Above 4G Decoding) on in the BIOS and update Windows";
+
+/// Whether a card of kind `card` with `memory` takes the leaner defaults: an Arc card (A- or
+/// B-series) of its own memory, under Windows' own driver, whose device offers no GPU_UPLOAD
+/// heaps. Not the processors' Arc graphics (no BAR there) and not under Wine (another driver).
+pub(crate) fn lacks_gpu_upload(card: Card, memory: Memory, wine: bool) -> bool {
+    matches!(card, Card::Arc | Card::ArcB) && !memory.gpu_upload && !memory.uma && !wine
+}
+
+/// The likely cause and the fix that [`close_failure_cause`] names.
+const RT_CLOSE: &str = "ray tracing on this Intel card: on such cards most runs with it lost a host command list at \
+    its close in the first frames with ray-traced light; turn \"Ray tracing\" off under Settings in the launcher \
+    (PALMLINE_BVH_BUILDER=0) and start again, the substitute light stands in for it";
+
+/// The likely cause of a host list's close that failed with HRESULT `code`, for its failure line:
+/// [`RT_CLOSE`] for E_OUTOFMEMORY on an Intel card (Arc or not) while the host's ray tracing is
+/// on ([`rt_close_cause`]). `None` on another maker's card, with ray tracing off, for another
+/// code, and on an Arc card without GPU_UPLOAD heaps, whose cause [`failure_hint`] names.
+pub(crate) fn close_failure_cause(code: i32) -> Option<&'static str> {
+    rt_close_cause(card(), lean(), crate::rt::on(), code).then_some(RT_CLOSE)
+}
+
+/// [`close_failure_cause`]'s rule for a card of kind `card`, `lean` ([`lacks_gpu_upload`]), with
+/// ray tracing on or not, and the close's HRESULT `code`.
+fn rt_close_cause(card: Option<Card>, lean: bool, rt_on: bool, code: i32) -> bool {
+    matches!(card, Some(Card::Intel | Card::Arc | Card::ArcB)) && !lean && rt_on && code == crate::object::E_OUTOFMEMORY
 }
 
 /// The host's card's kind; `None` until [`set_card`].
 fn card() -> Option<Card> {
     CARD.get().map(|c| c.0)
+}
+
+/// Whether the host's card takes the leaner defaults ([`lacks_gpu_upload`]); false before
+/// [`set_card`].
+fn lean() -> bool {
+    CARD.get().is_some_and(|c| c.3)
+}
+
+/// What a host GPU failure's text gets on a card that [`lacks_gpu_upload`]: its likely cause
+/// and fix, for the log's error line and the crash report the launcher reads; `""` on another.
+pub(crate) fn failure_hint() -> String {
+    if lean() { format!("; likely cause: {NO_GPU_UPLOAD}") } else { String::new() }
 }
 
 /// Whether the host's card is Intel's (Arc or not) on Windows' own D3D12, not under Wine:
@@ -131,13 +230,20 @@ pub(crate) enum SetBy {
 /// The guards' states by the card's kind alone (no variable set): `PALMLINE_COMMAND_MEMORY`
 /// keeps on an Arc card (as Darner's build: not on Intel's other graphics),
 /// `PALMLINE_DEPTH_MESH` leaves out on an Arc card not of the B-series, `PALMLINE_LIST_CUT`
-/// cuts at 256 units on an Arc card, `PALMLINE_MESH_REST` rests on any Intel card.
-pub(crate) fn defaults(card: Card) -> Guards {
+/// cuts at 256 units on an Arc card, `PALMLINE_MESH_REST` rests on any Intel card. With
+/// `lean` ([`lacks_gpu_upload`]) an Arc card keeps no command memory and cuts at
+/// [`LIST_CUT_ARC_NO_UPLOAD`] units.
+pub(crate) fn defaults(card: Card, lean: bool) -> Guards {
     let arc = matches!(card, Card::Arc | Card::ArcB);
+    let lean = arc && lean;
     Guards {
-        command_memory: arc,
+        command_memory: arc && !lean,
         depth_mesh: card == Card::Arc,
-        list_cut: if arc { LIST_CUT_ARC } else { 0 },
+        list_cut: match (arc, lean) {
+            (true, true) => LIST_CUT_ARC_NO_UPLOAD,
+            (true, false) => LIST_CUT_ARC,
+            (false, _) => 0,
+        },
         mesh_rest: card != Card::Other,
         exposure_barrier: card != Card::Other,
         intel_replacements: card != Card::Other,
@@ -158,6 +264,10 @@ pub(crate) struct Guards {
 
 /// [`list_cut_units`] on an Arc card unless asked otherwise.
 const LIST_CUT_ARC: u64 = 256;
+
+/// [`list_cut_units`] on an Arc card that [`lacks_gpu_upload`], unless asked otherwise: half
+/// of [`LIST_CUT_ARC`], each list's recording well inside its allocator's first 64 KiB.
+const LIST_CUT_ARC_NO_UPLOAD: u64 = 128;
 
 /// What a value of `PALMLINE_COMMAND_MEMORY` means: `keep` (or `1`) kept, `release` (or `0`)
 /// released as on other cards, any case; `None` for another.
@@ -202,7 +312,7 @@ fn guard(
     let Some(card) = card() else {
         return (false, SetBy::Card);
     };
-    *cell.get_or_init(|| state(std::env::var(name).ok().as_deref(), read, pick(defaults(card))))
+    *cell.get_or_init(|| state(std::env::var(name).ok().as_deref(), read, pick(defaults(card, lean()))))
 }
 
 /// `PALMLINE_COMMAND_MEMORY` (`keep` on, `release` off; unset: on for an Intel Arc card, off on
@@ -271,7 +381,7 @@ pub(crate) fn list_cut_from() -> (u64, SetBy) {
     };
     *STATE.get_or_init(|| match std::env::var("PALMLINE_LIST_CUT").ok().as_deref().and_then(list_cut_value) {
         Some(units) => (units, SetBy::Variable),
-        None => (defaults(card).list_cut, SetBy::Card),
+        None => (defaults(card, lean()).list_cut, SetBy::Card),
     })
 }
 
@@ -491,7 +601,7 @@ fn say_priority(set: Option<bool>) -> &'static str {
 
 /// One line at the start: the host's card and its kind, and which Arc guards are on and why.
 fn log() {
-    let Some((card, name, vendor)) = CARD.get() else { return };
+    let Some((card, name, vendor, lean)) = CARD.get() else { return };
     let by = |s: (bool, palmline_shader::emit::SwitchFrom)| match s {
         (on, palmline_shader::emit::SwitchFrom::Variable) => (on, SetBy::Variable),
         (on, palmline_shader::emit::SwitchFrom::Vendor) => (on, SetBy::Card),
@@ -505,7 +615,7 @@ fn log() {
          PALMLINE_SIZE_UNIFORM {}, PALMLINE_INTEL_BARRIER_GROUP {}, PALMLINE_PERM_UBFE {}, PALMLINE_RT_HIT_GUARD {}, PALMLINE_INTEL_REPLACEMENTS {}, PALMLINE_INTEL_WAVE32 {}, PALMLINE_LDS_WAVE_FENCE=coalesced {}, PALMLINE_TYPED_TABLE_ATOMICS {}, PALMLINE_HELPER_PRIORITY {}, \
          PALMLINE_TITLE_PRIORITIES {}; masked colour targets blend as a no-op: {}; command allocators are never \
          released or taken anew, on every card",
-        card.words(),
+        if *lean { format!("{}, no GPU_UPLOAD heaps", card.words()) } else { card.words().to_owned() },
         say(command_memory_from(), "an Arc card"),
         say(depth_mesh_from(), "an Arc card not of the B-series"),
         say_units(list_cut_from()),
@@ -538,6 +648,7 @@ fn say_units((units, from): (u64, SetBy)) -> String {
         (0, SetBy::Variable) => "off (its variable)".to_owned(),
         (0, SetBy::Card) => "off (this card's default)".to_owned(),
         (units, SetBy::Variable) => format!("{units} units (its variable)"),
+        (units, SetBy::Card) if lean() => format!("{units} units (an Arc card without GPU_UPLOAD heaps)"),
         (units, SetBy::Card) => format!("{units} units (an Arc card)"),
     }
 }
@@ -614,11 +725,90 @@ mod tests {
             exposure_barrier: mesh_rest,
             intel_replacements: mesh_rest,
         };
-        assert_eq!(defaults(Card::Other), all(false, false, 0, false));
-        assert_eq!(defaults(Card::Intel), all(false, false, 0, true));
-        assert_eq!(defaults(Card::Arc), all(true, true, 256, true));
-        assert_eq!(defaults(Card::ArcB), all(true, false, 256, true));
-        assert_eq!(defaults(Card::of(0x10de, "NVIDIA GeForce RTX 5090")), all(false, false, 0, false));
+        assert_eq!(defaults(Card::Other, false), all(false, false, 0, false));
+        assert_eq!(defaults(Card::Intel, false), all(false, false, 0, true));
+        assert_eq!(defaults(Card::Arc, false), all(true, true, 256, true));
+        assert_eq!(defaults(Card::ArcB, false), all(true, false, 256, true));
+        assert_eq!(defaults(Card::of(0x10de, "NVIDIA GeForce RTX 5090"), false), all(false, false, 0, false));
+        // Without GPU_UPLOAD heaps: an Arc card cuts at 128 and keeps no command memory;
+        // another card is as it was.
+        assert_eq!(defaults(Card::ArcB, true), all(false, false, 128, true));
+        assert_eq!(defaults(Card::Arc, true), all(false, true, 128, true));
+        assert_eq!(defaults(Card::Intel, true), all(false, false, 0, true));
+        assert_eq!(defaults(Card::Other, true), all(false, false, 0, false));
+    }
+
+    /// The leaner defaults are for a discrete Arc card under Windows without GPU_UPLOAD
+    /// heaps alone.
+    #[test]
+    fn an_arc_card_without_gpu_upload_takes_the_leaner_defaults() {
+        let no = Memory { gpu_upload: false, uma: false };
+        let yes = Memory { gpu_upload: true, uma: false };
+        let shared = Memory { gpu_upload: false, uma: true };
+        for card in [Card::Arc, Card::ArcB] {
+            assert!(lacks_gpu_upload(card, no, false), "{card:?}");
+            assert!(!lacks_gpu_upload(card, yes, false), "{card:?} with GPU_UPLOAD");
+            assert!(!lacks_gpu_upload(card, shared, false), "{card:?} sharing the system's memory");
+            assert!(!lacks_gpu_upload(card, no, true), "{card:?} under Wine");
+        }
+        for card in [Card::Intel, Card::Other] {
+            assert!(!lacks_gpu_upload(card, no, false), "{card:?}");
+        }
+        assert!(lacks_gpu_upload(Card::of(0x8086, "Intel(R) Arc(TM) B580 Graphics"), no, false));
+        assert!(!lacks_gpu_upload(Card::of(0x10de, "NVIDIA GeForce RTX 3060"), no, false));
+    }
+
+    /// A value set by hand wins over the leaner defaults.
+    #[test]
+    fn a_variable_wins_over_the_leaner_defaults() {
+        let lean = defaults(Card::ArcB, true);
+        assert_eq!(state(Some("keep"), command_memory_value, lean.command_memory), (true, SetBy::Variable));
+        assert_eq!(state(None, command_memory_value, lean.command_memory), (false, SetBy::Card));
+        assert_eq!(list_cut_value("256").map_or((lean.list_cut, SetBy::Card), |u| (u, SetBy::Variable)), (256, SetBy::Variable));
+    }
+
+    /// The warning names the cause and the fix.
+    #[test]
+    fn the_warning_names_resizable_bar_and_windows() {
+        for words in ["GPU_UPLOAD", "Resizable BAR", "ReBAR", "BIOS", "update Windows", "host command list"] {
+            assert!(NO_GPU_UPLOAD.contains(words), "{words}: {NO_GPU_UPLOAD}");
+        }
+        assert!(!NO_GPU_UPLOAD.contains("  "), "{NO_GPU_UPLOAD}");
+        // No error code in it: the line is written at every start, and a launcher reads a code in a
+        // session's lines as its cause (E_OUTOFMEMORY for any end).
+        assert!(!NO_GPU_UPLOAD.contains("0x"), "{NO_GPU_UPLOAD}");
+    }
+
+    /// A close out of memory names ray tracing on an Intel card with it on, and nowhere else:
+    /// not on NVIDIA's or AMD's cards, not with it off, not for another code, not on an Arc card
+    /// without GPU_UPLOAD heaps (that hint stays), not before the card is known.
+    #[test]
+    fn a_close_out_of_memory_names_ray_tracing_on_an_intel_card_alone() {
+        const OOM: i32 = crate::object::E_OUTOFMEMORY;
+        const INVALID: i32 = 0x8007_0057_u32 as i32;
+        for card in [Card::Arc, Card::ArcB, Card::Intel] {
+            assert!(rt_close_cause(Some(card), false, true, OOM), "{card:?}");
+            assert!(!rt_close_cause(Some(card), false, false, OOM), "{card:?} with ray tracing off");
+            assert!(!rt_close_cause(Some(card), false, true, INVALID), "{card:?}, another code");
+        }
+        assert!(!rt_close_cause(Some(Card::Arc), true, true, OOM), "an Arc card without GPU_UPLOAD heaps");
+        for (vendor, name) in [(0x10de, "NVIDIA GeForce RTX 5090"), (0x1002, "AMD Radeon RX 7900 XT")] {
+            assert!(!rt_close_cause(Some(Card::of(vendor, name)), false, true, OOM), "{name}");
+        }
+        assert!(!rt_close_cause(None, false, true, OOM));
+        assert!(rt_close_cause(Some(Card::of(0x8086, "Intel(R) Arc(TM) A770 Graphics")), false, true, OOM));
+    }
+
+    /// The cause names ray tracing and how to turn it off, in words a launcher can find, and
+    /// no error code of its own (the failure line names the close's).
+    #[test]
+    fn the_ray_tracing_cause_names_the_switch() {
+        assert!(RT_CLOSE.starts_with("ray tracing on this Intel card"), "{RT_CLOSE}");
+        for words in ["\"Ray tracing\" off", "Settings", "launcher", "PALMLINE_BVH_BUILDER=0", "substitute light"] {
+            assert!(RT_CLOSE.contains(words), "{words}: {RT_CLOSE}");
+        }
+        assert!(!RT_CLOSE.contains("  ") && !RT_CLOSE.contains("0x"), "{RT_CLOSE}");
+        assert!(!RT_CLOSE.contains("GPU_UPLOAD"), "another cause than the hint's: {RT_CLOSE}");
     }
 
     /// A B-series name has a digit right after its "b"; another word there is not one.
@@ -628,6 +818,19 @@ mod tests {
         assert_eq!(Card::of(0x8086, "Intel(R) Arc(TM) B"), Card::Arc);
         assert_eq!(Card::of(0x8086, "Intel(R) Arc(TM) 140T GPU"), Card::Arc);
         assert_eq!(Card::of(0x8086, "intel arc b570"), Card::ArcB);
+    }
+
+    /// The discrete A-series by its name: a digit right after the "a"; not the processors' Arc
+    /// graphics, not the B-series.
+    #[test]
+    fn an_a_series_name_has_a_number() {
+        for a in ["Intel(R) Arc(TM) A770 Graphics", "Intel(R) Arc(TM) A380 Graphics", "Intel(R) Arc(TM) Pro A60 Graphics", "intel arc a750"] {
+            assert!(a_series_named(a), "{a}");
+            assert_eq!(Card::of(0x8086, a), Card::Arc, "{a}");
+        }
+        for not in ["Intel(R) Arc(TM) 140V GPU (16GB)", "Intel(R) Arc(TM) 140T GPU", "Intel(R) Arc(TM) Graphics", "Intel(R) Arc(TM) B580 Graphics", "Intel(R) Arc(TM) Arrow Graphics"] {
+            assert!(!a_series_named(not), "{not}");
+        }
     }
 
     /// larpcity/larp 5c97e6e: Intel's card on Windows' own driver only, never under Wine (ANV),
@@ -715,7 +918,7 @@ mod tests {
             (0x10de, "Intel(R) Arc(TM) B580 Graphics", false),
             (0, "", false),
         ] {
-            assert_eq!(defaults(Card::of(vendor, name)).exposure_barrier, on, "{name:?} of {vendor:#06x}");
+            assert_eq!(defaults(Card::of(vendor, name), false).exposure_barrier, on, "{name:?} of {vendor:#06x}");
         }
     }
 }

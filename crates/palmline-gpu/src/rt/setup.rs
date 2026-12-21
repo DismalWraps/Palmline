@@ -52,6 +52,16 @@ pub(super) fn builder_wanted(set: Option<&str>) -> bool {
     !set.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+/// Whether host ray tracing is wanted with `PALMLINE_BVH_BUILDER` set to `set` (or unset) on a
+/// card that is an Arc A-series card or not: as [`builder_wanted`], but off when unset on the
+/// A-series (`crate::arc::a_series_card`).
+pub(super) fn wanted_on(set: Option<&str>, a_series: bool) -> bool {
+    match set {
+        None if a_series => false,
+        _ => builder_wanted(set),
+    }
+}
+
 /// Why the host has no ray tracing ([`make_ready`]).
 pub(super) enum Off {
     /// `PALMLINE_BVH_BUILDER=0`.
@@ -74,7 +84,14 @@ impl std::fmt::Display for Off {
 }
 
 pub(super) fn make_ready() -> Result<Ready, Off> {
-    let wanted = builder_wanted(std::env::var("PALMLINE_BVH_BUILDER").ok().as_deref());
+    let set = std::env::var("PALMLINE_BVH_BUILDER").ok();
+    let wanted = wanted_on(set.as_deref(), crate::arc::a_series_card());
+    if set.is_none() && !wanted {
+        tracing::warn!(
+            "ray tracing: off by default on an Intel Arc A-series card (most runs with it lost a host command list in \
+             the first frames with ray-traced light); the substitute light stands in, PALMLINE_BVH_BUILDER=1 turns it on"
+        );
+    }
     let _zone = palmline_tracy::zone!("ray tracing: set-up");
     let host = host().ok_or(Off::SetUp)?;
     let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);

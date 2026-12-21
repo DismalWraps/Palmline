@@ -379,7 +379,10 @@ pub(crate) fn with_recording<R>(
 /// The type the title made its list `this` with (a D3D12 command list type;
 /// 0: the graphics queue's), if it is one of ours (its function table is
 /// ours). The host's lists are all of one type, so only this tells which of
-/// the title's queues runs it.
+/// the title's queues runs it. A list whose calls are written down
+/// (`PALMLINE_DEFER_LISTS`, `thin`) has the type it was made with too: without
+/// it, every upscaler dispatch in such a list was taken for one on another
+/// queue, and Ray Reconstruction never ran.
 pub(crate) fn kind_of(this: This) -> Option<u32> {
     if this.is_null() {
         return None;
@@ -387,7 +390,7 @@ pub(crate) fn kind_of(this: This) -> Option<u32> {
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
-    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+    if !is_list_table(table) {
         return None;
     }
     // SAFETY: one of our lists, by its table; its type is fixed when it is made.
@@ -420,6 +423,14 @@ impl Detached {
 /// Of lists whose calls are written down ([`thin`]).
 static THIN_FUNCTIONS: crate::object::Table<160> = crate::object::Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: crate::object::Table<160> = crate::object::Table(thin::table(true));
+
+/// Whether `table` is the function table of a list of ours: one translated as it is
+/// recorded, or one whose calls are written down, of either device version.
+fn is_list_table(table: *const ()) -> bool {
+    [LIST_FUNCTIONS.0.as_ptr(), NEWER_LIST_FUNCTIONS.0.as_ptr(), THIN_FUNCTIONS.0.as_ptr(), NEWER_THIN_FUNCTIONS.0.as_ptr()]
+        .iter()
+        .any(|&t| std::ptr::eq(t.cast(), table))
+}
 
 mod thin;
 
@@ -950,3 +961,15 @@ pub(crate) fn record_priority_line() {
     );
 }
 
+
+#[cfg(test)]
+mod kind_tests {
+    #[test]
+    fn lists_translated_at_once_and_written_down_alike_are_ours() {
+        for table in [&super::LIST_FUNCTIONS, &super::NEWER_LIST_FUNCTIONS, &super::THIN_FUNCTIONS, &super::NEWER_THIN_FUNCTIONS] {
+            assert!(super::is_list_table(table.0.as_ptr().cast()));
+        }
+        assert!(!super::is_list_table(std::ptr::null()));
+        assert!(super::kind_of(std::ptr::null_mut()).is_none());
+    }
+}

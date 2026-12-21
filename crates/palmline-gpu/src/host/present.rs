@@ -466,12 +466,13 @@ pub(super) struct Presenter {
 impl Presenter {
     /// Shows the present held back for an even pace ([`pace`]): its copy
     /// was sent in the frame's place among the submissions, and the back
-    /// buffer holds it. Counted by the frame meter now.
-    fn show_held(&mut self, held: pace::Held) {
+    /// buffer holds it. Counted by the frame meter now. `release` is the
+    /// turn Present takes against a warm pipeline's release.
+    fn show_held(&mut self, held: pace::Held, release: &super::submit::WarmPipelineRelease) {
         let _zone = palmline_tracy::zone!("swap chain Present (held for the pace)");
         let called = std::time::Instant::now();
         // SAFETY: our own live swap chain, under the presenter's lock.
-        let result = unsafe { self.swap_chain.Present(0, present_flags(self.tearing)) };
+        let result = release.present(|| unsafe { self.swap_chain.Present(0, present_flags(self.tearing)) });
         presented(result);
         if held.flown != 0 {
             present_ahead(held.flown, held.air, called.elapsed());
@@ -1783,7 +1784,7 @@ impl Host {
                         super::fail(format_args!("the present queue could not wait for the frame's copy ({e})"));
                     }
                 }
-                let result = p.swap_chain.Present(0, present_flags(p.tearing));
+                let result = self.presenting(|| p.swap_chain.Present(0, present_flags(p.tearing)));
                 if intel {
                     crate::xefg::after_present(&p.swap_chain, result.is_ok());
                 }
@@ -1908,11 +1909,18 @@ impl Host {
             // ([`SwapChainPolicy`]).
             let monitor = monitor_rect_pixels(hwnd).map(pixel_size);
             let policy = SwapChainPolicy::new((width, height), monitor, allow_tearing);
-            if let Some((mw, mh)) = monitor {
-                tracing::info!(
+            match monitor {
+                Some((mw, mh)) if policy.oversized && allow_tearing => tracing::warn!(
+                    "swap chain {width}x{height} is larger than the {mw}x{mh} monitor its window is on: made without \
+                     tearing, so variable refresh (G-SYNC, FreeSync) is lost and the desktop composes and scales every \
+                     frame while the window stays on that monitor; PALMLINE_WINDOW_POS=x,y opens the window on a \
+                     monitor the size fits"
+                ),
+                Some((mw, mh)) => tracing::info!(
                     "swap chain {width}x{height} on a {mw}x{mh} monitor{}",
                     if policy.oversized { " (larger than the monitor: scaled down to show)" } else { "" }
-                );
+                ),
+                None => {}
             }
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -2056,7 +2064,7 @@ impl Host {
             return Some(due);
         }
         if let Some(held) = p.pace.take(false) {
-            p.show_held(held);
+            p.show_held(held, &self.warm_pipeline_release);
         }
         None
     }

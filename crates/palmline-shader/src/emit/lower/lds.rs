@@ -6,7 +6,7 @@ use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 
 use super::{Lower, Why};
-use super::switches::{IDLE_LDS_READS, quad_swizzle};
+use super::switches::{IDLE_LDS_READS, LANE_PAIRS, quad_swizzle};
 
 impl<'a> Lower<'a> {
     /// LDS (thread-group shared memory) and `ds_swizzle`.
@@ -302,6 +302,22 @@ impl<'a> Lower<'a> {
                 return Err("an LDS read of bytes or halves");
             };
             let reg = dst_reg.ok_or("an LDS read result")?;
+            // A single multi-dword instruction cannot contain a meeting,
+            // an EXEC change or a cross-lane operation. Keep safe indices
+            // even if the driver speculates a load across the branch.
+            // (an address kept inside the console's LDS, `title`, reads lane by lane below)
+            if let Some(g) = idle
+                && title.is_none()
+                && (elements.len() > 1 || elements[0].1 > 1)
+                && self.span.is_none() && !self.free_on && !LANE_PAIRS.get()
+            {
+                let ptrs = elements.iter().flat_map(|&(off, w)| (0..w).map(move |k| off + 4 * k))
+                    .map(|off| dword(self, off).0).collect::<Vec<_>>();
+                for (j, x) in self.guarded_lds_words(g, &ptrs).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + j as u8), x, guard);
+                }
+                return Ok(());
+            }
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {

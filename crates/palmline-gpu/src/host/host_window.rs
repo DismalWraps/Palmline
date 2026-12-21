@@ -901,15 +901,20 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (outer_width, outer_height) = (rect.right - rect.left, rect.bottom - rect.top);
+        // `PALMLINE_WINDOW_POS`: on the monitor asked for, else where Windows puts it.
+        let (x, y) = window_spot()
+            .map(|spot| spot.place(outer_width, outer_height))
+            .unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("palmline"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            outer_width,
+            outer_height,
             None,
             None,
             Some(instance.into()),
@@ -918,6 +923,119 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     }
 }
 
+/// Where a top-level window opens: the corner asked for
+/// (`PALMLINE_WINDOW_POS=x,y`, desktop coordinates as the game sees them)
+/// and the work area of the monitor it lies on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowSpot {
+    pub at: (i32, i32),
+    /// Left, top, right, bottom.
+    pub work: (i32, i32, i32, i32),
+}
+
+impl WindowSpot {
+    /// The top-left corner of a `width` x `height` window opened here: the
+    /// corner asked for, moved back as far as needed (never past the work
+    /// area's left or top) for the window to end inside the monitor's work
+    /// area.
+    pub fn place(self, width: i32, height: i32) -> (i32, i32) {
+        let (left, top, right, bottom) = self.work;
+        (self.at.0.min(right.saturating_sub(width)).max(left), self.at.1.min(bottom.saturating_sub(height)).max(top))
+    }
+
+    /// The work area's width and height.
+    pub fn work_size(self) -> (i32, i32) {
+        let (left, top, right, bottom) = self.work;
+        (right - left, bottom - top)
+    }
+}
+
+/// `x,y`: two whole numbers, either below 0 (a monitor left of or above the
+/// main one), spaces allowed.
+pub(crate) fn parse_window_pos(value: &str) -> Option<(i32, i32)> {
+    let (x, y) = value.trim().split_once(',')?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// `PALMLINE_WINDOW_POS`, read once; said once if it is no position.
+fn window_pos() -> Option<(i32, i32)> {
+    static POS: OnceLock<Option<(i32, i32)>> = OnceLock::new();
+    *POS.get_or_init(|| {
+        let value = std::env::var_os("PALMLINE_WINDOW_POS")?;
+        let parsed = value.to_str().and_then(parse_window_pos);
+        if parsed.is_none() {
+            tracing::warn!(?value, "window: PALMLINE_WINDOW_POS is no position (x,y); the window opens where Windows puts it");
+        }
+        parsed
+    })
+}
+
+/// The spot asked for with `PALMLINE_WINDOW_POS` and its monitor's work
+/// area, read on the calling thread (its coordinates are those of the
+/// thread's DPI awareness, as the window it makes). `None` when nothing is
+/// asked, or when the point lies on no monitor (said once): the window then
+/// opens where Windows puts it, never off every screen.
+pub fn window_spot() -> Option<WindowSpot> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint};
+    static OFF_SCREEN_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (x, y) = window_pos()?;
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries; a point on no monitor gives a null handle, which
+    // `GetMonitorInfoW` refuses.
+    let found = unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL);
+        !monitor.0.is_null() && GetMonitorInfoW(monitor, &mut info).as_bool()
+    };
+    if !found {
+        if !OFF_SCREEN_SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("window: PALMLINE_WINDOW_POS={x},{y} lies on no monitor; the window opens where Windows puts it");
+        }
+        return None;
+    }
+    let work = info.rcWork;
+    let spot = WindowSpot { at: (x, y), work: (work.left, work.top, work.right, work.bottom) };
+    tracing::info!(
+        "window: opens at {x},{y} (PALMLINE_WINDOW_POS) on the monitor whose work area is {}x{} at {},{}",
+        work.right - work.left,
+        work.bottom - work.top,
+        work.left,
+        work.top
+    );
+    Some(spot)
+}
+
+#[cfg(test)]
+mod window_pos_tests {
+    use super::{WindowSpot, parse_window_pos};
+
+    #[test]
+    fn a_position_is_two_whole_numbers() {
+        assert_eq!(parse_window_pos("3840,0"), Some((3840, 0)));
+        assert_eq!(parse_window_pos(" -2560 , -100 "), Some((-2560, -100)));
+        assert_eq!(parse_window_pos("3840x0"), None);
+        assert_eq!(parse_window_pos("3840"), None);
+        assert_eq!(parse_window_pos("a,0"), None);
+        assert_eq!(parse_window_pos("1.5,0"), None);
+        assert_eq!(parse_window_pos(""), None);
+    }
+
+    #[test]
+    fn a_window_opens_at_its_corner_inside_the_monitors_work_area() {
+        // A 3840x2160 monitor right of a 5120x1440 main one, its taskbar 48 high.
+        let spot = WindowSpot { at: (5120, 0), work: (5120, 0, 8960, 2112) };
+        assert_eq!(spot.place(1920, 1080), (5120, 0));
+        assert_eq!(spot.work_size(), (3840, 2112));
+        // Too far right or down: moved back so the window ends on that monitor.
+        let late = WindowSpot { at: (8000, 2000), ..spot };
+        assert_eq!(late.place(1920, 1080), (8960 - 1920, 2112 - 1080));
+        // Larger than the work area: its corner at the work area's.
+        assert_eq!(late.place(4000, 2200), (5120, 0));
+        // Left of the main monitor.
+        let left = WindowSpot { at: (-2560, 100), work: (-2560, 0, 0, 1400) };
+        assert_eq!(left.place(1280, 720), (-2560, 100));
+    }
+}
 
 fn pump() {
     let mut message = MSG::default();

@@ -55,6 +55,18 @@ pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
     prepare_parsed(original, info, original_hash)
 }
 
+/// [`prepare`] of an image whose parse (`info`) and BLAKE3 (`original_hash`)
+/// were made already, by the start's check of the chosen file: the file is
+/// neither parsed nor hashed a second time. Both must come from `original`.
+pub fn prepare_checked(
+    original: &[u8],
+    info: ImageInfo,
+    original_hash: blake3::Hash,
+) -> Result<PreparedImage, PrepareError> {
+    debug_assert_eq!(blake3::hash(original), original_hash, "the hash of another image");
+    prepare_parsed(original.to_vec(), info, original_hash)
+}
+
 /// The patching of [`prepare`] on `bytes`, a copy of the original whose
 /// parse is `info` and hash `original_hash`.
 fn prepare_parsed(

@@ -19,7 +19,8 @@
 //!   sizes), [`mod_tick`] (the mod host's first calls after the in-game
 //!   tick, a developer switch), [`menu_pause`] (F1 pauses the game by its
 //!   time scale, after the in-game tick), [`fence_wait`] (the title's
-//!   fence spin waits on the fence's address instead, #4477)
+//!   fence spin waits on the fence's address instead, #4477),
+//!   [`queue_put`] (the title's queue puts take turns behind a lock)
 //! - the world: [`world`] (streamed textures' bands, settings, rain, LOD,
 //!   first person), [`streaming`] (mip streaming's decisions, video planes)
 //! - the picture: [`dof`] (the depth of field, switched while the title runs)
@@ -45,6 +46,7 @@ mod mod_tick;
 mod pager;
 mod phases;
 mod population;
+mod queue_put;
 mod record_pool;
 mod record_set;
 mod scene_queue;
@@ -73,6 +75,7 @@ pub(crate) use phases::ingame_tick_hooked;
 pub use pager::{stream_pager, streamed_final};
 pub use phases::{frame_wait, phase_queue_wait, reflex, render_phases, render_phases_create};
 pub use population::population;
+pub use queue_put::queue_put;
 pub use record_pool::record_pool;
 pub use record_set::record_set_guard;
 pub use scene_queue::scene_queue;

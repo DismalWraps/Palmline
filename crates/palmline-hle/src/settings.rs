@@ -680,6 +680,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         | Target::LensFlares
         | Target::WeatherFix
         | Target::RayReconstruction
+        | Target::RayReconstructionRaw
         | Target::AntiLag2 => switch_value(text),
         // Auto (or 0), or metres from 1 to 500, `m` after the number or not.
         Target::CustomDof(DofPart::Distance) => {
@@ -791,6 +792,7 @@ fn env_values(s: &Setting) -> String {
         | Target::LensFlares
         | Target::WeatherFix
         | Target::RayReconstruction
+        | Target::RayReconstructionRaw
         | Target::AntiLag2 => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::CustomDof(DofPart::Distance) => "auto, or metres from 1 to 500".to_owned(),
         Target::CustomDof(DofPart::Strength) => "a number from 0 to 15 (per mille of the picture's height)".to_owned(),
@@ -831,6 +833,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => palmline_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => palmline_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::RayReconstruction => palmline_gpu::rr::ask(value.map(|v| v >= 0.5)),
+        Target::RayReconstructionRaw => palmline_gpu::rr::reflections::ask(value.map(|v| v >= 0.5)),
         Target::Exposure => palmline_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => palmline_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => palmline_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
@@ -931,6 +934,7 @@ fn ours_status(target: Target) -> String {
         Target::Upscaler | Target::UpscalerScale => palmline_gpu::dlss::status(),
         Target::Sharpening => palmline_gpu::sharpen::status(),
         Target::RayReconstruction => palmline_gpu::rr::status(),
+        Target::RayReconstructionRaw => palmline_gpu::rr::reflections::status(),
         Target::Exposure => palmline_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => palmline_gpu::dlssfg::status(),
@@ -1656,6 +1660,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::RayReconstructionRaw
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1718,6 +1723,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::RayReconstructionRaw
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure

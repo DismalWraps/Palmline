@@ -258,6 +258,12 @@ fn dress(hwnd: HWND) {
 /// `VICTORY_WINDOW_MAX`, `victory-hle` `lifecycle`). Borderless and full
 /// screen cover the monitor whatever it says.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    // `PALMLINE_WINDOW_POS`: on the monitor asked for, fitted to its work area.
+    if parent.is_null()
+        && let Some(spot) = palmline_gpu::window_spot()
+    {
+        return fit_at(spot, width, height, window_limit());
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -280,6 +286,28 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let (w, h) = fitted;
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
+    (left, top, w, h)
+}
+
+/// A top-level window at `spot` (`PALMLINE_WINDOW_POS`): `width` x `height`
+/// fitted into the work area of that monitor (and `limit`), its corner where
+/// it was asked for or moved back far enough for the window to end on that
+/// monitor. A size the title leaves to Windows (not above 0) stays as it is,
+/// at the corner asked for.
+fn fit_at(spot: palmline_gpu::WindowSpot, width: i32, height: i32, limit: Option<(i32, i32)>) -> (i32, i32, i32, i32) {
+    if width <= 0 || height <= 0 {
+        return (spot.at.0, spot.at.1, width, height);
+    }
+    let (aw, ah) = spot.work_size();
+    let area = RECT { left: 0, top: 0, right: aw, bottom: ah };
+    let (w, h) = fit_with_limit(&area, width, height, limit);
+    if (w, h) != (width, height) {
+        tracing::info!(
+            "title window: {width}x{height} made {w}x{h} on the desktop (the work area {aw}x{ah} of the monitor PALMLINE_WINDOW_POS names{}); the picture is scaled into it, the render size is the title's",
+            limit.map(|(mw, mh)| format!(", PALMLINE_WINDOW_MAX={mw}x{mh}")).unwrap_or_default()
+        );
+    }
+    let (left, top) = spot.place(w, h);
     (left, top, w, h)
 }
 
@@ -344,6 +372,25 @@ mod window_limit_tests {
         let small = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         assert_eq!(fit_with_limit(&small, 3840, 2160, Some((2560, 1440))), (1920, 1080));
         assert_eq!(fit_with_limit(&small, 3840, 2160, None), (1920, 1080));
+    }
+
+    /// `PALMLINE_WINDOW_POS`: the title's window opens on the monitor asked
+    /// for, fitted to that monitor's work area (not the main one's), and
+    /// ends on it.
+    #[test]
+    fn a_window_asked_for_on_a_monitor_opens_there_and_fits_it() {
+        // A 3840x2160 monitor (taskbar 48 high) right of a 5120x1440 main one.
+        let spot = palmline_gpu::WindowSpot { at: (5120, 0), work: (5120, 0, 8960, 2112) };
+        // 3840x2160 does not fit its work area: made smaller, proportions kept.
+        assert_eq!(fit_at(spot, 3840, 2160, None), (5120, 0, 3754, 2112));
+        assert_eq!(fit_at(spot, 1920, 1080, None), (5120, 0, 1920, 1080));
+        assert_eq!(fit_at(spot, 3840, 2160, Some((1920, 1080))), (5120, 0, 1920, 1080));
+        // A corner too far right: moved back onto the monitor.
+        let late = palmline_gpu::WindowSpot { at: (8000, 100), ..spot };
+        assert_eq!(fit_at(late, 1920, 1080, None), (8960 - 1920, 100, 1920, 1080));
+        // A size left to Windows stays so.
+        let default = wm::CW_USEDEFAULT;
+        assert_eq!(fit_at(spot, default, default, None), (5120, 0, default, default));
     }
 }
 

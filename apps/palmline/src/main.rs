@@ -611,6 +611,18 @@ fn main() -> Result<()> {
         } => {
             // The log's first lines: which palmline this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
+            // The chosen file first: a file that is not the game (palmline.exe, another
+            // program, a 32-bit one) ends here with exit 81 and its line, before Safe Mode,
+            // the crash marker or the mods are touched for it.
+            let chosen = run::not_the_game::read_and_judge(&exe);
+            run::not_the_game::exit_if_not_the_game(&chosen);
+            let chosen = chosen?;
+            // The game of another version than the supported one ends here too, with exit 82
+            // and its line, when the start executes it (a look without --execute still binds
+            // it, for its imports).
+            if execute {
+                run::not_the_game::exit_if_other_version(&chosen);
+            }
             // Safe Mode first: its environment overrides must be in place
             // before the settings menu's choices (which read and write the
             // environment), the advisor, the mods, or the title. Budgets
@@ -701,6 +713,7 @@ fn main() -> Result<()> {
             palmline_hle::modules::lifecycle::on_orderly_shutdown(Box::new(palmline_tracy::flush));
             let result = run::run(
                 &exe,
+                chosen,
                 unimplemented,
                 strict,
                 execute,

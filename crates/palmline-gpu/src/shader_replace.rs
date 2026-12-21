@@ -47,6 +47,10 @@
 //! replacements whose builds in `opaque-rays/` trace every ray opaque
 //! ([`opaque_rays_asked`]) in place of their own.
 //!
+//! `PALMLINE_WIDE_GROUPS=1` (off by default) takes the replacements whose
+//! builds in `wide-groups/` run two of the console's one-wave groups in one
+//! host group ([`wide_groups_asked`]) in place of their own.
+//!
 //! On an Intel card (`PALMLINE_INTEL_REPLACEMENTS`, [`intel_builds_on`]) the
 //! replacements with a build in `intel-xe2/` take it in place of their own:
 //! their ray queries' hit-only getters behind a branch on a hit, and the group
@@ -56,6 +60,9 @@
 //! An AMD card leaves the seven ray-walk replacements ([`RAY_WALKS`]) to the
 //! translation, whose own host ray queries take the walks' place, unless
 //! `PALMLINE_RT_WALK_REPLACE=1`; other cards use them.
+//!
+//! A host whose widest wave is not 32 lanes leaves the replacements written
+//! for waves of 32 alone ([`WAVE32_ONLY`]) to the translation.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -193,6 +200,9 @@ struct File {
     /// The build that traces every ray opaque, read only where
     /// `PALMLINE_OPAQUE_RAYS` asks for it ([`opaque_rays_asked`]).
     opaque: Option<Box<File>>,
+    /// The build with two console groups to a host group, read only where
+    /// `PALMLINE_WIDE_GROUPS` asks for it ([`wide_groups_asked`]).
+    wide_groups: Option<Box<File>>,
     /// The build for an Intel card, taken where [`intel_builds_on`] says so.
     /// Always read: the card is not known yet when the folder is.
     intel: Option<Box<File>>,
@@ -237,6 +247,8 @@ pub(crate) fn identity() -> [u8; 32] {
     hash.update(&[u8::from(switched_off())]);
     // Whether this card leaves the ray-walk replacements to the translation ([`ray_walk_left_out`]).
     hash.update(&[u8::from(crate::host::is_amd_card() && !walk_replace())]);
+    // Whether the host leaves the replacements for waves of 32 to the translation ([`WAVE32_ONLY`]).
+    hash.update(&[u8::from(palmline_shader::emit::host_uses_wave32())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("PALMLINE_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -273,7 +285,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
     // The opaque-ray builds count only where they are read: without the
     // switch the identity is what it was without them.
     let opaque: &[&str] = if opaque_rays_asked() { &[OPAQUE_RAYS, "opaque-rays/heap-2097152"] } else { &[] };
-    let subs: Vec<&str> = ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"].iter().chain(opaque).copied().collect();
+    // So do the wide-group builds.
+    let wide_groups: &[&str] = if wide_groups_asked() { &[WIDE_GROUPS, "wide-groups/heap-2097152"] } else { &[] };
+    let subs: Vec<&str> = ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"]
+        .iter()
+        .chain(opaque)
+        .chain(wide_groups)
+        .copied()
+        .collect();
     folders_identity(dir, &subs)
 }
 
@@ -348,6 +367,19 @@ const RAY_WALKS: [&str; 7] = [
     "f22a76fcb967ee59",
     "f607780aa8e502d0",
 ];
+
+/// The replacements written for waves of 32 lanes and for nothing else (the screen-space
+/// radiance probes' final gathers and their temporal accumulation): each reads its group's
+/// tile once for the wave (`WaveReadLaneFirst`) or is shaped for one wave of 32 to a console
+/// group. A host whose widest wave is not 32 (AMD's 64) runs their translations, which are
+/// made for its waves ([`wave32_only_left_out`]).
+const WAVE32_ONLY: [&str; 3] = ["2dc364df5d3278b8", "34fb51b8a0312e82", "940c2635dc1312f4"];
+
+/// Whether the replacement of program `hash` of `stage` is one of the [`WAVE32_ONLY`] a host
+/// whose waves are not those of 32 lanes (`host_wave32` false) leaves to the translation.
+fn wave32_only_left_out(hash: &str, stage: &str, host_wave32: bool) -> bool {
+    !host_wave32 && stage == "compute" && WAVE32_ONLY.contains(&hash)
+}
 
 /// `PALMLINE_RT_WALK_REPLACE`, read once: on, AMD cards use the [`RAY_WALKS`] replacements as
 /// other cards do. Off (unset), an AMD card runs those programs' translations.
@@ -447,14 +479,16 @@ fn pick_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, file: &'a File) -
 }
 
 /// The build of `file` for this run: its opaque-ray build where one was read
-/// ([`opaque_rays_asked`]), else its Intel build where those are taken
+/// ([`opaque_rays_asked`]), else its wide-group build where one was read
+/// ([`wide_groups_asked`]), else its Intel build where those are taken
 /// ([`intel_builds_on`]), else its own, each for the view heap
-/// ([`pick_heap_variant`]). (The opaque-ray builds have no Intel form: asked for
-/// on an Intel card, they run without its guards.)
+/// ([`pick_heap_variant`]). (The opaque-ray and wide-group builds have no Intel
+/// form: asked for on an Intel card, they run without its guards.)
 fn pick_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
     file.opaque
         .as_deref()
         .and_then(|opaque| pick_heap_variant(hash, stage, opaque))
+        .or_else(|| file.wide_groups.as_deref().and_then(|wide| pick_heap_variant(hash, stage, wide)))
         .or_else(|| {
             file.intel.as_deref().filter(|_| intel_builds_on()).and_then(|intel| pick_heap_variant(hash, stage, intel))
         })
@@ -480,6 +514,27 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// The folder of the opaque-ray builds, in the replacements' folder
 /// (`apps/palmline` `build.rs` compiles them there).
 const OPAQUE_RAYS: &str = "opaque-rays";
+
+/// The folder of the wide-group builds, in the replacements' folder
+/// (`apps/palmline` `build.rs` compiles them there).
+const WIDE_GROUPS: &str = "wide-groups";
+
+/// `PALMLINE_WIDE_GROUPS=1`: the replacements built with two of the console's
+/// one-wave groups to a host group (`apps/palmline` `build_support/wide_groups.rs`:
+/// programs that no other thread's lane reaches, each thread its own pixel) run
+/// in place of their own builds. NVIDIA Ada and Blackwell keep at most 24 groups
+/// on an SM, so groups of one wave leave half its warp slots empty. The same
+/// picture; off by default, on any card maker's card when asked. Read once.
+fn wide_groups_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = palmline_core::switch::on("PALMLINE_WIDE_GROUPS");
+        if on {
+            tracing::info!("shader replacements: two console groups to a host group where a build of them is there (PALMLINE_WIDE_GROUPS)");
+        }
+        on
+    })
+}
 
 /// `PALMLINE_OPAQUE_RAYS=1`: the ray-tracing replacements built with every
 /// ray traced opaque (`apps/palmline` `build_support/opaque_rays.rs`: larp
@@ -841,6 +896,22 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
                 }
             }
         }
+        if wide_groups_asked() {
+            let at = dir.join(WIDE_GROUPS);
+            if let Some(mut wide) = load_variant(&at.join(&fname), file, "wide-group", refused, bundled) {
+                wide.wide = load_variant(&at.join("heap-2097152").join(&fname), file, "wide-group wide", refused, bundled)
+                    .map(Box::new);
+                if binds_as(&wide, file) {
+                    file.wide_groups = Some(Box::new(wide));
+                } else {
+                    *refused += 1;
+                    tracing::warn!(
+                        file = %wide.path.display(),
+                        "wide-group shader replacement refused: it binds otherwise than its program's own build"
+                    );
+                }
+            }
+        }
     }
     let intel = files.values().filter(|f| f.intel.is_some()).count();
     if intel > 0 {
@@ -855,6 +926,17 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             );
         } else {
             tracing::info!(taken, "shader replacements: opaque-ray builds taken (PALMLINE_OPAQUE_RAYS)");
+        }
+    }
+    if wide_groups_asked() {
+        let taken = files.values().filter(|f| f.wide_groups.is_some()).count();
+        if taken == 0 {
+            tracing::warn!(
+                folder = %dir.join(WIDE_GROUPS).display(),
+                "PALMLINE_WIDE_GROUPS: no wide-group build there; the replacements run their own groups"
+            );
+        } else {
+            tracing::info!(taken, "shader replacements: wide-group builds taken (PALMLINE_WIDE_GROUPS)");
         }
     }
 }
@@ -1095,6 +1177,7 @@ fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), St
         wide: None,
         od: None,
         opaque: None,
+        wide_groups: None,
         intel: None,
         structured: false,
     };
@@ -1388,6 +1471,15 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             stage,
             "shader replacement left out on this AMD card: the translation's own ray queries are used \
              (PALMLINE_RT_WALK_REPLACE=1 uses the replacement)"
+        );
+        return None;
+    }
+    if wave32_only_left_out(hash, stage, palmline_shader::emit::host_uses_wave32()) {
+        tracing::info!(
+            hash,
+            stage,
+            "shader replacement left out: it is written for waves of 32 lanes, which this host does not run; the \
+             translation is used"
         );
         return None;
     }
@@ -1727,7 +1819,22 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, RAY_WALKS, nvidia_shadow_policy, ray_walk_left_out};
+    use super::{NvidiaShadowPolicy, RAY_WALKS, WAVE32_ONLY, nvidia_shadow_policy, ray_walk_left_out, wave32_only_left_out};
+
+    /// The replacements for waves of 32 alone run on a host of waves of 32 (NVIDIA, Intel) and
+    /// are left to the translation on one whose widest wave is 64 (AMD); the others stay.
+    #[test]
+    fn the_wave32_replacements_are_left_out_where_the_host_wave_is_not_32() {
+        for hash in WAVE32_ONLY {
+            assert!(wave32_only_left_out(hash, "compute", false), "{hash}");
+            assert!(!wave32_only_left_out(hash, "compute", true), "{hash} on a host of waves of 32");
+            assert!(!wave32_only_left_out(hash, "pixel", false), "{hash} of another stage");
+            assert!(!ray_walk_left_out(hash, "compute", false, false), "{hash} is no ray walk");
+        }
+        assert!(WAVE32_ONLY.windows(2).all(|w| w[0] < w[1]), "in order");
+        assert!(!wave32_only_left_out("191ecaed66eea3b1", "compute", false));
+        assert!(!wave32_only_left_out(RAY_WALKS[0], "compute", false));
+    }
 
     #[test]
     fn the_ray_walks_are_left_to_the_translation_on_amd_unless_asked() {

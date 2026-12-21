@@ -68,12 +68,9 @@ impl Fields {
             AddressU: address_mode(self.address[0]),
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
-            MipLODBias: if self.bias.is_nan() {
-                0.0
-            } else {
-                self.bias
-                    .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
-            },
+            // Held to the host's range as an immediate sampler's bias is
+            // (`palmline_shader::emit::lod_bias`); the sum is `level_bias`'s.
+            MipLODBias: palmline_shader::emit::lod_bias(self.bias, 0.0),
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
             } else {
@@ -235,13 +232,12 @@ fn level_bias(first: f32, second: f32, with_second: bool) -> f32 {
 }
 
 /// Whether the secondary LOD bias is taken (`PALMLINE_SECOND_LOD_BIAS`, on
-/// unless `0` or `off`).
+/// unless `0` or `off`), as the translator takes it for immediate samplers
+/// (`palmline_shader::emit::second_lod_bias`).
 fn second_bias_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("PALMLINE_SECOND_LOD_BIAS")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
-            .unwrap_or(true);
+        let on = palmline_shader::emit::second_lod_bias();
         tracing::info!(
             on,
             "samplers: the console's secondary LOD bias reaches the host's (PALMLINE_SECOND_LOD_BIAS)"
@@ -322,6 +318,51 @@ mod tests {
         if std::env::var("PALMLINE_SECOND_LOD_BIAS").is_err() {
             assert_eq!(console(&w, true).MipLODBias, -1.0);
         }
+    }
+
+    /// An immediate sampler's two bias fields reach the host as the same
+    /// one bias as a heap sampler given those values. Word 2's bias fields
+    /// are signed fixed point (primary bits 0-13 with 8 fraction bits,
+    /// secondary bits 14-19 with 4), so the secondary one is in its range.
+    #[test]
+    fn immediate_and_heap_samplers_bias_alike() {
+        let fields = |bias| Fields {
+            mag: 0,
+            min: 0,
+            mip: 0,
+            mode: 0,
+            address: [1; 3],
+            anisotropy: 1,
+            compare: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            bias,
+            border: [0.0; 4],
+        };
+        for (primary, secondary, raw_primary, raw_secondary) in [
+            (0.0f32, -2.0f32, 0u32, 0x20u32),
+            (0.75, -1.0, 0xc0, 0x30),
+            (-1.5, 0.5, 0x3e80, 0x08),
+            (15.5, 1.9375, 0xf80, 0x1f),
+            (-16.0, -2.0, 0x3000, 0x20),
+            (31.99609375, 0.0, 0x1fff, 0),
+        ] {
+            let immediate =
+                palmline_shader::emit::StaticSampler::from_words_biased([0, 0, raw_primary | raw_secondary << 14, 0], true);
+            let heap = fields(level_bias(primary, secondary, true)).host(true);
+            assert_eq!(immediate.mip_lod_bias, heap.MipLODBias, "primary {primary}, secondary {secondary}");
+            let immediate =
+                palmline_shader::emit::StaticSampler::from_words_biased([0, 0, raw_primary | raw_secondary << 14, 0], false);
+            let heap = fields(level_bias(primary, secondary, false)).host(true);
+            assert_eq!(immediate.mip_lod_bias, heap.MipLODBias, "without the second: primary {primary}");
+        }
+    }
+
+    /// The shared clamp's limits are D3D12's.
+    #[test]
+    fn the_shared_bias_limits_are_d3d12s() {
+        assert_eq!(palmline_shader::emit::MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MIN);
+        assert_eq!(palmline_shader::emit::MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MAX);
     }
 
     #[test]

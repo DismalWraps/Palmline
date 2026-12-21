@@ -15,11 +15,11 @@ use super::waves::MEETING_MODE;
 impl<'a> Lower<'a> {
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
     /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
+    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: thread zero
     /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
     /// found. A partial host wave owns the group's final threads and does not advance the
-    /// counter. Branch-free, in the entry block, which every thread runs.
-    fn wave_base(&mut self) -> Option<V> {
+    /// counter.
+    pub(super) fn wave_base(&mut self) -> Option<V> {
         let slot = self.halves?;
         if let Some(v) = self.wave_base {
             return Some(v);
@@ -29,8 +29,6 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(slot);
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
-        self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
         let k32 = self.s.m.i32(32);
@@ -45,10 +43,14 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let add = self.s.m.select(e, first, k32, zero);
-        let add = partial.map_or(add, |small| self.s.m.select(e, small, zero, add));
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+        let reserve = partial.map_or(first, |small| {
+            let no = self.s.m.bool(false);
+            self.s.m.select(e, small, no, first)
+        });
+        self.s.m.store(e, ptr, zero);
+        self.group_sync(e);
+        let old = self.s.m.atomic(e, Rmw::Add, ptr, k32);
+        self.reservation = Some((ptr, old, reserve));
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         // A partial wave owns the tail even when it reaches the allocator
         // first. Only full waves reserve ranges from the counter; otherwise

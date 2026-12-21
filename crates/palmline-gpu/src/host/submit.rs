@@ -672,7 +672,9 @@ impl Host {
 
     /// Keep a split submission atomic. Frame generation may submit again,
     /// so report the total only once the submission lock has been released.
-    pub(crate) fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
+    /// The wait for fewer lists in the air ([`WHY_MOST`]) a send asked for
+    /// comes after the submission lock is let go ([`finish_late_send`]).
+    pub(super) fn send_late(&self, queue: usize, send: impl FnOnce(&mut [u64; 2]) -> LateSend) {
         // Zones of their own, each ended before the next: the stages of the
         // submissions `send` makes are not inside them.
         {
@@ -685,11 +687,21 @@ impl Host {
             let _tracy = palmline_tracy::zone_fine!("send_late: the submission lock");
             self.submitted.lock().unwrap_or_else(|e| e.into_inner())
         };
-        let n_lists = send(&mut submitted);
-        drop(submitted);
-        if queue == crate::queues::GRAPHICS && n_lists != 0 {
-            crate::dlssfg::graphics_submitted(self, n_lists);
-        }
+        let sent = send(&mut submitted);
+        finish_late_send(
+            submitted,
+            sent,
+            || {
+                let _zone = crate::submitzones::enter(crate::submitzones::Place::Most);
+                // Until there are fewer, not until there are none.
+                relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            },
+            |n_lists| {
+                if queue == crate::queues::GRAPHICS {
+                    crate::dlssfg::graphics_submitted(self, n_lists);
+                }
+            },
+        );
     }
 
     /// [`Host::execute_late`] with `self.submitted` already held by the caller
@@ -702,10 +714,10 @@ impl Host {
         order: Vec<usize>,
         queue: usize,
         after: [u64; 2],
-    ) -> usize {
+    ) -> LateSend {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
-            return 0;
+            return LateSend::default();
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -718,7 +730,7 @@ impl Host {
         let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
             crate::list::recycle(lists, &order);
-            return 0;
+            return LateSend::default();
         };
         let most = {
             let mut line = line();
@@ -764,17 +776,16 @@ impl Host {
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
-        crate::submitzones::to(crate::submitzones::Place::Most);
-        if most {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
-        } else {
+        // With as many lists in the air as may be, the caller waits for
+        // fewer once it has let go of the submission lock ([`send_late`]):
+        // other submissions, early heap feeds and presents go on meanwhile.
+        if !most {
             LINE_MOVED.notify_one();
         }
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        sent_lists
+        LateSend { lists: sent_lists, wait_most: most }
     }
 
     /// Runs `f` with the graphics turn reserved
@@ -794,7 +805,7 @@ impl Host {
             // The flag of the swap chain made last: frame generation's
             // presenting side is drained before another one is made.
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags(TEARING.load(Ordering::Relaxed))) }
+            self.presenting(|| unsafe { swap_chain.Present(0, present_flags(TEARING.load(Ordering::Relaxed))) })
         })
     }
 
@@ -3170,12 +3181,95 @@ pub(super) mod execute_own_retirement_tests {
     }
 }
 
+/// What one or more flights sent late under the submission lock gave:
+/// how many lists went, and whether the caller must wait for fewer lists
+/// in the air than [`LATE_MOST`] once it has let go of the lock.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct LateSend {
+    pub(super) lists: usize,
+    pub(super) wait_most: bool,
+}
+
+impl LateSend {
+    /// The sum of two sends, as one split submission's groups give it.
+    pub(super) fn and(self, other: LateSend) -> LateSend {
+        LateSend { lists: self.lists + other.lists, wait_most: self.wait_most || other.wait_most }
+    }
+}
+
+/// Lets go of the submission lock (`submitted`) before any wait for fewer
+/// lists in the air ([`WHY_MOST`]): held through that wait, it stalled
+/// every other submission, the early heap feeds and the presents until a
+/// flight landed. `after_wait` gets the count of lists sent, if any.
+pub(super) fn finish_late_send<G>(
+    submitted: G,
+    sent: LateSend,
+    wait_most: impl FnOnce(),
+    after_wait: impl FnOnce(usize),
+) {
+    drop(submitted);
+    if sent.wait_most {
+        wait_most();
+    }
+    if sent.lists != 0 {
+        after_wait(sent.lists);
+    }
+}
+
+#[cfg(test)]
+mod late_send_tests {
+    use super::{LateSend, finish_late_send};
+    use std::sync::Mutex;
+
+    #[test]
+    fn finish_late_send_releases_submission_lock_before_most_wait() {
+        let lock = Mutex::new([0u64; 2]);
+        let held = lock.lock().unwrap();
+        let order = std::cell::RefCell::new(Vec::new());
+        finish_late_send(
+            held,
+            LateSend { lists: 4, wait_most: true },
+            || {
+                assert!(lock.try_lock().is_ok(), "the submission lock must be let go before the wait");
+                order.borrow_mut().push("wait_most");
+            },
+            |n_lists| {
+                assert_eq!(n_lists, 4);
+                assert!(lock.try_lock().is_ok(), "the submission lock must stay free for graphics_submitted");
+                order.borrow_mut().push("after_wait");
+            },
+        );
+        assert_eq!(*order.borrow(), ["wait_most", "after_wait"]);
+    }
+
+    #[test]
+    fn an_empty_send_neither_waits_nor_counts() {
+        let lock = Mutex::new([0u64; 2]);
+        let mut called = false;
+        finish_late_send(lock.lock().unwrap(), LateSend::default(), || called = true, |_| unreachable!());
+        assert!(!called);
+        let mut counted = 0;
+        finish_late_send(lock.lock().unwrap(), LateSend { lists: 2, wait_most: false }, || unreachable!(), |n| counted = n);
+        assert_eq!(counted, 2);
+    }
+
+    #[test]
+    fn split_groups_wait_once_if_any_group_reached_the_most() {
+        let sum = LateSend { lists: 3, wait_most: false }.and(LateSend { lists: 2, wait_most: true });
+        assert_eq!(sum, LateSend { lists: 5, wait_most: true });
+        assert_eq!(LateSend::default().and(LateSend::default()), LateSend::default());
+    }
+}
+
 /// A queue turn covers host calls that must not overlap Present. The
 /// mutex only protects transfer of the turn, never a driver call.
 #[derive(Default)]
 pub(super) struct GraphicsTurn {
     pub(super) busy: std::sync::Mutex<bool>,
     available: std::sync::Condvar,
+    /// How many callers wait for the turn now (tests only).
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 pub(super) struct ReservedGraphics<'a>(&'a GraphicsTurn);
@@ -3183,9 +3277,73 @@ pub(super) struct ReservedGraphics<'a>(&'a GraphicsTurn);
 impl GraphicsTurn {
     pub(super) fn reserve(&self) -> ReservedGraphics<'_> {
         let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        let waiting = *busy;
+        #[cfg(test)]
+        if waiting {
+            self.waiting.fetch_add(1, Ordering::AcqRel);
+        }
         let mut busy = self.available.wait_while(busy, |b| *b).unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        if waiting {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
         *busy = true;
         ReservedGraphics(self)
+    }
+}
+
+/// On native NVIDIA 610.74 Present drains finished shader jobs while it
+/// holds the driver's job manager, and the release of a pipeline state
+/// (`CShader::FinalRelease`) takes its job first and the manager then: a
+/// worker that lets go of a warm pipeline nobody asked for while the swap
+/// chain presents can leave both waiting on each other. On that driver the
+/// release of such a pipeline and every swap chain Present take turns; the
+/// making and translation of pipelines stay parallel, and on every other
+/// driver and card maker this is no lock at all.
+///
+/// The turn is its own, not the graphics queue's: a releasing worker never
+/// needs the graphics turn, and a Present that holds that one reserves this
+/// one after it.
+pub(super) struct WarmPipelineRelease(pub(super) Option<GraphicsTurn>);
+
+impl WarmPipelineRelease {
+    /// The driver version as [`Host::nvidia_driver_version`] gives it.
+    pub(super) fn for_driver(nvidia: Option<u32>) -> Self {
+        Self((nvidia == Some(61_074)).then(GraphicsTurn::default))
+    }
+
+    /// Runs a swap chain's Present, after any pipeline release running now.
+    pub(super) fn present<R>(&self, call: impl FnOnce() -> R) -> R {
+        let _turn = self.0.as_ref().map(GraphicsTurn::reserve);
+        call()
+    }
+
+    /// Lets go of `pipeline`, outside any Present.
+    pub(super) fn release<T>(&self, pipeline: T) {
+        let _turn = self.0.as_ref().map(GraphicsTurn::reserve);
+        drop(pipeline);
+    }
+}
+
+impl Host {
+    /// Runs a swap chain's Present behind the warm pipeline releases that
+    /// must not overlap it ([`WarmPipelineRelease`]).
+    pub(super) fn presenting<R>(&self, call: impl FnOnce() -> R) -> R {
+        self.warm_pipeline_release.present(call)
+    }
+}
+
+/// A graphics pipeline made ahead that nobody asked for was never sent to
+/// the card: let go of it on the worker, outside the queue's and the
+/// completion's locks, after any Present running now on the driver that
+/// needs it ([`WarmPipelineRelease`]).
+pub(crate) fn release_warm_pipeline(pipeline: Option<crate::pipeline::host::HostPipeline>) {
+    let Some(pipeline) = pipeline else { return };
+    match super::host_if_initialized() {
+        // The root signature and the stages' records go outside the turn.
+        Some(host) => host.warm_pipeline_release.release(pipeline.pso),
+        None => drop(pipeline),
     }
 }
 
@@ -3209,6 +3367,61 @@ mod graphics_queue_lock_tests {
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn warm_pipeline_release_waits_for_present_on_610_74_only() {
+        use super::{Host, WarmPipelineRelease};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct Pipeline(mpsc::Sender<()>);
+        impl Drop for Pipeline {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        for driver in [None, Some(61_073), Some(61_075)] {
+            assert!(WarmPipelineRelease::for_driver(driver).0.is_none());
+        }
+        // 32.0.16.1074, as DXGI gives the UMD version of 610.74.
+        let driver = Host::nvidia_driver_version_from_umd(0x0020_0000_0010_0432);
+        assert_eq!(driver, 61_074);
+        let gate = Arc::new(WarmPipelineRelease::for_driver(Some(driver)));
+        let turn = gate.0.as_ref().unwrap();
+        let (released, received) = mpsc::channel();
+        let limit = Duration::from_secs(10);
+        let worker = gate.present(|| {
+            let other = Arc::clone(&gate);
+            let worker = std::thread::spawn(move || other.release(Pipeline(released)));
+            let deadline = Instant::now() + limit;
+            while turn.waiting.load(Ordering::Relaxed) == 0 {
+                assert!(!worker.is_finished(), "the worker released the pipeline inside Present");
+                assert!(Instant::now() < deadline, "the worker never reached the release turn");
+                std::thread::yield_now();
+            }
+            assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+            worker
+        });
+        received.recv_timeout(limit).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn warm_pipeline_release_is_no_lock_on_other_drivers() {
+        use super::WarmPipelineRelease;
+        let gate = WarmPipelineRelease::for_driver(Some(61_664));
+        // A release inside a present returns at once: no turn to wait for.
+        let mut dropped = false;
+        struct Flag<'a>(&'a mut bool);
+        impl Drop for Flag<'_> {
+            fn drop(&mut self) {
+                *self.0 = true;
+            }
+        }
+        gate.present(|| gate.release(Flag(&mut dropped)));
+        assert!(dropped);
+    }
 
     #[test]
     fn graphics_queue_lock_serializes_graphics_and_present_without_blocking_compute() {

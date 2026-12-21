@@ -196,7 +196,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             (
                 "look.section.upscaler",
-                &["upscaler_sharpening", "ray_reconstruction", "PALMLINE_DLSS_PRESET", "PALMLINE_DLSS_PATH", "PALMLINE_XESS_PATH"],
+                &["upscaler_sharpening", "ray_reconstruction", "ray_reconstruction_raw", "PALMLINE_DLSS_PRESET", "PALMLINE_DLSS_PATH", "PALMLINE_XESS_PATH"],
             ),
             (
                 "look.section.generation",
@@ -1133,11 +1133,10 @@ pub(in crate::settings) mod tests {
         let upscaling = LAYOUT.iter().find(|(c, _)| *c == "look.cat.upscaling").expect("upscaling");
         let rows = upscaling.1.iter().find(|(title, _)| *title == "look.section.upscaler").map(|(_, keys)| *keys);
         let rows = rows.expect("upscaler section");
-        assert!(rows.starts_with(&["upscaler_sharpening", "ray_reconstruction"]), "{rows:?}");
-        assert!(
-            palmline_game::settings::SETTINGS.iter().any(|s| s.key == "ray_reconstruction"),
-            "ray_reconstruction is no option"
-        );
+        assert!(rows.starts_with(&["upscaler_sharpening", "ray_reconstruction", "ray_reconstruction_raw"]), "{rows:?}");
+        for option in ["ray_reconstruction", "ray_reconstruction_raw"] {
+            assert!(palmline_game::settings::SETTINGS.iter().any(|s| s.key == option), "{option} is no option");
+        }
         for key in [
             "setting.ray_reconstruction.label",
             "setting.ray_reconstruction.about",
@@ -1148,6 +1147,12 @@ pub(in crate::settings) mod tests {
             "status.rr_stopped",
             "status.rr_on",
             "status.rr_waiting",
+            "setting.ray_reconstruction_raw.label",
+            "setting.ray_reconstruction_raw.about",
+            "status.rr_raw_waiting",
+            "status.rr_raw_no_filter",
+            "status.rr_raw_on",
+            "status.rr_raw_given_up",
         ] {
             for tag in ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"] {
                 assert!(palmline_core::i18n::lookup_exact(tag, key).is_some(), "{key} has no {tag} text");

@@ -597,6 +597,10 @@ impl Drop for Evicted {
                 .spawn(move || {
                     for heaps in receive {
                         let Some(host) = crate::host::host_if_initialized() else { continue };
+                        let at: Vec<usize> = heaps.iter().map(raw).collect();
+                        if held_resident(&at, crate::descriptor::host::slot_guard(), crate::descriptor::keeps_placed_in) {
+                            continue;
+                        }
                         if evict(&heaps, |heaps| {
                             let pageables: Vec<_> = heaps.iter().cloned().map(|h| Some(ID3D12Pageable::from(h))).collect();
                             // SAFETY: the host created these heaps, held through the call.
@@ -618,6 +622,28 @@ impl Drop for Evicted {
             COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
         }
     }
+}
+
+/// Whether the heaps at addresses `heaps` stay resident (with the slot
+/// guard on, `guard`): a view slot still holds a resource placed in them
+/// (`shown`). Such a slot is one the title has not written again since it
+/// replaced the layout, and a shader may still pick it by an index it
+/// computes: evicted, its resource's memory is gone from the card, a page
+/// fault that removes the device. The heaps then go with their last
+/// resource, as without an eviction. Counted as not evicted, said once.
+fn held_resident(heaps: &[usize], guard: bool, shown: impl FnOnce(&[usize]) -> bool) -> bool {
+    if !guard || heaps.is_empty() || !shown(heaps) {
+        return false;
+    }
+    COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            "alias pool: a replaced layout's heaps stay on the card, a view slot still shows what lies in them (slot \
+             guard, PALMLINE_SLOT_GUARD; said once)"
+        )
+    });
+    true
 }
 
 fn evict<T>(heaps: &[T], driver: impl FnOnce(&[T]) -> windows::core::Result<()>) -> bool {
@@ -897,6 +923,19 @@ mod replaced_tests {
         assert!(!evict(&[1, 2], &mut driver));
         assert!(evict(&[3], &mut driver));
         assert_eq!(calls, [vec![1, 2], vec![3]]);
+    }
+
+    /// With the slot guard on, heaps a view slot still shows something of
+    /// stay resident; with it off, or with no slot showing anything placed
+    /// there, they are evicted as before (and the slots are not asked).
+    #[test]
+    fn heaps_a_slot_still_shows_stay_resident() {
+        let before = COUNT[NOT_EVICTED].load(Relaxed);
+        assert!(held_resident(&[7, 8], true, |heaps| heaps == [7, 8]));
+        assert!(COUNT[NOT_EVICTED].load(Relaxed) > before);
+        assert!(!held_resident(&[7, 8], true, |_| false));
+        assert!(!held_resident(&[7, 8], false, |_| panic!("the slots are not asked with the guard off")));
+        assert!(!held_resident(&[], true, |_| panic!("no heaps, nothing to ask")));
     }
 
     /// The same range placed again replaces the layout it had; a thread

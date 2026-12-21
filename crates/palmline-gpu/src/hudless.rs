@@ -370,6 +370,34 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     first
 }
 
+/// With frame generation off: lets go of the four textures the copies go
+/// to once no copy recorded or submitted names one, after the submissions
+/// running now (`crate::host::retire`). The next copy makes them again.
+/// From the host's sweep, once a second; a lock held elsewhere skips it.
+pub(crate) fn reclaim_idle_textures() {
+    if wanted() {
+        return;
+    }
+    // Same lock order as hudless_texture: textures, pending, submitted.
+    let Ok(mut slot) = HUD_TEXTURES.try_lock() else { return };
+    if slot.is_none() {
+        return;
+    }
+    let Ok(pending) = HUD_PENDING.try_lock() else { return };
+    let Ok(submitted) = HUD_SUBMITTED.try_lock() else { return };
+    let old = take_idle(&mut slot, &pending, &submitted);
+    drop((submitted, pending, slot));
+    if let Some(old) = old {
+        tracing::debug!(width = old.size[0], height = old.size[1], "hudless: frame generation off, its copy textures let go");
+        crate::host::retire(old.textures);
+    }
+}
+
+/// What `slot` holds, taken if no copy recorded or submitted is left.
+fn take_idle<T, C>(slot: &mut Option<T>, pending: &[C], submitted: &[C]) -> Option<T> {
+    if pending.is_empty() && submitted.is_empty() { slot.take() } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +483,18 @@ mod tests {
         assert_eq!(ids(&discard_submitted_for_target(&mut submitted, 0)), [3, 6, 9]);
         assert_eq!(ids(&submitted), [5, 8]);
         assert_eq!(take_presented_copy(&mut submitted, 0).0, None);
+    }
+
+    #[test]
+    fn idle_textures_are_taken_only_with_no_copy_left() {
+        let copy = |id| Copied { id, target: 1, texture: id };
+        let mut slot = Some("textures");
+        assert_eq!(take_idle(&mut slot, &[copy(1)], &[]), None);
+        assert_eq!(take_idle(&mut slot, &[], &[copy(2)]), None);
+        assert_eq!(slot, Some("textures"));
+        assert_eq!(take_idle::<_, Copied<u64>>(&mut slot, &[], &[]), Some("textures"));
+        assert_eq!(slot, None);
+        assert_eq!(take_idle::<&str, Copied<u64>>(&mut slot, &[], &[]), None);
     }
 
     #[test]

@@ -864,6 +864,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else {
         String::new()
     };
+    // The title's code at the fault against its file: a few bits apart is a
+    // memory (RAM) fault (`code_flip`), said on the line and in the report.
+    let flip = if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_ACCESS_VIOLATION {
+        crate::code_flip::near(at)
+    } else {
+        None
+    };
     // Printed line by line (a fault while unwinding must not lose the
     // lines before it), and kept for the file.
     let mut text = String::new();
@@ -873,10 +880,16 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push('\n');
     };
     line(format!(
-        "palmline: {what} {:#010x} at {}{detail}",
+        "palmline: {what} {:#010x} at {}{detail}{}",
         code as u32,
-        locate(at)
+        locate(at),
+        if flip.is_some() { format!("; {}", crate::code_flip::MESSAGE) } else { String::new() }
     ));
+    // Said first under the address: it stands before any other cause.
+    if to_file && let Some(flip) = flip {
+        line(format!("  known cause: {}", crate::code_flip::MESSAGE));
+        line(format!("  the code compared: {}", flip.detail()));
+    }
     // Said right under the address, where it is read first, and before the
     // frames: a fault while unwinding must not lose it.
     if to_file && let Some(lines) = known_end_lines(at) {

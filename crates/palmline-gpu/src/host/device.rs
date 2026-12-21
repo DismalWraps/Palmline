@@ -54,7 +54,7 @@ use super::is_nvidia_blackwell_description;
 use super::notes::{d3d12_debug_on, d3d12_gbv_on};
 use super::mapped::on_wine;
 use super::present::build_name;
-use super::submit::GraphicsTurn;
+use super::submit::{GraphicsTurn, WarmPipelineRelease};
 
 /// Whether [`palmline_shader::emit::ps_keep_waterfall_enabled`] defaults on: only on Windows
 /// AMD cards without native `SV_Barycentrics` (RDNA 1 / RX 5000), where `amdxc64.dll` hangs
@@ -1255,8 +1255,6 @@ pub(super) fn create() -> windows::core::Result<Host> {
                 "shader translation: pixel programs leave out the SV_Barycentrics no code reads (PALMLINE_UNUSED_BARYCENTRICS; 0 keeps them)"
             );
         }
-        // The card's kind for the Arc guards (`crate::arc`), which say which are on.
-        crate::arc::set_card(vendor, &desc.as_ref().map(adapter_name).unwrap_or_default());
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
@@ -1313,6 +1311,20 @@ pub(super) fn create() -> windows::core::Result<Host> {
             "host device: memory architecture"
         );
         HOST_UMA.store(uma.unwrap_or(false), Ordering::Relaxed);
+        // The card's kind for the Arc guards (`crate::arc`), which say which are on: with its
+        // memory known, as an Arc card without GPU_UPLOAD heaps takes other defaults.
+        let gpu_upload = {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut options).cast(), size_of_val(&options) as u32)
+                .is_ok()
+                && options.GPUUploadHeapSupported.as_bool()
+        };
+        crate::arc::set_card(
+            vendor,
+            &desc.as_ref().map(adapter_name).unwrap_or_default(),
+            crate::arc::Memory { gpu_upload, uma: uma.unwrap_or(false) },
+        );
         say_card(adapter.as_ref());
         // Proprietary NVIDIA workarounds: by the DXGI vendor natively, by the Vulkan driver's
         // identity under Wine (NVK reports NVIDIA's vendor id too).
@@ -1353,12 +1365,13 @@ pub(super) fn create() -> windows::core::Result<Host> {
                 ),
             }
         }
-        Ok(Host {
+        let mut host = Host {
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             graphics_turn: GraphicsTurn::default(),
+            warm_pipeline_release: WarmPipelineRelease(None),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -1382,7 +1395,12 @@ pub(super) fn create() -> windows::core::Result<Host> {
             cache_coherent_uma,
             neutral,
             graphics_queues,
-        })
+        };
+        host.warm_pipeline_release = WarmPipelineRelease::for_driver(host.nvidia_driver_version());
+        if host.warm_pipeline_release.0.is_some() {
+            tracing::info!("host device: NVIDIA 610.74, a warm pipeline nobody asked for is let go between presents");
+        }
+        Ok(host)
     }
 }
 

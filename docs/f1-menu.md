@@ -238,6 +238,15 @@ The row is marked experimental: the game's own denoising still runs before it, s
 and can smear fine detail. A release build logs a line a minute while it is asked for (`ray
 reconstruction: N frames with it, without it: ...`), so a log report says whether it ran at all.
 
+**Ray Reconstruction: raw reflections** (the row below it; `ray_reconstruction_raw` in
+`settings.ini`, off by default, no variable) hands Ray Reconstruction the game's reflections as
+they were traced instead of after the game's spatial filter of them, together with how far each
+reflection ray went (`DLSSD.SpecularHitDistance`). It does something only while Ray
+Reconstruction runs; the game's temporal resolves of the reflections and the blur after them
+stay as they are. Where a view or format is not as expected, or Ray Reconstruction has not
+evaluated a frame lately (a menu, a fall back to the normal upscaler), the game's filter stays.
+The minute line then also counts the passes (`raw reflections: N passes after the filter, ...`).
+
 ### One upscaler row, one render scale row
 
 Picture > Render size has one **Upscaler** row and one **Render scale** row below it.

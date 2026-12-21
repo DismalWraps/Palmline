@@ -253,6 +253,12 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether the host's ray tracing is on: its side is made ([`ready`] said "ray tracing: on").
+/// False before the first ask and where it is off.
+pub(crate) fn on() -> bool {
+    made().is_some()
+}
+
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
 /// samples of the committed hits (`palmline_shader::emit::sites::SAMPLES_AT`).
 const COUNT_DWORDS: u32 = palmline_shader::emit::sites::SAMPLES_AT + palmline_shader::emit::sites::SAMPLES;
@@ -389,6 +395,17 @@ const C_REFUSED: usize = 56;
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
 static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
 
+/// Since the start, never reset ([`failure_totals`]): builds refused as larger than the range the
+/// title gave them ([`C_LARGER`]), and for a scratch range smaller than the host's need
+/// ([`C_SCRATCH_SHORT`]).
+pub(super) static TOTAL_LARGER: AtomicU64 = AtomicU64::new(0);
+pub(super) static TOTAL_SCRATCH_SHORT: AtomicU64 = AtomicU64::new(0);
+
+/// Builds refused since the start: as larger than their range, and short of scratch.
+pub(crate) fn failure_totals() -> (u64, u64) {
+    (TOTAL_LARGER.load(Ordering::Relaxed), TOTAL_SCRATCH_SHORT.load(Ordering::Relaxed))
+}
+
 /// Per program of the site table (`palmline_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
 /// side was ready, and its dispatches bound with its walks.
@@ -440,6 +457,21 @@ mod tests {
         }
         for off in [Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some("no")] {
             assert!(!builder_wanted(off), "{off:?}");
+        }
+    }
+
+    /// On an Arc A-series card ray tracing is off while the switch is unset; set, the switch
+    /// decides as anywhere else. Other cards keep it on when unset.
+    #[test]
+    fn the_a_series_takes_it_off_when_unset() {
+        assert!(!setup::wanted_on(None, true));
+        assert!(setup::wanted_on(None, false));
+        for on in [Some("1"), Some("on"), Some("")] {
+            assert!(setup::wanted_on(on, true), "{on:?}");
+        }
+        for off in [Some("0"), Some("off")] {
+            assert!(!setup::wanted_on(off, true), "{off:?}");
+            assert!(!setup::wanted_on(off, false), "{off:?}");
         }
     }
 

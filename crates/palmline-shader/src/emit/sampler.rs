@@ -5,6 +5,8 @@
 //! anisotropy (9-11), comparison function (12-14), reduction (29-30: 0
 //! filtering, 1 minimum, 2 maximum). Word 1: minimum and maximum LOD
 //! (0-11, 12-23, unsigned 4.8). Word 2: LOD bias (0-13, signed 5.8),
+//! secondary LOD bias (14-19, signed 1.4; the host takes their sum,
+//! [`lod_bias`], the secondary one as [`second_lod_bias`] says),
 //! magnification and minification filters (20-21, 22-23: point, linear,
 //! anisotropic point, anisotropic linear), mip filter (26-27: none, point,
 //! linear). Word 3: border colour (30-31: transparent black, opaque black,
@@ -33,9 +35,56 @@ pub struct StaticSampler {
 // The floats come from fixed-point fields: never NaN.
 impl Eq for StaticSampler {}
 
+/// D3D12's least mip LOD bias (`D3D12_MIP_LOD_BIAS_MIN`).
+pub const MIP_LOD_BIAS_MIN: f32 = -16.0;
+/// D3D12's greatest mip LOD bias (`D3D12_MIP_LOD_BIAS_MAX`).
+pub const MIP_LOD_BIAS_MAX: f32 = 15.99;
+
+/// The one host LOD bias for a console sampler's two: their sum, within
+/// D3D12's range ([`MIP_LOD_BIAS_MIN`], [`MIP_LOD_BIAS_MAX`]). Both bias the
+/// computed LOD, and a sampler may set either alone: the title puts its
+/// upscaler's bias in the secondary one. Immediate samplers and the heap's
+/// (`palmline-gpu`'s `sampler.rs`, which first holds a secondary bias given
+/// as a float to the range of its 6-bit field) both end here.
+///
+/// The hardware scales the secondary bias per view (the image descriptor's
+/// `PERF_MOD`), which nothing here reads: the sum is exact at full scale,
+/// the strength a title's upscaler bias needs. The primary field alone
+/// reaches [-32, 32); the clamp is the host's.
+///
+/// A `NaN` bias counts as none, so it cannot wipe out the other; a sum with
+/// no value (opposite infinities) is no bias.
+pub fn lod_bias(primary: f32, secondary: f32) -> f32 {
+    let bias = |b: f32| if b.is_nan() { 0.0 } else { b };
+    let sum = bias(primary) + bias(secondary);
+    if sum.is_nan() { 0.0 } else { sum.clamp(MIP_LOD_BIAS_MIN, MIP_LOD_BIAS_MAX) }
+}
+
+/// Whether a sampler's secondary LOD bias is added to its first
+/// (`PALMLINE_SECOND_LOD_BIAS`, on unless `0` or `off`): for immediate
+/// samplers here, part of the translation ([`crate::SWITCHES`]), and for the
+/// heap's samplers in `palmline-gpu`, which reads it from here.
+pub fn second_lod_bias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| second_lod_bias_asked(std::env::var("PALMLINE_SECOND_LOD_BIAS").ok().as_deref()))
+}
+
+/// What `PALMLINE_SECOND_LOD_BIAS`'s value asks for: off for `0` or `off`
+/// (any case, spaces around it), on for anything else or none.
+fn second_lod_bias_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+}
+
 impl StaticSampler {
-    /// Decodes the four sampler words.
+    /// Decodes the four sampler words, the secondary LOD bias as
+    /// [`second_lod_bias`] says.
     pub fn from_words(w: [u32; 4]) -> Self {
+        Self::from_words_biased(w, second_lod_bias())
+    }
+
+    /// Decodes the four sampler words; `second`: whether the secondary LOD
+    /// bias is added to the first.
+    pub fn from_words_biased(w: [u32; 4], second: bool) -> Self {
         let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
         // wrap, mirror, clamp, mirror once; the half-border modes have no
         // D3D form and become their nearest.
@@ -52,6 +101,10 @@ impl StaticSampler {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };
         let lod = |v: u32| v as f32 / 256.0;
+        // A signed field of `n` bits with `fraction` fraction bits.
+        let signed = |v: u32, n: u32, fraction: u32| ((v << (32 - n)) as i32 >> (32 - n)) as f32 / (1 << fraction) as f32;
+        let secondary = if second { signed(bits(w[2], 14, 6), 6, 4) } else { 0.0 };
+        let mip_lod_bias = lod_bias(signed(bits(w[2], 0, 14), 14, 8), secondary);
         // Without a mip filter the base level is sampled.
         let (min_lod, max_lod) = if mip == 0 {
             (0.0, 0.0)
@@ -61,7 +114,7 @@ impl StaticSampler {
         StaticSampler {
             filter,
             address: [0, 3, 6].map(|at| address(bits(w[0], at, 3))),
-            mip_lod_bias: ((bits(w[2], 0, 14) << 18) as i32 >> 18) as f32 / 256.0,
+            mip_lod_bias,
             max_anisotropy: 1 << bits(w[0], 9, 3).min(4),
             comparison: bits(w[0], 12, 3) + 1,
             // shortcut: a custom border colour (type 3, a table entry) becomes
@@ -93,6 +146,16 @@ impl StaticSampler {
 #[cfg(test)]
 mod comparison_tests {
     use super::*;
+
+    #[test]
+    fn the_second_bias_switch_reads_off_words_only() {
+        for value in ["0", "off", "OFF", " Off ", " 0 "] {
+            assert!(!second_lod_bias_asked(Some(value)), "{value:?}");
+        }
+        for value in [None, Some(""), Some("1"), Some("on"), Some("offf")] {
+            assert!(second_lod_bias_asked(value), "{value:?}");
+        }
+    }
 
     fn filters(mag: u32, min: u32, mip: u32) -> u32 {
         mag << 20 | min << 22 | mip << 26

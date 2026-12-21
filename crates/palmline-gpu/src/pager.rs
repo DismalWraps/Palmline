@@ -1942,6 +1942,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Handed {
         // out of it (`settle` keeps a loan through the pause).
         t.unlend(before);
         add(REFUSED_MAPS, 1);
+        REFUSED_SINCE[3].fetch_add(1, Relaxed);
         // The host is at its commit limit: outside the title's streaming pause,
         // tell the title its pool is starved so its streaming evicts what it
         // holds and the returned blocks decommit back to the system. Inside the
@@ -2223,7 +2224,18 @@ fn refuse(why: Refusal, bytes: u64) {
     };
     add(count, 1);
     REFUSED_TOTAL.fetch_add(1, Relaxed);
+    REFUSED_SINCE[why as usize].fetch_add(1, Relaxed);
     add(summed, bytes);
+}
+
+/// Hand-outs refused since the start by reason ([`Refusal`]: budget, room, commit limit) and maps
+/// refused, never reset, for the line of a fatal GPU error ([`refusal_totals`]).
+static REFUSED_SINCE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Streamed hand-outs refused since the start: `(budget, room, commit limit, maps)`.
+pub(crate) fn refusal_totals() -> (u64, u64, u64, u64) {
+    let n = |i: usize| REFUSED_SINCE[i].load(Relaxed);
+    (n(Refusal::Budget as usize), n(Refusal::Room as usize), n(Refusal::CommitLimit as usize), n(3))
 }
 
 /// Hand-outs refused since the start, for any reason: never reset, so a

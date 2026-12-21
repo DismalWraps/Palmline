@@ -50,6 +50,7 @@ macro_rules! eprint {
     };
 }
 
+mod code_flip;
 mod console_insn;
 mod crash;
 mod crash_dump;
@@ -100,7 +101,7 @@ pub fn guard_title_faults(hash: &str, base: usize) -> (bool, bool) {
     (entity_test::enable(hash, base), script_vm::enable(hash, base))
 }
 pub use detour::{DetourError, MAX_JUMP_STUB, call_site, call_stub, detour, jmp_site, jump_stub, near_data, patch, replace};
-pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
+pub use prepare::{PrepareError, PreparedImage, prepare, prepare_checked, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};

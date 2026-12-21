@@ -89,6 +89,7 @@ pub(crate) use mirror::{
     OBJECT_TEXTURE_SLOTS, PLACED_TEXTURE_SLOTS, REFUSED_VIEWS, device_removed, is_texture_view,
 };
 pub(crate) use new_heap::{near_heaps, probe_view_limit};
+pub(crate) use slots::{guard_line, slot_guard};
 pub(super) use null_views::{null_for, null_for_retired};
 pub(crate) use rebind::{BufferPick, BufferRead, Refreshes, handoff};
 pub(crate) use texture_views::{TextureSide, TextureUse, placed_texture, texture_use};

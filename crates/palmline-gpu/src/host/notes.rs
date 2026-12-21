@@ -355,8 +355,8 @@ pub(crate) fn submitting_now() -> String {
 }
 
 /// What was going on when the host device went: whether a submission was
-/// on the card, the pipeline creations running,
-/// and the trail.
+/// on the card, the pipeline creations running, the memory
+/// ([`crate::cardmem::failure_note`]) and the trail.
 pub(crate) fn removal_context() -> String {
     use std::fmt::Write;
     let now = now_us();
@@ -377,7 +377,7 @@ pub(crate) fn removal_context() -> String {
         _ => "copying back what a submission wrote",
     };
     let mut text = format!(
-        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}",
+        "the submitting thread was {phase}{card}, of {} lists, for {:.1} ms; {}; retirement requests since startup {} immediate and {} deferred; retirement entries queued for numbered submissions now {}; submissions started {} finished {}; {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::removal_note(),
@@ -386,6 +386,7 @@ pub(crate) fn removal_context() -> String {
         RETIRED_QUEUED.load(Ordering::Relaxed),
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
+        crate::cardmem::failure_note(),
     );
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());

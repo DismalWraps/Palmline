@@ -588,6 +588,7 @@ impl<'a> Lower<'a> {
             guard_depth: 0,
             halves,
             wave_base: None,
+            reservation: None,
             flat: None,
             mesh_alloc,
             mesh_counts: None,
@@ -741,6 +742,18 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.load(c, at))
     }
 
+    /// One aligned raw SRV granule. Keep UAVs and offsets requiring a
+    /// per-component clamp on the scalar path.
+    pub(super) fn wide_root_load(&mut self, h: V, off: V, n: u32, proven: bool) -> Option<V> {
+        if !(2..=4).contains(&n) || !proven
+            || self.s.m.known_align(off, 12) < 16
+            || !self.s.root_srvs.iter().any(|&(_, srv)| srv == h)
+        {
+            return None;
+        }
+        Some(self.s.raw_buffer_load_i32(self.cur, h, off, (1u8 << n) - 1, 4, true))
+    }
+
     /// A global memory load (`global_load_*`): from the program's constant
     /// table, or from a root SRV at the address the title sets.
     pub(super) fn flat(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -803,6 +816,15 @@ impl<'a> Lower<'a> {
             }
             Some(self.handle((b, i), &src, false, (11, 0))?)
         };
+        if let Some(h) = h && sub.is_none()
+            && let Some(r) = self.wide_root_load(h, off, n, proven)
+        {
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
+            }
+            return Ok(());
+        }
         let dword = |l: &mut Self, byte: V| -> Result<V, Why> {
             match h {
                 None => l.code_dword(byte),
@@ -1635,7 +1657,14 @@ impl<'a> Lower<'a> {
             return Err(Stop::Fail(crate::emit::loop_budget::REACHES_BARRIER));
         }
         if LANE_PAIRS.get() {
+            debug_assert!(
+                self.halves.is_none() && self.reservation.is_none(),
+                "halves wave counter reservation cannot coexist with lane_pairs"
+            );
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        } else if let Some((ptr, old, reserve)) = self.reservation {
+            // (only thread zero clears the counter, only reserving waves add to it)
+            self.s.m.guard_wave_counter(ptr, old, reserve).map_err(|w| unsupported(0, w))?;
         }
         // (a console wave as two host waves that meet in a loop each lane leaves on its own:
         // [`take_loop_barriers`])
@@ -1671,6 +1700,8 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        #[cfg(test)]
+        let barrier_modes = self.s.m.barrier_modes();
         #[cfg(all(test, windows))]
         let blocks_and_phis = self.s.m.blocks_and_phis();
         let dxil = {
@@ -1692,6 +1723,8 @@ impl<'a> Lower<'a> {
             slot_word_composites_emitted: self.slot_word_composites_emitted,
             #[cfg(test)]
             slot_word_loads_emitted: self.slot_word_loads_emitted,
+            #[cfg(test)]
+            barrier_modes,
             #[cfg(test)]
             checked_heap_handles: self.checked_heap_handles,
             wave_size,

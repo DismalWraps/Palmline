@@ -243,6 +243,25 @@ impl HostHeap {
         slots
     }
 
+    /// Whether a title slot holds a resource placed in one of `heaps`,
+    /// whatever its record names now: the slot shows it, and a shader may
+    /// pick the slot by an index it computes. Reads every slot, asking each
+    /// resource once (`crate::poolheap`, before it gives up the residency
+    /// of a replaced layout's heaps).
+    pub(crate) fn keeps_placed_in(&self, heaps: &[usize]) -> bool {
+        if self.sampler || heaps.is_empty() {
+            return false;
+        }
+        let mut asked: std::collections::HashMap<usize, bool> = Default::default();
+        self.kept.iter().take(self.count as usize).any(|slot| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| {
+                *asked
+                    .entry(windows::core::Interface::as_raw(kept) as usize)
+                    .or_insert_with(|| crate::poolheap::heap_of(kept).is_some_and(|heap| heaps.contains(&heap)))
+            })
+        })
+    }
+
     /// Makes title slot `index` again from its record at `handle`, if it
     /// still has to let go of a resource placed in one of `heaps`
     /// ([`HostHeap::lets_go`]): which heap's it let go of. No submission in

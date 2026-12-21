@@ -180,6 +180,15 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// Only loads are conditional. The caller still merges inactive
+    /// registers with their previous values after reconvergence.
+    pub(super) fn guarded_lds_words(&mut self, guard: V, ptrs: &[V]) -> Vec<V> {
+        let at = self.begin_guarded(Some(guard));
+        let zero = self.s.m.i32(0);
+        let values: Vec<_> = ptrs.iter().map(|&p| (self.s.m.load(self.cur, p), zero)).collect();
+        self.end_guarded(at, &values)
+    }
+
     /// Starts code only the lanes where `guard` holds run (a store under a
     /// lane guard): returns where it started and the join block.
     pub(super) fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {

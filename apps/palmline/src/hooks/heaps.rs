@@ -21,6 +21,11 @@ const WC_HEAP: u64 = 0xF000_0000;
 /// memory until it is used. 0x8000 already set bit 31 of the byte count, so
 /// the title's compares of it are unsigned, and 0xC000 adds no new case.
 const ALIAS_PAGES: u32 = 0xC000;
+/// The most pages the title can count: it shifts the count by 16 in a
+/// 32-bit register (`shl`, the page allocation), and a bit more would leave
+/// it a pool of no size.
+const MOST_ALIAS_PAGES: u32 = u32::MAX >> 16;
+const _: () = assert!(ALIAS_PAGES <= MOST_ALIAS_PAGES);
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -63,12 +68,14 @@ extern "system" fn wc_heap_free(allocator: u64, at: u64) -> u64 {
 ///
 /// The pool's page numbers lie in a table in the image with room for 1 GiB
 /// of pages, so the table moves to memory of ours near the image and the
-/// four instructions that address it are aimed there; without that the
-/// pool keeps the console's size. Call before the title runs.
-pub fn capacities(blake3_hex: &str, base: usize) {
+/// four instructions that address it are aimed there, and the two counts go
+/// with it: all six places or none ([`patch_all`]); without that the pool
+/// keeps the console's size. Call before the title runs. An error if the
+/// title's code was left half changed: the title must not run then.
+pub fn capacities(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
     let Some(c) = palmline_game::hooks::hooks(blake3_hex).and_then(|h| h.capacities.as_ref()) else {
         tracing::warn!("hook: none for this build (capacities): the write-combined heap and the alias pool are the console's");
-        return;
+        return Ok(());
     };
     palmline_hle::title_wc_heap(base + c.wc_heap_allocator);
     // The heap committed as it is used: both entries hooked, or the heap
@@ -127,66 +134,245 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         Ok(table) => table,
         Err(e) => {
             tracing::warn!("hook: alias pool not enlarged: {e}");
-            return;
+            return Ok(());
         }
     };
-    // An instruction that addresses the table, aimed at `to`.
-    let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<[u8; 7]> {
-        let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
-        let mut code = [0u8; 7];
-        code[..3].copy_from_slice(&head);
-        code[3..].copy_from_slice(&disp.to_le_bytes());
-        Some(code)
-    };
-    let image = base + c.alias_page_table;
-    let mut moved = 0;
-    for &(rva, head) in &c.alias_page_table_uses {
-        let done = match (lea(rva, head, image), lea(rva, head, table)) {
-            (Some(old), Some(new)) => unsafe { palmline_loader::patch(base + rva, &old, &new) }.map_err(|e| e.to_string()),
-            _ => Err("the table of ours is out of reach".to_owned()),
-        };
-        if let Err(e) = done {
-            tracing::warn!("hook: alias pool not enlarged: its page table's use at title+{rva:#x}: {e}");
-            break;
+    let done = alias_sites(c, base, table, ALIAS_PAGES).map_err(NotPatched::AsItWas).and_then(|sites| {
+        patch_all(
+            &sites,
+            // SAFETY: the table is for this exact image (its hash), mapped at `base`; every site is
+            // as long after the change as before it.
+            |s| unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, s.old.len()) }.to_vec(),
+            // SAFETY: as above; whole instructions for as many, and no title code runs yet.
+            |rva, old, new| unsafe { palmline_loader::patch(base + rva, old, new) }.map_err(|e| e.to_string()),
+        )
+    });
+    match done {
+        Ok(()) => {}
+        Err(NotPatched::AsItWas(e)) => {
+            tracing::warn!("hook: alias pool not enlarged: {e}");
+            return Ok(());
         }
-        moved += 1;
-    }
-    if moved < c.alias_page_table_uses.len() {
-        // All four or none: the page allocation fills the table the placer reads.
-        for &(rva, head) in &c.alias_page_table_uses[..moved] {
-            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
-                // SAFETY: as above; the bytes written a moment ago.
-                let _ = unsafe { palmline_loader::patch(base + rva, &new, &old) };
-            }
+        Err(NotPatched::HalfChanged(e)) => {
+            tracing::error!("hook: title code left half changed: {e}");
+            anyhow::bail!("The game was not started: its code in memory was left half changed ({e}). Please start it again.");
         }
-        return;
     }
-    let pages = c
-        .alias_pages
-        .iter()
-        .filter(|&&(rva, opcode, count)| {
-            let code = |n: u32| {
-                let mut code = [opcode; 5];
-                code[1..].copy_from_slice(&n.to_le_bytes());
-                code
-            };
-            match unsafe { palmline_loader::patch(base + rva, &code(count), &code(ALIAS_PAGES)) } {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::warn!("hook: alias pool page count at title+{rva:#x} not patched: {e}");
-                    false
-                }
-            }
-        })
-        .count();
-    if pages > 0 {
-        palmline_hle::alias_pool_pages(ALIAS_PAGES as usize);
-    }
+    // Only now: the count names the pool's allocation, and the title asks for it only if every
+    // place that loads it was changed.
+    palmline_hle::alias_pool_pages(ALIAS_PAGES as usize);
     tracing::debug!(
-        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in {pages} of {} console models' counts, its page table moved to {table:#x}",
+        "hook: alias pool of {ALIAS_PAGES:#x} pages ({} MiB) in both console models' counts, its page table moved to {table:#x}",
         ALIAS_PAGES as usize >> 4,
-        c.alias_pages.len()
     );
+    Ok(())
+}
+
+/// Why [`patch_all`] changed nothing, and what stands there now.
+#[derive(Debug, PartialEq, Eq)]
+enum NotPatched {
+    /// The title's own code at every site.
+    AsItWas(String),
+    /// Some sites changed and others not: the title must not run.
+    HalfChanged(String),
+}
+
+/// Title code to change: where (an offset in the image), the bytes there
+/// and the bytes to go there.
+#[derive(Debug, PartialEq, Eq)]
+struct Site {
+    rva: usize,
+    old: Vec<u8>,
+    new: Vec<u8>,
+}
+
+/// Every place to change for an alias pool of `pages` pages whose page
+/// numbers lie at `table`, in the image at `base`: the instructions that
+/// address the table, then those that load the count.
+fn alias_sites(c: &palmline_game::hooks::Capacities, base: usize, table: usize, pages: u32) -> Result<Vec<Site>, String> {
+    if pages > MOST_ALIAS_PAGES {
+        return Err(format!("{pages:#x} pages are more than the title can count ({MOST_ALIAS_PAGES:#x})"));
+    }
+    // An instruction that addresses the table, aimed at `to`.
+    let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<Vec<u8>> {
+        let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
+        Some([&head[..], &disp.to_le_bytes()].concat())
+    };
+    let mut sites = Vec::with_capacity(c.alias_page_table_uses.len() + c.alias_pages.len());
+    for &(rva, head) in &c.alias_page_table_uses {
+        let (Some(old), Some(new)) = (lea(rva, head, base + c.alias_page_table), lea(rva, head, table)) else {
+            return Err(format!("the table of ours is out of reach of title+{rva:#x}"));
+        };
+        sites.push(Site { rva, old, new });
+    }
+    for &(rva, opcode, count) in &c.alias_pages {
+        let load = |n: u32| [&[opcode][..], &n.to_le_bytes()].concat();
+        sites.push(Site { rva, old: load(count), new: load(pages) });
+    }
+    Ok(sites)
+}
+
+/// Changes every site or none: the page allocation fills the table the
+/// placer reads, and the count goes with both. All are compared (`code`, the
+/// bytes at a site) before the first is written (`write(rva, old, new)`); if
+/// a write fails, those before it are put back. What the error says of the
+/// code is read from it after that, not taken from the writes' word.
+fn patch_all(
+    sites: &[Site],
+    code: impl Fn(&Site) -> Vec<u8>,
+    mut write: impl FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+) -> Result<(), NotPatched> {
+    if let Some(s) = sites.iter().find(|s| code(s) != s.old) {
+        return Err(NotPatched::AsItWas(format!(
+            "the code at title+{:#x} is not what the table names; nothing changed",
+            s.rva
+        )));
+    }
+    for (i, s) in sites.iter().enumerate() {
+        let Err(e) = write(s.rva, &s.old, &s.new) else { continue };
+        let failed: Vec<String> = sites[..i]
+            .iter()
+            .filter_map(|s| write(s.rva, &s.new, &s.old).err().map(|e| format!("title+{:#x}: {e}", s.rva)))
+            .collect();
+        let e = format!("title+{:#x} not changed: {e}", s.rva);
+        let other: Vec<String> = sites.iter().filter(|s| code(s) != s.old).map(|s| format!("title+{:#x}", s.rva)).collect();
+        return Err(if other.is_empty() {
+            NotPatched::AsItWas(format!("{e}; the {i} before it put back"))
+        } else {
+            NotPatched::HalfChanged(format!("{e}; NOT put back: {} [{}]", other.join(", "), failed.join("; ")))
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::{ALIAS_PAGES, MOST_ALIAS_PAGES, NotPatched, RETAIL_BUILD, Site, alias_sites, patch_all};
+    use std::cell::RefCell;
+
+    const BASE: usize = 0x1_4000_0000;
+
+    fn capacities() -> &'static palmline_game::hooks::Capacities {
+        palmline_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.capacities.as_ref()).expect("the build's entry")
+    }
+
+    #[test]
+    fn every_place_of_the_table_and_the_count_is_changed() {
+        let c = capacities();
+        let table = BASE + 0x1000_0000;
+        let sites = alias_sites(c, BASE, table, ALIAS_PAGES).unwrap();
+        assert_eq!(sites.len(), c.alias_page_table_uses.len() + c.alias_pages.len());
+        for (s, &(rva, head)) in sites.iter().zip(&c.alias_page_table_uses) {
+            let aims_at = |code: &[u8]| (BASE + rva + 7).wrapping_add_signed(i32::from_le_bytes(code[3..].try_into().unwrap()) as isize);
+            assert_eq!((s.rva, &s.old[..3], &s.new[..3]), (rva, &head[..], &head[..]));
+            assert_eq!((aims_at(&s.old), aims_at(&s.new)), (BASE + c.alias_page_table, table));
+        }
+        for (s, &(rva, opcode, count)) in sites[c.alias_page_table_uses.len()..].iter().zip(&c.alias_pages) {
+            assert_eq!((s.rva, s.old[0], s.new[0]), (rva, opcode, opcode));
+            assert_eq!(s.old[1..], count.to_le_bytes());
+            assert_eq!(s.new[1..], ALIAS_PAGES.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn a_count_the_title_cannot_shift_is_refused() {
+        let c = capacities();
+        let table = BASE + 0x1000_0000;
+        for pages in [ALIAS_PAGES, MOST_ALIAS_PAGES] {
+            assert_eq!(u64::from(pages << 16), u64::from(pages) << 16);
+            assert!(alias_sites(c, BASE, table, pages).is_ok());
+        }
+        assert_eq!(MOST_ALIAS_PAGES, 0xffff);
+        assert!(alias_sites(c, BASE, table, MOST_ALIAS_PAGES + 1).is_err());
+        assert!(alias_sites(c, BASE, BASE + (4 << 30), ALIAS_PAGES).is_err(), "a table out of the instructions' reach");
+    }
+
+    /// The code at each site.
+    fn image(sites: &[Site]) -> RefCell<Vec<(usize, Vec<u8>)>> {
+        RefCell::new(sites.iter().map(|s| (s.rva, s.old.clone())).collect())
+    }
+
+    /// [`patch_all`] on `image`; the writes in `fails` (where, the byte to be written) fail.
+    fn run(image: &RefCell<Vec<(usize, Vec<u8>)>>, sites: &[Site], fails: &[(usize, u8)]) -> Result<(), NotPatched> {
+        patch_all(
+            sites,
+            |s| image.borrow().iter().find(|(rva, _)| *rva == s.rva).unwrap().1.clone(),
+            |rva, old, new| {
+                if fails.contains(&(rva, new[0])) {
+                    return Err("protected".to_owned());
+                }
+                let mut image = image.borrow_mut();
+                let code = &mut image.iter_mut().find(|(r, _)| *r == rva).unwrap().1;
+                assert_eq!(code, old);
+                *code = new.to_vec();
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn the_sites_change_together_or_not_at_all() {
+        let sites: Vec<Site> = [0x10, 0x20, 0x30].map(|rva| Site { rva, old: vec![1], new: vec![2] }).into();
+        let code = |image: &RefCell<Vec<(usize, Vec<u8>)>>| image.borrow().iter().map(|(_, c)| c[0]).collect::<Vec<_>>();
+
+        let all = image(&sites);
+        assert_eq!(run(&all, &sites, &[]), Ok(()));
+        assert_eq!(code(&all), [2, 2, 2]);
+
+        // Another code at the last: seen before the first is written.
+        let other = image(&sites);
+        other.borrow_mut()[2].1 = vec![9];
+        assert!(matches!(run(&other, &sites, &[]), Err(NotPatched::AsItWas(e)) if e.contains("nothing changed")));
+        assert_eq!(code(&other), [1, 1, 9]);
+
+        // Each in turn cannot be written: the ones before it go back.
+        for (i, s) in sites.iter().enumerate() {
+            let part = image(&sites);
+            let Err(NotPatched::AsItWas(e)) = run(&part, &sites, &[(s.rva, 2)]) else { panic!("{i}") };
+            assert!(e.contains(&format!("title+{:#x}", s.rva)) && e.contains(&format!("the {i} before it put back")), "{e}");
+            assert_eq!(code(&part), [1, 1, 1]);
+        }
+    }
+
+    /// Where a site cannot go back either the code is mixed, and only that is an error of its own:
+    /// the title does not run on it.
+    #[test]
+    fn code_left_half_changed_is_told_from_code_as_it_was() {
+        let sites: Vec<Site> = [0x10, 0x20, 0x30].map(|rva| Site { rva, old: vec![1], new: vec![2] }).into();
+        for (fails, stuck, left) in [
+            (&[(0x20, 2), (0x10, 1)][..], "NOT put back: title+0x10 [", [2, 1, 1]),
+            (&[(0x30, 2), (0x10, 1)], "NOT put back: title+0x10 [", [2, 1, 1]),
+            (&[(0x30, 2), (0x20, 1)], "NOT put back: title+0x20 [", [1, 2, 1]),
+            (&[(0x30, 2), (0x10, 1), (0x20, 1)], "NOT put back: title+0x10, title+0x20 [", [2, 2, 1]),
+        ] {
+            let image = image(&sites);
+            let Err(NotPatched::HalfChanged(e)) = run(&image, &sites, fails) else { panic!("{fails:?}") };
+            assert!(e.contains(stuck) && e.contains("protected"), "{e}");
+            assert_eq!(image.borrow().iter().map(|(_, c)| c[0]).collect::<Vec<_>>(), left);
+        }
+
+        // A write that says it failed but changed the code, and one back that says it worked and did
+        // not: the code is read again, so neither passes for the title's own.
+        let code = RefCell::new(vec![1u8, 1]);
+        let two = &sites[..2];
+        let at = |s: &Site| vec![code.borrow()[s.rva / 0x10 - 1]];
+        let half = patch_all(two, at, |rva, _, new| {
+            code.borrow_mut()[rva / 0x10 - 1] = new[0];
+            if rva == 0x20 { Err("torn".to_owned()) } else { Ok(()) }
+        });
+        assert!(matches!(half, Err(NotPatched::HalfChanged(e)) if e.contains("title+0x20")));
+        *code.borrow_mut() = vec![1, 1];
+        let half = patch_all(two, at, |rva, _, new| {
+            if rva != 0x10 {
+                return Err("protected".to_owned());
+            }
+            if new[0] == 2 {
+                code.borrow_mut()[0] = 2;
+            }
+            Ok(())
+        });
+        assert!(matches!(half, Err(NotPatched::HalfChanged(e)) if e.contains("NOT put back: title+0x10")));
+    }
 }
 
 /// `sub_140BC0380(this, size, slot)` as it was.

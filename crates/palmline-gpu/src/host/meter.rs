@@ -799,6 +799,7 @@ impl Meter {
                 tracing::info!("{line}");
             }
             crate::reflex::line();
+            crate::descriptor::host::guard_line();
             if let Some(line) = pipelines_line(crate::pipeline::since_report()) {
                 tracing::info!("{line}");
             }

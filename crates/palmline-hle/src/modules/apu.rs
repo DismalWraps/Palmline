@@ -358,9 +358,15 @@ pub extern "system" fn XApuEnqueueCommand(
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    if id.options & SIGNAL != 0 && !connection.event.is_null() {
-        // SAFETY: our event.
-        unsafe { SetEvent(connection.event) };
+    // The result and the count are out before the consumer is woken; the
+    // kernel call that wakes it is made after the connection's lock is let
+    // go, so a consumer woken at once does not wait for it again.
+    let event = connection.event;
+    let signal_event = id.options & SIGNAL != 0 && !event.is_null();
+    drop(state);
+    if signal_event {
+        // SAFETY: our event; the result is already queued.
+        unsafe { SetEvent(event) };
     }
     S_OK
 }
@@ -1578,5 +1584,44 @@ mod abi {
             id: 0, state: 24, state_data: 28, usec: 36, error: 44, frames: 48, output_length: 52,
             output: 56, pitch: 64, input_length: 68, input: 72,
         });
+    }
+}
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    /// A consumer woken by the result event finds the result queued.
+    #[test]
+    fn signal_event_wakes_consumer_after_result_publication() {
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: 1,
+            commands_per_stream: 1,
+            memory: 0x1000,
+            frames_per_output: 0,
+            options: RESULT_EVENT,
+        };
+        let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        assert!(!output.result_event.is_null());
+
+        let handle_addr = handle as usize;
+        let event_addr = output.result_event as usize;
+        let consumer = std::thread::spawn(move || {
+            let handle = handle_addr as *mut Connection;
+            let event = event_addr as HANDLE;
+            // SAFETY: the connection owns this event until after the consumer joins.
+            assert_eq!(unsafe { WaitForSingleObject(event, 1_000) }, 0);
+            let mut result = std::mem::MaybeUninit::<ApuResult>::uninit();
+            assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+        });
+
+        let command = CommandId { kind: NOTIFY, stream: 0, sequence: 1, options: SIGNAL, context: 0 };
+        assert_eq!(XApuEnqueueCommand(handle, &raw const command, std::ptr::null_mut()), S_OK);
+        consumer.join().unwrap();
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }

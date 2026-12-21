@@ -2270,5 +2270,109 @@ runtime's code, its offsets checked against build 1.0.2.1):
   `descriptor.rs`, `draw/stand.rs`; `PALMLINE_TABLE_PREFETCH`, off by
   default; with a test).
 
+- larp (larpcity/larp, GPL-3.0-or-later; c3b32ce1d, #550 by ExzoTikStyle):
+  a group barrier fences the views only from the first access that may
+  alias one; aligned reads of up to four dwords from a root view as one
+  load; one directory lookup for a naturally aligned span of title memory;
+  aligned constant rows read whole; the counter of a wave64 program run in
+  waves of 32 cleared by thread zero and taken by lane zero only; the
+  multi-dword group memory reads of idle lanes skipped
+  (`crates/palmline-shader/src/emit/lower*`, `emit/bitcode*`; no switch;
+  with tests and `tests/perf_parity.rs`).
+
+- funk-larp (funkyraptorzz/funk-larp, GPL-3.0-or-later; a0597fd, 283c6a3,
+  3e56444, a92de39 and 08c8c81 by finn): hand-written replacements for the
+  screen-space radiance probes' final gathers 2dc364df5d3278b8 and
+  940c2635dc1312f4 and their temporal accumulation 34fb51b8a0312e82, run
+  in waves of 32 and left to the translation on a host of wider waves; the
+  accumulation's build with two console groups to a host group, taken with
+  `PALMLINE_WIDE_GROUPS=1` (`shaders/replace/`,
+  `apps/palmline/build_support/wide_groups.rs`,
+  `crates/palmline-gpu/src/shader_replace.rs`; with tests).
+
+- Legend (fixafail, https://github.com/fixafail/Legend, GPL-3.0-or-later,
+  commits 0e99b3d5, 94d6d58b, f43baaa6, 0ce9ab04 and 37df2b61): the line
+  of a lost device and of a failure says how the card's and the process's
+  memory stood and how many residency and structure requests were refused
+  (`crates/palmline-gpu/src/cardmem.rs`, `host/failure.rs`, `host/notes.rs`);
+  a Reflex sleep that lasts 250 ms or more five times in a row is given up
+  until frame generation is asked for or turned off again
+  (`crates/palmline-gpu/src/reflex.rs`; with tests).
+
+- Legend (fixafail, https://github.com/fixafail/Legend, GPL-3.0-or-later,
+  commits 9fd1fe50 and 56324250): the six sites of the alias pool's size
+  are patched together or not at all, and a run whose code was left half
+  changed stops before the title starts (`apps/palmline/src/hooks/heaps.rs`;
+  with tests).
+
+- Flint-VI (VexFlint/Flint-VI, GPL-3.0-or-later; the signal map of the
+  title's reflections in `docs/TODO.md`, 6d63d57d, tested by 305a9c6b, Vex;
+  Flint-VI's own work): which views of the title's spatial filters of its
+  reflections hold the traced light, the rays' hit distances, the ray words
+  and the filter's output. Palmline's pass after those filters is written
+  from that map and the programs' own code; no code of Flint-VI's is in it
+  (`crates/palmline-gpu/src/rr/reflections.rs`, `crates/palmline-gpu/src/
+  dlss.rs`; `ray_reconstruction_raw`, off by default; with tests).
+
+- VODKA-ULTRA (Mifu, https://codefloe.com/Mifu/vodka-ultra, GPL-3.0-or-later;
+  pull request #1081 of skuza-oss/vodka by BennettStaley): the idea of
+  opening the window at a chosen point of the desktop, so that a swap chain
+  larger than the main monitor keeps tearing and variable refresh on a
+  larger one. Written anew for Palmline from that idea, with the window
+  fitted to the chosen monitor's work area and a line at the start that
+  says when a swap chain larger than its monitor loses them
+  (`crates/palmline-gpu/src/host/host_window.rs`, `host/present.rs`,
+  `crates/palmline-hle/src/modules/lifecycle.rs`; `PALMLINE_WINDOW_POS`;
+  with tests).
+
+- vodka-shot (zayn, https://github.com/zbigniewstefaniuk/vodka-shot,
+  GPL-3.0-or-later, commits 460b2ce3 and 13f1031b): the title's queue put
+  behind a lock, a put inside another on the same thread taking none, and
+  the function's place and first bytes in build 1.0.2.1
+  (`apps/palmline/src/hooks/queue_put.rs`, `crates/palmline-game/src/
+  hooks.rs`; `PALMLINE_QUEUE_PUT_LOCK`; with tests).
+
+- larp (larpcity/larp, GPL-3.0-or-later; 86b6f70, #557 by ExzoTikStyle):
+  on NVIDIA's driver 610.74 the release of a warm pipeline nobody asked for
+  and every swap chain Present take turns, so that the driver's job manager
+  and a shader job are not waited for crosswise; on other drivers no lock
+  (`crates/palmline-gpu/src/host/submit.rs`, `host/present.rs`,
+  `host/device.rs`, `pipeline/make.rs`; with tests).
+
+- larp (larpcity/larp, GPL-3.0-or-later; 9c0d858, #552 by Logan): the wait
+  for fewer lists in the air after a late send comes after the submission
+  lock is let go, once for a split submission
+  (`crates/palmline-gpu/src/host/submit.rs`, `host/sendprep.rs`; with
+  tests).
+
+- larp (larpcity/larp, GPL-3.0-or-later; ba7841b, #575 by Logan): the
+  translation's clean-up folds first-lane reads of values the same in every
+  lane and non-uniform marks of heap handles that are uniform, with guards
+  for the exit values of parted loops and for handles that leave the block
+  (`crates/palmline-shader/src/emit/bitcode/opt.rs`; with tests and
+  `tests/perf_parity.rs`).
+
+- larp (larpcity/larp, GPL-3.0-or-later; d5623f8, #576 and 5c886c0, #558 by
+  Logan): frame generation's copy textures of the colour without the
+  interface let go once it is off; the heap of owned copies placed in now let
+  go once its copies are gone; where small copies are packed, one of up to
+  192 KiB goes to a packed heap and not to a heap of owned copies
+  (`crates/palmline-gpu/src/hudless.rs`, `ownedslab.rs`, `copyheaps.rs`,
+  `shadow/making.rs`, `host/retiring.rs`; with tests).
+
+- larp (larpcity/larp, GPL-3.0-or-later; 2f9219c, #566 by Dr.Jumbled): an
+  immediate sampler's secondary LOD bias added to its first, and the sum of
+  both kinds of sampler held to D3D12's range by one function
+  (`crates/palmline-shader/src/emit/sampler.rs`, `emit/sampler_tests.rs`,
+  `crates/palmline-gpu/src/sampler.rs`; `PALMLINE_SECOND_LOD_BIAS`; with
+  tests).
+
+- larp (larpcity/larp, GPL-3.0-or-later; a215cb7, #548 and 8fa73d3, #541 by
+  vanya890; 9eec33c, #560 by Dr.Jumbled): an audio result's event set after
+  the connection's lock is let go; the movies' decisions read under a shared
+  lock; what the decoded store's identity hashes
+  (`crates/palmline-hle/src/modules/apu.rs`, `modules/bink.rs`,
+  `modules/dstorage/store.rs`; with tests).
+
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

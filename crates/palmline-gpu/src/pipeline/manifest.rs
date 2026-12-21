@@ -88,8 +88,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_COMMITTED_RT_PLACED_TEST",
     // A test that removes the host device after some seconds (`crate::host`).
     "PALMLINE_TEST_REMOVE_DEVICE",
-    // The samplers' secondary LOD bias: heap samplers, made at run time.
-    "PALMLINE_SECOND_LOD_BIAS",
     // A one-tap anisotropic point sampler kept a point sampler: heap samplers too.
     "PALMLINE_ONE_TAP_POINT",
     // Barriers of a bind's card copies: host-side only.
@@ -273,6 +271,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "PALMLINE_REA_SCHED",
     // A lock per block of the title's global tables, or one (`hooks::tables`).
     "PALMLINE_TABLE_LOCKS",
+    // The title's queue puts behind a lock (`apps/palmline` `hooks::queue_put`).
+    "PALMLINE_QUEUE_PUT_LOCK",
     "PALMLINE_DEFER_LISTS",
     // The route painted on the road (`crate::gps_line`): passes and
     // pipelines of our own, never the title's.
@@ -439,6 +439,7 @@ const PICTURE_AND_GAME_SETTINGS: &[&str] = &[
     "PALMLINE_RESOLUTION",
     "PALMLINE_FRAME_RATE",
     "PALMLINE_WINDOW_MAX",
+    "PALMLINE_WINDOW_POS",
     "PALMLINE_RENDER_SCALE",
     "PALMLINE_TITLE_UPSCALER",
     "PALMLINE_UPSCALER",

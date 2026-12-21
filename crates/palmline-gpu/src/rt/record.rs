@@ -587,6 +587,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 let room = build_room(span.as_ref().map(|_| span_bytes), title_range);
                 if writes > room {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                    super::TOTAL_LARGER.fetch_add(1, Ordering::Relaxed);
                     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                     if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
                         tracing::warn!(
@@ -607,6 +608,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             // be more than the title gave it)
             let Some(need) = plan.scratch_bytes(&info, job.scratch, || {
                 C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                super::TOTAL_SCRATCH_SHORT.fetch_add(1, Ordering::Relaxed);
                 gone(m, job.dest);
             }) else {
                 continue;

@@ -7,8 +7,11 @@ use crate::{Console, Unimplemented};
 pub mod not_the_game;
 mod switches;
 
+/// Runs `chosen`, the file `exe` as [`not_the_game::read_and_judge`] read
+/// and judged it.
 pub fn run(
     exe: &Path,
+    chosen: not_the_game::Chosen,
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
@@ -22,33 +25,12 @@ pub fn run(
     use palmline_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     let cfg = palmline_core::Config::load()?;
-    let original = match std::fs::read(exe) {
-        Ok(original) => original,
-        // Another program's guarded folder (`os error 5`): a wrong file, not a cache fault.
-        Err(e) => match not_the_game::judge_read(exe, &e) {
-            Some(not) => return Err(not.into()),
-            None => return Err(e).with_context(|| format!("reading {}", exe.display())),
-        },
-    };
-    let prepared = palmline_loader::prepare(&original)?;
-    let original_hash = prepared.original_hash.clone();
-    let hash = prepared.original_hash.to_hex();
-    let build = palmline_game::identify(&hash);
-    match build {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
-    }
+    // Read, hashed, parsed and judged at the start (`main`), before Safe Mode and the mods.
+    let not_the_game::Chosen { bytes: original, info, hash: original_hash, build, .. } = chosen;
+    let prepared = palmline_loader::prepare_checked(&original, info, original_hash)?;
+    let hash = original_hash.to_hex();
 
     let title_dir = title_dir(exe);
-    // The launcher's exe, palmline.exe or another PC game's: stop before anything is set up for it.
-    if let Some(not) = not_the_game::judge(
-        exe,
-        build.is_some(),
-        title_dir.join("MicrosoftGame.config").is_file(),
-        prepared.info.imports.iter().map(|m| m.dll.as_str()),
-    ) {
-        return Err(not.into());
-    }
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -373,10 +355,12 @@ pub fn run(
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    // The title's queue puts take turns behind a lock (`PALMLINE_QUEUE_PUT_LOCK=0` leaves the title's).
+    crate::hooks::queue_put(&hash, image.base());
     crate::hooks::file_log(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
-    crate::hooks::capacities(&hash, image.base());
+    crate::hooks::capacities(&hash, image.base())?;
     // Upstream's port of the same fix Palmline carried (VIctory #466), keyed
     // by the build's hash; `PALMLINE_RANGE_ALLOCATOR_FIX=0` still leaves the
     // image as it is.

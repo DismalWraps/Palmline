@@ -749,6 +749,19 @@ pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
     slots
 }
 
+/// Whether a view slot of a shader-visible heap holds a resource placed in
+/// one of `heaps` (by address), whatever its record names now
+/// (`host::HostHeap::keeps_placed_in`).
+pub(crate) fn keeps_placed_in(heaps: &[usize]) -> bool {
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    live.iter().any(|&(_, _, at)| {
+        // SAFETY: registered heaps are live (removed when dropped, which
+        // waits for the lock held here).
+        let heap = unsafe { &*(at as *const Heap) };
+        matches!(heap.host.get(), Some(Some(host)) if host.keeps_placed_in(heaps))
+    })
+}
+
 /// Makes each of `slots` ([`slots_placed_in`]) again from its record, as a
 /// placed buffer view with its new backing, or null if the record names
 /// no view, one that has ended, or a texture, whose view is made by what

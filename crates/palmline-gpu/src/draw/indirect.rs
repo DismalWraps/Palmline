@@ -323,6 +323,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             list.draw_counts.dispatched();
+            self.after_reflection_filter(list, p);
         } else {
             list.draw_counts.drew();
             // How many records the card takes from a counter is not known

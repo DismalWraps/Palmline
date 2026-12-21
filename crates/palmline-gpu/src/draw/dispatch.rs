@@ -117,6 +117,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.after_reflection_filter(list, p);
         // Without host ray tracing: the stand-in for the indirect light after the programs it
         // follows (`crate::ambient`).
         let gps = crate::gps_line::wanted();
@@ -137,6 +138,26 @@ impl State {
             if dof && role == Some(crate::ambient::Role::Resolve) {
                 self.custom_dof(list);
             }
+        }
+    }
+
+    /// After a dispatch of the title's spatial filter of its reflections: the reflections'
+    /// hit distances for Ray Reconstruction and, asked for, its raw light in place of the
+    /// filtered (`crate::rr::reflections`). Nothing for any other program, or with the option
+    /// off.
+    pub(super) fn after_reflection_filter(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::rr::reflections::wanted()
+            || !p.stages.first().is_some_and(|s| crate::rr::reflections::follows(&s.shader.hash))
+        {
+            return;
+        }
+        let roots = &self.compute;
+        let view = |(slot, dword): (u8, u32)| match roots.get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
+            _ => None,
+        };
+        if crate::rr::reflections::after_filter(list, view) {
+            self.after_foreign(list);
         }
     }
 

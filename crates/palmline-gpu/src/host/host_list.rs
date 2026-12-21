@@ -535,9 +535,16 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            // Out of memory on an Intel card with ray tracing on: ray tracing is named, and how to
+            // turn it off (`crate::arc::close_failure_cause`).
+            match crate::arc::close_failure_cause(e.code().0) {
+                Some(cause) => fail(format_args!(
+                    "a host command list did not close ({e}) with ray tracing on; likely cause: {cause}"
+                )),
+                None => fail(format_args!(
+                    "a host command list did not close ({e}): a command recorded into it was invalid"
+                )),
+            }
         }
         // Nothing of the closed recording counts toward a list cut (`crate::arc::OnList::closed`).
         self.arc.closed();

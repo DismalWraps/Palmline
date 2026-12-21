@@ -73,6 +73,21 @@ impl Cutter {
 fn packed(size: u64) -> bool {
     size <= MOST
 }
+
+/// Whether a copy of `size` bytes goes to the packed heaps here, not to a
+/// 16 MiB heap of owned copies (`crate::ownedslab`), with packing
+/// `pack_copies` on.
+fn wants_for(size: u64, pack_copies: bool) -> bool {
+    pack_copies && packed(size)
+}
+
+/// Whether a copy of `size` bytes goes to the packed heaps here
+/// (`crate::cardmem::pack_copies`): where packing is on, a small copy is
+/// not given a place in a 16 MiB heap of owned copies first, which one
+/// copy still alive keeps whole.
+pub(crate) fn wants(size: u64) -> bool {
+    wants_for(size, crate::cardmem::pack_copies())
+}
 const _: () = assert!(MOST % STEP == 0);
 
 /// The heap being filled.
@@ -161,7 +176,7 @@ fn hold(buffer: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cutter, MOST, SLAB, packed};
+    use super::{Cutter, MOST, SLAB, packed, wants_for};
 
     const K64: u64 = 64 << 10;
 
@@ -214,5 +229,16 @@ mod tests {
             assert_eq!(c.cut(size), None, "{size:#x}");
             assert_eq!(c.cut(K64), Some(K64), "a refused size leaves the heap as it was");
         }
+    }
+
+    #[test]
+    fn wants_respects_pack_copies_and_size_bound() {
+        assert!(!wants_for(K64, false));
+        assert!(!wants_for(MOST, false));
+        assert!(wants_for(0, true));
+        assert!(wants_for(K64, true));
+        assert!(wants_for(MOST, true));
+        assert!(!wants_for(MOST + 1, true));
+        assert!(!wants_for(SLAB, true));
     }
 }

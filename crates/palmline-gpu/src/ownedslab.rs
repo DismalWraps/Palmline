@@ -371,6 +371,38 @@ pub(crate) fn place_shared(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     place_in(&SHARED_SLABS, size, make_shared)
 }
 
+/// Takes the heap placed in now out of `slabs` if no copy in it is alive
+/// any more, for the caller to let go of outside the lock; `None` if a
+/// copy still is, or another thread holds the lock (it is not waited for).
+fn take_drained<H>(slabs: &Mutex<Slabs<H>>) -> Option<H> {
+    let mut s = match slabs.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    if s.now.as_ref().is_some_and(|n| Arc::strong_count(&n.book) == 1) {
+        s.now.take().map(|Now { heap, book, .. }| {
+            drop(book);
+            heap
+        })
+    } else {
+        None
+    }
+}
+
+/// From the host's sweep, once a second: the heap placed in now whose
+/// copies are all gone goes after the submissions running now, by the
+/// thread that releases what they leave (`crate::host::retire_release`).
+/// Until now such a heap stayed until the next copy did not fit in it.
+pub(crate) fn trim_idle() {
+    if let Some(heap) = take_drained(&DEFAULT_SLABS) {
+        crate::host::retire_release(HEAP as usize, heap);
+    }
+    if let Some(heap) = take_drained(&SHARED_SLABS) {
+        crate::host::retire_release(HEAP as usize, heap);
+    }
+}
+
 fn make_default() -> Option<ID3D12Heap> {
     make_heap(
         D3D12_HEAP_PROPERTIES {
@@ -450,6 +482,66 @@ mod tests {
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
+    }
+
+    #[test]
+    fn take_drained_releases_drained_heap_outside_mutex_and_keeps_live_heap() {
+        #[derive(Clone)]
+        struct DropCheck {
+            dropped: Arc<AtomicUsize>,
+            unlocked_on_drop: Arc<AtomicUsize>,
+            slabs: Weak<Mutex<Slabs<DropCheck>>>,
+        }
+        impl Drop for DropCheck {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Relaxed);
+                if let Some(slabs) = self.slabs.upgrade()
+                    && slabs.try_lock().is_ok()
+                {
+                    self.unlocked_on_drop.fetch_add(1, Relaxed);
+                }
+            }
+        }
+
+        let c = counts();
+        let slabs = Arc::new(Mutex::new(Slabs::<DropCheck> { counts: c, now: None }));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let unlocked = Arc::new(AtomicUsize::new(0));
+        let weak_slabs = Arc::downgrade(&slabs);
+
+        let placed = place_in(&slabs, ALIGN, || {
+            Some(DropCheck {
+                dropped: Arc::clone(&dropped),
+                unlocked_on_drop: Arc::clone(&unlocked),
+                slabs: weak_slabs.clone(),
+            })
+        })
+        .unwrap();
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // A copy alive keeps the heap.
+        assert!(take_drained(&slabs).is_none());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // The only copy goes: the heap is drained, still kept.
+        drop(placed);
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+
+        // With the lock held elsewhere nothing waits and nothing is taken.
+        {
+            let _busy = slabs.lock().unwrap();
+            assert!(take_drained(&slabs).is_none());
+        }
+
+        // Free, the drained heap comes out, for the caller to drop unlocked.
+        let detached = take_drained(&slabs);
+        assert!(detached.is_some());
+        assert_eq!(c.kept.load(Relaxed), 0);
+        drop(detached);
+        assert!(dropped.load(Relaxed) >= 1);
+        assert_eq!(unlocked.load(Relaxed), dropped.load(Relaxed));
+        assert!(take_drained(&slabs).is_none());
     }
 
     #[test]

@@ -2792,11 +2792,18 @@ fn evaluate_guided(
     let matrices = view.map(|v| (v.world_to_view, v.view_to_clip));
     crate::cardzones::own(list, CARD_UPSCALING);
     let reset = guided_reset(&feature.rr_history, title_reset);
+    // The reflections' hit distances where our pass after the title's filter wrote them this
+    // frame (`crate::rr::reflections`, asked for with the raw reflections).
+    let hit_distance = crate::rr::reflections::hit_guide(crate::frame::current(), inputs.render);
+    if let Some(hit) = &hit_distance {
+        list.keep(hit);
+    }
     let (result, reset) = evaluate(ngx, feature, list.list.as_raw(), dispatch, reset, inputs, |map| {
         let guide = |r: &ID3D12Resource| r.as_raw();
         rr_parameters(
             map,
             [guide(&guides.diffuse_albedo), guide(&guides.specular_albedo), guide(&guides.normals_roughness)],
+            hit_distance.as_ref().map_or(std::ptr::null_mut(), guide),
             matrices.as_ref(),
         );
     });
@@ -2816,10 +2823,11 @@ fn evaluate_guided(
 type Matrices = ([[f32; 4]; 4], [[f32; 4]; 4]);
 
 /// Sets the parameters ray reconstruction alone takes: its guides (diffuse
-/// albedo, specular albedo, normals with the roughness in `.w`) and the
-/// camera's `matrices`, which must live until the evaluation. Every input not
-/// given is set to null: the map is kept from frame to frame.
-fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices>) {
+/// albedo, specular albedo, normals with the roughness in `.w`), the
+/// reflections' hit distances (null where there are none) and the camera's
+/// `matrices`, which must live until the evaluation. Every input not given is
+/// set to null: the map is kept from frame to frame.
+fn rr_parameters(map: &Map, guides: [*mut c_void; 3], hit_distance: *mut c_void, matrices: Option<&Matrices>) {
     let null = std::ptr::null_mut();
     let [diffuse_albedo, specular_albedo, normals_roughness] = guides;
     map.set_resource(c"DLSS.Input.DiffuseAlbedo", diffuse_albedo);
@@ -2828,7 +2836,7 @@ fn rr_parameters(map: &Map, guides: [*mut c_void; 3], matrices: Option<&Matrices
     // (In the normals' `.w`: `DLSS.Roughness.Mode`.)
     map.set_resource(c"GBuffer.Roughness", null);
     map.set_resource(c"GBuffer.SpecularMvec", null);
-    map.set_resource(c"DLSSD.SpecularHitDistance", null);
+    map.set_resource(c"DLSSD.SpecularHitDistance", hit_distance);
     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", null);
     let (world_to_view, view_to_clip): (*const c_void, *const c_void) = match matrices {
         Some((world_to_view, view_to_clip)) => (world_to_view.as_ptr().cast(), view_to_clip.as_ptr().cast()),
@@ -4105,7 +4113,7 @@ mod tests {
         let at = |n: usize| std::ptr::without_provenance_mut(n);
         map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", at(0x99));
         let camera = ([[1.0; 4]; 4], [[2.0; 4]; 4]);
-        super::rr_parameters(&map, [at(1), at(2), at(3)], Some(&camera));
+        super::rr_parameters(&map, [at(1), at(2), at(3)], std::ptr::null_mut(), Some(&camera));
         assert_eq!(fake::given("DLSS.Input.Bias.Current.Color.Mask"), Some(0));
         assert_eq!(fake::given("DLSS.Input.DiffuseAlbedo"), Some(1));
         assert_eq!(fake::given("DLSS.Input.SpecularAlbedo"), Some(2));
@@ -4115,8 +4123,11 @@ mod tests {
         }
         assert_eq!(fake::given("WorldToViewMatrix"), Some(camera.0.as_ptr() as u64));
         assert_eq!(fake::given("ViewToClipMatrix"), Some(camera.1.as_ptr() as u64));
-        super::rr_parameters(&map, [at(1), at(2), at(3)], None);
+        super::rr_parameters(&map, [at(1), at(2), at(3)], at(4), None);
         assert_eq!([fake::given("WorldToViewMatrix"), fake::given("ViewToClipMatrix")], [Some(0); 2]);
+        assert_eq!(fake::given("DLSSD.SpecularHitDistance"), Some(4), "the reflections' hit distances where given");
+        super::rr_parameters(&map, [at(1), at(2), at(3)], std::ptr::null_mut(), None);
+        assert_eq!(fake::given("DLSSD.SpecularHitDistance"), Some(0), "and none of before");
     }
 
     #[test]

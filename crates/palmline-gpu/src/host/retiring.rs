@@ -297,10 +297,13 @@ pub(super) fn sweep() {
     // (the first time only: the trimmer of NVIDIA's shader cache views runs on its own)
     crate::drivercache::start();
     crate::shadow::let_go_idle();
+    crate::ownedslab::trim_idle();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    // Frame generation's copy textures, once it is off.
+    crate::hudless::reclaim_idle_textures();
 }
 
 /// The number of the last submission finished (waited for, or landed).

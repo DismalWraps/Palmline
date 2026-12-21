@@ -44,6 +44,10 @@ pub enum Target {
     /// DLSS Ray Reconstruction in place of DLSS's upscaling
     /// (`palmline_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// With Ray Reconstruction: the title's reflections given to it as traced, with their
+    /// hit distances, in place of the title's spatial filter (`palmline_gpu::rr::reflections`):
+    /// 0 off, 1 on.
+    RayReconstructionRaw,
     /// Live exposure brightness offset in EV (`palmline_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// HDR10 output (`palmline_gpu::hdr`): 0 off, 1 on.
@@ -121,7 +125,7 @@ impl Target {
             Target::Upscaler => Some("the title's own"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
-            Target::RayReconstruction => Some("off"),
+            Target::RayReconstruction | Target::RayReconstructionRaw => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
@@ -162,6 +166,7 @@ impl Target {
             | Target::Upscaler
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::RayReconstructionRaw
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -601,6 +606,16 @@ pub const SETTINGS: &[Setting] = &[
         label: "Ray Reconstruction",
         about: "Denoises ray-traced lighting with NVIDIA DLSS Ray Reconstruction while upscaling. Needs an RTX card, DLSS as the upscaler, and the Ray Reconstruction runtime (nvngx_dlssd.dll); otherwise the normal upscaler is used.",
         target: Target::RayReconstruction,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "ray_reconstruction_raw",
+        page: Page::Picture,
+        label: "Ray Reconstruction: raw reflections",
+        about: "With Ray Reconstruction on: hands it the reflections as they were traced, with how far each ray went, and leaves out the game's own spatial filter of them. Experimental; the game's filter stays wherever this cannot run.",
+        target: Target::RayReconstructionRaw,
         choices: SWITCH,
         when: When::Now,
         env: None,
@@ -1149,6 +1164,19 @@ mod picture_effect_tests {
         assert_eq!(s.when, When::Now);
         assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
         // Opt-in: left at default, DLSS upscales as it does without it.
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert!(!s.target.in_block());
+    }
+
+    #[test]
+    fn raw_reflections_are_an_off_by_default_switch_of_the_menu_and_the_file_with_no_variable() {
+        let s = option("ray_reconstruction_raw");
+        assert_eq!(s.target, Target::RayReconstructionRaw);
+        assert_eq!(s.page, Page::Picture);
+        assert_eq!(s.env, None);
+        assert_eq!(s.when, When::Now);
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // Opt-in: left at default, the title's filter of its reflections runs.
         assert_eq!(s.target.layer_default(), Some("off"));
         assert!(!s.target.in_block());
     }

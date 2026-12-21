@@ -777,6 +777,16 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        if constant.is_none() && count >= 4 && self.s.m.known_align(addr, 12) >= 16 {
+            for k in (0..count).step_by(4) {
+                let off = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(c, Bin::Add, addr, off);
+                for (j, x) in self.aligned_cbv_words(h, a).into_iter().enumerate() {
+                    self.write(inst, Reg::S(code + k as u8 + j as u8), x, None);
+                }
+            }
+            return Ok(());
+        }
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {

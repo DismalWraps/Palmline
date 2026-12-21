@@ -9,5 +9,8 @@
 static const uint NULL_SLOT = LARP_VIEW_HEAP_SIZE - 1u;
 static const uint TITLE_LIMIT = NULL_SLOT - 1u - (1u << 17u) - (1u << 18u);
 static const uint HEAP_VIEW_SLOT = TITLE_LIMIT + 1u;
+// The same slots by the names some replacements use.
+static const uint VIEW_TITLE_LIMIT = TITLE_LIMIT;
+static const uint NULL_VIEW_SLOT = NULL_SLOT;
 
 #endif

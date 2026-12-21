@@ -587,7 +587,9 @@ impl Pending {
             self.publish(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            // Let go of on this worker, between presents on the driver
+            // that needs it (`crate::host::release_warm_pipeline`).
+            crate::host::release_warm_pipeline(made);
         }
         made_one();
         #[cfg(feature = "diagnostics")]

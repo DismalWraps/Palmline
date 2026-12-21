@@ -36,6 +36,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+pub mod reflections;
 
 use std::fmt::Write as _;
 use std::sync::atomic::AtomicU64;
@@ -481,6 +482,7 @@ pub(crate) fn note_used() {
     EVAL_FAIL_STREAK.store(0, Relaxed);
     FALLBACK_STREAK.store(0, Relaxed);
     ACTIVE_RUNNING.store(true, Relaxed);
+    reflections::evaluated(crate::frame::current());
 }
 
 /// A conversion left to its list's submission ([`Place::Prelude`]) could not
@@ -532,6 +534,7 @@ pub(crate) fn reset_guides(keep: Option<u64>) {
 /// Lets the guides go; lists that used them keep them until they have run.
 pub(crate) fn release_targets() {
     convert::release_targets();
+    reflections::release();
 }
 
 /// Ray reconstruction's line in a release build's log, at most once a minute (a diagnostics build
@@ -579,6 +582,7 @@ pub(crate) fn report_into(line: &mut String) {
         preludes_skipped: PRELUDES_SKIPPED.swap(0, Relaxed),
     };
     write_report(line, asked(), &counts);
+    reflections::report_into(line);
 }
 
 fn write_report(line: &mut String, asked: bool, c: &Counts) {

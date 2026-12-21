@@ -37,6 +37,10 @@
 //! `shaders/replace` searched for its includes. The builds a run takes
 //! without the switch stay as they were.
 //!
+//! The programs of `build_support/wide_groups.rs` are also built with their
+//! wide group shape (`PALMLINE_WIDE_GROUPS` defined), into `wide-groups/`
+//! (and its `heap-2097152/`), for `PALMLINE_WIDE_GROUPS=1`, the same way.
+//!
 //! Every program whose source `build_support/intel_xe2.rs` changes (or that
 //! includes a header it changes) is also built for Intel cards, into
 //! `intel-xe2/` (and its `heap-2097152/`), for `PALMLINE_INTEL_REPLACEMENTS`:
@@ -91,6 +95,8 @@ mod shader_sources;
 mod dxc_path;
 #[path = "build_support/opaque_rays.rs"]
 mod opaque_rays;
+#[path = "build_support/wide_groups.rs"]
+mod wide_groups;
 #[path = "build_support/intel_xe2.rs"]
 mod intel_xe2;
 use shader_sources::source_files;
@@ -403,7 +409,21 @@ fn replacements() {
             jobs.push((path.clone(), to, profile, heap_size, opt_flag, None));
         }
     }
-    opaque_builds(&sources, &out, include, &mut jobs, &mut failed);
+    let opaque = Rewrite {
+        folder: "opaque-rays",
+        script: "opaque_rays.rs",
+        programs: &opaque_rays::OPAQUE_RAY_PROGRAMS,
+        rewrite: |source| opaque_rays::opaque_variant(source).ok_or_else(|| "no ray query to trace opaque".to_owned()),
+    };
+    let wide = Rewrite {
+        folder: "wide-groups",
+        script: "wide_groups.rs",
+        programs: &wide_groups::WIDE_GROUP_PROGRAMS,
+        rewrite: wide_groups::wide_variant,
+    };
+    for rewrite in [opaque, wide] {
+        rewritten_builds(&rewrite, &sources, &out, include, &mut jobs, &mut failed);
+    }
     intel_builds(&sources, &files, &out, include, &mut jobs, &mut failed);
     if !jobs.is_empty() {
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
@@ -434,28 +454,42 @@ fn replacements() {
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
 
-/// The opaque-ray builds of [`opaque_rays::OPAQUE_RAY_PROGRAMS`] (module
-/// comment): each program's rewritten source into `OUT_DIR`, and its
-/// compiles, for both view heaps as the program's own, added to `jobs` where
-/// the output is missing or older than the source, an include or the
-/// rewrite's file.
-fn opaque_builds<'a>(
+/// Builds of some compute programs from a rewrite of their source, into a
+/// folder of their own (module comment): the opaque-ray builds and the
+/// wide-group builds.
+struct Rewrite {
+    /// The folder of the builds, in the output folder (and in `OUT_DIR`, of the sources).
+    folder: &'static str,
+    /// The file in `build_support/` that rewrites.
+    script: &'static str,
+    /// The programs, by hash.
+    programs: &'static [&'static str],
+    /// The rewritten source of a program's, or why it has none.
+    rewrite: fn(&str) -> Result<String, String>,
+}
+
+/// The builds of `r` (module comment): each program's rewritten source into
+/// `OUT_DIR`, and its compiles, for both view heaps as the program's own,
+/// added to `jobs` where the output is missing or older than the source, an
+/// include or the rewrite's file.
+fn rewritten_builds<'a>(
+    r: &Rewrite,
     sources: &'a Path,
     out: &Path,
     include: Option<SystemTime>,
     jobs: &mut Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str, Option<&'a Path>)>,
     failed: &mut Vec<String>,
 ) {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("build_support").join("opaque_rays.rs");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("build_support").join(r.script);
     println!("cargo:rerun-if-changed={}", script.display());
     let newest = include.max(modified(&script));
-    let work = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join("opaque-rays");
+    let work = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR")).join(r.folder);
     std::fs::create_dir_all(&work).unwrap_or_else(|e| panic!("{}: {e}", work.display()));
-    for hash in opaque_rays::OPAQUE_RAY_PROGRAMS {
+    for hash in r.programs {
         let name = format!("{hash}.compute");
         let path = sources.join(format!("{name}.hlsl"));
         let Some(from) = modified(&path) else {
-            failed.push(format!("{}: missing (named in build_support/opaque_rays.rs)", path.display()));
+            failed.push(format!("{}: missing (named in build_support/{})", path.display(), r.script));
             continue;
         };
         let source = match std::fs::read_to_string(&path) {
@@ -465,16 +499,19 @@ fn opaque_builds<'a>(
                 continue;
             }
         };
-        let Some(variant) = opaque_rays::opaque_variant(&source) else {
-            failed.push(format!("{}: no ray query to trace opaque (build_support/opaque_rays.rs)", path.display()));
-            continue;
+        let variant = match (r.rewrite)(&source) {
+            Ok(variant) => variant,
+            Err(why) => {
+                failed.push(format!("{}: {why} (build_support/{})", path.display(), r.script));
+                continue;
+            }
         };
         let uses_layout = source
             .lines()
             .any(|line| line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli"));
-        let variants = [(out.join("opaque-rays"), uses_layout.then_some(1_000_000))]
+        let variants = [(out.join(r.folder), uses_layout.then_some(1_000_000))]
             .into_iter()
-            .chain(uses_layout.then(|| (out.join("opaque-rays").join("heap-2097152"), Some(2_097_152))));
+            .chain(uses_layout.then(|| (out.join(r.folder).join("heap-2097152"), Some(2_097_152))));
         let mut written = None;
         for (dir, heap_size) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));

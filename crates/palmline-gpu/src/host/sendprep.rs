@@ -330,7 +330,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue));
 }
 
-fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
+fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> super::submit::LateSend {
     let n = lists.len();
     if n < 2
         || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i]))
@@ -361,12 +361,14 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
     // Drop borrowed host lists before any group is detached.
     drop(hosts);
     let bounds = plan_bounds(&sums);
-    let mut total_lists = 0;
+    // A group that leaves as many lists in the air as may be does not wait
+    // for fewer here, under the lock: the caller does, once, after it.
+    let mut total = super::submit::LateSend::default();
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        total_lists += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+        total = total.and(host.execute_late_locked(submitted, taken, order, queue, [0; 2]));
     }
-    total_lists
+    total
 }
 
 #[cfg(test)]

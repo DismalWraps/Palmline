@@ -86,7 +86,7 @@ pub(crate) use host_list::{HostList, Repeat};
 pub(crate) use host_list::STAMPS;
 pub use host_window::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, erase_background, on_alt_enter,
-    on_presenter_message, set_borderless,
+    on_presenter_message, set_borderless, window_spot, WindowSpot,
 };
 pub(crate) use landing::{
     settle_for_suspend,
@@ -122,7 +122,8 @@ pub(crate) use reuse::{FastMap, FastSet, Reuse};
 // What this file uses of its parts itself.
 use device::create;
 use present::Presenter;
-use submit::GraphicsTurn;
+use submit::{GraphicsTurn, WarmPipelineRelease};
+pub(crate) use submit::release_warm_pipeline;
 use retiring::{RETIRED_RELEASE, ReleaseEntry, Retired};
 use device::{
     EXIT_UNSUPPORTED_GPU, note_native_16bit, refuse_unsupported_gpu, require_ray_queries, require_shader_caps, write_fatal,
@@ -328,6 +329,9 @@ pub(crate) struct Host {
     /// across the title submission thread and the frame-generation pacer thread
     /// (`dlssfg::Presenting::show`). Never held across CPU preparation.
     graphics_turn: GraphicsTurn,
+    /// The turn of a warm pipeline's release against Present, on the
+    /// one driver that needs it ([`WarmPipelineRelease`]).
+    warm_pipeline_release: WarmPipelineRelease,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the

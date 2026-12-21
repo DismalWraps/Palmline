@@ -96,7 +96,7 @@ impl<'a> Lower<'a> {
         mut access: impl FnMut(&mut Self, V, V, std::ops::Range<u8>) -> Vec<V>,
     ) -> Vec<V> {
         let (handle, byte) = self.memory(lo, hi, guard);
-        if count == 1 {
+        if count == 1 || self.s.m.single_page(lo, count) {
             return access(self, handle, byte, 0..count);
         }
 
@@ -471,6 +471,25 @@ impl<'a> Lower<'a> {
             let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
             hi = self.s.m.bin(c, Bin::Add, hi, carry);
             lo = sum;
+        }
+        // A naturally aligned power-of-two span divides a 64 KiB page.
+        // Look up its directory entry once, including the guarded fault note.
+        if count > 4 {
+            let (start, high) = self.address_plus(lo, hi, offset);
+            if self.s.m.single_page(start, count) {
+                let (handle, byte) = self.memory(start, high, None);
+                for first in (0..count).step_by(4) {
+                    let c = self.cur;
+                    let delta = self.s.m.i32(4 * u32::from(first));
+                    let at = self.s.m.bin(c, Bin::Add, byte, delta);
+                    let row = self.s.raw_buffer_load_i32(c, handle, at, 15, 4, false);
+                    for j in 0..4 {
+                        let x = self.s.m.extract(c, row, u32::from(j));
+                        self.write(inst, Reg::S(code + first + j), x, None);
+                    }
+                }
+                return Ok(());
+            }
         }
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);

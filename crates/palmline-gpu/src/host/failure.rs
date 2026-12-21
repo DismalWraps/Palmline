@@ -283,6 +283,8 @@ fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> Stri
 /// Writes the failure and ends the run: the debug layer's first message, the
 /// card driver's dump and vkd3d-proton's fault report are waited for first.
 fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
+    // An Arc card without GPU_UPLOAD heaps: the likely cause and its fix (`crate::arc`).
+    text.push_str(&crate::arc::failure_hint());
     if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -293,6 +295,10 @@ fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
             ),
             None => {}
         }
+    }
+    if !removed {
+        // (of a removal it is in the context said with it, `log_removal_context`)
+        tracing::error!("at the failure: {}", crate::cardmem::failure_note());
     }
     tracing::error!("{text}");
     // The card driver's dump of the fault, if Aftermath is on: written by

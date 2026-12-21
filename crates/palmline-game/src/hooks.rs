@@ -1925,6 +1925,13 @@ pub struct Hooks {
     /// Where a frame pool's allocation breaks on a pool its set-up has not
     /// written yet (`apps/palmline` `hooks.rs` `frame_pool_wait`).
     pub frame_pool_wait: Option<FramePoolWait>,
+    /// The title's put of an entry into one of its queues (`fn(queue, entry)`): a
+    /// thread takes a place with one counter and spins, without a pause, until a
+    /// second counter opens that place. When the thread ahead loses its core the
+    /// others spin at the same level and it does not run. Detoured to let the
+    /// threads that put go one at a time behind a lock, where they sleep
+    /// (`apps/palmline` `hooks::queue_put`, `PALMLINE_QUEUE_PUT_LOCK`).
+    pub queue_put: Option<Function>,
     /// A composite entity's loops over its children
     /// (`hooks::title_guards::child_guard`).
     pub child_guard: Option<ChildGuard>,
@@ -3114,6 +3121,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         states: 0x77A_E340,
         pools: 6,
     }),
+    // push r14; push rsi; push rdi; push rbp; push rbx.
+    queue_put: Some(Function { rva: 0x24_25D0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] }),
     // Checked against the disassembly of this build: the first loop
     // 0xDA_B0C0..0xDA_B128 (`jb` back from its test at 0xDA_B11F), the
     // second 0xDA_B153..0xDA_B19D (its next child at 0xDA_B196).
@@ -3570,6 +3579,21 @@ mod tests {
         let target = |f: Function| (f.rva + 8).wrapping_add_signed(i32::from_le_bytes(f.entry[4..8].try_into().unwrap()) as isize);
         assert_eq!(target(p.people_density), 0x6DD_5880);
         assert_eq!(target(p.people_scenario_density), 0x6DD_5884);
+    }
+
+    /// The queue put's detour displaces five pushes, whole instructions with
+    /// no displacement, and no other hook of the build starts in them.
+    #[test]
+    fn the_queue_puts_entry_is_its_five_pushes() {
+        let h = &HOOKS[0];
+        let put = h.queue_put.expect("the retail build's queue put");
+        // push r14; push rsi; push rdi; push rbp; push rbx.
+        assert_eq!(put.entry, &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53]);
+        assert!((5..=19).contains(&put.entry.len()) && put.rip_relative.is_empty());
+        let others = [h.fence_wait.map(|f| f.wait), h.file_device, h.ingame_tick, h.post_frame_token, h.render_phases_create, h.bvh_alloc, h.bvh_free, h.view_pool_free, h.stream_band, h.fw_pool_worker];
+        for f in others.into_iter().flatten() {
+            assert!(f.rva + f.entry.len() <= put.rva || put.rva + put.entry.len() <= f.rva, "title+{:#x}", f.rva);
+        }
     }
 
     /// The pool wait's code lies as its fields say: the read of the word is

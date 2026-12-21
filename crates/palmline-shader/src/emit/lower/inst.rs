@@ -159,7 +159,7 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
-                // fence when the program writes UAVs (the waits before an
+                // fence when earlier accesses may alias UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
                 // Every one waits for the group (bit 0). A wait that some
                 // thread of the group never reaches is undefined on the
@@ -174,7 +174,9 @@ impl<'a> Lower<'a> {
                     && !self.x.p.blocks.iter().flat_map(|b| &b.insts).any(between_groups)
                     && !uav_written_before(self.x.p, b, i);
                 let uav = if group_only { 4 } else { 2 };
-                let mut mode = if self.writes_uavs { 1 | uav | 8 } else { 1 | 8 };
+                // (none before the first access that may alias a UAV, `uav_regions`)
+                let fence_uavs = self.writes_uavs && self.fixed.uav_regions.as_ref().is_none_or(|first| i >= first[b]);
+                let mut mode = if fence_uavs { 1 | uav | 8 } else { 1 | 8 };
                 // (a barrier without the wait is no meeting of the group)
                 if self.fence_only.contains(&b) {
                     mode &= !1;

@@ -117,6 +117,9 @@ mod lower_tests;
 /// also run on a 64-lane GPU (Windows).
 #[cfg(test)]
 mod partial_wave_tests;
+/// Immediate sampler words decoded from synthetic samplers.
+#[cfg(test)]
+mod sampler_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for, rules_for_program};
 
@@ -152,7 +155,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 use palmline_core::wine::on_wine;
 
-pub use sampler::StaticSampler;
+pub use sampler::{MIP_LOD_BIAS_MAX, MIP_LOD_BIAS_MIN, StaticSampler, lod_bias, second_lod_bias};
 pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE,
