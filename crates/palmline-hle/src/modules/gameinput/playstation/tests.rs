@@ -23,6 +23,49 @@ fn a_shaking_trigger_holds_its_value() {
     assert!(read(255) >= 1.0);
 }
 
+/// A DualSense on Bluetooth while driving: R2 held at its end, and the
+/// title's resistance, the engine's trigger rumble and the R2 notch push it
+/// back under the finger, so the reports swing between 225 and 255 (in
+/// report 0x31 and the short 0x01 alike). The title reads a steady full
+/// throttle; only letting the trigger back past 80% of its travel leaves full.
+#[test]
+fn r2_held_full_under_trigger_effects_reads_a_steady_full_throttle() {
+    use super::{Sony, TriggerHold, full_press_short_of_end, hold_band_of, parse};
+    // Report 0x31 (Bluetooth, full) with R2 at byte 7, and the short 0x01
+    // (Bluetooth, before the full report was asked for) with R2 at byte 9.
+    let report = |full: bool, r2: u8| {
+        let mut r = vec![0u8; 78];
+        r[0] = if full { 0x31 } else { 0x01 };
+        let (sticks, triggers, buttons) = if full { (2, 6, 9) } else { (1, 8, 5) };
+        r[sticks..sticks + 4].copy_from_slice(&[128; 4]);
+        r[buttons] = 0x08; // D-pad centred
+        r[triggers + 1] = r2;
+        r
+    };
+    let mut hold = TriggerHold::default();
+    let mut read = |full: bool, r2: u8| {
+        let mut state = parse(Sony::DualSense, &report(full, r2), true).expect("a pad report");
+        full_press_short_of_end(&mut state);
+        hold.apply_with(&mut state, hold_band_of(6));
+        state.right_trigger
+    };
+    // Pulled to the end first, then the effects push it about.
+    assert_eq!(read(true, 255), 1.0);
+    let swings = [238u8, 226, 255, 231, 244, 225, 249, 236, 229, 255, 241, 227];
+    for (n, &r2) in swings.iter().cycle().take(240).enumerate() {
+        assert_eq!(read(n % 7 != 3, r2), 1.0, "report {n}: R2 at {r2}");
+    }
+    // Let back past 80% of the travel: the pull is passed on again.
+    let eased = read(true, 190);
+    assert!(eased < 0.8 && eased > 0.7, "{eased}");
+    // Up to the effects' range again without reaching the end: no latch.
+    assert!(read(true, 235) < 1.0);
+    // At the end again: full, and held through the swings.
+    assert_eq!(read(true, 252), 1.0);
+    assert_eq!(read(true, 226), 1.0);
+    assert_eq!(read(false, 0), 0.0);
+}
+
 /// A trigger that stops a few percent short of its end reads as fully
 /// pressed, and the pull stays proportional below that.
 #[test]

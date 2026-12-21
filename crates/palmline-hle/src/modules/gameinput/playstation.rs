@@ -939,32 +939,56 @@ fn hold_band_of(steps: u8) -> f32 {
     f32::from(steps) / 255.0 / FULL_PRESS
 }
 
-/// The trigger values last passed on, per pad (see [`trigger_hold_band`]).
+/// Where a trigger that read fully pressed lets go of full again: 80% of its
+/// travel (as the title reads it after [`full_press_short_of_end`]).
+///
+/// Under the title's resistance and the engine's trigger rumble a DualSense
+/// trigger is pushed back against a finger that holds it at its end, and it
+/// reads 225-245 of 255 instead of 255. The throttle then went from full to
+/// about 0.9 and back many times a second, and the automatic gearbox shifted
+/// down at full throttle and up at part throttle in turn (5, 3, 5, 3 at a
+/// steady pull). Once full, a trigger reads full until it is let back past
+/// this point.
+#[cfg(any(windows, test))]
+const FULL_LATCH_RELEASE: f32 = 0.80 / FULL_PRESS;
+
+/// The trigger values last passed on, per pad (see [`trigger_hold_band`]),
+/// and whether each trigger is held at full ([`FULL_LATCH_RELEASE`]).
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct TriggerHold {
     left: f32,
     right: f32,
+    left_full: bool,
+    right_full: bool,
 }
 
 #[cfg(any(windows, test))]
 impl TriggerHold {
-    /// Holds each trigger of `state` at its last value while it moved less than
-    /// the band since.
+    /// Holds each trigger of `state` at full while it stays past
+    /// [`FULL_LATCH_RELEASE`] after a full press, else at its last value
+    /// while it moved less than the band since.
     pub(super) fn apply(&mut self, state: &mut PadState) {
         self.apply_with(state, trigger_hold_band());
     }
 
     pub(super) fn apply_with(&mut self, state: &mut PadState, band: f32) {
-        let hold = |last: &mut f32, value: &mut f32| {
+        let hold = |last: &mut f32, full: &mut bool, value: &mut f32| {
+            if *value >= 1.0 {
+                *full = true;
+            } else if *full && *value >= FULL_LATCH_RELEASE {
+                *value = 1.0;
+            } else {
+                *full = false;
+            }
             if *value <= 0.0 || *value >= 1.0 || (*value - *last).abs() >= band {
                 *last = *value;
             } else {
                 *value = *last;
             }
         };
-        hold(&mut self.left, &mut state.left_trigger);
-        hold(&mut self.right, &mut state.right_trigger);
+        hold(&mut self.left, &mut self.left_full, &mut state.left_trigger);
+        hold(&mut self.right, &mut self.right_full, &mut state.right_trigger);
     }
 }
 
