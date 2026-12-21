@@ -120,6 +120,20 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("PALMLINE_HAPTICS_GAIN_DB"),
     },
+    Start { key: "ds_speaker", store: Store::Menu, values: ON_OFF, first: Some("PALMLINE_DS_SPEAKER") },
+    Start {
+        key: "ds_speaker_gain",
+        store: Store::Menu,
+        values: &[("0", "0 dB"), ("-12", "-12 dB"), ("-6", "-6 dB"), ("-3", "-3 dB"), ("3", "+3 dB"), ("6", "+6 dB")],
+        first: Some("PALMLINE_DS_SPEAKER_GAIN_DB"),
+    },
+    Start { key: "ds_police_radio", store: Store::Menu, values: ON_OFF, first: Some("PALMLINE_DS_POLICE_RADIO") },
+    Start {
+        key: "ds_ps5_feel",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("PALMLINE_DS_PS5_FEEL"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("PALMLINE_MFG_UNLOCKER") },
     // The built-in mod menu by Raxu (`apps/palmline` `raxu_menu`), loaded at the start. Its row is
     // on F1 > Mods (`apps/palmline` `modmenu`), with Palmline's other features that work like mods.

@@ -233,7 +233,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.keys", &["*keys", "*reset_controls"]),
             (
                 "look.section.pad",
-                &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"],
+                &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "+ds_speaker", "+ds_speaker_gain", "+ds_police_radio", "+ds_ps5_feel"],
             ),
         ],
     ),

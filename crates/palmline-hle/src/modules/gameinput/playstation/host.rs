@@ -26,11 +26,11 @@ use windows_sys::Win32::System::IO::{
 use windows_sys::Win32::System::Threading::CreateEventW;
 
 use super::{
-    CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, full_press_short_of_end, lightbar, mac,
-        TriggerHold,
-        parse, raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar,
-        serial_mac, sync_active_hooks, triggers,
+    AudioPath, CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, TriggerHold, Triggers,
+    apply_split_click, audio_path, clear_effects, dongle_empty, effect_off, enabled,
+    full_press_short_of_end, headphones_in, lightbar, mac, output_report, parse, raw_clicks,
+    release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
+    should_send_audio_path, sync_active_hooks, triggers, with_audio_path,
 };
 
 /// How often to look for newly connected pads.
@@ -66,6 +66,9 @@ struct Pad {
     /// Set by the reader once it leaves the read loop to send its final
     /// exit release report, so a retry cancel cannot abort that write.
     releasing: bool,
+    /// A DualSense on Bluetooth that takes output reports: haptics can
+    /// stream to it ([`BluetoothHaptics`]).
+    bluetooth_dualsense: bool,
 }
 
 /// The open pads, in the order they were found.
@@ -204,6 +207,7 @@ pub(super) fn insert_test_pad(id: u64, releasing: bool) {
         touch_pulse: None,
         rumble: (0x8000, 0x4000),
         releasing,
+        bluetooth_dualsense: false,
     });
     CONNECTED_NOW.store(true, Ordering::Release);
     sync_active_hooks();
@@ -231,6 +235,7 @@ fn fill_states_reuses_capacity_and_skips_silent_pads() {
         touch_pulse,
         rumble: (0, 0),
         releasing: false,
+        bluetooth_dualsense: false,
     };
     let t0 = Instant::now();
     let pads = [
@@ -392,6 +397,71 @@ fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
     false
 }
 
+/// A Bluetooth DualSense's own write handle for haptics reports, apart
+/// from its reader's.
+pub(in super::super) struct BluetoothHaptics {
+    id: u64,
+    handle: HANDLE,
+    event: HANDLE,
+    length: usize,
+}
+
+impl BluetoothHaptics {
+    /// The first open Bluetooth DualSense, opened again for writing.
+    pub(in super::super) fn open() -> Option<BluetoothHaptics> {
+        if RELEASING.load(Ordering::Acquire) {
+            return None;
+        }
+        let (id, path) = lock()
+            .iter()
+            .find(|pad| pad.bluetooth_dualsense && !pad.releasing)
+            .map(|pad| (pad.id, pad.path.clone()))?;
+        let (handle, reports, _, _) = open(&path)?;
+        // SAFETY: an unnamed manual-reset event; no security attributes.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() || reports.output == 0 {
+            // SAFETY: ours, just opened or made.
+            unsafe {
+                if !event.is_null() {
+                    CloseHandle(event);
+                }
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(BluetoothHaptics {
+            id,
+            handle,
+            event,
+            length: reports.output,
+        })
+    }
+
+    pub(in super::super) fn length(&self) -> usize {
+        self.length
+    }
+
+    pub(in super::super) fn send(&self, report: &[u8]) -> bool {
+        write(self.handle, self.event, report)
+    }
+
+    /// Whether its pad is still open (and the process not exiting).
+    pub(in super::super) fn connected(&self) -> bool {
+        !RELEASING.load(Ordering::Acquire)
+            && lock().iter().any(|pad| pad.id == self.id && !pad.releasing)
+    }
+}
+
+impl Drop for BluetoothHaptics {
+    fn drop(&mut self) {
+        // SAFETY: ours, and nothing uses them any more.
+        unsafe {
+            CloseHandle(self.event);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
 /// Opens the pads not open yet, each with a reader thread.
 fn scan() {
     if RELEASING.load(Ordering::Acquire) {
@@ -469,6 +539,9 @@ fn scan() {
                         touch_pulse: None,
                         rumble: (0, 0),
                         releasing: false,
+                        bluetooth_dualsense: pad == Sony::DualSense
+                            && bluetooth
+                            && reports.output > 0,
                     });
                     id
                 })
@@ -567,6 +640,10 @@ fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
         right: [0xFF; 11],
     };
     let mut sent_lightbar: Option<[u8; 3]> = None;
+    let mut sent_path: Option<AudioPath> = None;
+    let mut sent_haptics_mode: Option<bool> = None;
+    let mut headphones = false;
+    let wired_dualsense = kind == Sony::DualSense && !bluetooth;
     let mut write_failed = false;
     // Clear any leftover adaptive-trigger resistance from a previous
     // session before the title sets new effects (#1285).
@@ -581,23 +658,57 @@ fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
         let wanted_triggers = triggers();
         let lightbar = lightbar();
         let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-        if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+        // The title's Vibration & Haptics Strength at 0 stills the motors too.
+        let motors = if super::super::Feedback::current().enabled() { wanted } else { (0, 0) };
+        let wanted_path = if wired_dualsense {
+            audio_path(super::super::haptics::speaker_live(), headphones)
+        } else {
+            AudioPath::Jack
+        };
+        let need_path = should_send_audio_path(wired_dualsense, sent_path, wanted_path);
+        // While haptics stream to a DualSense its motors play as a hum on the
+        // actuators, and its reports leave the rumble emulation off.
+        let haptics_mode = kind == Sony::DualSense && super::super::haptics::streaming(bluetooth);
+        if haptics_mode {
+            super::super::haptics::set_motors(motors);
+        } else if sent_haptics_mode == Some(true) {
+            super::super::haptics::set_motors((0, 0));
+        }
+        let need_mode = sent_haptics_mode != Some(haptics_mode);
+        if (motors != sent
+            || wanted_triggers != sent_triggers
+            || need_lightbar
+            || need_path
+            || need_mode)
             && reports.output > 0
             && !wrote.is_null()
         {
             let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-            sent = wanted;
+            sent = motors;
             sent_triggers = wanted_triggers;
             sent_lightbar = lightbar;
-            let report = rumble_report_with_lightbar(
+            sent_haptics_mode = Some(haptics_mode);
+            let mut report = output_report(
                 kind,
                 bluetooth,
                 reports.output,
-                wanted.0,
-                wanted.1,
+                (!haptics_mode).then_some(motors),
                 outgoing_triggers,
                 lightbar,
             );
+            if need_path {
+                with_audio_path(&mut report, kind, bluetooth, wanted_path);
+                sent_path = Some(wanted_path);
+                tracing::info!(
+                    speaker = wanted_path == AudioPath::Speaker,
+                    headphones,
+                    "PlayStation pad audio: channels 1 and 2 to the {}",
+                    match wanted_path {
+                        AudioPath::Speaker => "speaker",
+                        AudioPath::Jack => "headphone jack",
+                    }
+                );
+            }
             if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
             {
                 write_failed = true;
@@ -675,6 +786,9 @@ fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
             }
         }
         let report = &reports.input[..got as usize];
+        if wired_dualsense {
+            headphones = headphones_in(kind, report, bluetooth);
+        }
         // The adapter without a pad: nothing held, and no pad listed.
         let mut pulse_update: Option<Option<(u32, Instant)>> = None;
         let state = if dongle && dongle_empty(report) {
@@ -731,13 +845,19 @@ fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
             wanted = asked;
         }
     };
+    if sent_haptics_mode == Some(true) {
+        super::super::haptics::set_motors((0, 0));
+    }
     if RELEASING.load(Ordering::Acquire) {
         if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
             pad.releasing = true;
         }
         if reports.output > 0 && !wrote.is_null() {
-            let report =
+            let mut report =
                 release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+            if wired_dualsense && sent_path != Some(AudioPath::Jack) {
+                with_audio_path(&mut report, kind, bluetooth, AudioPath::Jack);
+            }
             let _ = write(handle, wrote, &report);
         }
     }

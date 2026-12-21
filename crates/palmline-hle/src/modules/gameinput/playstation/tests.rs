@@ -168,44 +168,84 @@ fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
     );
 }
 
+    /// Each HID pad keeps its slot while it stays connected, a slot an XInput
+    /// pad has is never given to one, and a pad that is new takes the lowest
+    /// free slot.
     #[test]
     fn native_hid_slots_keep_rumble_owners_when_a_lower_slot_disconnects() {
-        let mut owners = [u64::MAX; super::super::PADS];
         let a = PadState { buttons: A, ..PadState::default() };
         let b = PadState { buttons: B, ..PadState::default() };
-        let poll = |owners: &mut [u64; super::super::PADS], pads: &[(u64, PadState)]| {
-            // Slot 0 belongs to XInput. The native poll publishes each HID
-            // owner's ID for the rumble callback before asking the next slot.
-            for slot in 1..owners.len() {
-                owners[slot] = hid_for_slot(slot, pads, |i| owners[i])
-                    .map_or(u64::MAX, |(id, _)| id);
-            }
-            *owners
-        };
-        assert_eq!(poll(&mut owners, &[(7, a), (8, b)]), [u64::MAX, 7, 8, u64::MAX]);
-        assert_eq!(poll(&mut owners, &[(8, b)]), [u64::MAX, u64::MAX, 8, u64::MAX]);
-        assert_eq!(poll(&mut owners, &[(8, b), (9, a)]), [u64::MAX, 9, 8, u64::MAX]);
-        assert_eq!(poll(&mut owners, &[(9, a), (8, b)]), [u64::MAX, 9, 8, u64::MAX]);
+        let xinput = [true, false, false, false];
+        let first = assign_native_slots([None; super::super::PADS], xinput, &[(7, a), (8, b)]);
+        assert_eq!(first, [None, Some(7), Some(8), None]);
+        let gone = assign_native_slots(first, xinput, &[(8, b)]);
+        assert_eq!(gone, [None, None, Some(8), None]);
+        let back = assign_native_slots(gone, xinput, &[(8, b), (9, a)]);
+        assert_eq!(back, [None, Some(9), Some(8), None]);
+        assert_eq!(assign_native_slots(back, xinput, &[(9, a), (8, b)]), back);
+        // No XInput pad any more: the HID pads stay where they are.
+        assert_eq!(assign_native_slots(back, [false; super::super::PADS], &[(8, b), (9, a)]), back);
     }
 
+    /// XInput took slot 3 from a HID pad: in the same poll that pad moves to
+    /// the lowest free slot, and the XInput reading reaches the title as read.
     #[test]
     fn native_xinput_takeover_delivers_the_displaced_hid_button_in_the_same_poll() {
-        let mut owners = [u64::MAX, 7, 8, 9];
         let pressed = PadState { buttons: A, ..PadState::default() };
         let other = PadState::default();
+        let xbox = PadState { buttons: X, left_trigger: 0.5, ..PadState::default() };
         let pads = [(7, other), (8, other), (9, pressed)];
-        // XInput moved from slot 0 to slot 3 between polls.
-        let xinput = read_xinput_slots(
-            |slot| (slot == 3).then_some(other),
-            |slot| owners[slot] = u64::MAX,
+        let mut released = Vec::new();
+        let xinput = read_xinput_slots(|slot| (slot == 3).then_some(xbox), |slot| released.push(slot));
+        assert_eq!(released, [3]);
+        let slots = assign_native_slots([None, Some(7), Some(8), Some(9)], xinput.map(|s| s.is_some()), &pads);
+        assert_eq!(slots, [Some(9), Some(7), Some(8), None]);
+        let readings: [Option<PadState>; super::super::PADS] = std::array::from_fn(|slot| {
+            xinput[slot].or_else(|| slots[slot].and_then(|id| pads.iter().find(|pad| pad.0 == id).map(|pad| pad.1)))
+        });
+        assert_eq!(readings, [Some(pressed), Some(other), Some(other), Some(xbox)]);
+    }
+
+    /// The Xbox side is as before: XInput's readings pass unchanged whatever
+    /// PlayStation pads there are, and a HID pad only fills a slot XInput
+    /// left empty.
+    #[test]
+    fn xbox_pads_read_the_same_with_or_without_playstation_pads() {
+        let xbox = |buttons| Some(PadState { buttons, right_trigger: 1.0, left_x: -0.25, ..PadState::default() });
+        let read = [xbox(A), None, xbox(B), None];
+        let sony = PadState { buttons: Y, ..PadState::default() };
+        for hid in [Vec::new(), vec![(5, sony)], vec![(5, sony), (6, sony), (7, sony)]] {
+            let xinput = read_xinput_slots(|slot| read[slot], |_| {});
+            assert_eq!(xinput, read);
+            let present = xinput.map(|s| s.is_some());
+            let slots = assign_native_slots([None; super::super::PADS], present, &hid);
+            let readings: [Option<PadState>; super::super::PADS] = std::array::from_fn(|slot| {
+                xinput[slot].or_else(|| slots[slot].and_then(|id| hid.iter().find(|pad| pad.0 == id).map(|pad| pad.1)))
+            });
+            assert_eq!(readings[0], read[0]);
+            assert_eq!(readings[2], read[2]);
+            assert_eq!(slots[0], None);
+            assert_eq!(slots[2], None);
+            let filled = hid.len().min(2);
+            assert_eq!(readings.iter().filter(|r| **r == Some(sony)).count(), filled);
+            if hid.is_empty() {
+                assert_eq!(readings, read);
+            }
+        }
+    }
+
+    /// Pads keep their slot through another pad's reconnect.
+    #[test]
+    fn native_pads_share_slots_and_keep_their_slot() {
+        let sony = |id| (id, PadState::default());
+        let initial = assign_native_slots([None; super::super::PADS], [true, false, false, false], &[sony(1), sony(2)]);
+        assert_eq!(initial, [None, Some(1), Some(2), None]);
+        let reconnected = assign_native_slots(initial, [true, false, false, false], &[sony(2), sony(3)]);
+        assert_eq!(reconnected, [None, Some(3), Some(2), None]);
+        assert_eq!(
+            assign_native_slots(reconnected, [false; super::super::PADS], &[sony(2), sony(3)]),
+            reconnected
         );
-        let readings = std::array::from_fn(|slot| xinput[slot].or_else(|| {
-            let (id, state) = hid_for_slot(slot, &pads, |i| owners[i])?;
-            owners[slot] = id;
-            Some(state)
-        }));
-        assert_eq!(readings, [Some(pressed), Some(other), Some(other), Some(other)]);
-        assert_eq!(owners, [9, 7, 8, u64::MAX]);
     }
 
 #[test]
@@ -663,16 +703,19 @@ fn env_parsers_trim_cmd_trailing_spaces() {
     assert!(!parse_flag(Some("0 ")));
     assert!(!parse_flag(None));
 
-    assert!(parse_wall_mode(Some("wall")));
-    assert!(parse_wall_mode(Some("wall ")));
-    assert!(parse_wall_mode(Some(" WALL ")));
-    assert!(!parse_wall_mode(Some("0 ")));
-    assert!(!parse_wall_mode(None));
+    assert_eq!(parse_trigger_rumble(Some("wall")), TriggerRumble::Wall);
+    assert_eq!(parse_trigger_rumble(Some("wall ")), TriggerRumble::Wall);
+    assert_eq!(parse_trigger_rumble(Some(" WALL ")), TriggerRumble::Wall);
+    assert_eq!(parse_trigger_rumble(Some("0 ")), TriggerRumble::Off);
+    assert_eq!(parse_trigger_rumble(Some("off")), TriggerRumble::Off);
+    assert_eq!(parse_trigger_rumble(Some("1")), TriggerRumble::Vibrate);
+    assert_eq!(parse_trigger_rumble(None), TriggerRumble::Vibrate);
 
-    let wall = vibration_for_mode(1.0, true);
+    let wall = vibration_for_mode(1.0, TriggerRumble::Wall);
     assert_eq!(wall[0], 0x21);
     assert_eq!(wall[9], 0);
-    let vib = vibration_for_mode(1.0, false);
+    assert_eq!(vibration_for_mode(1.0, TriggerRumble::Off), [0u8; 11]);
+    let vib = vibration_for_mode(1.0, TriggerRumble::Vibrate);
     assert_eq!(vib[0], 0x26);
     assert_eq!(vib[9], 80);
 }
@@ -765,8 +808,8 @@ fn zero_strength_vibration_releases_trigger_off() {
     });
     assert_eq!(zero_vib, effect_off());
     // Sub-threshold scalar rumble rounding to force=0 must not emit mode 0x26/0x21.
-    assert_eq!(vibration_for_mode(0.05, false), [0u8; 11]);
-    assert_eq!(vibration_for_mode(0.05, true), [0u8; 11]);
+    assert_eq!(vibration_for_mode(0.05, TriggerRumble::Vibrate), [0u8; 11]);
+    assert_eq!(vibration_for_mode(0.05, TriggerRumble::Wall), [0u8; 11]);
     let active = Triggers {
         left: [0; 11],
         right: vibration(0.5),
@@ -992,7 +1035,7 @@ fn shutdown_is_idempotent_uninitialized_and_through_disconnect_with_active_trigg
     super::super::shutdown();
     assert!(!stop_rumble());
     // Late `set_levels` during shutdown must not repopulate trigger state.
-    set_levels(1.0, 1.0);
+    set_levels(super::super::Feedback::current(), 1.0, 1.0);
     assert_eq!(triggers(), Triggers::default());
 }
 
@@ -1040,5 +1083,148 @@ fn connected_playstation_pads() {
             last = now;
         }
         std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[test]
+fn the_speaker_path_report_puts_the_sound_on_the_pad_speaker() {
+    use super::{AudioPath, Sony, release_report, with_audio_path};
+    let mut r = release_report(Sony::DualSense, false, 48, false);
+    let before = r.clone();
+    with_audio_path(&mut r, Sony::DualSense, false, AudioPath::Speaker);
+    assert_eq!(r[1], before[1] | 0xa0, "may change the path and the volume");
+    assert_eq!(r[2], before[2] | 0x80, "may change the preamp");
+    assert_eq!((r[6], r[8], r[38]), (100, 0x30, 0x02), "volume, speaker path, preamp");
+    for (i, (&now, &was)) in r.iter().zip(&before).enumerate() {
+        if ![1, 2, 6, 8, 38].contains(&i) {
+            assert_eq!(now, was, "byte {i} is left alone");
+        }
+    }
+}
+
+#[test]
+fn a_report_too_short_for_the_preamp_is_left_alone() {
+    use super::{AudioPath, Sony, with_audio_path};
+    let mut short = [0u8; 38];
+    short[0] = 0x02;
+    with_audio_path(&mut short, Sony::DualSense, false, AudioPath::Speaker);
+    assert_eq!(short[1..], [0u8; 37]);
+    let mut least = [0u8; 39];
+    least[0] = 0x02;
+    with_audio_path(&mut least, Sony::DualSense, false, AudioPath::Speaker);
+    assert_eq!((least[1], least[38]), (0xa0, 0x02));
+}
+
+#[test]
+fn the_jack_path_report_puts_the_pad_back_to_its_default() {
+    use super::{AudioPath, Sony, release_report, with_audio_path};
+    let mut back = release_report(Sony::DualSense, false, 48, false);
+    with_audio_path(&mut back, Sony::DualSense, false, AudioPath::Jack);
+    assert_eq!(back[1] & 0x80, 0x80);
+    assert_eq!(back[1] & 0x20, 0);
+    assert_eq!(back[1 + 7], 0);
+    assert_eq!(back[2] & 0x80, 0);
+}
+
+#[test]
+fn only_a_wired_dualsense_report_gets_an_audio_path() {
+    use super::{AudioPath, Sony, release_report, with_audio_path};
+    for (pad, bluetooth, length) in [
+        (Sony::DualSense, true, 78),
+        (Sony::DualShock4, false, 32),
+        (Sony::DualShock4, true, 78),
+    ] {
+        let before = release_report(pad, bluetooth, length, false);
+        let mut r = before.clone();
+        with_audio_path(&mut r, pad, bluetooth, AudioPath::Speaker);
+        assert_eq!(r, before, "{pad:?} bluetooth={bluetooth}");
+    }
+    let mut short = vec![0x02; 32];
+    with_audio_path(&mut short, Sony::DualSense, false, AudioPath::Speaker);
+    assert_eq!(short, vec![0x02; 32]);
+}
+
+#[test]
+fn headphones_in_the_pad_keep_its_jack() {
+    use super::{AudioPath, Sony, audio_path, headphones_in};
+    let mut usb = vec![0u8; 64];
+    usb[0] = 0x01;
+    assert!(!headphones_in(Sony::DualSense, &usb, false));
+    usb[54] = 0x01;
+    assert!(headphones_in(Sony::DualSense, &usb, false));
+    let mut bt = vec![0u8; 78];
+    bt[0] = 0x31;
+    bt[55] = 0x03;
+    assert!(headphones_in(Sony::DualSense, &bt, true));
+    assert!(!headphones_in(Sony::DualShock4, &usb, false));
+    assert!(!headphones_in(Sony::DualSense, &usb[..40], false));
+    assert_eq!(audio_path(true, false), AudioPath::Speaker);
+    assert_eq!(audio_path(true, true), AudioPath::Jack);
+    assert_eq!(audio_path(false, false), AudioPath::Jack);
+}
+
+#[test]
+fn wired_dualsense_always_sends_initial_jack_audio_path_when_speaker_is_off() {
+    use super::{AudioPath, audio_path, should_send_audio_path};
+    // With the speaker off (PALMLINE_DS_SPEAKER=0) the wanted path is the jack;
+    // the first report still sends it, so a pad left on its speaker goes quiet.
+    let wanted = audio_path(false, false);
+    assert_eq!(wanted, AudioPath::Jack);
+    assert!(should_send_audio_path(true, None, wanted));
+    assert!(!should_send_audio_path(true, Some(AudioPath::Jack), wanted));
+    assert!(should_send_audio_path(true, Some(AudioPath::Speaker), wanted));
+    assert!(!should_send_audio_path(false, None, wanted));
+}
+
+#[test]
+fn haptics_mode_reports_leave_rumble_emulation_and_keep_triggers_and_lightbar() {
+    let triggers = Triggers {
+        right: [0x26, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        left: [0x21, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    };
+    let usb = output_report(Sony::DualSense, false, 48, None, triggers, Some([3, 5, 7]));
+    assert_eq!(&usb[..5], &[0x02, 0x0C, 0x04, 0x00, 0x00]);
+    assert_eq!(&usb[11..22], &triggers.right);
+    assert_eq!(&usb[22..33], &triggers.left);
+    assert_eq!(&usb[45..48], &[3, 5, 7]);
+    let rumble = output_report(Sony::DualSense, false, 48, Some((0xFF00, 0x8000)), triggers, None);
+    assert_eq!(&rumble[..5], &[0x02, 0x0F, 0x00, 0x80, 0xFF]);
+    // The rumble report is the same as before for a pad that is not streaming.
+    assert_eq!(rumble, rumble_report_with_lightbar(Sony::DualSense, false, 48, 0xFF00, 0x8000, triggers, None));
+    let bt = output_report(Sony::DualSense, true, 547, None, Triggers::default(), None);
+    assert_eq!(&bt[..7], &[0x31, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]);
+    assert_eq!(&bt[74..78], &crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
+    let ds4 = output_report(Sony::DualShock4, false, 32, None, Triggers::default(), None);
+    assert_eq!(ds4[1], 0x01);
+}
+
+#[test]
+fn the_bluetooth_haptics_report_frames_its_samples_and_crc() {
+    let samples: [i8; HAPTICS_SAMPLES] = std::array::from_fn(|i| i as i8 - 32);
+    let r = haptics_report(0x1A, &samples, 547);
+    assert_eq!(r.len(), 547);
+    assert_eq!(r[0], 0x32);
+    assert_eq!(r[1], 0xA0);
+    assert_eq!(&r[2..13], &[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, 0x1A, 0x92, 64]);
+    assert!(r[13..77].iter().zip(samples).all(|(&byte, sample)| byte == sample as u8));
+    assert!(r[77..138].iter().all(|&b| b == 0));
+    assert_eq!(&r[138..142], &crc32(&[&[0xA2], &r[..138]]).to_le_bytes());
+    assert!(r[142..].iter().all(|&b| b == 0));
+    assert_eq!(haptics_report(0, &samples, 0).len(), 142);
+}
+
+#[test]
+fn psvr2_sense_pids_are_rejected_on_usb_and_bluetooth() {
+    use super::{SONY, Sony, in_path};
+    // PSVR2's Sense pads, left (0x0E45) and right (0x0E46), are no DualSense.
+    assert_eq!(Sony::of(SONY, 0x0E45), None);
+    assert_eq!(Sony::of(SONY, 0x0E46), None);
+    for path in [
+        r"\\?\HID#VID_054C&PID_0E45#8&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        r"\\?\HID#VID_054C&PID_0E46#8&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0e45#9&2b3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+        r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0e46#9&2b3c4d&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}",
+    ] {
+        assert_eq!(in_path(path), None, "{path}");
     }
 }

@@ -2374,5 +2374,51 @@ runtime's code, its offsets checked against build 1.0.2.1):
   (`crates/palmline-hle/src/modules/apu.rs`, `modules/bink.rs`,
   `modules/dstorage/store.rs`; with tests).
 
+- larp-more-better (larp-more-better, https://github.com/larp-more-better/larp-more-better,
+  GPL-3.0-or-later; 82a3657): the PlayStation pads' haptics over Bluetooth
+  (report 0x32) and in haptics mode, with the motors as a hum on the
+  actuators and a low-pass below the pad's fold-back; the pad speaker (the
+  title's Pad mix group, route 6), the police radio on it, its level and the
+  speaker or headphone-jack path; the PS5 feel (haptics gain, engine haptics
+  per vehicle class, pad-shake levels); the title's Vibration & Haptics
+  Strength at 0 muting the PlayStation pads; trigger rumble off; trigger
+  strength in percent; the HID slot assignment
+  (`crates/palmline-hle/src/modules/gameinput/haptics.rs`, `band.rs`,
+  `feel.rs`, `feedback.rs`, `playstation.rs`, `playstation/host.rs`,
+  `ps5_trigger.rs`; with tests).
+
+- dualsense-ps5-compatibility (StuartVoid,
+  https://github.com/StuartVoid/dualsense-ps5-compatibility,
+  GPL-3.0-or-later; 4061d53), by way of larp-more-better: the DualSense
+  haptics over Bluetooth (report 0x32, its link check), the motors as voices
+  on the actuators, the pad speaker and the police radio on it
+  (`haptics.rs`, `playstation.rs`, `playstation/host.rs`). Its own sources,
+  as it names them: the USB haptics by lobomfz (VIctory-xmem pull request
+  273); the rumble voices and the Bluetooth link check from VODKA pull
+  request 518 (swad231), after larpcity/larp pull requests 1909 and 3351
+  (GPL-3.0); the police radio on the speaker from larpcity/larp pull
+  request 3116 (a-elkaim, GPL-3.0); the speaker under larp-more-better by
+  felix-297 (pull request 1).
+
+- DualSense PS5 Parity (Chris346logo,
+  https://github.com/Chris346logo/dualsense-ps5-parity, GPL-3.0-or-later;
+  b6f2617), by way of dualsense-ps5-compatibility and larp-more-better: the
+  PS5 feel (haptics gain, engine haptics, pad-shake levels; `feel.rs`), the
+  low-pass below the pad's fold-back (`band.rs`) and the speaker routing
+  (route 6, `haptics.rs`).
+
+- SAxense (Sdore, https://github.com/egormanga/SAxense, MPL-2.0): the
+  layout of the DualSense's Bluetooth haptics report, from its research
+  (no code).
+
+- DS5Dongle (awalol, https://github.com/awalol/DS5Dongle, MIT): the
+  measurement of the DualSense actuators' 1.5 kHz limit behind the
+  low-pass (no code).
+
+- The DualSense's report layouts (the headphone bit of its input report;
+  the speaker path, volume and preamp bytes of its output report) as the
+  Linux kernel's `hid-playstation` driver documents them; the code that
+  reads and sets them is Palmline's own.
+
 All of it is licensed under the GNU General Public License, version 3 or
 later (`LICENSE`). This repository contains no game files, code or assets.

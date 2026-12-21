@@ -1768,6 +1768,12 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // The title's Vibration & Haptics Strength, 0..=10 at block+0x230: at 0 the
+    // PlayStation pads' rumble, trigger effects and haptics go quiet. Read
+    // whether or not a settings file of ours is in use.
+    // SAFETY: the caller passes the whole block (BLOCK_SIZE > 0x234).
+    let feedback_strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    crate::modules::gameinput::set_feedback_strength(feedback_strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;

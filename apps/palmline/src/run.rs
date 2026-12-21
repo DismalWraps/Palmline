@@ -1299,7 +1299,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Some(settings) = settings else { return (stream, card) };
     let value = |key: &str| palmline_hle::settings::menu_value(&settings, key);
     crate::raxu_menu::note_language(&settings);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 23] = [
         ("controls", "PALMLINE_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1345,6 +1345,21 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "10" => Some("10"),
             "12" => Some("12"),
             "14" => Some("14"),
+            _ => None,
+        }),
+        ("ds_speaker", "PALMLINE_DS_SPEAKER", |v| (v == "0").then_some("0")),
+        ("ds_speaker_gain", "PALMLINE_DS_SPEAKER_GAIN_DB", |v| match v {
+            "-12" => Some("-12"),
+            "-6" => Some("-6"),
+            "-3" => Some("-3"),
+            "3" => Some("3"),
+            "6" => Some("6"),
+            _ => None,
+        }),
+        ("ds_police_radio", "PALMLINE_DS_POLICE_RADIO", |v| (v == "0").then_some("0")),
+        ("ds_ps5_feel", "PALMLINE_DS_PS5_FEEL", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
             _ => None,
         }),
         ("mfg_unlocker", "PALMLINE_MFG_UNLOCKER", |v| (v == "1").then_some("1")),

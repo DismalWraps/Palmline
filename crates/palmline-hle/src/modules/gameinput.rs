@@ -33,6 +33,9 @@ pub mod mouse;
 mod padmap;
 mod drop_pause;
 mod fresh;
+mod band;
+mod feedback;
+mod feel;
 mod haptics;
 mod taps;
 mod playstation;
@@ -43,6 +46,9 @@ mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+
+use feedback::Feedback;
+pub(crate) use feedback::set_feedback_strength;
 
 /// Just before a game tick, after the driver's latency sleep: a fresh
 /// reading of the host, waited for at most 2 ms
@@ -2148,7 +2154,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     if playstation::enabled() {
-        playstation::set_levels(left_trigger, right_trigger);
+        playstation::set_levels(Feedback::current(), left_trigger, right_trigger);
     }
     sdl::set_trigger_levels(device.index, left_trigger, right_trigger);
     let speed =|level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
@@ -2419,6 +2425,8 @@ mod host {
         xinput: [Option<XINPUT_STATE>; PADS],
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
+        /// The PlayStation pad (connection id) of each slot.
+        ps_slots: [Option<u64>; PADS],
     }
 
     impl Source for Host {
@@ -2446,6 +2454,9 @@ mod host {
                     |i| xinput_state(i, &mut self.packets),
                     |i| ps_slot(i, u64::MAX),
                 );
+                let xinput = std::array::from_fn(|i| self.xinput[i].is_some());
+                self.ps_slots =
+                    super::playstation::assign_native_slots(self.ps_slots, xinput, &self.ps_cache);
             }
             // Publish readings in slot order so automatic button prompts follow
             // the same input when both kinds of pad are active in one poll.
@@ -2457,9 +2468,9 @@ mod host {
                 self.packets.read(slot, state.dwPacketNumber, down, &pad);
                 return Some(pad);
             }
-            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
-                PS_SLOT_IDS[i].load(Ordering::Relaxed)
-            }) {
+            if let Some((ps_id, ps_pad)) = self.ps_slots[slot]
+                .and_then(|id| self.ps_cache.iter().find(|(pad, _)| *pad == id).copied())
+            {
                 ps_slot(slot, ps_id);
                 observe_host_pad(slot, &ps_pad);
                 if ps_pad.pressed() {

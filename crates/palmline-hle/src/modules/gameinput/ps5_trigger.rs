@@ -7,12 +7,14 @@
 /// live F1 setting): scales resistance and vibration amplitude while keeping
 /// active zones non-zero on `Weak`/`Medium` and cleanly releasing on `Off`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub(super) enum Intensity {
-    Strong = 0,
-    Medium = 1,
-    Weak = 2,
-    Off = 3,
+    Strong,
+    Medium,
+    Weak,
+    Off,
+    /// 1-99 percent of the title's strength (a launcher's slider); 0 is
+    /// `Off` and 100 `Strong`.
+    Percent(u8),
 }
 
 impl Intensity {
@@ -33,7 +35,21 @@ impl Intensity {
         if val.eq_ignore_ascii_case("medium") || val.eq_ignore_ascii_case("mid") {
             return Self::Medium;
         }
-        Self::Strong
+        match val.parse::<u8>() {
+            Ok(percent @ 1..=99) => Self::Percent(percent),
+            _ => Self::Strong,
+        }
+    }
+
+    /// The value kept in the live setting's atomic ([`Self::from_raw`] reads it).
+    pub(super) fn to_raw(self) -> u8 {
+        match self {
+            Self::Strong => 0,
+            Self::Medium => 1,
+            Self::Weak => 2,
+            Self::Off => 3,
+            Self::Percent(percent) => 100 + percent.clamp(1, 99),
+        }
     }
 
     pub(super) fn from_raw(raw: u8) -> Self {
@@ -41,6 +57,7 @@ impl Intensity {
             1 => Self::Medium,
             2 => Self::Weak,
             3 => Self::Off,
+            101..=199 => Self::Percent(raw - 100),
             _ => Self::Strong,
         }
     }
@@ -52,6 +69,7 @@ impl Intensity {
             Self::Medium => ((u16::from(s) * 2 + 1) / 3).clamp(1, 8) as u8,
             Self::Weak => ((u16::from(s) + 1) / 3).clamp(1, 8) as u8,
             Self::Off => 0,
+            Self::Percent(percent) => ((u16::from(s) * u16::from(percent) + 50) / 100).clamp(1, 8) as u8,
         }
     }
 }
@@ -356,6 +374,26 @@ mod tests {
         );
         assert_eq!(decode(2, &v), Some(Trigger::Off));
         assert_eq!(decode(0, &v), None);
+    }
+
+    #[test]
+    fn trigger_strength_accepts_percentages() {
+        assert_eq!(Intensity::parse(Some("0")), Intensity::Off);
+        assert_eq!(Intensity::parse(Some(" 100 ")), Intensity::Strong);
+        assert_eq!(Intensity::parse(Some("50")), Intensity::Percent(50));
+        assert_eq!(Intensity::parse(Some("1")), Intensity::Percent(1));
+        assert_eq!(Intensity::parse(Some("101")), Intensity::Strong);
+        for intensity in [Intensity::Strong, Intensity::Medium, Intensity::Weak, Intensity::Off, Intensity::Percent(1), Intensity::Percent(50), Intensity::Percent(99)] {
+            assert_eq!(Intensity::from_raw(intensity.to_raw()), intensity);
+        }
+        assert_ne!(Intensity::Percent(1).to_raw(), 0xFF);
+        let feedback = encode(Trigger::MultiFeedback([8, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        let weapon = encode(Trigger::Weapon { start: 2, end: 6, strength: 8 });
+        assert_eq!(scale_encoded(feedback, Intensity::Percent(50))[3], 3);
+        assert_eq!(scale_encoded(weapon, Intensity::Percent(50))[..4], [0x25, 0x44, 0, 3]);
+        assert_eq!(scale_encoded(weapon, Intensity::Percent(1))[..4], [0x25, 0x44, 0, 0]);
+        assert_eq!(scale_encoded(weapon, Intensity::Percent(99))[..4], weapon[..4]);
+        assert_eq!(scale_encoded(feedback, Intensity::Percent(50))[..3], feedback[..3]);
     }
 
     #[test]
